@@ -66,6 +66,19 @@ describe("workspace connection activation", () => {
     expect(api.sessions[0].tabId).toBe(secondary.tabId); expect(api.sessions[0].splitOnly).toBe(true);
     expect(api.sessions[0].sessionId).not.toBe(secondary.sessionId); expect(api.activeId).toBe(primary.sessionId);
   });
+  it("关闭正在续接的标签后回收迟到的 SSH 连接", async () => {
+    await connect({ newTab: true, startup: { tmuxSession: "orders" } });
+    const previous = api.sessions[0];
+    await act(async () => api.markClosed(previous.sessionId, "断开"));
+    let finish!: (id: string) => void;
+    h.invoke.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    let pending!: ReturnType<typeof api.connect>;
+    act(() => { pending = api.connect(conn, { intoTab: previous.tabId, startup: { tmuxSession: "orders" } }); });
+    await act(async () => { api.closeTab(previous.sessionId); });
+    await act(async () => { finish("late-session"); await pending; });
+    expect(api.sessions).toHaveLength(0);
+    expect(h.invoke).toHaveBeenCalledWith("ssh_disconnect", { sessionId: "late-session" });
+  });
 });
 
 describe("软件会话数上限", () => {

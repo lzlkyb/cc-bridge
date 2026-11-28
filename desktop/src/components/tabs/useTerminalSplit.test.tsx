@@ -56,7 +56,7 @@ it("放大还原与切换方向保留原比例，窄窗口默认上下分屏", a
 it("连接尚未返回时收起分屏，迟到的副格作为普通标签保留", async () => {
   let resolve!: (id: string) => void;
   h.invoke.mockImplementation((cmd: string) => cmd === "ssh_connect" ? new Promise<string>(r => { resolve = r; }) : Promise.resolve());
-  let opening!: Promise<void>;
+  let opening!: ReturnType<typeof split.openSplit>;
   await act(async () => { opening = split.openSplit(conn, "h"); });
   await act(async () => split.closeSplit(ssh.sessions[0].tabId));
   await act(async () => { resolve("late-session"); await opening; });

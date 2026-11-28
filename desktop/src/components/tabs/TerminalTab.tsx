@@ -32,6 +32,9 @@ import { TerminalSplitControls } from "./TerminalSplitControls";
 import { TerminalFullscreenProvider } from "./TerminalFullscreenContext";
 import { zoneOf, type DropZone } from "../../lib/dropHit";
 import { forwardPanelOpen, offerForward } from "../../lib/sshTunnelStore";
+import { useSshWorkbench } from "./useSshWorkbench";
+import { SshPersistentDialog, SshTaskList, SshWorkspaceDialog } from "./SshWorkbenchPanels";
+import { TerminalOpenSshImport } from "./TerminalOpenSshImport";
 
 /** SSH 工作区：共享侧栏，终端保活；首次使用仍需显式启用。 */
 export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCollapsedChange, onNavigate, onChanged, openRequest }: { status?: StaticStatus; sidebarHost: HTMLDivElement | null; sidebarCollapsed: boolean; onSidebarCollapsedChange: Dispatch<SetStateAction<boolean>>; onNavigate?: (tab: string, anchor?: string) => void; onChanged?: () => void; openRequest?: TerminalOpenRequest | null }) {
@@ -45,9 +48,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const connections = data?.connections ?? [];
 
   const [check, setCheck] = useState<SshCheckResult | null>(null);
-  // 文件管理面板：选中某连接后显示其 SFTP 浏览器（覆盖在右侧）。
   const [fileConn, setFileConn] = useState<SshConnection | null>(null);
-  // 终端路径点击的初始定位（SshFileBrowser initialPath）。null = 走「上次上传目录」。
   const [filePath, setFilePath] = useState<string | null>(null);
   const [showDialog, setShowDialog] = useState(false);
   const [editing, setEditing] = useState<SshConnection | null>(null);
@@ -59,7 +60,6 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
 
   const ssh = useSshSessions();
   const { sessions, activeId } = ssh;
-  // 会话恢复：连接列表就绪后按快照重建占位标签（不自动连接），之后 debounce 写快照。
   useSessionRestore({ ssh, connections, ready: data !== undefined });
   const { collapsed, setCollapsed, fullscreen, setFullscreen } = useTerminalViewState(rootRef, activeId, { collapsed: sidebarCollapsed, setCollapsed: onSidebarCollapsedChange });
 
@@ -67,7 +67,6 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const termAreaRef = useRef<HTMLDivElement>(null);
   const activeSession = sessions.find((s) => s.sessionId === activeId);
   const splitCtl = useTerminalSplit({ ssh, activeSession: activeSession ?? null, areaRef: termAreaRef });
-  // Ctrl+Tab / Ctrl+Shift+Tab 循环切标签（全屏时标签会溢出到滚动区外，靠它兜底）。
   useTerminalTabCycling(sessions.filter((s) => !s.splitOnly).map((s) => s.sessionId), activeId, ssh.setActiveId);
   const workspace = useTerminalWorkspace(sessions, activeId, splitCtl.split);
   const activeConn =
@@ -75,7 +74,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   // 各会话的远端 cwd（OSC 7 探测，见 hooks/useTerminalOsc.ts）。拖拽上传拿它当目标目录，
   // 省掉「每次拖文件都问传到哪」——那正是文件面板侧早就免掉的一步。
   // 表本体与清理在 useTerminalCwds（会话移除 / 重连换 sessionId 后同步删旧 key）。
-  const { onCwd, activeCwd } = useTerminalCwds(sessions, activeId);
+  const { onCwd, activeCwd, cwdBySession } = useTerminalCwds(sessions, activeId);
   const files = useTerminalFileWorkspace(fileConn, activeConn?.id === fileConn?.id ? activeCwd : null, sessions, activeId, id => (workspace.setFocusedTabId(null), ssh.setActiveId(id)));
   const up = useTerminalUpload(activeConn, activeCwd);
   const drop = useFileDrop({
@@ -118,23 +117,22 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   // 🔴 返回 Promise：「全部恢复」靠它 await 出串行，`void` 掉就变成并发。
   const reconnectSession = useCallback((s: SshSessionRef) => {
     setFileConn(null);
-    return ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly });
+    return ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly, ...(s.tmuxSession && { startup: { tmuxSession: s.tmuxSession } }) });
   }, [ssh]);
+  const closeFiles = () => { files.reset(); setFileConn(null); setFilePath(null); };
+  const openFiles = (conn: SshConnection, directory: string) => { files.reset(); setFileConn(conn); setFilePath(directory); };
+  const bench = useSshWorkbench({ ssh, split: splitCtl, files, connections, active: activeSession, cwd: cwdBySession, activate: openSession, setFocusedTabId: workspace.setFocusedTabId, closeFiles, openFiles, request: enabled ? openRequest : null });
+  const closeBench = () => bench.setPanel(null);
 
   // 启用后探测系统 ssh 可用性（决定降级卡片）。
   useEffect(() => {
-    if (!enabled) {
-      setCheck(null);
-      return;
-    }
+    if (!enabled) { setCheck(null); return; }
     let cancelled = false;
     // 探测失败保持 check=null（视为未知：不弹降级卡、不阻断终端），只消掉 unhandled rejection。
     void invoke<SshCheckResult>("ssh_check")
       .then((r) => { if (!cancelled) setCheck(r); })
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [enabled]);
 
   const enableSsh = async () => {
@@ -151,7 +149,6 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
     // 后端失败时 UI 已移除而连接还在（假删除），下次刷新列表连接又冒出来。
     try {
       await invoke("ssh_delete_connection", { id });
-      // 若文件面板正对着被删连接，一并关闭，避免面板残留报错。
       setFileConn((fc) => (fc && fc.id === id ? null : fc));
       ssh.dropConnection(id);
       setConfirmingDelete(null);
@@ -161,10 +158,8 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
     }
   };
 
-  // ── 未启用：锁屏启用闸 ──
   if (!enabled) return <SshEnableGate onEnable={() => void enableSsh()} />;
 
-  // ── 已启用但系统 ssh 不可用：降级卡片 ──
   if (check && !check.available) {
     return (
       <SshMissingCard
@@ -192,6 +187,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
         connectingIds={ssh.connectingIds} connectionErrors={ssh.connectionErrors}
         confirmingDelete={confirmingDelete}
         onSetCollapsed={setCollapsed}
+        onImport={() => bench.setPanel("import")}
         onNew={() => {
           setEditing(null);
           setShowDialog(true);
@@ -228,8 +224,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             count={drop.count}
             cwd={activeCwd}
           />
-          {sessions.length > 0 && (
-            <TerminalTabsBar
+          <TerminalTabsBar
               fullscreen={fullscreen} onExitFullscreen={() => setFullscreen(false)}
               sessions={sessions}
               metaBySession={ssh.metaBySession}
@@ -238,16 +233,14 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
               onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
               onCloseTab={ssh.closeTab}
               onRename={ssh.renameTab}
-              // 新终端跟随当前操作的窗格，而分屏开关始终属于宿主标签。
               onNewTerminal={workspace.focusedSession && !workspace.focusedSession.closedReason ? () => newTerminal(workspace.focusedSession!.conn) : null}
               onToggleSplit={activeSession ? splitCtl.toggleSplit : null}
               splitActive={splitCtl.split !== null}
-              splitControls={splitCtl.split && <TerminalSplitControls compact={fullscreen} split={splitCtl.split} onDirection={splitCtl.setDirection} onEqualize={() => splitCtl.setRatio(50)} onCollapse={() => activeSession && splitCtl.closeSplit(activeSession.tabId)}/>}
+              splitControls={splitCtl.split && <TerminalSplitControls compact={fullscreen} workbench={!fullscreen} split={splitCtl.split} onDirection={splitCtl.setDirection} onEqualize={() => splitCtl.setRatio(50)} onCollapse={() => activeSession && splitCtl.closeSplit(activeSession.tabId)}/>}
+              workbench={{ onWorkspace: () => bench.setPanel("workspace"), onTasks: () => bench.setPanel("tasks"), registerSearch: bench.registerSearch, activateSearchHit: bench.activateSearchHit, waiting: bench.tasks.filter(task => task.status === "等待确认").length }}
               onToolbarReady={workspace.setToolbarHost}
-            />
-          )}
+          />
           <RestoreBanner sessions={sessions} onReconnect={reconnectSession} />
-          {/* 全部会话都挂载在 TerminalPanes 内（含分屏副格），仅当前可见；后台会话继续收输出 */}
           <TerminalPanes
             sessions={sessions}
             activeId={activeId}
@@ -264,6 +257,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             onToggleFullscreen={() => setFullscreen((v) => !v)}
             onClosed={(s, reason) => ssh.markClosed(s.sessionId, reason)}
             onReconnect={reconnectSession}
+            onSearchAll={bench.searchAll} onOpenPersistent={bench.openPersistent} onOpenNew={newTerminal}
             onCloseTab={(s) => ssh.closeTab(s.sessionId)}
             onCwd={onCwd}
             onMeta={(sessionId, p) => ssh.patchMeta(sessionId, p)}
@@ -279,10 +273,15 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
         <TerminalFileWorkspace.Provider value={files}><TerminalFilePanelHost
           conn={fileConn}
           initialPath={filePath ?? undefined}
-          onBack={() => (files.reset(), setFileConn(null), setFilePath(null))}
+          onBack={closeFiles}
           sessions={sessions} activeId={activeId} connections={connections} onNavigate={onNavigate} onConnect={ssh.connect}
         /></TerminalFileWorkspace.Provider>
+        {bench.panel === "tasks" && <SshTaskList tasks={bench.tasks} onClose={closeBench} onSelect={bench.selectTask}/>}
       </div>
+      {bench.panel === "workspace" && <SshWorkspaceDialog saved={bench.saved} canSave={!!activeConn} onClose={closeBench} onSave={bench.save} onRestore={(split, files) => void bench.restoreWorkspace(split, files)}/>}
+      {bench.panel === "import" && <TerminalOpenSshImport connections={connections} onClose={closeBench} onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}/>}
+      {bench.panel === "persistent" && bench.persistentTarget && <SshPersistentDialog connection={bench.persistentTarget.name || bench.persistentTarget.host} onClose={closeBench}
+        onOpen={tmuxSession => { if (!bench.persistentTarget) return; closeBench(); closeFiles(); void ssh.connect(bench.persistentTarget, { newTab: true, startup: { tmuxSession, createTmux: true } }); }}/>}
 
       <SshConnectionDialog
         open={showDialog}

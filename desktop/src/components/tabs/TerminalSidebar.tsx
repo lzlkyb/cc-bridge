@@ -23,6 +23,7 @@ interface Props {
   confirmingDelete: string | null;
   onSetCollapsed: (v: boolean) => void;
   onNew: () => void;
+  onImport?: () => void;
   onConnect: (conn: SshConnection) => void;
   onDisconnect: (sessionId: string) => void;
   /** 对该连接另开一个终端。 */
@@ -50,6 +51,7 @@ export function TerminalSidebar({
   confirmingDelete, connectingIds, connectionErrors,
   onSetCollapsed,
   onNew,
+  onImport,
   onConnect,
   onDisconnect,
   onNewTerminal,
@@ -108,6 +110,7 @@ export function TerminalSidebar({
             <div className="terminal-connections-heading flex items-center justify-between border-b border-border px-3 py-2.5">
               <span className="text-sm font-medium">SSH 连接</span>
               <div className="flex items-center gap-1">
+                {onImport && <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" aria-label="导入 SSH" onClick={onImport}><Icon name="upload" size={14}/>导入</Button>}
                 <Button variant={embedded ? "ghost" : "default"} size="sm" className={`h-7 px-2 text-xs ${embedded ? "text-primary" : ""}`} title="新建 SSH 连接" aria-label="新建 SSH 连接" onClick={onNew}>
                   <Icon name="plus" size={14} />新建
                 </Button>

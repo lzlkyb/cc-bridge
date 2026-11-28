@@ -34,6 +34,7 @@ export interface SshSessionRef {
    * 宿主标签关闭 / 分屏关闭 / 连接被删时一并回收。
    */
   splitOnly?: boolean;
+  tmuxSession?: string;
 }
 
 interface ConnectionListItemProps {

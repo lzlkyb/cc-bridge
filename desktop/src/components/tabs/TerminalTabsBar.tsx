@@ -14,6 +14,7 @@ import { TitleBarControls } from "../layout/TitleBarControls";
 import { useTerminalFullscreenActions } from "./TerminalFullscreenContext";
 import { TerminalFullscreenDragStrip } from "./TerminalFullscreenDragStrip";
 import { isTypingInUi } from "../../lib/typingFocus";
+import { TerminalWorkbenchActions } from "./TerminalWorkbenchActions";
 
 interface TerminalTabsBarProps {
   fullscreen?: boolean;
@@ -37,6 +38,7 @@ interface TerminalTabsBarProps {
   onToggleSplit: (() => void) | null;
   /** 当前标签是否处于分屏态（按钮高亮）。 */
   splitActive: boolean;
+  workbench?: { onWorkspace: () => void; onTasks: () => void; waiting: number; registerSearch: (open: () => void) => (() => void); activateSearchHit: (id: string) => void };
 }
 
 /**
@@ -68,14 +70,15 @@ export function TerminalTabsBar({
   onRename,
   onToggleSplit,
   splitActive,
+  workbench,
 }: TerminalTabsBarProps) {
   const fullscreenActions = useTerminalFullscreenActions();
   const activeRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useScrollFade<HTMLDivElement>();
-  // 跨标签搜索浮层。它是 `fixed` 定位，所以放在这条 `overflow-x-auto` 里也不会被裁剪
-  // （定位于视口，不参与这条 flex 布局）——省掉一层 Fragment 包裹与整块缩进。
   const [searchOpen, setSearchOpen] = useState(false);
+  const registerSearch = workbench?.registerSearch;
+  useEffect(() => registerSearch?.(() => setSearchOpen(true)), [registerSearch]);
   // 正在重命名的标签（双击标签名进入；见 TerminalTabRename）。
   const [renamingId, setRenamingId] = useState<string | null>(null);
   // Ctrl+Shift+G 打开跨标签搜索。此前只有标签栏那个按钮，键盘用户必须摸鼠标。
@@ -240,9 +243,7 @@ export function TerminalTabsBar({
       </div>
       {/* 待处理汇总：放在滚动区与操作按钮之间——它汇总的是标签，不是操作。见 TerminalTabAttentionPill。 */}
       <TerminalTabAttentionPill tabs={tabSessions} metaBySession={metaBySession} activeId={activeId} onActivate={onActivate} />
-      <div className="terminal-tabs-actions flex shrink-0 items-center gap-1">
-      {/* 跨标签搜索入口（和当前终端查找分开）。
-          与工具栏的「搜索」区别：那个只搜当前标签，这个横跨所有会话的滚动历史。 */}
+      {!fullscreen && workbench ? <TerminalWorkbenchActions onNew={onNewTerminal} onSplit={onToggleSplit} splitControls={splitControls} {...workbench}/> : <div className="terminal-tabs-actions flex shrink-0 items-center gap-1">
       {!fullscreen && <button
         type="button"
         onClick={() => setSearchOpen(true)}
@@ -279,9 +280,9 @@ export function TerminalTabsBar({
           <Icon name="monitor" size={16} /><span className="terminal-action-label">分屏</span>
         </button>
       )}
-      </div>
+      </div>}
       {fullscreen && <><TerminalFullscreenDragStrip />{fullscreenActions.safety}</>}
-      {splitControls}
+      {(fullscreen || !workbench) && splitControls}
       <div className="terminal-toolbar-host" ref={onToolbarReady} aria-label="当前窗格操作"/>
       {fullscreen && <div className="terminal-fullscreen-window" data-tauri-drag-region="false">
         <button type="button" className="terminal-fullscreen-exit" aria-label="退出终端全屏（F11）" title="退出终端全屏（F11）" onClick={onExitFullscreen}><Icon name="collapse" size={16}/><span>退出全屏</span><kbd>F11</kbd></button>
@@ -290,7 +291,7 @@ export function TerminalTabsBar({
       {searchOpen && (
         <TerminalGlobalSearch
           sessions={sessions}
-          onActivate={onActivate}
+          onActivate={workbench?.activateSearchHit ?? onActivate}
           onClose={() => setSearchOpen(false)}
         />
       )}

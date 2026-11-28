@@ -2,7 +2,7 @@ import { toast } from "../ui/toast";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { SshConnection } from "../../lib/types";
 import type { SshSessionRef } from "./TerminalConnectionItem";
-import type { useSshSessions } from "./useSshSessions";
+import type { TerminalStartup, useSshSessions } from "./useSshSessions";
 import { defaultSplitDirection, type SplitDirection } from "../../lib/terminalSplitLayout";
 import { useViewActive } from "../../lib/viewActivity";
 import { isTypingInUi } from "../../lib/typingFocus";
@@ -42,12 +42,12 @@ export function useTerminalSplit({ ssh, activeSession, areaRef }: { ssh: Ssh; ac
     });
   }, [patch]);
 
-  const openSplit = useCallback(async (conn: SshConnection, dir: SplitDirection) => {
+  const openSplit = useCallback(async (conn: SshConnection, dir: SplitDirection, startup?: TerminalStartup, ratio = 50) => {
     if (!hostTabId || pending.current.has(hostTabId) || splitsRef.current[hostTabId]?.secTabId) return;
     const request = Symbol();
     pending.current.set(hostTabId, request);
-    patch(prev => ({ ...prev, [hostTabId]: { dir, ratio: 50, secTabId: null } }));
-    const tabId = await sshRef.current.connect(conn, { forSplit: true });
+    patch(prev => ({ ...prev, [hostTabId]: { dir, ratio, secTabId: null } }));
+    const tabId = await sshRef.current.connect(conn, { forSplit: true, ...(startup && { startup }) });
     // A late SSH response must not resurrect a collapsed/replaced split or hide a live orphan.
     if (pending.current.get(hostTabId) !== request || !sshRef.current.sessions.some(s => s.tabId === hostTabId)) {
       if (tabId) sshRef.current.releaseSplit(tabId);
@@ -55,6 +55,7 @@ export function useTerminalSplit({ ssh, activeSession, areaRef }: { ssh: Ssh; ac
     }
     pending.current.delete(hostTabId);
     patch(prev => prev[hostTabId] ? { ...prev, [hostTabId]: { ...prev[hostTabId], secTabId: tabId } } : prev);
+    return tabId;
   }, [hostTabId, patch]);
 
   const toggleSplit = useCallback(() => {
@@ -102,5 +103,10 @@ export function useTerminalSplit({ ssh, activeSession, areaRef }: { ssh: Ssh; ac
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [areaRef, viewActive]);
-  return { split, openSplit, closeSplit, toggleSplit, toggleDir, setDirection, setRatio, toggleZoom };
+  const findHost = (tabId: string) => Object.keys(splitsRef.current).find(host => splitsRef.current[host].secTabId === tabId);
+  const revealPane = (host: string, tab: string) => {
+    const info = splitsRef.current[host];
+    if (info?.zoomedTabId && info.zoomedTabId !== tab) patch(prev => ({ ...prev, [host]: { ...info, zoomedTabId: null } }));
+  };
+  return { split, openSplit, closeSplit, toggleSplit, toggleDir, setDirection, setRatio, toggleZoom, findHost, revealPane };
 }

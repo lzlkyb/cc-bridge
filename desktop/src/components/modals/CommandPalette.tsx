@@ -16,6 +16,7 @@ import { useDialogDismiss } from "../../hooks/useDialogDismiss";
 import { usePresence } from "../../hooks/usePresence";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useConnectionPaletteItems } from "../../hooks/useConnectionPaletteItems";
+import { useSshPaletteItems } from "../../hooks/useSshPaletteItems";
 import { CurrentConnectionStatus } from "../layout/CurrentConnectionStatus";
 import {
   preparePaletteItems,
@@ -49,6 +50,7 @@ export function CommandPalette({
 }) {
   const { toast } = useToast();
   const connectionItems = useConnectionPaletteItems(status, onChanged);
+  const sshItems = useSshPaletteItems(navItems.some(item => item.key === "terminal"));
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -111,6 +113,7 @@ export function CommandPalette({
   const platform = status?.platform;
 
   const items = useMemo<CommandItem[]>(() => [
+    ...sshItems,
     // 快捷键标签按平台变（mac 显示 ⌘1）；功能本身早已兼容（App.tsx 键盘监听用 `e.ctrlKey || e.metaKey`），这里仅修正显示。
     ...navItems.map((item, index) => ({ id: `nav-${item.key}`, label: `前往：${item.label}页`, icon: item.icon, group: "导航", tab: item.key, shortcut: shortcutLabel(platform, String(index + 1)) })),
     { id: "nav-settings", label: "前往：设置页", icon: "settings", group: "导航", tab: "settings", shortcut: shortcutLabel(platform, ",") },
@@ -133,7 +136,7 @@ export function CommandPalette({
     { id: "act-theme", label: isDark ? "切换到浅色主题" : "切换到深色主题", icon: isDark ? "sun" : "moon", group: "外观", run: toggleTheme },
     // 设置项索引（纯数据，见 lib/settingsSearch.ts）。只跳转、不代操——原因写在那个文件里。
     ...SETTING_SEARCH_ITEMS,
-  ], [isDark, platform, navItems, runRegenerateToken, runClearAudit, setShowDirBrowser, toggleTheme, onReopenOnboarding, connectionItems]);
+  ], [isDark, platform, navItems, runRegenerateToken, runClearAudit, setShowDirBrowser, toggleTheme, onReopenOnboarding, connectionItems, sshItems]);
 
   // 检索内核在 lib/paletteSearch（设计稿《命令面板-拼音模糊与最近使用》）：
   // 子串 > 子序列 > keywords > 拼音全拼 > 拼音首字母，命中字符加亮、拼音给注音槽。

@@ -38,6 +38,7 @@ pub struct CwdSession {
 pub struct SshSession {
     pub label: String,
     pub output: Arc<crate::ssh_output::OutputFlow>,
+    pub startup_ready: Arc<AtomicBool>,
     /// PTY master：持有它才能 `set_size`（缩放），drop 时关闭 PTY 设备。
     /// 用 StdMutex 包一层：portable_pty 的 `MasterPty` 只 `Send` 不 `Sync`，
     /// 而 `DashMap<V>` 要求 `V: Sync`；`StdMutex<T>: Sync where T: Send`，

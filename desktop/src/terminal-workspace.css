@@ -116,3 +116,18 @@ html.dark[data-ui-style="glass"] .terminal-connection-row[data-active] { backgro
 .terminal-workspace .ssh-terminal-statusbar[data-compact="stacked"] { padding-top: 2px; padding-bottom: 2px; }
 .ssh-terminal > .ssh-terminal-statusbar { order: 10; border-top: 1px solid hsl(var(--border)); }
 .terminal-workspace button:focus-visible, .terminal-sidebar-embedded button:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+
+.terminal-workbench-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.terminal-workbench-actions .terminal-split-controls { border: 0; padding: 0; }
+.terminal-workbench-button { display: flex; height: 28px; align-items: center; justify-content: center; gap: 5px; padding: 0 7px; border-radius: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; white-space: nowrap; }
+.terminal-workbench-button:hover:not(:disabled), .terminal-workbench-button[aria-expanded="true"] { background: hsl(var(--muted)); color: hsl(var(--foreground)); }
+.terminal-workbench-button:disabled { opacity: .45; }
+.terminal-workbench-label { color: hsl(var(--foreground)); }
+.terminal-workbench-split, .terminal-workbench-button[aria-pressed="true"] { background: hsl(var(--primary) / .10); color: hsl(var(--primary)); }
+.terminal-workbench-task-count { display: inline-grid; min-width: 16px; height: 16px; place-items: center; padding: 0 3px; border-radius: 999px; background: hsl(var(--warning) / .14); color: hsl(var(--warning-ink)); font-size: 10px; font-variant-numeric: tabular-nums; font-weight: 600; }
+.terminal-workbench-drawer { position: absolute; z-index: 32; inset: 44px 0 0 auto; width: min(352px, 100%); overflow: auto; }
+[role="dialog"].terminal-workbench-dialog { width: min(36rem, calc(100% - 2rem)); max-height: calc(100% - 2rem); overflow: auto; }
+.terminal-workbench-dialog input[type="checkbox"] { accent-color: hsl(var(--primary)); }
+.terminal-workspace:has(.terminal-workbench-actions) .terminal-pane-tools:empty { display: none; }
+[data-file-workspace="terminal"] .terminal-workbench-compact-label { display: none; }
+@media (max-width: 1100px) { .terminal-workbench-compact-label { display: none; } }

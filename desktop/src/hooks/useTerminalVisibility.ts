@@ -4,6 +4,12 @@ import { invoke } from "../lib/tauri";
 import { isAppHidden, subscribeAppVisibility } from "../lib/appVisibility";
 import { useViewActive } from "../lib/viewActivity";
 
+function mayFocusTerminal(term: Terminal) {
+  const focused = document.activeElement;
+  if (document.querySelector('[aria-modal="true"]:not([data-exiting])')) return false;
+  return focused === term.textarea || !focused?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"]');
+}
+
 /** 可见性只决定适配尺寸；输入焦点始终归当前选中的窗格，防止还原分屏时互相抢焦点。 */
 export function useTerminalVisibility({ visible, active, sessionId, termRef, closedRef, doFit }: {
   visible: boolean; active: boolean; sessionId: string;
@@ -25,9 +31,7 @@ export function useTerminalVisibility({ visible, active, sessionId, termRef, clo
         const term = termRef.current;
         if (!term || !focus || !canFocusRef.current || closedRef.current) return;
         // 窗口恢复不等于用户结束了搜索或填表，不能把焦点从这些控件夺走。
-        const el = document.activeElement;
-        if (document.querySelector('[aria-modal="true"]:not([data-exiting])')) return;
-        if (el !== term.textarea && el?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"]')) return;
+        if (!mayFocusTerminal(term)) return;
         term.focus();
       }, 0);
     };
@@ -51,7 +55,7 @@ export function useTerminalVisibility({ visible, active, sessionId, termRef, clo
     const timer = setTimeout(() => {
       if (!canFocusRef.current || closedRef.current) return;
       const term = termRef.current;
-      if (!term) return;
+      if (!term || !mayFocusTerminal(term)) return;
       try { term.textarea?.focus(); } catch { /* textarea 尚未就绪 */ }
       term.focus();
     }, 0);

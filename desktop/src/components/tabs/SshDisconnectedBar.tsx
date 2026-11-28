@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "react";
 import { Icon } from "../ui/icon";
 import { Collapse } from "../ui/Collapse";
+import { Modal } from "../ui/Modal";
 
 /**
  * 会话断开后的横幅：写清楚原因 + 重连 / 关标签。
@@ -17,19 +18,24 @@ export function SshDisconnectedBar({
   reason,
   onReconnect,
   onCloseTab,
+  tmuxSession,
+  onOpenNew,
 }: {
   /** null = 会话在线（横幅收起）；非 null = 已断开，值为原因全文。 */
   reason: string | null;
   onReconnect: () => void;
   onCloseTab: () => void;
+  tmuxSession?: string;
+  onOpenNew?: () => void;
 }) {
   const [held, setHeld] = useState<string | null>(null);
+  const [details, setDetails] = useState(false);
   useLayoutEffect(() => {
     if (reason !== null) setHeld(reason);
   }, [reason]);
   const shown = reason ?? held;
   return (
-    <Collapse open={reason !== null}>
+    <><Collapse open={reason !== null}>
       {shown !== null && (
         // amber 警示而非 destructive 红：断开可一键重连，不是错误态（设计稿同款语义）
         <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs">
@@ -45,8 +51,10 @@ export function SshDisconnectedBar({
               onClick={onReconnect}
               className="flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
             >
-              <Icon name="plug" size={12} /> 重新连接
+              <Icon name="plug" size={12} /> {tmuxSession ? "重连原会话" : "重新连接"}
             </button>
+            {tmuxSession && onOpenNew && <button type="button" className="rounded-md border border-border bg-card px-2 py-1" onClick={onOpenNew}>打开新终端</button>}
+            {onOpenNew && <button type="button" className="rounded-md px-2 py-1 hover:bg-muted" onClick={() => setDetails(true)}>连接详情</button>}
             <button
               type="button"
               onClick={onCloseTab}
@@ -58,5 +66,12 @@ export function SshDisconnectedBar({
         </div>
       )}
     </Collapse>
+    {details && reason && <Modal open onClose={() => setDetails(false)} ariaLabel="连接详情" className="terminal-workbench-dialog modal-surface rounded-xl">
+      <section className="space-y-3 p-4"><h2 className="text-sm font-semibold">连接详情</h2>
+        {tmuxSession && <p className="text-xs text-muted-foreground">远端会话 · <code>{tmuxSession}</code></p>}
+        <p className="max-h-60 overflow-auto whitespace-pre-wrap break-words text-sm">{reason}</p>
+        <button type="button" className="terminal-workbench-button ml-auto" onClick={() => setDetails(false)}>关闭</button>
+      </section>
+    </Modal>}</>
   );
 }

@@ -1077,6 +1077,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 绝不注册为 MCP 工具——凭据只走本机 IPC，不对远程 Claude Code 暴露（S1）。
             commands::ssh_check,
             commands::ssh_connect,
+            commands::ssh_wait_terminal_startup,
             commands::ssh_input,
             commands::ssh_resize,
             commands::ssh_disconnect,
@@ -1085,6 +1086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_output_detach,
             commands::ssh_list_connections,
             commands::ssh_save_connection,
+            commands::ssh_read_openssh_config,
             commands::ssh_delete_connection,
             // 端口转发（同一安全闸 ssh_enabled，不进 MCP）。
             commands::ssh_tunnel_start,

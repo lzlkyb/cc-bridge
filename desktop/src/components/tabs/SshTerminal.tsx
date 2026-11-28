@@ -48,6 +48,7 @@ interface Props {
   /** 会话结束（远端断开 / 连接失败），由父组件置为已断开态并提示。 */
   onClosed: (reason: string) => void;
   onReconnect: () => void;
+  onSearchAll?: () => void; onOpenPersistent?: () => void; onOpenNew?: () => void; tmuxSession?: string;
   onCloseTab: () => void;
   /** 该终端当前是否可见（多标签切换时从 display:none → block，需重新 fit）。 */
   visible: boolean;
@@ -75,6 +76,7 @@ export function SshTerminal({
   closedReason,
   onClosed,
   onReconnect,
+  onSearchAll, onOpenPersistent, onOpenNew, tmuxSession,
   onCloseTab,
   visible,
   dragSelectEnabled,
@@ -211,7 +213,7 @@ export function SshTerminal({
   const surface = TERMINAL_SURFACE[preset][mode];
   return (
     <div ref={rootRef} className="ssh-terminal flex h-full min-h-0 flex-col" style={{ background: surface }}>
-      {toolbarHost && ((pane && !fullscreen) || toolbarActive) && createPortal(<SshTerminalToolbar
+      {toolbarHost && ((pane && !fullscreen && !onSearchAll) || toolbarActive) && createPortal(<SshTerminalToolbar
         compact
         pane={!!pane} onDisconnect={onDisconnect}
         conn={conn}
@@ -229,6 +231,7 @@ export function SshTerminal({
         imgBusy={image.busy}
         onRepaint={() => forceRepaint(termRef.current)}
         onSearch={search.openSearch}
+        onSearchAll={onSearchAll} onOpenPersistent={onOpenPersistent}
         onToggleSelectMode={select.toggleSelectMode}
         onClear={() => termRef.current?.clear()}
         onClearInput={() => {
@@ -256,7 +259,7 @@ export function SshTerminal({
         onGuideHintClick={wheel.expandGuide}
       />
       {/* 槽位化横幅（2026-10-17）：reason 为 null 时收起为 0 高，展开/收起 200ms 平滑 */}
-      <SshDisconnectedBar reason={closedReason} onReconnect={onReconnect} onCloseTab={onCloseTab} />
+      <SshDisconnectedBar reason={closedReason} tmuxSession={tmuxSession} onOpenNew={onOpenNew} onReconnect={onReconnect} onCloseTab={onCloseTab} />
       {/* 内边距与底色放外层；内层是 fit 的测量基准，**必须无 padding**。
           FitAddon 读的是 parentElement 的 computed height（不含 padding），而 doFit 的实测用的是
           clientHeight（含 padding）——两者对 padding 的口径不一样，分层之后就不存在这个陷阱。 */}
@@ -269,8 +272,7 @@ export function SshTerminal({
         {cmdOpen && toolbarActive && (
           <SshCommandBlocksPanel termRef={termRef} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />
         )}
-        {/* 覆盖层，不占布局（占高度会 fit→远端 TUI 重排，详见 TuiGuideBar 头注）。
-            外层 padding 也要 pointer-events-none，否则终端顶部一整条横带成点击/选中死区。 */}
+        {/* 不占布局，避免远端 TUI 重排。 */}
         {wheel.guide === "open" && !closed && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-20 p-2">
             <TuiGuideBar flips={wheel.flips} onSend={wheel.openSendConfirm} onDismiss={wheel.dismissForever} onCollapse={wheel.collapseGuide} />
@@ -289,8 +291,7 @@ export function SshTerminal({
         containerRef={containerRef}
         hasSelection={select.hasSelection}
         pasteDisabled={closed}
-        onCopy={select.copySelection}
-        onPaste={paste}
+        onCopy={select.copySelection} onPaste={paste}
         onSelectAll={() => termRef.current?.selectAll()}
       />
       <SshImagePasteConfirm paste={image} onFocusReturn={() => termRef.current?.focus()} />

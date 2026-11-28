@@ -1,4 +1,5 @@
 import { Icon } from "../ui/icon";
+import { MenuItem } from "../ui/Menu";
 import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import type { SshConnection } from "../../lib/types";
 import { MoreMenu, ButtonIcon } from "./SshTerminalMoreMenu";
@@ -31,6 +32,8 @@ export interface SshTerminalToolbarProps {
   /** 强制全量重绘（Claude Code 差分渲染残影的社区共识自救）。 */
   onRepaint: () => void;
   onSearch: () => void;
+  onSearchAll?: () => void;
+  onOpenPersistent?: () => void;
   onToggleSelectMode: () => void;
   onClear: () => void;
   /** 清空已输入未提交的文本（「清屏」清的是显示，两者别混）。 */
@@ -70,6 +73,8 @@ export function SshTerminalToolbar({
   imgBusy,
   onRepaint,
   onSearch,
+  onSearchAll,
+  onOpenPersistent,
   onToggleSelectMode,
   onClear,
   onClearInput,
@@ -80,7 +85,7 @@ export function SshTerminalToolbar({
   // 会话容器（SshTerminal）里——两端不同子树，靠 props 串会把 SshTerminal.tsx 撑破 300 行线。
   const cmdOpen = useCmdPanelOpen();
   if (fullscreen && compact) return <TerminalFullscreenTools {...{ pane, conn, closed, focused, inputErr, selectMode, shiftActive, dragSelecting, fullscreen, onCopy, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onToggleFullscreen, onExport, onDisconnect, cmdOpen }}/>;
-  if (pane) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onExport, fullscreen, onToggleFullscreen, onDisconnect, cmdOpen }}/>;
+  if (pane && !onSearchAll) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onExport, fullscreen, onToggleFullscreen, onDisconnect, cmdOpen }}/>;
   return (
     <div className="terminal-session-toolbar flex shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-2" data-compact={compact || undefined} data-focused={focused || undefined} aria-label={`${conn.name || conn.host}终端操作${focused ? "" : "（未聚焦，点击终端可继续输入）"}`}>
       {!compact && <><Icon name="terminal" size={14} className="shrink-0 text-muted-foreground" />
@@ -94,7 +99,7 @@ export function SshTerminalToolbar({
         {conn.username}@{conn.host}:{conn.port}
       </span>
       </>}
-      {closed ? (
+      {closed && !onSearchAll ? (
         <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-destructive/15 px-2 py-0.5 text-xs font-medium text-destructive-ink">
           <span className="h-1.5 w-1.5 rounded-full bg-destructive" />
           已断开
@@ -135,7 +140,8 @@ export function SshTerminalToolbar({
           现在真正的修法是「动作点完自动把焦点还给终端」（hooks/useTerminalFocusReturn），
           拿不到焦点的情形只剩「用户主动点了别处」，那时再喊一句是噪音而不是帮助。
           焦点状态仍保留：进 aria-label，屏幕阅读器用户能听到。 */}
-      <div className="ml-auto flex shrink-0 items-center gap-1 border-l border-border pl-2">
+      <div className={onSearchAll ? "flex shrink-0 items-center" : "ml-auto flex shrink-0 items-center gap-1 border-l border-border pl-2"}>
+        {!onSearchAll && <>
         <ButtonIcon title="复制选中（Ctrl+Shift+C）" onClick={onCopy}>
           <Icon name="copy" size={14} />
         </ButtonIcon>
@@ -172,8 +178,21 @@ export function SshTerminalToolbar({
         >
           <Icon name={fullscreen ? "collapse" : "expand"} size={14} />
         </ButtonIcon>
-        <TerminalAppearanceMenu />
+        <TerminalAppearanceMenu /></>}
         <MoreMenu
+          appearance={!!onSearchAll}
+          portal={!!onSearchAll}
+          findActions={onSearchAll && { current: onSearch, all: onSearchAll }}
+          extraItems={onSearchAll && (close => <>
+            <MenuItem label="复制选中" icon="copy" hint="Ctrl+Shift+C" onClick={() => { close(); onCopy(); }}/>
+            <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={closed} onClick={() => { close(); onPaste(); }}/>
+            <MenuItem label="粘贴剪贴板图片" icon="image" disabled={closed || imgBusy} onClick={() => { close(); onPasteImage(); }}/>
+            <div className="my-1 border-t border-border" role="separator"/>
+            <MenuItem label="命令历史" icon="history" active={cmdOpen} onClick={() => { close(); setCmdPanelOpen(!cmdOpen); }}/>
+            <MenuItem label="全屏" icon="expand" hint="F11" onClick={() => { close(); onToggleFullscreen(); }}/>
+            {onOpenPersistent && <MenuItem label="打开可续接的 tmux 终端…" icon="terminal" onClick={() => { close(); onOpenPersistent(); }}/>}
+          </>)}
+          footerItems={pane && onDisconnect ? close => <MenuItem label="断开此会话（保留历史）" icon="power" disabled={closed} onClick={() => { close(); onDisconnect(); }}/> : undefined}
           selectMode={selectMode}
           onCopyScreen={onCopyScreen}
           onToggleSelectMode={onToggleSelectMode}

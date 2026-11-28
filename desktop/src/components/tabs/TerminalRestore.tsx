@@ -35,7 +35,7 @@ export function RestoredTabPlaceholder({
           onClick={onReconnect}
           className="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground transition-opacity hover:opacity-90"
         >
-          恢复连接
+          {s.tmuxSession ? "重连原会话" : "恢复连接"}
         </button>
         <button
           type="button"

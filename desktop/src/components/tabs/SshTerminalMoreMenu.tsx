@@ -45,6 +45,7 @@ export function MoreMenu({
   portal = false,
   appearance = false,
   footerItems,
+  findActions,
 }: {
   selectMode: boolean;
   onCopyScreen: () => void;
@@ -59,30 +60,37 @@ export function MoreMenu({
   portal?: boolean;
   appearance?: boolean;
   footerItems?: (close: () => void) => React.ReactNode;
+  findActions?: { current: () => void; all: () => void };
 }) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [appearanceView, setAppearanceView] = useState(false);
+  const [page, setPage] = useState<"main" | "appearance" | "find">("main");
   const pageRef = useRef<HTMLDivElement>(null);
   // Changing menu pages removes the focused item; keep keyboard navigation inside the menu.
-  useLayoutEffect(() => { pageRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true }); }, [appearanceView]);
+  useLayoutEffect(() => { pageRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true }); }, [page]);
   return (
     <>
       <Menu
         portal={portal}
-        width={appearanceView ? "w-[300px]" : portal ? "w-72" : undefined}
+        width={page === "appearance" ? "w-[300px]" : portal ? "w-72" : undefined}
         trigger={(open, toggle) => (
-          <ButtonIcon title="更多" expanded={open} highlight={open} onClick={() => { setAppearanceView(false); toggle(); }}>
+          <ButtonIcon title="更多" expanded={open} highlight={open} onClick={() => { setPage("main"); toggle(); }}>
             <Icon name="more" size={14} />
           </ButtonIcon>
         )}
       >
-        {(close) => <div ref={pageRef}>{appearanceView ? <>
-          <MenuItem label="返回终端操作" icon="chevronLeft" onClick={() => setAppearanceView(false)}/>
+        {(close) => <div ref={pageRef}>{page === "find" && findActions ? <>
+          <MenuItem label="返回终端操作" icon="chevronLeft" onClick={() => setPage("main")}/>
+          <div className="my-1 border-t border-border" role="separator"/>
+          <MenuItem label="当前窗格" icon="search" hint="Ctrl+Shift+F" onClick={() => { close(); findActions.current(); }}/>
+          <MenuItem label="所有标签" icon="search" hint="Ctrl+Shift+G" onClick={() => { close(); findActions.all(); }}/>
+        </> : page === "appearance" ? <>
+          <MenuItem label="返回终端操作" icon="chevronLeft" onClick={() => setPage("main")}/>
           <TerminalAppearanceOptions close={close}/>
         </> : (
           <>
             {extraItems?.(close)}
-            {appearance && <MenuItem label="终端外观…" icon="palette" onClick={() => setAppearanceView(true)}/>}
+            {findActions && <><MenuItem label="查找…" icon="search" trailing={<Icon name="chevronRight" size={12}/>} onClick={() => setPage("find")}/><div className="my-1 border-t border-border" role="separator"/></>}
+            {appearance && <MenuItem label="终端外观…" icon="palette" onClick={() => setPage("appearance")}/>}
             <MenuItem label="复制整屏" icon="monitor" onClick={() => { onCopyScreen(); close(); }} />
             <MenuItem
               label={selectMode ? "退出选择模式" : "选择模式"}

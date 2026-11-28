@@ -337,13 +337,15 @@ function AppContent() {
 
   // 全局键盘快捷键
   useEffect(() => {
+    const openPalette = (e: KeyboardEvent) => {
+      if ((!e.ctrlKey && !e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "k") return;
+      // Capture before xterm can send Ctrl+K to the remote program.
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) setShowCommandPalette(value => !value);
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
       const isCtrlOrMeta = e.ctrlKey || e.metaKey;
-      if (isCtrlOrMeta && e.key === "k") {
-        e.preventDefault();
-        // 按住不放会触发键盘重复，每帧 toggle 一次面板就闪开关；只吃首次按下。
-        if (!e.repeat) setShowCommandPalette((v) => !v);
-      }
       // ?（Shift+/）速查快捷键。输入态让路 —— ? 在输入框里是普通字符。
       if (e.key === "?" && !isCtrlOrMeta && !e.altKey && !e.repeat && !isEditableTarget(e.target)) {
         e.preventDefault();
@@ -370,7 +372,11 @@ function AppContent() {
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", openPalette, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", openPalette, true);
+    };
     // navItems 变了（中转开关）要重绑：闭包里读的是它的长度与第 N 项。
   }, [handleNavigate, navItems]);
 

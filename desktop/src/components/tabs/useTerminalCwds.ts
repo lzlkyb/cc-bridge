@@ -27,5 +27,5 @@ export function useTerminalCwds(sessions: SshSessionRef[], activeId: string | nu
   }, [sessions]);
 
   const activeCwd = activeId ? (cwdBySession[activeId] ?? null) : null;
-  return { onCwd, activeCwd };
+  return { onCwd, activeCwd, cwdBySession };
 }

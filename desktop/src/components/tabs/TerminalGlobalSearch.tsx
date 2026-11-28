@@ -4,6 +4,7 @@ import type { SshSessionRef } from "./TerminalConnectionItem";
 import { getTerminal, listTerminals } from "../../lib/terminalRegistry";
 import { MAX_HITS, searchAllReport, type GlobalHit, type SearchReport } from "../../lib/terminalGlobalSearch";
 import { isImeComposing } from "../../lib/utils";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 
 interface Props {
   /** 全部会话（拿 sessionId → 连接名，用于结果里标「是哪台机器」）。 */
@@ -31,12 +32,9 @@ export function TerminalGlobalSearch({ sessions, onActivate, onClose }: Props) {
   const [regex, setRegex] = useState(false);
   const [report, setReport] = useState<SearchReport | null>(null);
   const [scanning, setScanning] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const hits = report?.hits ?? [];
-
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+  useFocusTrap(dialogRef, { onEscape: onClose, initialFocus: "input" });
 
   useEffect(() => {
     if (!query) {
@@ -106,11 +104,10 @@ export function TerminalGlobalSearch({ sessions, onActivate, onClose }: Props) {
   return (
     <>
       <div className="fixed inset-0 z-40 bg-black/25" onClick={onClose} />
-      <div className="fixed left-1/2 top-[12vh] z-50 flex max-h-[70vh] w-[620px] max-w-[calc(100vw-48px)] -translate-x-1/2 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-lg">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="查找所有标签" className="fixed left-1/2 top-[12vh] z-50 flex max-h-[70vh] w-[620px] max-w-[calc(100vw-48px)] -translate-x-1/2 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-lg">
         <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
           <Icon name="search" size={14} className="shrink-0 text-muted-foreground" />
           <input
-            ref={inputRef}
             value={query}
             placeholder="搜索所有标签的终端内容"
             onChange={(e) => setQuery(e.target.value)}

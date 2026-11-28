@@ -122,6 +122,149 @@ pub struct SshConnectArgs {
     /// 本次终端连接专用，不写连接配置，也不传给文件操作或恢复快照。
     pub password: Option<String>,
     pub passphrase: Option<String>,
+    pub startup: Option<SshTerminalStartup>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTerminalStartup {
+    directory: Option<String>,
+    tmux_session: Option<String>,
+    create_tmux: Option<bool>,
+}
+
+const SSH_STARTUP_READY: &str = "\x1b]7502;ccb-ready\x07";
+const SIGNAL_SSH_READY: &str = "printf '\\033]7502;ccb-ready\\007'; ";
+
+fn terminal_startup_command(startup: &SshTerminalStartup) -> Result<Option<String>, String> {
+    let directory = startup.directory.as_deref();
+    if directory.is_some_and(|path| !path.starts_with('/') || path.chars().any(char::is_control)) {
+        return Err("工作目录必须是有效的远端绝对路径".into());
+    }
+    let cd = directory
+        .map(|path| {
+            format!(
+                "cd -- {} || {{ printf '%s\\n' '工作目录不可用'; exit 43; }}; ",
+                shell_quote(path)
+            )
+        })
+        .unwrap_or_default();
+    if let Some(name) = startup.tmux_session.as_deref() {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err("tmux 会话名应为 1–64 位字母、数字、下划线或连字符".into());
+        }
+        let action = if startup.create_tmux == Some(true) {
+            format!(
+                "{SIGNAL_SSH_READY}exec tmux new-session -A -s {}",
+                shell_quote(name)
+            )
+        } else {
+            let target = shell_quote(&format!("={name}"));
+            // Match the exact original session even when another name shares its prefix.
+            format!("tmux has-session -t {target} 2>/dev/null || {{ printf '%s\\n' '原 tmux 会话已结束'; exit 42; }}; {SIGNAL_SSH_READY}exec tmux attach-session -t {target}")
+        };
+        return Ok(Some(format!("sh -c {}", shell_quote(&format!("{cd}command -v tmux >/dev/null || {{ printf '%s\\n' '远端未安装 tmux'; exit 41; }}; {action}")))));
+    }
+    Ok(Some(format!(
+        "sh -c {}",
+        shell_quote(&format!(
+            "{cd}{SIGNAL_SSH_READY}exec \"${{SHELL:-/bin/sh}}\" -i"
+        ))
+    )))
+}
+
+fn ssh_startup_failure(output: &str) -> Option<&'static str> {
+    if output.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        Some("服务器指纹发生变化。请通过可信渠道核对主机指纹。")
+    } else if output.contains("Host key verification failed") {
+        Some("主机密钥验证失败。请核对目标主机和已信任的指纹。")
+    } else if output.contains("原 tmux 会话已结束") {
+        Some("原远端会话已结束。可以打开新的独立终端。")
+    } else if output.contains("远端未安装 tmux") {
+        Some("远端未安装 tmux。可使用普通 SSH 终端。")
+    } else if output.contains("工作目录不可用") {
+        Some("工作目录不可用。请确认保存的远端路径仍然存在。")
+    } else if output.contains("Permission denied (")
+        || output.contains("Too many authentication failures")
+    {
+        Some("SSH 认证失败。请核对登录信息。")
+    } else if output.contains("stdio forwarding failed") {
+        Some("跳板机未能连到目标主机。请检查连接和跳板设置。")
+    } else if [
+        "Connection timed out",
+        "Connection refused",
+        "Network is unreachable",
+        "No route to host",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+    {
+        Some("无法建立 SSH 连接。请检查网络、主机和端口。")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod terminal_startup_tests {
+    use super::{ssh_startup_failure, terminal_startup_command, SshTerminalStartup};
+
+    #[test]
+    fn tmux_resume_requires_an_exact_target_and_never_creates() {
+        let startup = SshTerminalStartup {
+            directory: None,
+            tmux_session: Some("orders-dev".into()),
+            create_tmux: None,
+        };
+        let cmd = terminal_startup_command(&startup).unwrap().unwrap();
+        assert!(
+            cmd.contains("=orders-dev")
+                && cmd.contains("has-session")
+                && cmd.contains("attach-session")
+        );
+        assert!(!cmd.contains("new-session"));
+        let invalid = SshTerminalStartup {
+            tmux_session: Some("a'; exit".into()),
+            ..startup
+        };
+        assert!(terminal_startup_command(&invalid).is_err());
+    }
+
+    #[test]
+    fn workspace_accepts_literal_absolute_paths_and_rejects_controls() {
+        let startup = SshTerminalStartup {
+            directory: Some("/srv/order's docs".into()),
+            tmux_session: None,
+            create_tmux: None,
+        };
+        assert!(terminal_startup_command(&startup)
+            .unwrap()
+            .unwrap()
+            .starts_with("sh -c "));
+        let invalid = SshTerminalStartup {
+            directory: Some("/srv/a\nb".into()),
+            ..startup
+        };
+        assert!(terminal_startup_command(&invalid).is_err());
+    }
+
+    #[test]
+    fn ssh_fingerprint_change_remains_distinct_from_a_missing_session() {
+        assert!(
+            ssh_startup_failure("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+                .unwrap()
+                .contains("指纹")
+        );
+        assert!(ssh_startup_failure("原 tmux 会话已结束")
+            .unwrap()
+            .contains("原远端会话已结束"));
+        assert!(ssh_startup_failure("正常输出").is_none());
+    }
 }
 
 /// 探测系统 ssh 路径（不抛错，缺失返回 None）。
@@ -1808,6 +1951,12 @@ pub async fn ssh_connect(
     // 2) 取连接配置 + 解析跳板机。
     let link = fetch_link(&state, &args.connection_id).await?;
     let conn = link.conn.clone();
+    let startup = args
+        .startup
+        .as_ref()
+        .map(terminal_startup_command)
+        .transpose()?
+        .flatten();
 
     // 3) 解析 ssh 路径（理论上前端已用 ssh_check 拦过，这里再守一层）。
     let ssh_path = find_ssh().ok_or_else(|| {
@@ -1838,7 +1987,13 @@ pub async fn ssh_connect(
     for a in ssh_base_args(&link, "-p") {
         cmd.arg(a);
     }
+    if startup.is_some() {
+        cmd.arg("-tt");
+    }
     cmd.arg(format!("{}@{}", conn.username, conn.host));
+    if let Some(command) = startup.as_ref() {
+        cmd.arg(command);
+    }
     // 让远程会话拿到 256 色终端 + UTF-8  locale（中文文件名/日志不乱码）。
     // TERM 直接作用于远端 shell 的渲染；LANG/LC_ALL=C.UTF-8 促远端以 UTF-8 输出
     // （xterm 自身也按 UTF-8 渲染，两端对齐才不会乱码）。
@@ -1868,6 +2023,7 @@ pub async fn ssh_connect(
     const SSH_CONNECT_FAIL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
     let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(startup.is_none()));
     let output = Arc::new(crate::ssh_output::OutputFlow::default());
     state.ssh_sessions.insert(
         session_id.clone(),
@@ -1878,6 +2034,7 @@ pub async fn ssh_connect(
                 link.conn.name.clone()
             },
             output: output.clone(),
+            startup_ready: startup_ready.clone(),
             master: std::sync::Mutex::new(pair.master),
             child,
             writer: std::sync::Mutex::new(writer),
@@ -1968,6 +2125,8 @@ pub async fn ssh_connect(
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut creds = auto_creds;
+        let mut diagnostic = String::new();
+        let mut startup_tail = String::new();
         // 🔴 必须跨 read 增量解码：4096 字节的读取边界会把一个中文字符劈成两半，
         // 逐块 from_utf8_lossy 把两半各自变成 U+FFFD——实测纯中文下**每 ~4KB 烂一个字**。
         let mut dec = crate::utf8_stream::Utf8Stream::new();
@@ -1979,6 +2138,25 @@ pub async fn ssh_connect(
                 Ok(0) => break, // EOF：ssh 进程结束
                 Ok(n) => {
                     let text = dec.push(&buf[..n]);
+                    if !startup_ready.load(std::sync::atomic::Ordering::Acquire) {
+                        startup_tail.push_str(&text);
+                        if startup_tail.contains(SSH_STARTUP_READY) {
+                            startup_ready.store(true, std::sync::atomic::Ordering::Release);
+                            startup_tail.clear();
+                        } else if startup_tail.len() > 64 {
+                            let mut offset = startup_tail.len() - 64;
+                            while !startup_tail.is_char_boundary(offset) {
+                                offset += 1;
+                            }
+                            startup_tail.drain(..offset);
+                        }
+                    }
+                    if diagnostic.len() < 8192
+                        && (spawn_time.elapsed() < SSH_CONNECT_FAIL_GRACE
+                            || !startup_ready.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        diagnostic.push_str(&text);
+                    }
                     // 窗口关闭：立即丢弃明文，不让它在内存里挂着，也不再可能被误触。
                     if Instant::now() >= fill_deadline {
                         creds.clear();
@@ -2033,12 +2211,14 @@ pub async fn ssh_connect(
         // 3) 其余（连上后稳定运行中途断开）→ 发 ssh_closed，前端正常清「已连接」态。
         if disconnected.load(std::sync::atomic::Ordering::SeqCst) {
             // 主动断开：静默收尾。
-        } else if spawn_time.elapsed() < SSH_CONNECT_FAIL_GRACE {
+        } else if spawn_time.elapsed() < SSH_CONNECT_FAIL_GRACE
+            || !startup_ready.load(std::sync::atomic::Ordering::Acquire)
+        {
             let _ = app2.emit(
                 "ssh_connect_failed",
                 SshConnectFailed {
                     session_id: sid.clone(),
-                    reason: "SSH 进程过早退出，连接未能建立。请检查主机地址、端口、用户名与凭据是否正确，以及网络是否可达。".into(),
+                    reason: ssh_startup_failure(&diagnostic).unwrap_or("SSH 进程过早退出，连接未能建立。请检查主机地址、端口、用户名与凭据是否正确，以及网络是否可达。").into(),
                 },
             );
             #[cfg(debug_assertions)]
@@ -2088,7 +2268,15 @@ pub async fn ssh_connect(
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(SSH_CONNECT_FAIL_GRACE).await;
             // 宽限期后会话还在 = 登录成功（与上面 reader 里的早期失败判据同源）。
-            if !preheat_state.ssh_sessions.contains_key(&preheat_sid) {
+            if !preheat_state
+                .ssh_sessions
+                .get(&preheat_sid)
+                .is_some_and(|entry| {
+                    entry
+                        .startup_ready
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+            {
                 return;
             }
             // 同一连接开多个标签会各自起一个预热任务；已有 helper 就不必再登一次，
@@ -2116,7 +2304,28 @@ pub async fn ssh_connect(
     Ok(session_id)
 }
 
-/// 向 SSH 会话写入键入数据（前端 xterm onData → 这里）。
+/// 等到远端工作目录或 tmux 会话就绪后再恢复附属窗格。
+#[tauri::command]
+pub async fn ssh_wait_terminal_startup(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(90) {
+        let ready = state.ssh_sessions.get(&session_id).map(|entry| {
+            entry
+                .startup_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        match ready {
+            Some(true) => return Ok(()),
+            None => return Err("终端连接已结束，请查看连接详情".into()),
+            Some(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+    Err("等待远端终端就绪超时".into())
+}
+
 #[tauri::command]
 pub async fn ssh_input(
     state: State<'_, Arc<AppState>>,

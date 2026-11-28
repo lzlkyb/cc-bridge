@@ -17,6 +17,7 @@ const INITIAL_COLS = 100;
 /** 标签身份的递增计数。不用 crypto.randomUUID：只要在本次运行内唯一就够了。 */
 let tabSeq = 0;
 const nextTabId = () => `tab-${++tabSeq}`;
+export type TerminalStartup = { directory?: string; tmuxSession?: string; createTmux?: boolean };
 
 /**
  * 终端会话集合的全部状态转移：连接 / 断开 / 重连 / 关标签。
@@ -88,7 +89,7 @@ export function useSshSessions() {
    *   再否则追加。
    */
   const connect = useCallback(
-    async (conn: SshConnection, opts?: { newTab?: boolean; intoTab?: string; forSplit?: boolean; credentials?: SshOneTimeCredentials }) => {
+    async (conn: SshConnection, opts?: { newTab?: boolean; intoTab?: string; forSplit?: boolean; credentials?: SshOneTimeCredentials; startup?: TerminalStartup }) => {
       if (!opts?.newTab && !opts?.intoTab && !opts?.forSplit) {
         const live = sessionsRef.current.find((s) => s.conn.id === conn.id && !s.closedReason && !s.splitOnly);
         if (live) {
@@ -110,8 +111,13 @@ export function useSshSessions() {
       setConnectionErrors(prev => ({ ...prev, [conn.id]: "" }));
       try {
         const sessionId = await invoke<string>("ssh_connect", {
-          args: { connectionId: conn.id, rows: INITIAL_ROWS, cols: INITIAL_COLS, ...opts?.credentials },
+          args: { connectionId: conn.id, rows: INITIAL_ROWS, cols: INITIAL_COLS, ...opts?.credentials, ...(opts?.startup && { startup: opts.startup }) },
         });
+        // An explicit reconnect owns exactly one tab. Close the transport if that tab was dismissed meanwhile.
+        if (opts?.intoTab && !sessionsRef.current.some(session => session.tabId === opts.intoTab)) {
+          await invoke("ssh_disconnect", { sessionId }).catch(() => undefined);
+          return null;
+        }
         let createdTabId: string | null = null;
         patch((prev) => {
           // 找要复用的标签：指定了就找它，否则找本连接第一个已断开的；newTab 不复用。
@@ -119,12 +125,12 @@ export function useSshSessions() {
             ? prev.findIndex((s) => s.tabId === opts.intoTab)
             : opts?.newTab || opts?.forSplit
               ? -1
-              : prev.findIndex((s) => s.conn.id === conn.id && s.closedReason && !s.splitOnly);
+              : prev.findIndex((s) => s.conn.id === conn.id && s.closedReason && !s.splitOnly && !s.tmuxSession);
           if (idx < 0) {
             createdTabId = nextTabId();
             return [
               ...prev,
-              { tabId: createdTabId, sessionId, conn, closedReason: null, splitOnly: opts?.forSplit || undefined },
+              { tabId: createdTabId, sessionId, conn, closedReason: null, splitOnly: opts?.forSplit || undefined, ...opts?.startup?.tmuxSession && { tmuxSession: opts.startup.tmuxSession } },
             ];
           }
           const next = [...prev];
@@ -136,7 +142,8 @@ export function useSshSessions() {
         if (!opts?.forSplit) setActiveId(sessionId);
         // 前台可见的连接成功提示（注意：进程起来不等于认证成功，
         // 宽限期内失败会由 ssh_connect_failed 补一条带原因的错误提示）。
-        toast(`SSH 已连接 ${conn.username}@${conn.host}:${conn.port}`, "success");
+        if (opts?.startup?.tmuxSession) toast(`正在连接远端会话 ${opts.startup.tmuxSession}`, "info");
+        else toast(`SSH 已连接 ${conn.username}@${conn.host}:${conn.port}`, "success");
         return createdTabId;
       } catch (e) {
         setConnectionErrors(prev => ({ ...prev, [conn.id]: String(e) }));
@@ -159,11 +166,11 @@ export function useSshSessions() {
    * 占位转正，正是「重连保留标签」的现成路径。
    */
   const addRestoredTab = useCallback(
-    (conn: SshConnection, label?: string): string => {
+    (conn: SshConnection, label?: string, tmuxSession?: string): string => {
       const tabId = nextTabId();
       patch((prev) => [
         ...prev,
-        { tabId, sessionId: `restore:${tabId}`, conn, closedReason: "restored", label },
+        { tabId, sessionId: `restore:${tabId}`, conn, closedReason: "restored", label, ...(tmuxSession && { tmuxSession }) },
       ]);
       return tabId;
     },

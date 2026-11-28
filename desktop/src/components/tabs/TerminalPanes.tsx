@@ -28,6 +28,9 @@ interface TerminalPanesProps {
   onToggleFullscreen: () => void;
   onClosed: (s: SshSessionRef, reason: string) => void;
   onReconnect: (s: SshSessionRef) => void;
+  onSearchAll?: () => void;
+  onOpenPersistent?: (conn: SshConnection) => void;
+  onOpenNew?: (conn: SshConnection) => void;
   onCloseTab: (s: SshSessionRef) => void;
   onCwd: (sessionId: string, cwd: string | null) => void;
   onMeta: (sessionId: string, patch: TermTabMetaPatch) => void;
@@ -66,6 +69,7 @@ export function TerminalPanes({
   onToggleFullscreen,
   onClosed,
   onReconnect,
+  onSearchAll, onOpenPersistent, onOpenNew,
   onCloseTab,
   onCwd,
   onMeta,
@@ -126,7 +130,7 @@ export function TerminalPanes({
                 ) : (
                   <SshTerminal
                     sessionId={s.sessionId}
-                    toolbarHost={isPane && !fullscreen ? localHost : toolbarHost}
+                    toolbarHost={isPane && !fullscreen && !onSearchAll ? localHost : toolbarHost}
                     toolbarActive={focused?.tabId === s.tabId}
                     pane={isPane ? (vertical ? "stacked" : "pane") : undefined}
                     onDisconnect={() => onDisconnect(s.sessionId)}
@@ -135,6 +139,10 @@ export function TerminalPanes({
                     onClosed={(reason) => onClosed(s, reason)}
                     // 重连回**这个**标签：同一连接可能有多个标签，不指定就可能接到别人头上。
                     onReconnect={() => onReconnect(s)}
+                    onSearchAll={onSearchAll}
+                    tmuxSession={s.tmuxSession}
+                    onOpenPersistent={onOpenPersistent && (() => onOpenPersistent(s.conn))}
+                    onOpenNew={onOpenNew && (() => onOpenNew(s.conn))}
                     onCloseTab={() => onCloseTab(s)}
                     visible={zoomed ? s.tabId === zoomed : s.sessionId === activeId || isSec}
                     dragSelectEnabled={dragSelectEnabled}

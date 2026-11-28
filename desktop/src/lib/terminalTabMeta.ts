@@ -79,6 +79,8 @@ export function mergeTabMeta(cur: TermTabMeta, p: Partial<TermTabMeta>): TermTab
       cur.agent != null &&
       next.agent.state === cur.agent.state &&
       next.agent.kind === cur.agent.kind &&
+      next.agent.title === cur.agent.title &&
+      next.agent.app === cur.agent.app &&
       next.agent.progress === cur.agent.progress &&
       next.agent.msg === cur.agent.msg);
   if (p.agentUnread === undefined && p.agent != null && !agentSame && attentionState(p.agent.state)) {
