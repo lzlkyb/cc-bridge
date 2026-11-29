@@ -76,6 +76,16 @@ describe("attachTerminalKeymap", () => {
     expect(actions.paste).not.toHaveBeenCalled();
   });
 
+  it("按住粘贴键不会触发第二次粘贴，仍拦截浏览器默认动作", () => {
+    const { term, getHandler } = makeFakeTerm();
+    const actions = makeActions();
+    attachTerminalKeymap(term, { current: actions });
+    const event = keyEvent({ ctrlKey: true, key: "v", repeat: true });
+    expect(getHandler()(event)).toBe(false);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(actions.paste).not.toHaveBeenCalled();
+  });
+
   it("Ctrl+Shift+C：走 copy，不触发 paste", () => {
     const { term, getHandler } = makeFakeTerm();
     const actions = makeActions();

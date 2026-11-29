@@ -72,6 +72,7 @@ mod stable_discovery_cmds;
 mod status;
 mod storage_cmds;
 mod system;
+mod terminal_clipboard;
 /// 界面侧异常上报（前端 `onerror` / ErrorBoundary → 主程序日志）。
 mod ui_diag_cmds;
 pub(crate) mod update;
@@ -114,6 +115,7 @@ pub use stable_discovery_cmds::*;
 pub use status::*;
 pub use storage_cmds::*;
 pub use system::*;
+pub use terminal_clipboard::*;
 pub use ui_diag_cmds::*;
 pub use update::*;
 pub use update_policy::*;

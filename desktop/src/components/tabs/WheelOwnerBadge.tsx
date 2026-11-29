@@ -18,7 +18,7 @@ interface Props {
 
 /**
  * 状态栏右侧的滚轮归属徽章组（设计稿《终端滚轮归属徽章与一键fullscreen》屏1）：
- * - forward：沿用既有「TUI 滚动」徽章（虚拟滚动条已激活）；
+ * - forward：全屏应用接收滚轮，界面提供相对滚动入口；
  * - forwardMain：信息徽章「滚轮→应用」，只说清归属、无面板（行为本就正确）；
  * - dead：⚠ 真按钮，点击弹救急面板——功能性告警，永不静音；
  * - guideHint：翻转引导条 10s 倒计时收起后的「!」小徽章，点击重新展开。
@@ -38,7 +38,7 @@ export function WheelOwnerBadge({
         <Seg
           skin={skin}
           kind="tui"
-          title="滚轮→应用：拖动右侧滚动条即可滚动当前全屏程序（如 Claude Code）的内容；Shift+滚轮随时强制滚本地历史"
+          title="滚轮→应用：全屏程序处理滚轮。按住 Shift 拖动可选取当前画面的文字"
         >
           TUI 滚动
         </Seg>

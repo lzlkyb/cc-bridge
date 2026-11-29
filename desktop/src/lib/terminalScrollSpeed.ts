@@ -1,8 +1,7 @@
 /**
  * TUI 滚动速度的持久化（纯前端观感偏好，与 lib/terminalPreset.ts 同一套做法）。
  *
- * 语义：TUI 虚拟滚动条拖动时，每 1px 物理位移对应几行内容。默认 1（1px=1行，
- * 精细）；长对话调到 3/5 更省手。localStorage 不进备份——偏好丢失回到默认，可接受。
+ * 语义：点击上翻或下翻时，向远端应用发送的滚轮步数。localStorage 不进备份——偏好丢失回到默认，可接受。
  */
 const SPEED_KEY = "cc-bridge.tui-scroll-speed";
 const SPEEDS = [1, 3, 5] as const;
@@ -11,7 +10,7 @@ export type TuiScrollSpeed = (typeof SPEEDS)[number];
 export const DEFAULT_TUI_SCROLL_SPEED: TuiScrollSpeed = 1;
 export const TUI_SCROLL_SPEEDS: readonly TuiScrollSpeed[] = SPEEDS;
 
-/** 模块级缓存：拖动时每个 pointermove 都要读一次，不能每次碰 localStorage。 */
+/** 模块级缓存：各终端实例共享同一份设置。 */
 let cache: TuiScrollSpeed | null = null;
 
 /** 读取当前速度。localStorage 不可用/值非法时回落默认，不抛。 */

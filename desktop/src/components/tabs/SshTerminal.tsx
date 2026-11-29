@@ -19,7 +19,7 @@ import { useTerminalExport } from "./useTerminalExport";
 import { SshCommandBlocksPanel } from "./SshCommandBlocksPanel";
 import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import { useTerminalTabMeta, type TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
-import { useClipboardImagePaste } from "../../hooks/useClipboardImagePaste";
+import { useSshClipboardPaste } from "./useSshClipboardPaste";
 import { SshImagePasteConfirm } from "./SshImagePasteConfirm";
 import { forceRepaint } from "../../lib/terminalRepaint";
 import { clearTerminalInput } from "../../lib/terminalClearInput";
@@ -95,9 +95,10 @@ export function SshTerminal({
   const inject = useTerminalInject();
   const closed = closedReason !== null;
 
-  const select = useSshTerminalSelect({ termRef, focusedRef, dragSelectEnabled, copyOnSelectEnabled });
+  const select = useSshTerminalSelect({ termRef, focusedRef, dragSelectEnabled, copyOnSelectEnabled, visible });
   const search = useTerminalSearch(termRef, mode);
-  const { focused, inputErr, paste, copyScreen, doFit } = useSshTerminalSession({
+  const pasteRef = useRef<() => void>(() => {});
+  const { focused, inputErr, copyScreen, doFit } = useSshTerminalSession({
     sessionId,
     visible,
     active: toolbarActive,
@@ -109,6 +110,7 @@ export function SshTerminal({
     containerRef,
     termRef,
     focusedRef,
+    paste: () => pasteRef.current(),
     attachSelect: select.attach,
     copySelection: select.copySelection,
     attachSearch: search.attach,
@@ -121,15 +123,10 @@ export function SshTerminal({
   const agent = useTerminalProtocol({ sessionId, closed, mode, termRef, visible, label: conn.name || conn.host });
   // 普通命令跑完 → 标签徽标（OSC 133;D）。CC 之外的构建/安装类命令在标签上原本毫无痕迹。
   useShellCommandBadge({ status, visible, agent, onMeta });
-  // closed / cwd 用 ref 承接：window 键盘监听只挂一次，闭包要总读到最新值。
   const closedRef = useRef(closed);
   closedRef.current = closed;
-  const cwdRef = useRef(status.cwd);
-  cwdRef.current = status.cwd;
-  // 剪贴板图片 → 确认框 → SFTP 上传远端 → 路径插入输入行（工具栏按钮 / Ctrl+Shift+V 无文本时）。
-  const image = useClipboardImagePaste({ sessionId, connId: conn.id, closed });
-  const pasteImageRef = useRef(image.pasteImage);
-  pasteImageRef.current = image.pasteImage;
+  const { paste, pasteImage, image } = useSshClipboardPaste({ sessionId, conn, cwd: status.cwd, closedRef, termRef, visible, active: toolbarActive });
+  pasteRef.current = paste;
 
   // 把远端 cwd 上报给父级（拖拽上传的目标目录）。ref 承接：内联箭头不能进依赖。
   const onCwdRef = useRef(onCwd);
@@ -157,11 +154,7 @@ export function SshTerminal({
     };
   }, [sessionId]);
 
-  // 终端聚焦时的 window capture 快捷键（图片粘贴 / 多行换行 / 命令导航）。
-  // 🔴 不能走 attachTerminalKeymap——xterm 的 custom key handler 是单槽位、session hook 已占用。
-  // 逻辑在 hooks/useTerminalShortcuts.ts（从这里抽走是为了不让本文件顶破体量棘轮线）。
-  const pasteRef = useRef(paste);
-  pasteRef.current = paste;
+  // 终端聚焦时的 window capture 快捷键（多行换行 / 命令导航）。
   const fontZoomRef = useRef<(kind: "in" | "out" | "reset") => void>(() => undefined);
   fontZoomRef.current = (kind) =>
     kind === "reset" ? font.reset() : font.bump(kind === "in" ? 1 : -1);
@@ -170,9 +163,6 @@ export function SshTerminal({
     termRef,
     focusedRef,
     closedRef,
-    pasteRef,
-    pasteImageRef,
-    cwdRef,
     fontZoomRef,
   });
 
@@ -224,10 +214,10 @@ export function SshTerminal({
         shiftActive={select.shiftActive}
         dragSelecting={select.dragSelecting}
         fullscreen={fullscreen}
-        onCopy={select.copySelection}
+        onCopy={select.copySelection} onCopyRaw={select.copyRawSelection}
         onCopyScreen={copyScreen}
         onPaste={paste}
-        onPasteImage={() => void image.pasteImage(cwdRef.current)}
+        onPasteImage={pasteImage}
         imgBusy={image.busy}
         onRepaint={() => forceRepaint(termRef.current)}
         onSearch={search.openSearch}
@@ -287,14 +277,14 @@ export function SshTerminal({
           </div>
         )}
       </div>
-      <SshTerminalContextMenu
+      {visible && <SshTerminalContextMenu
         containerRef={containerRef}
-        hasSelection={select.hasSelection}
+        getCopyAction={select.getCopyAction}
         pasteDisabled={closed}
-        onCopy={select.copySelection} onPaste={paste}
+        onPaste={paste}
         onSelectAll={() => termRef.current?.selectAll()}
-      />
-      <SshImagePasteConfirm paste={image} onFocusReturn={() => termRef.current?.focus()} />
+      />}
+      <SshImagePasteConfirm paste={image} />
     </div>
   );
 }

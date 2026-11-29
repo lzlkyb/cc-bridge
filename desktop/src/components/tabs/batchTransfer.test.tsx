@@ -89,14 +89,14 @@ it("跳过同名项后仍下载另 18 项", async () => {
 });
 
 it("批量上传：existing 缺省先列一次目标目录，防静默覆盖", async () => {
-  mocks.invoke.mockResolvedValueOnce([{ name: "a.txt" }, { name: "keep" }]).mockResolvedValueOnce(1);
+  mocks.invoke.mockResolvedValueOnce([{ name: "a.txt" }, { name: "keep" }]).mockResolvedValueOnce(2);
   const core = fakeCore();
   const files = [
     { local: "C:/up/a.txt", name: "a.txt" },
     { local: "C:/up/new.txt", name: "new.txt" },
   ];
   const r = await putMany(core, { connectionId: "c1", dir: "/r", files });
-  expect(r).toEqual({ done: 1, total: 2 });
+  expect(r).toEqual({ done: 2, total: 2, paths: ["/r/a.txt", "/r/new.txt"] });
   expect(mocks.invoke).toHaveBeenNthCalledWith(1, "ssh_sftp_list", {
     connectionId: "c1",
     path: "/r",
@@ -132,7 +132,7 @@ it("批量上传选「跳过同名」时不传被跳过的文件", async () => {
     { local: "C:/up/new.txt", name: "new.txt" },
   ];
   const r = await putMany(core, { connectionId: "c1", dir: "/r", files });
-  expect(r).toEqual({ done: 1, total: 2 });
+  expect(r).toEqual({ done: 1, total: 2, paths: ["/r/new.txt"] });
   expect(mocks.invoke).toHaveBeenNthCalledWith(
     2,
     "ssh_sftp_put_many",
@@ -145,7 +145,7 @@ it("批量上传选「跳过同名」时不传被跳过的文件", async () => {
 it("批量上传保留同名副本，并给同一批中的重复文件独立目标", async () => {
   mocks.askOverwrite.mockResolvedValue("keepBoth");
   mocks.invoke.mockResolvedValue(2);
-  await putMany(fakeCore(), { connectionId: "c1", dir: "/r", existing: ["a.txt"], files: [
+  const result = await putMany(fakeCore(), { connectionId: "c1", dir: "/r", existing: ["a.txt"], files: [
     { local: "C:/one/a.txt", name: "a.txt" }, { local: "C:/two/a.txt", name: "a.txt" },
   ] });
   const uploaded = mocks.invoke.mock.calls[0][1].items;
@@ -154,6 +154,7 @@ it("批量上传保留同名副本，并给同一批中的重复文件独立目�
     { local: "C:/two/a.txt", remote: expect.stringMatching(/^\/r\/a \(副本 .+\)\.txt$/) },
   ]);
   expect(uploaded[0].remote).not.toBe(uploaded[1].remote);
+  expect(result.paths).toEqual(uploaded.map((file: { remote: string }) => file.remote));
 });
 
 it("批量上传全部同名且选跳过：明确交代，不静默收场", async () => {
@@ -165,7 +166,7 @@ it("批量上传全部同名且选跳过：明确交代，不静默收场", asyn
     dir: "/r",
     files: [{ local: "C:/up/a.txt", name: "a.txt" }],
   });
-  expect(r).toEqual({ done: 0, total: 1 });
+  expect(r).toEqual({ done: 0, total: 1, paths: [] });
   // 一次 ssh_sftp_put_many 都不该发
   expect(mocks.invoke).toHaveBeenCalledOnce();
   expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("已跳过全部"), "info");
@@ -190,7 +191,7 @@ it("调用方给了 existing 就不再列目录", async () => {
 it("空列表不发任何请求", async () => {
   const core = fakeCore();
   expect(await downloadMany(core, { connectionId: "c1", dir, items: [] })).toEqual({ done: 0, total: 0 });
-  expect(await putMany(core, { connectionId: "c1", dir: "/r", files: [] })).toEqual({ done: 0, total: 0 });
+  expect(await putMany(core, { connectionId: "c1", dir: "/r", files: [] })).toEqual({ done: 0, total: 0, paths: [] });
   expect(mocks.invoke).not.toHaveBeenCalled();
   expect(core.begin).not.toHaveBeenCalled();
 });

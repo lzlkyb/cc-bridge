@@ -13,7 +13,7 @@ export function TerminalPaneActions(p: Props) {
     {p.inputErr && <span className="terminal-pane-alert text-destructive-ink" title={p.inputErr} role="status"><Icon name="alertTriangle" size={13}/><span className="sr-only">输入失败</span></span>}
     {selecting && <span className="terminal-pane-alert text-primary" title="选择模式：拖选复制"><Icon name="sliders" size={13}/><span className="sr-only">选择模式</span></span>}
     <ButtonIcon title="查找此窗格" onClick={p.onSearch}><Icon name="search" size={14}/></ButtonIcon>
-    <MoreMenu portal selectMode={p.selectMode} onCopyScreen={p.onCopyScreen} onToggleSelectMode={p.onToggleSelectMode}
+    <MoreMenu portal selectMode={p.selectMode} onCopyRaw={p.onCopyRaw} onCopyScreen={p.onCopyScreen} onToggleSelectMode={p.onToggleSelectMode}
       onClear={p.onClear} onClearInput={p.onClearInput} onRepaint={p.onRepaint} onExport={p.onExport} extraItems={close => <>
         <MenuItem label="复制选中" icon="copy" hint="Ctrl+Shift+C" onClick={() => { p.onCopy(); close(); }}/>
         <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={p.closed} onClick={() => { p.onPaste(); close(); }}/>

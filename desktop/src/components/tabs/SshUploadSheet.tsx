@@ -13,6 +13,7 @@ interface SheetProps {
   initialDir: string;
   /** 预填的目录是 OSC 7 探到的远端 cwd（true）还是上次用过的目录（false）——只影响说明文案。 */
   dirFromCwd?: boolean;
+  pasteHost?: string;
   onCancel: () => void;
   onConfirm: (dir: string) => void;
 }
@@ -24,7 +25,7 @@ interface SheetProps {
  * 变成一次撤不回的服务器写入，理由见 useTerminalUpload 头注。
  * 目录预填 cwd（`hooks/useTerminalOsc.ts` 探到的远端当前目录），探不到才退回上次用过的。
  */
-export function SshUploadSheet({ files, initialDir, dirFromCwd, onCancel, onConfirm }: SheetProps) {
+export function SshUploadSheet({ files, initialDir, dirFromCwd, pasteHost, onCancel, onConfirm }: SheetProps) {
   const [dir, setDir] = useState(initialDir);
   const open = !!files;
 
@@ -42,11 +43,18 @@ export function SshUploadSheet({ files, initialDir, dirFromCwd, onCancel, onConf
         <DialogTitle>上传到远端</DialogTitle>
       </DialogHeader>
 
-      <p className="text-xs text-muted-foreground">
+      {pasteHost ? (
+        <>
+          <p className="text-xs text-muted-foreground">目标主机 {pasteHost} · {files?.length ?? 0} 个文件 · {humanSize(total)}</p>
+          <ul className="mt-2 max-h-32 list-disc space-y-1 overflow-auto pl-5 text-xs">
+            {files?.map(({ path, name }) => <li key={path} className="break-all">{name}</li>)}
+          </ul>
+        </>
+      ) : <p className="text-xs text-muted-foreground">
         {files && files.length > 1
           ? `${head} 等 ${files.length} 个文件（共 ${humanSize(total)}）`
           : `${head}（${humanSize(total)}）`}
-      </p>
+      </p>}
 
       <div className="mt-3">
         <label className="mb-1 block text-xs font-medium text-muted-foreground">
@@ -59,7 +67,7 @@ export function SshUploadSheet({ files, initialDir, dirFromCwd, onCancel, onConf
           onChange={(e) => setDir(e.target.value)}
           onKeyDown={(e) => {
             // IME 组词的 Enter 是上屏候选词，不是提交
-            if (e.key === "Enter" && !err && !isImeComposing(e.nativeEvent)) onConfirm(dir);
+            if (open && e.key === "Enter" && !e.repeat && !err && !isImeComposing(e.nativeEvent)) onConfirm(dir);
           }}
           className="font-mono text-xs"
         />
@@ -84,7 +92,7 @@ export function SshUploadSheet({ files, initialDir, dirFromCwd, onCancel, onConf
           取消
         </Button>
         <Button disabled={!!err} onClick={() => onConfirm(dir)}>
-          上传
+          {pasteHost ? "上传并填入路径" : "上传"}
         </Button>
       </div>
     </Dialog>

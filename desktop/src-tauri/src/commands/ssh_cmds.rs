@@ -2497,9 +2497,7 @@ pub async fn ssh_sftp_list(
     }
     let link = fetch_link(&state, &connection_id).await?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
-    // russh 内建 SSH 实现，不依赖系统 OpenSSH——所以原来那句
-    // 「未检测到系统 OpenSSH 客户端，无法列目录」的前置检查也去掉了：
-    // 没装 OpenSSH 的机器现在反而能列目录（scp/一次性命令仍会检查）。
+    // 文件连接沿用系统 OpenSSH 已信任的主机指纹。
     super::ssh_russh_file::russh_list_dir(state.inner(), &link, creds, &path).await
 }
 

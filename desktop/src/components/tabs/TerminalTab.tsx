@@ -26,7 +26,7 @@ import { TerminalEmptyState } from "./TerminalEmptyState";
 import { RestoreBanner } from "./TerminalRestore";
 import { useSessionRestore } from "../../hooks/useSessionRestore";
 import { useFileDrop } from "./useFileDrop";
-import { useTerminalUpload } from "./useTerminalUpload";
+import { TerminalClipboardFiles, useTerminalUpload } from "./useTerminalUpload";
 import { TerminalDropLayer } from "./TerminalDropLayer";
 import { TerminalSplitControls } from "./TerminalSplitControls";
 import { TerminalFullscreenProvider } from "./TerminalFullscreenContext";
@@ -241,7 +241,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
               onToolbarReady={workspace.setToolbarHost}
           />
           <RestoreBanner sessions={sessions} onReconnect={reconnectSession} />
-          <TerminalPanes
+          <TerminalClipboardFiles.Provider value={up.pasteFiles}><TerminalPanes
             sessions={sessions}
             activeId={activeId}
             split={splitCtl.split}
@@ -252,7 +252,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             connectingId={ssh.connectingId}
             emptyState={<TerminalEmptyState collapsed={collapsed} onExpand={() => setCollapsed(false)} connections={connections} connectingId={ssh.connectingId} onNew={() => { setEditing(null); setShowDialog(true); }} onConnect={connect} />}
             dragSelectEnabled={status?.sshDragSelectEnabled ?? true}
-            copyOnSelectEnabled={status?.sshCopyOnSelectEnabled ?? true}
+            copyOnSelectEnabled={status?.sshCopyOnSelectEnabled ?? false}
             fullscreen={fullscreen}
             onToggleFullscreen={() => setFullscreen((v) => !v)}
             onClosed={(s, reason) => ssh.markClosed(s.sessionId, reason)}
@@ -267,7 +267,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             onToggleDir={splitCtl.toggleDir}
             onSplitRatio={splitCtl.setRatio}
             onZoomPane={splitCtl.toggleZoom} onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
-          />
+          /></TerminalClipboardFiles.Provider>
         </div>
 
         <TerminalFileWorkspace.Provider value={files}><TerminalFilePanelHost

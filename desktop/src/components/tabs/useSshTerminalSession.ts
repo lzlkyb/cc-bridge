@@ -40,7 +40,6 @@ import { markReconnected } from "../../lib/terminalSessionPhase";
 import { useTerminalFit } from "../../hooks/useTerminalFit";
 import { useTerminalVisibility } from "../../hooks/useTerminalVisibility";
 import { useTerminalRuntimeOptions } from "../../hooks/useTerminalRuntimeOptions";
-import { useTerminalPaste } from "./useTerminalPaste";
 import { useTerminalCopyScreen } from "../../hooks/useTerminalCopyScreen";
 import type { Theme } from "../../lib/theme";
 import type { SshClosed, SshConnectFailed } from "../../lib/types";
@@ -63,6 +62,7 @@ interface Args {
   containerRef: RefObject<HTMLDivElement>;
   termRef: MutableRefObject<Terminal | null>;
   focusedRef: MutableRefObject<boolean>;
+  paste: () => void;
   attachSelect: (term: Terminal, container: HTMLElement) => () => void;
   /** 复制选中（供 Ctrl+Shift+C 调用）。 */
   copySelection: () => void;
@@ -90,6 +90,7 @@ export function useSshTerminalSession({
   containerRef,
   termRef,
   focusedRef,
+  paste,
   attachSelect,
   copySelection,
   attachSearch,
@@ -121,13 +122,11 @@ export function useSshTerminalSession({
   // 引用永久稳定（只读 ref），可安全进任何 effect 的依赖数组。
   const doFit = useTerminalFit({ containerRef, termRef, fitRef });
 
-  // 粘贴（规范化 + bracketed paste 包裹）单独成 hook，与终端生命周期无逻辑耦合。
-  const { paste, pasteFromKey } = useTerminalPaste({ sessionId, closedRef, termRef });
   const copyScreen = useTerminalCopyScreen(termRef);
 
   // 供 xterm 按键钩子调用：那个钩子在创建 effect 里只注册一次，直接闭包会拿到陈旧引用。
-  const keyActionsRef = useRef<TerminalKeyActions>({ paste: pasteFromKey, copy: copySelection, openSearch });
-  keyActionsRef.current = { paste: pasteFromKey, copy: copySelection, openSearch };
+  const keyActionsRef = useRef<TerminalKeyActions>({ paste, copy: copySelection, openSearch });
+  keyActionsRef.current = { paste, copy: copySelection, openSearch };
 
   // 最近一次已经写进终端的输入错误（用于去重，见下面 onData）。
   const writtenInputErrRef = useRef<string | null>(null);
@@ -383,5 +382,5 @@ export function useSshTerminalSession({
       unlistens.forEach((u) => u());
     };
   }, [sessionId, termRef]);
-  return { focused, inputErr, paste, copyScreen, doFit };
+  return { focused, inputErr, copyScreen, doFit };
 }

@@ -21,9 +21,6 @@ const args = {
   termRef: { current: { getSelection, hasSelection, clearSelection } as unknown as Terminal },
   focusedRef: { current: true },
   closedRef: { current: false },
-  pasteRef: { current: async () => false },
-  pasteImageRef: { current: () => undefined },
-  cwdRef: { current: null },
   fontZoomRef: { current: () => undefined },
 };
 

@@ -3,8 +3,6 @@ import type { useClipboardImagePaste } from "../../hooks/useClipboardImagePaste"
 
 interface Props {
   paste: ReturnType<typeof useClipboardImagePaste>;
-  /** 关框后把焦点还给终端：Modal 不做焦点还原，不还的话用户接着打字没反应。 */
-  onFocusReturn: () => void;
 }
 
 /**
@@ -12,7 +10,7 @@ interface Props {
  * 上传是撤不回的远端副作用（图片留在服务器上），而触发它的两条路都容易误碰——
  * 理由与触发面见 hooks/useClipboardImagePaste 头注。
  */
-export function SshImagePasteConfirm({ paste, onFocusReturn }: Props) {
+export function SshImagePasteConfirm({ paste }: Props) {
   const p = paste.pending;
   if (!p) return null;
   return (
@@ -20,14 +18,8 @@ export function SshImagePasteConfirm({ paste, onFocusReturn }: Props) {
       title="把剪贴板图片上传到远端？"
       description="图片会传到服务器并留在那里，撤回不了。先看一眼是不是想发的那张。"
       confirmLabel="上传并填入路径"
-      onCancel={() => {
-        paste.cancelUpload();
-        onFocusReturn();
-      }}
-      onConfirm={() => {
-        void paste.confirmUpload();
-        onFocusReturn();
-      }}
+      onCancel={paste.cancelUpload}
+      onConfirm={() => void paste.confirmUpload()}
     >
       <div className="space-y-2">
         <img

@@ -40,16 +40,14 @@ export function attachTerminalKeymap(
     if (e.type !== "keydown") return true;
     const ctrl = e.ctrlKey || e.metaKey;
     // e.key 在 Ctrl+V 下是 "v"、Ctrl+Shift+V 下是 "V"，一条判定两处都命中。
-    // ⚠️ 但 Ctrl+Shift+V 实际**到不了这里**：SshTerminal 的 window capture 先接走它
-    // （优先当文本粘贴，剪贴板没文本才上传图片，见 hooks/useTerminalShortcuts.ts）。
-    // 留着这条分支是为了 ctrl+key 的语义闭合与「万一 capture 被绕过」的兜底。
     if (ctrl && (e.key === "v" || e.key === "V")) {
       // 🔴 必须 preventDefault：xterm 的 keydown 监听丢弃返回值且从不 preventDefault，
       // 返回 false 只是不让 xterm 发 \x16，浏览器的默认粘贴动作照常执行 → 往 xterm
       // 隐藏 textarea 派发 paste 事件 → xterm 原生路径（handlePasteEvent → onData）
       // 会把剪贴板再发一次 → 粘贴内容重复两条。掐掉默认动作，只留 Tauri 读剪贴板这一条路。
       e.preventDefault();
-      actionsRef.current.paste();
+      // 按住一次不能算作多行粘贴的第二次确认，也不能反复打开上传框。
+      if (!e.repeat) actionsRef.current.paste();
       return false;
     }
     if (ctrl && e.shiftKey && (e.key === "c" || e.key === "C")) {

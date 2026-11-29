@@ -30,7 +30,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.clear();
   mocks.pick.mockReset().mockResolvedValue(files);
-  mocks.uploadMany.mockReset().mockResolvedValue({ done: 1, failed: 0 });
+  mocks.uploadMany.mockReset().mockResolvedValue({ done: 1, total: 1, paths: ["/home/u/a.txt"] });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -47,9 +47,7 @@ describe("终端拖放：松手不直传", () => {
     await act(async () => {
       await api.dropped(["C:/tmp/a.txt"]);
     });
-    expect(api.pending).toEqual(files);
-    expect(api.dir).toBe("/home/u");
-    expect(api.dirFromCwd).toBe(true);
+    expect(api.pending).toMatchObject({ files, dir: "/home/u", dirFromCwd: true });
     expect(mocks.uploadMany).not.toHaveBeenCalled();
     expect(api.busy).toBe(true); // 确认框开着时挡第二批拖放
   });
@@ -86,8 +84,7 @@ describe("终端拖放：松手不直传", () => {
     await act(async () => {
       await api.dropped(["C:/tmp/a.txt"]);
     });
-    expect(api.dir).toBe("/opt");
-    expect(api.dirFromCwd).toBe(false);
+    expect(api.pending).toMatchObject({ dir: "/opt", dirFromCwd: false });
     expect(mocks.uploadMany).not.toHaveBeenCalled();
   });
 
@@ -96,8 +93,7 @@ describe("终端拖放：松手不直传", () => {
     await act(async () => {
       await api.dropped(["C:/tmp/a.txt"]);
     });
-    expect(api.dir).toBe("/home/u");
-    expect(api.dirFromCwd).toBe(true);
+    expect(api.pending).toMatchObject({ dir: "/home/u", dirFromCwd: true });
   });
 
   it("改目录重传：回到确认框而不是再传一次", async () => {
@@ -109,10 +105,48 @@ describe("终端拖放：松手不直传", () => {
       await api.confirm("/home/u");
     });
     act(() => api.changeDir());
-    expect(api.pending).toEqual(files);
-    expect(api.dir).toBe("/home/u");
-    expect(api.dirFromCwd).toBe(false);
+    expect(api.pending).toMatchObject({ files, dir: "/home/u", dirFromCwd: false });
     expect(api.result).toBeNull();
     expect(mocks.uploadMany).toHaveBeenCalledTimes(1);
   });
+});
+
+const pasteTarget = () => ({
+  conn: { ...conn, id: "split-host" },
+  cwd: "/split/cwd",
+  isLive: vi.fn(() => true),
+  canShow: vi.fn(() => true),
+  onUploaded: vi.fn(async () => {}),
+});
+
+it("文件粘贴使用发起分屏的主机和目录，重复确认只传一次", async () => {
+  await mount("/active/cwd");
+  const target = pasteTarget();
+  await act(() => api.pasteFiles([files[0].path], target));
+  expect(api.pending).toMatchObject({ conn: target.conn, dir: "/split/cwd" });
+  expect(mocks.uploadMany).not.toHaveBeenCalled();
+  const remote = "/custom/a (副本 123).txt";
+  mocks.uploadMany.mockResolvedValue({ done: 1, total: 1, paths: [remote] });
+  await mount("/another/cwd");
+  await act(async () => {
+    await Promise.all([api.confirm("/custom"), api.confirm("/custom")]);
+  });
+  expect(mocks.uploadMany).toHaveBeenCalledExactlyOnceWith({
+    connectionId: "split-host", dir: "/custom", files: [{ local: files[0].path, name: files[0].name }],
+  });
+  expect(target.onUploaded).toHaveBeenCalledExactlyOnceWith([remote]);
+});
+
+it("取消文件粘贴或原会话已断开时，既不上传也不填路径", async () => {
+  await mount(null);
+  const target = pasteTarget();
+  await act(() => api.pasteFiles([files[0].path], target));
+  act(() => api.cancelSheet());
+  await act(() => api.confirm("/custom"));
+  expect(mocks.uploadMany).not.toHaveBeenCalled();
+  await act(() => api.pasteFiles([files[0].path], target));
+  target.isLive.mockReturnValue(false);
+  await act(() => api.confirm("/custom"));
+  expect(mocks.uploadMany).not.toHaveBeenCalled();
+  expect(target.onUploaded).not.toHaveBeenCalled();
 });

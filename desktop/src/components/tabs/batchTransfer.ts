@@ -102,9 +102,10 @@ export async function putMany(
     files: { local: string; name: string }[];
     existing?: string[];
   },
-): Promise<{ done: number; total: number }> {
+): Promise<{ done: number; total: number; paths: string[] }> {
   const total = a.files.length;
-  if (total === 0) return { done: 0, total: 0 };
+  const empty = { done: 0, total, paths: [] };
+  if (total === 0) return empty;
 
   let names = a.existing;
   if (names === undefined) {
@@ -117,7 +118,7 @@ export async function putMany(
       names = entries.map((e) => e.name.split(" -> ")[0]);
     } catch (e) {
       toast(`目标目录无法访问：${cleanErr(e)}`, "error");
-      return { done: 0, total };
+      return empty;
     }
   }
   const existingSet = new Set(names);
@@ -139,7 +140,7 @@ export async function putMany(
       total,
       skippable: true,
     });
-    if (decision === "cancel") return { done: 0, total };
+    if (decision === "cancel") return empty;
     if (decision === "keepBoth") keepNames = new Set(conflicts);
     if (decision === "skip") {
       skipSet = new Set(conflicts);
@@ -159,7 +160,7 @@ export async function putMany(
     const overwrite = name === f.name && existingSet.has(name);
     return { local: f.local, remote: joinRemoteDir(a.dir, name), ...(overwrite && { overwrite }) };
   });
-  if (files.length === 0) return { done: 0, total };
+  if (files.length === 0) return empty;
 
   const id = core.begin("up", `批量上传 ${files.length} 个文件`, undefined, total);
   try {
@@ -168,10 +169,11 @@ export async function putMany(
       items: files,
       transferId: id,
     }));
-    return { done, total };
+    // The batch command currently reports success only after publishing every planned item.
+    return { done, total, paths: done === files.length ? files.map(file => file.remote) : [] };
   } catch (e) {
     if (!isCancelled(e)) core.report(e, "up", `批量上传 ${files.length} 个文件`);
-    return { done: 0, total };
+    return empty;
   } finally {
     core.end();
   }

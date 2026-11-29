@@ -8,7 +8,6 @@ import {
   endPointerGesture,
   finishPlainClick,
   holdInputAtDown,
-  markDownConsumed,
   replayClick,
 } from "./terminalPointerGate";
 
@@ -130,15 +129,6 @@ describe("finishPlainClick — 补一次完整点击", () => {
     expect(options.disableStdin).toBe(false);
   });
 
-  it("🔴 按下被本地接管（双击取单元格）：只开闸不重放——重放会把刚选的单元格清掉", async () => {
-    const { term, events, options } = fakeTerm("any");
-    holdInputAtDown(term, MODS, false, true);
-    markDownConsumed(term);
-    finishPlainClick(term, 1, 1, MODS);
-    await tick();
-    expect(events).toHaveLength(0);
-    expect(options.disableStdin).toBe(false);
-  });
 });
 
 describe("手势结束的两条出口", () => {

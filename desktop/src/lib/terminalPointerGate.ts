@@ -43,15 +43,6 @@ import { mouseTrackingActive } from "./terminalMouse";
 /** 本次按下是否已由我们在 pointerdown 处闭闸（⇒ 那枚 mousedown 没发给远端）。 */
 const DOWN_HELD = new WeakSet<Terminal>();
 
-/**
- * 本次按下已被别的守卫**接管**（双击取单元格会 `stopImmediatePropagation` 掉那次 mousedown）。
- *
- * 接管的语义是「这一按已经被本地消费掉、远端本来就不该看到它」，于是松手时不能补
- * 重放点击：那枚合成 mousedown 会让 xterm fire `onUserInput` → `clearSelection()`，
- * 把刚选好的单元格直接清掉（用户看到的是「双击闪一下又没了」）。
- */
-const DOWN_CONSUMED = new WeakSet<Terminal>();
-
 /** 只取重放要用的修饰键：shift 有意不收（见 replayClick）。 */
 interface ClickMods {
   ctrlKey: boolean;
@@ -120,26 +111,12 @@ export function replayClick(term: Terminal, x: number, y: number, e: ClickMods):
  * 重放挂在同一个定时器的 `after` 里，天然排在开闸之后、且被新一次按下撤销时一起作废。
  */
 export function finishPlainClick(term: Terminal, x: number, y: number, e: ClickMods): void {
-  const consumed = DOWN_CONSUMED.delete(term);
   if (!DOWN_HELD.delete(term)) {
     // 没闭过闸：保持 2026-10-16 的兜底自愈（异常路径上闸可能没开，键盘会一直哑）。
     if (isSelectHold(term)) releaseSelectHoldNow(term);
     return;
   }
-  if (consumed) {
-    // 这一按被本地守卫接管了（双击取单元格等）：只开闸，不重放——重放会把刚建的选区清掉。
-    releaseSelectHoldSoon(term);
-    return;
-  }
   releaseSelectHoldSoon(term, () => replayClick(term, x, y, e));
-}
-
-/**
- * 标记「本次按下已被别的守卫接管」，松手时不再补重放点击。
- * 由 `attachCellDoubleClick` 在真正接管那次 mousedown 时调用（见 DOWN_CONSUMED 注释）。
- */
-export function markDownConsumed(term: Terminal): void {
-  DOWN_CONSUMED.add(term);
 }
 
 /**
@@ -166,14 +143,12 @@ export function beginDragFromDown(term: Terminal, x: number, y: number, column =
  */
 export function endPointerGesture(term: Terminal): void {
   DOWN_HELD.delete(term);
-  DOWN_CONSUMED.delete(term);
   releaseSelectHoldSoon(term, () => releaseFit(term));
 }
 
 /** 手势**异常**结束（指针取消 / 失焦 / 卸载）：没有要保护的选区，两把闸立刻松开。 */
 export function abortPointerGesture(term: Terminal): void {
   DOWN_HELD.delete(term);
-  DOWN_CONSUMED.delete(term);
   releaseSelectHoldNow(term);
   releaseFit(term);
 }

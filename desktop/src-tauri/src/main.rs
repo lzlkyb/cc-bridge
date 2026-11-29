@@ -1131,6 +1131,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::local_path_info,
             // 剪贴板图片上传的中转文件（写/删临时目录，带前缀+目录双守卫）。
             commands::temp_file_write,
+            commands::read_terminal_clipboard,
+            commands::ssh_clipboard_upload_home,
             commands::temp_file_remove,
             // CC 对话：一轮一进程 + --resume，内容全走 `cc-event` 事件 + `cc_snapshot` 快照。
             commands::cc_probe,

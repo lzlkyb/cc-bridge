@@ -4,13 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Terminal } from "@xterm/xterm";
 
-const clip = vi.hoisted(() => ({ text: "" as string, throw: false }));
-vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
-  readText: async () => {
-    if (clip.throw) throw new Error("clipboard locked");
-    return clip.text;
-  },
-}));
+const clip = { text: "" };
 const invokeMock = vi.hoisted(() =>
   vi.fn(async (_cmd: string, _args: { sessionId: string; data: string }) => undefined),
 );
@@ -23,16 +17,17 @@ import { useTerminalPaste, PASTE_CONFIRM_WINDOW_MS } from "./useTerminalPaste";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root, host: HTMLDivElement;
-let api: { paste: () => Promise<boolean> };
+let api: { paste: () => Promise<void> };
 const focusSpy = vi.fn();
 const termRef: { current: Terminal | null } = { current: null };
 
 function Harness() {
-  api = useTerminalPaste({
+  const { pasteText } = useTerminalPaste({
     sessionId: "s1",
     closedRef: { current: false },
     termRef,
   });
+  api = { paste: () => pasteText(clip.text, focusSpy) };
   return null;
 }
 
@@ -41,7 +36,6 @@ const sentData = () => invokeMock.mock.calls.map((c) => c[1].data);
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
-  clip.throw = false;
   termRef.current = {
     focus: focusSpy,
     modes: { bracketedPasteMode: false },
@@ -125,38 +119,5 @@ describe("useTerminalPaste 两段式确认", () => {
       await api.paste();
     });
     expect(sentData()).toHaveLength(1);
-  });
-});
-
-describe("paste 的返回值（Ctrl+Shift+V 据此决定退化成图片上传）", () => {
-  it("剪贴板有文本 → true", async () => {
-    clip.text = "hello";
-    let r = false;
-    await act(async () => {
-      r = await api.paste();
-    });
-    expect(r).toBe(true);
-  });
-
-  it("剪贴板没有文本 → false（调用方于是去试图片）", async () => {
-    clip.text = "";
-    let r = true;
-    await act(async () => {
-      r = await api.paste();
-    });
-    expect(r).toBe(false);
-    expect(sentData()).toEqual([]);
-    // 空剪贴板静默：不弹提示
-    expect(toastMock).not.toHaveBeenCalled();
-  });
-
-  it("读取剪贴板失败 → false 且必须报错", async () => {
-    clip.throw = true;
-    let r = true;
-    await act(async () => {
-      r = await api.paste();
-    });
-    expect(r).toBe(false);
-    expect(toastMock).toHaveBeenCalledWith(expect.stringContaining("读取剪贴板失败"), "error");
   });
 });

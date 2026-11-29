@@ -3,7 +3,6 @@ import type { Terminal } from "@xterm/xterm";
 import {
   beginDragSelection,
   beginSelection,
-  createSelectGesture,
   forceSelectAt,
   isSynthMouse,
   markSynthMouse,
@@ -153,22 +152,5 @@ describe("Alt 透传：合成 mousedown 的修饰键组合（矩形列选的前�
     const { term, events } = fakeTermForBegin("any");
     beginDragSelection(term, 10, 10, true);
     expect(down(events)?.altKey).toBe(true);
-  });
-});
-
-describe("createSelectGesture（同一手势只自动复制一次）", () => {
-  it("同一手势内重复领取只放行一次（同一次松手可能触发多个 pointerup）", () => {
-    const g = createSelectGesture();
-    g.begin();
-    expect(g.claimCopy()).toBe(true);
-    expect(g.claimCopy()).toBe(false);
-  });
-
-  it("🔴 换手势立刻放行：快速连续拖选两段（间隔再短）都要复制", () => {
-    const g = createSelectGesture();
-    g.begin();
-    expect(g.claimCopy()).toBe(true);
-    g.begin();
-    expect(g.claimCopy()).toBe(true);
   });
 });

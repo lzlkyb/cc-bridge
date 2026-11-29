@@ -24,7 +24,7 @@
 //!   不进 `RusshFileSession`、不进任何长生命周期结构。
 //! - 不需要 askpass、不需要临时脚本、**不落盘**（这一点比当年 B1 方案干净：
 //!   B1 要把密码交给外部 `ssh.exe`，而这里密码直接进 russh 的认证调用）。
-//! - host key 策略与 `ssh_base_args` 的 `StrictHostKeyChecking=accept-new` 对齐。
+//! - 使用系统 OpenSSH 的有效主机配置和已信任指纹。新主机先通过终端建立信任。
 //!
 //! ## 已知边界
 //!
@@ -42,6 +42,9 @@ use russh::keys::PrivateKeyWithHashAlg;
 use russh_sftp::client::SftpSession;
 
 use super::ssh_cmds::SshLink;
+
+#[path = "ssh_host_trust.rs"]
+mod host_trust;
 use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
 
@@ -74,32 +77,25 @@ const RUSSH_OP_TIMEOUT_SECS: u64 = 30;
 const KEEPALIVE_INTERVAL_SECS: u64 = 30;
 const KEEPALIVE_MAX: usize = 3;
 
-/// russh 客户端回调。当前只需要回答 host key 一项。
+/// Server authentication completes before russh receives any credentials.
 #[derive(Clone)]
-pub struct RusshHandler;
+struct RusshHandler {
+    keys: host_trust::TrustedKeys,
+    rejected: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl client::Handler for RusshHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // 🔴 语义**弱于**旧路径的 `StrictHostKeyChecking=accept-new`，必须说清楚：
-        // accept-new 会自动接受**未知**的 host key，但 known_hosts 里已有记录、
-        // 指纹**变了**的时候仍然拒绝（防中间人）；而 russh 这一版不做 known_hosts
-        // 比对，两种情况都放行，实际等同 `StrictHostKeyChecking=no`。
-        //
-        // 第一版先这样的理由：russh 没有内置 known_hosts 解析，自己实现要处理
-        // hashed 条目、`[host]:port` 形式、注释与 revoked 行，代价不小；而本工具
-        // 面向的是内网开发机，且**回退路径始终存在**。真要严格校验，正确做法是在
-        // 这里读 known_hosts 比对，比对不上返回 `Ok(false)`，让调用方回退到旧
-        // `ssh.exe` 路径，由 OpenSSH 去拦。这条已记在方案文档「已知边界」。
-        //
-        // 但不能改成「一律拒绝未知 host key」：那会让每台服务器的第一次列目录都
-        // 失败并回退到 scp 路径——用户看到的现象就是「第一次特别慢」，
-        // 正好是我们要消除的东西。
-        Ok(true)
+        let accepted = self.keys.accepts(server_public_key);
+        if !accepted {
+            self.rejected.store(true, Ordering::Relaxed);
+        }
+        Ok(accepted)
     }
 }
 
@@ -213,13 +209,13 @@ pub(super) async fn get_russh_session(
         state.ssh_russh_sessions.remove(&key);
     }
 
-    // 注意这里**不检查系统有没有 ssh.exe**：russh 是内置协议栈，
-    // 与 OpenSSH 客户端是否安装无关。旧路径才依赖它。
     let sess = match open_russh_session(link, creds).await {
         Ok(s) => s,
         Err(e) => {
             // 记负缓存：冷却期内后续操作直接走旧路径，不再白付失败成本。
-            state.ssh_russh_blocked.insert(key.clone(), Instant::now());
+            if !e.starts_with(host_trust::ERROR_PREFIX) {
+                state.ssh_russh_blocked.insert(key.clone(), Instant::now());
+            }
             // 可观测性：回退对调用方是静默的（只看到一个 Err）。不打这行的话，
             // 「这次快」和「russh 从来没成过、一直在走旧路」从外表完全分不出来——
             // 而后者正是用户最初抱怨「一直都慢」的形态。
@@ -258,24 +254,55 @@ async fn open_russh_session(
         return Err("russh 路径暂不支持跳板机连接，已回退".into());
     }
 
-    let config = Arc::new(client::Config {
+    let mut config = client::Config {
         keepalive_interval: Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
         keepalive_max: KEEPALIVE_MAX,
         inactivity_timeout: Some(RUSSH_IDLE_TTL),
         // 小请求多（列目录/频繁 stat），Nagle 会各添一笔延迟；OpenSSH 默认也开 nodelay。
         nodelay: true,
         ..Default::default()
-    });
+    };
 
-    let host = conn.host.clone();
-    let port = conn.port;
-    let mut handle = tokio::time::timeout(
-        RUSSH_CONNECT_TIMEOUT,
-        client::connect(config, (host.as_str(), port), RusshHandler),
-    )
+    let trust = host_trust::HostTrust::resolve(link).await?;
+    let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handle = tokio::time::timeout(RUSSH_CONNECT_TIMEOUT, async {
+        let stream = tokio::net::TcpStream::connect((trust.host.as_str(), trust.port))
+            .await
+            .map_err(|e| format!("russh 连接失败：{e}"))?;
+        let peer = stream
+            .peer_addr()
+            .map_err(|e| format!("russh 无法读取服务器地址：{e}"))?;
+        let keys = trust.for_peer(peer.ip()).await?;
+        let algorithms = trust.trusted_algorithms(&config.preferred.key, &keys);
+        if algorithms.is_empty() {
+            return Err(format!(
+                "{}失败：没有可用的已信任主机密钥算法。请先通过终端核对主机身份。",
+                host_trust::ERROR_PREFIX
+            ));
+        }
+        config.preferred.key = algorithms.into();
+        client::connect_stream(
+            Arc::new(config),
+            stream,
+            RusshHandler {
+                keys,
+                rejected: rejected.clone(),
+            },
+        )
+        .await
+        .map_err(|e| {
+            if rejected.load(Ordering::Relaxed) {
+                format!(
+                    "{}失败：服务器指纹已变化或不受信任。请核对主机身份后再连接。",
+                    host_trust::ERROR_PREFIX
+                )
+            } else {
+                format!("russh 连接失败：{e}")
+            }
+        })
+    })
     .await
-    .map_err(|_| "russh 连接超时".to_string())?
-    .map_err(|e| format!("russh 连接失败：{e}"))?;
+    .map_err(|_| "russh 连接超时".to_string())??;
 
     // ---- 认证。明文只在这一小段存在，之后 creds 即被丢弃 ----
     let authed = if conn.auth_type == "key" && !conn.key_path.is_empty() {

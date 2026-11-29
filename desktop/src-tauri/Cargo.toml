@@ -26,6 +26,8 @@ tauri-plugin-process = "2"
 tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
+# Use the same clipboard backend as the Tauri plugin to read native file lists.
+arboard = "3.7"
 tauri-plugin-dialog = "2"
 
 # HTTP server (MCP protocol handled via axum directly)

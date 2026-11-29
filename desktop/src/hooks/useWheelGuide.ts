@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
-import { attachTuiScrollbar, attachShiftWheel, type WheelOwner } from "../lib/terminalScroll";
+import { attachTerminalScrollControls, attachShiftWheel, type WheelOwner } from "../lib/terminalScroll";
 import { loadTuiScrollSpeed } from "../lib/terminalScrollSpeed";
 import {
   TUI_GUIDE_FLIP_THRESHOLD,
@@ -27,9 +27,9 @@ interface Params {
  * 滚轮归属 + 一键 fullscreen 引导（设计稿《终端滚轮归属徽章与一键fullscreen》）。
  *
  * 职责：
- * 1. 挂载 TUI 虚拟滚动条 + Shift+滚轮本地滚动（原 SshTerminal 的挂载 effect 迁入，
+ * 1. 挂载 终端滚动操作 + Shift+滚轮本地滚动（原 SshTerminal 的挂载 effect 迁入，
  *    SshTerminal 在 300 行棘轮线上，挂载逻辑随 owner 状态整体下沉到本 hook）；
- * 2. 从 `attachTuiScrollbar` 的 onOwnerChange 收四态信号：驱动状态栏徽章（owner）、
+ * 2. 从 `attachTerminalScrollControls` 的 onOwnerChange 收四态信号：驱动状态栏徽章（owner）、
  *    翻转计数（flips）、翻转 ≥2 次弹引导条（guide）；
  * 3. 救急面板开关（popoverOpen/popStep）：⚠ 徽章走 info 步，引导条直达 confirm 步。
  *
@@ -57,7 +57,7 @@ export function useWheelGuide({ sessionId, closed, termRef, containerRef }: Para
     if (!term || !container) return;
     // Shift+滚轮强制滚本地 scrollback（业界惯例）：合成 wheel 不带 shiftKey，与转发路径互不干扰。
     attachShiftWheel(term);
-    const offTui = attachTuiScrollbar(term, container, {
+    const offTui = attachTerminalScrollControls(term, container, {
       // getter 而不是值：设置页改速度热生效，不必重挂（重挂会丢拖动位置）。
       speed: loadTuiScrollSpeed,
       onOwnerChange: (next) => {

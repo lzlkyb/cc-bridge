@@ -4,11 +4,10 @@ import { SshTerminalMenu, type TerminalMenuPos } from "./SshTerminalMenu";
 interface Props {
   /** 终端容器（右键监听的挂载点）。 */
   containerRef: RefObject<HTMLDivElement>;
-  /** 有无选中内容——菜单弹起那一刻才求值：用户可能刚拖选完就右键。 */
-  hasSelection: () => boolean;
+  /** 点击时保存复制动作，菜单状态与实际复制的数据共用同一份选区。 */
+  getCopyAction: () => (() => void) | undefined;
   /** 会话已断开时置灰「粘贴」。 */
   pasteDisabled: boolean;
-  onCopy: () => void;
   onPaste: () => void;
   onSelectAll: () => void;
 }
@@ -25,35 +24,33 @@ interface Props {
  */
 export function SshTerminalContextMenu({
   containerRef,
-  hasSelection,
+  getCopyAction,
   pasteDisabled,
-  onCopy,
   onPaste,
   onSelectAll,
 }: Props) {
-  const [pos, setPos] = useState<TerminalMenuPos | null>(null);
+  const [menu, setMenu] = useState<{ pos: TerminalMenuPos; copy?: () => void } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      setPos({ x: e.clientX, y: e.clientY });
+      setMenu({ pos: { x: e.clientX, y: e.clientY }, copy: getCopyAction() });
     };
     container.addEventListener("contextmenu", onContextMenu);
     return () => container.removeEventListener("contextmenu", onContextMenu);
-  }, [containerRef]);
+  }, [containerRef, getCopyAction]);
 
-  if (!pos) return null;
+  if (!menu) return null;
   return (
     <SshTerminalMenu
-      pos={pos}
-      hasSelection={hasSelection()}
+      pos={menu.pos}
       pasteDisabled={pasteDisabled}
-      onCopy={onCopy}
+      onCopy={menu.copy}
       onPaste={onPaste}
       onSelectAll={onSelectAll}
-      onClose={() => setPos(null)}
+      onClose={() => setMenu(null)}
     />
   );
 }

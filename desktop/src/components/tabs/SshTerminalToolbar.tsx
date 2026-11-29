@@ -23,6 +23,7 @@ export interface SshTerminalToolbarProps {
   dragSelecting: boolean;
   fullscreen: boolean;
   onCopy: () => void;
+  onCopyRaw?: () => void;
   onCopyScreen: () => void;
   onPaste: () => void;
   /** 剪贴板图片上传远端（无图/断开时由 hook 侧 toast 说明）。 */
@@ -67,6 +68,7 @@ export function SshTerminalToolbar({
   dragSelecting,
   fullscreen,
   onCopy,
+  onCopyRaw,
   onCopyScreen,
   onPaste,
   onPasteImage,
@@ -84,8 +86,8 @@ export function SshTerminalToolbar({
   // 命令历史面板的开关在模块级 store 里：按钮在每个会话自己的工具栏上，面板本体挂在
   // 会话容器（SshTerminal）里——两端不同子树，靠 props 串会把 SshTerminal.tsx 撑破 300 行线。
   const cmdOpen = useCmdPanelOpen();
-  if (fullscreen && compact) return <TerminalFullscreenTools {...{ pane, conn, closed, focused, inputErr, selectMode, shiftActive, dragSelecting, fullscreen, onCopy, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onToggleFullscreen, onExport, onDisconnect, cmdOpen }}/>;
-  if (pane && !onSearchAll) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onExport, fullscreen, onToggleFullscreen, onDisconnect, cmdOpen }}/>;
+  if (fullscreen && compact) return <TerminalFullscreenTools {...{ pane, conn, closed, focused, inputErr, selectMode, shiftActive, dragSelecting, fullscreen, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onToggleFullscreen, onExport, onDisconnect, cmdOpen }}/>;
+  if (pane && !onSearchAll) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onClearInput, onExport, fullscreen, onToggleFullscreen, onDisconnect, cmdOpen }}/>;
   return (
     <div className="terminal-session-toolbar flex shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-2" data-compact={compact || undefined} data-focused={focused || undefined} aria-label={`${conn.name || conn.host}终端操作${focused ? "" : "（未聚焦，点击终端可继续输入）"}`}>
       {!compact && <><Icon name="terminal" size={14} className="shrink-0 text-muted-foreground" />
@@ -119,10 +121,10 @@ export function SshTerminalToolbar({
         <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-600 dark:text-indigo-400">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
           {dragSelecting
-            ? "拖选复制"
+            ? "拖选文字"
             : shiftActive && !selectMode
-              ? "按住 Shift·拖选复制"
-              : "选择模式·拖选复制"}
+              ? "按住 Shift · 拖选文字"
+              : "选择模式 · 可用 Shift+方向键"}
         </span>
       )}
       {inputErr ? (
@@ -180,6 +182,7 @@ export function SshTerminalToolbar({
         </ButtonIcon>
         <TerminalAppearanceMenu /></>}
         <MoreMenu
+          onCopyRaw={onCopyRaw}
           appearance={!!onSearchAll}
           portal={!!onSearchAll}
           findActions={onSearchAll && { current: onSearch, all: onSearchAll }}

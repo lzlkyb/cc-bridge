@@ -81,7 +81,7 @@ function isMacBrowser(): boolean {
  * ⚠️ macOS 上列选走不通：`shouldColumnSelect` 显式排除
  * `macOptionClickForcesSelection`（而那是 mac 唯一的强制选择键），两语义死锁。
  */
-export function forceSelectAt(term: Terminal, x: number, y: number, column = false): void {
+export function forceSelectAt(term: Terminal, x: number, y: number, column = false, detail = 1): void {
   if (!mouseTrackingActive(term)) return;
   const mac = macForceSelection(term);
   const target = (term.element?.querySelector(".xterm-screen") ?? term.element) as HTMLElement | null;
@@ -89,12 +89,11 @@ export function forceSelectAt(term: Terminal, x: number, y: number, column = fal
   const ev = new MouseEvent("mousedown", {
     bubbles: true,
     cancelable: true,
-    view: window,
     clientX: x,
     clientY: y,
     button: 0,
     buttons: 1,
-    detail: 1,
+    detail,
     shiftKey: !mac,
     altKey: mac || column,
   });
@@ -125,7 +124,6 @@ export function replayMouseUp(term: Terminal, x: number, y: number): void {
   const ev = new MouseEvent("mouseup", {
     bubbles: true,
     cancelable: true,
-    view: window,
     clientX: x,
     clientY: y,
     button: 0,
@@ -150,11 +148,11 @@ export function replayMouseUp(term: Terminal, x: number, y: number): void {
  * 这里**不**补 mouseup：真实那枚 mousedown 被 xterm 的 `shouldForceSelection` 拦下、
  * 压根没发给远端（见 forceSelectAt 头注），没有要收尾的按下。
  */
-export function beginSelection(term: Terminal, x: number, y: number, column = false): void {
+export function beginSelection(term: Terminal, x: number, y: number, column = false, detail = 1): void {
   cancelPendingRelease(term);
   setSelectHold(term, true);
   holdFit(term); // 手势期间不许 resize（resize 会清掉正在拖的选区），见 lib/terminalFitGate.ts
-  forceSelectAt(term, x, y, column);
+  forceSelectAt(term, x, y, column, detail);
 }
 
 /**
@@ -176,36 +174,4 @@ export function beginDragSelection(term: Terminal, x: number, y: number, column 
   setSelectHold(term, true);
   holdFit(term); // 同上：手势期间挂起尺寸适配
   forceSelectAt(term, x, y, column);
-}
-
-/* ────────────────────────────────────────────────────────────────────────────
- * 选择手势簿记：同一次手势只自动复制一次
- * ──────────────────────────────────────────────────────────────────────────── */
-
-export interface SelectGestureTicket {
-  /** 进入新手势。同一次手势内的重复 pointerup 共享这个编号。 */
-  begin(): void;
-  /** 领取本手势的自动复制额度；同一手势内第二次调用返回 false。 */
-  claimCopy(): boolean;
-}
-
-/**
- * WHY 不用时间窗（2026-10-20 改）：「500ms 内第二次 claim 返回 false」与手势无关，
- * 用户快速连续拖选两段（间隔 <500ms）时第二次会被静默跳过——不写剪贴板也不提示，
- * 与「松手即复制」的承诺相反。它真正要挡的只有「同一次松手触发多个 pointerup」
- * （HMR 累积的监听闭包等），那是**同一个手势**：自增手势号是精确判据。
- */
-export function createSelectGesture(): SelectGestureTicket {
-  let id = 0;
-  let copied = -1;
-  return {
-    begin() {
-      id += 1;
-    },
-    claimCopy() {
-      if (copied === id) return false;
-      copied = id;
-      return true;
-    },
-  };
 }

@@ -34,9 +34,10 @@ export function TerminalDropLayer({ up, dropping, count, cwd }: Props) {
           遮罩就不能写「松手上传」；探到 cwd 时把它显示出来，用户知道预填的是哪儿。 */}
       {dropping && <SshDropOverlay count={count} busy={up.busy} dir={cwd ?? undefined} confirm />}
       <SshUploadSheet
-        files={up.pending}
-        initialDir={up.dir}
-        dirFromCwd={up.dirFromCwd}
+        files={up.pending?.files ?? null}
+        initialDir={up.pending?.dir ?? "/"}
+        dirFromCwd={up.pending?.dirFromCwd}
+        pasteHost={up.pending?.paste ? up.pending.conn.name || up.pending.conn.host : undefined}
         onCancel={up.cancelSheet}
         onConfirm={(d) => void up.confirm(d)}
       />

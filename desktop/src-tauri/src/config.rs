@@ -265,8 +265,8 @@ pub struct BridgeConfig {
     /// 凭据以加密形式存于每条连接的 `encrypted_password`，明文密码不经此结构。
     pub ssh_connections: Vec<SshConnection>,
     pub stable_connect: crate::stable_connect::StableSettings,
-    /// 终端拖拽即选：在 xterm 内按住左键移动超阈值即自动进选择态。
-    /// 默认开（对齐主流终端习惯）；关闭后仍可按 Shift 或点「选择模式」进入选择态。
+    /// 远端使用鼠标追踪时，是否允许不按修饰键进入本地拖选。
+    /// 默认在本地拖选，用户可关闭以把拖拽交给远端应用。
     pub ssh_drag_select_enabled: bool,
     /// 终端选中即复制：选择手势结束（松手）时自动把选中文字写入剪贴板。默认开。
     ///
@@ -1233,6 +1233,14 @@ mod save_load_contract_tests {
         )
         .expect("create config table");
         conn
+    }
+
+    #[test]
+    fn tui_drag_defaults_to_local_and_respects_saved_remote_preference() {
+        let conn = mem_conn();
+        assert!(load_config(&conn).unwrap().ssh_drag_select_enabled);
+        save_config_field(&conn, "ssh_drag_select_enabled", &json!(false)).unwrap();
+        assert!(!load_config(&conn).unwrap().ssh_drag_select_enabled);
     }
 
     #[test]

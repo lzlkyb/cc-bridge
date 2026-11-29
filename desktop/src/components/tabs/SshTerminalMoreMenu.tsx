@@ -26,7 +26,8 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: "Ctrl+Shift+A", desc: "全选" },
   { keys: "Ctrl+Shift+U", desc: "清空已输入的文本（多行粘贴也能一次清掉）" },
   { keys: "Ctrl+V / Ctrl+Shift+V", desc: "粘贴文本（无文本时 Ctrl+Shift+V 上传剪贴板图片）" },
-  { keys: "Shift+滚轮", desc: "强制滚本地历史（TUI 全屏程序里救急）" },
+  { keys: "Shift+滚轮", desc: "在普通终端翻本地历史" },
+  { keys: "Shift+方向键", desc: "在选择模式中扩展选区" },
   { keys: "Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0", desc: "缩放字号（9–24px，全局生效；Ctrl+0 归位）" },
   { keys: "Ctrl+Shift+B", desc: "折叠 / 展开会话侧栏" },
   { keys: "F11", desc: "终端全屏 / 退出全屏" },
@@ -35,6 +36,7 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
 
 export function MoreMenu({
   selectMode,
+  onCopyRaw,
   onCopyScreen,
   onToggleSelectMode,
   onClear,
@@ -44,10 +46,11 @@ export function MoreMenu({
   extraItems,
   portal = false,
   appearance = false,
-  footerItems,
   findActions,
+  footerItems,
 }: {
   selectMode: boolean;
+  onCopyRaw?: () => void;
   onCopyScreen: () => void;
   onToggleSelectMode: () => void;
   onClear: () => void;
@@ -59,8 +62,8 @@ export function MoreMenu({
   extraItems?: (close: () => void) => React.ReactNode;
   portal?: boolean;
   appearance?: boolean;
-  footerItems?: (close: () => void) => React.ReactNode;
   findActions?: { current: () => void; all: () => void };
+  footerItems?: (close: () => void) => React.ReactNode;
 }) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [page, setPage] = useState<"main" | "appearance" | "find">("main");
@@ -88,9 +91,10 @@ export function MoreMenu({
           <TerminalAppearanceOptions close={close}/>
         </> : (
           <>
-            {extraItems?.(close)}
             {findActions && <><MenuItem label="查找…" icon="search" trailing={<Icon name="chevronRight" size={12}/>} onClick={() => setPage("find")}/><div className="my-1 border-t border-border" role="separator"/></>}
+            {extraItems?.(close)}
             {appearance && <MenuItem label="终端外观…" icon="palette" onClick={() => setPage("appearance")}/>}
+            {onCopyRaw && <MenuItem label="原样复制" icon="copy" onClick={() => { onCopyRaw(); close(); }}/>}
             <MenuItem label="复制整屏" icon="monitor" onClick={() => { onCopyScreen(); close(); }} />
             <MenuItem
               label={selectMode ? "退出选择模式" : "选择模式"}
@@ -153,8 +157,7 @@ function TerminalShortcutsModal({ onClose }: { onClose: () => void }) {
       </div>
       <p className="mt-3 border-t border-border pt-2.5 text-xs leading-relaxed text-muted-foreground">
         Ctrl+K、Ctrl+Shift+G、Ctrl+Shift+B、F11 与 Ctrl+Tab 不要求终端聚焦，其余快捷键
-        在终端聚焦时生效。Shift+滚轮与 Ctrl+Shift+↑/↓ 是 TUI 全屏程序（如 Claude Code）
-        里的滚动救急键。
+        在终端聚焦时生效。全屏应用的历史由远端程序管理。
       </p>
     </Modal>
   );

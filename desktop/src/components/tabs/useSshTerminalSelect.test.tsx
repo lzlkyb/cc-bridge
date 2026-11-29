@@ -1,191 +1,186 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Terminal } from "@xterm/xterm";
 import { useSshTerminalSelect } from "./useSshTerminalSelect";
-import { isSelectHold, setInputHoldBase, setSelectHold } from "../../lib/terminalInputHold";
+import { isSelectHold, setInputHoldBase } from "../../lib/terminalInputHold";
 
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-let root: Root, host: HTMLDivElement, container: HTMLDivElement;
 let api: ReturnType<typeof useSshTerminalSelect>;
-let term: Terminal;
-
-function Harness() {
-  api = useSshTerminalSelect({
-    termRef,
-    focusedRef: { current: false },
-    dragSelectEnabled: true,
-    copyOnSelectEnabled: true,
-  });
-  return null;
-}
+let root: Root, host: HTMLDivElement, container: HTMLDivElement, screen: HTMLDivElement;
+let term: Terminal, dispose: () => void;
+let text: string, dragSelectEnabled: boolean, copyOnSelectEnabled: boolean;
+let bufferChanged: () => void;
+const clear = vi.fn(() => { text = ""; });
+const write = vi.fn(async (_value: string) => {});
+const focusedRef = { current: true };
 const termRef: { current: Terminal | null } = { current: null };
 
+function Harness() {
+  api = useSshTerminalSelect({ termRef, focusedRef, dragSelectEnabled, copyOnSelectEnabled, visible: true });
+  return null;
+}
+
+function pointer(target: EventTarget, type: string, props: PointerEventInit = {}) {
+  target.dispatchEvent(new PointerEvent(type, { pointerId: 1, bubbles: true, button: 0, ...props }));
+}
+function press(props: MouseEventInit & PointerEventInit = {}) {
+  pointer(screen, "pointerdown", props);
+  screen.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, ...props }));
+}
+const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 8)); });
+
 beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  container = document.createElement("div");
-  host.append(container);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.clearAllMocks();
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: write } });
+  dragSelectEnabled = false;
+  copyOnSelectEnabled = true;
+  text = "";
+  host = document.body.appendChild(document.createElement("div"));
+  host.className = "ssh-terminal";
+  container = host.appendChild(document.createElement("div"));
+  const element = container.appendChild(document.createElement("div"));
+  screen = element.appendChild(document.createElement("div"));
+  screen.className = "xterm-screen";
   term = {
-    options: {} as Record<string, unknown>,
-    getSelection: () => "",
-    hasSelection: () => false,
-    onSelectionChange: () => ({ dispose: () => undefined }),
-    scrollLines: () => undefined,
+    element, options: {}, modes: { mouseTrackingMode: "none" },
+    getSelection: () => text, hasSelection: () => !!text, clearSelection: clear,
+    scrollLines: () => undefined, getSelectionPosition: () => undefined,
+    buffer: { active: { type: "normal" }, onBufferChange(cb: () => void) {
+      bufferChanged = cb; return { dispose() {} };
+    } },
   } as unknown as Terminal;
   termRef.current = term;
   root = createRoot(host.appendChild(document.createElement("div")));
-  act(() => root.render(<Harness />));
+  act(() => root.render(<Harness/>));
+  dispose = api.attach(term, container);
 });
 afterEach(() => {
+  dispose();
   act(() => root.unmount());
   host.remove();
+  Reflect.deleteProperty(navigator, "clipboard");
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
-describe("A 方案：按下即闭闸 + 松手补点击（侧栏收起后拖选抖动的修复）", () => {
-  it("🔴 TUI 里普通点击：按下就闭闸，松手后补出 press + release，远端看到的仍是一次点击", async () => {
-    const sent: string[] = [];
-    const t = term as unknown as { modes: unknown; element: unknown };
-    t.modes = { mouseTrackingMode: "any" }; // 远端开着 ?1003h（Claude Code）
-    t.element = { querySelector: () => ({ dispatchEvent: (e: MouseEvent) => (sent.push(e.type), true) }) };
-    act(() => {
-      api.attach(term, container);
-    });
+function tracked() {
+  Object.assign(term.modes, { mouseTrackingMode: "any" });
+}
 
-    act(() => {
-      container.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true }));
-    });
-    // 按下这一刻闸必须已闭：否则报告外泄会让远端 TUI 重绘 / 把视口弹回底部
-    expect(term.options.disableStdin).toBe(true);
-
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    // 同一任务内先不补：紧随 pointerup 的真实 mouseup 报告要被闸拦下
-    expect(sent).toHaveLength(0);
-
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(sent).toEqual(["mousedown", "mouseup"]);
-    expect(term.options.disableStdin).toBe(false);
-  });
+it("普通终端松手复制当前范围，随后拖一片空白不复制上一段", async () => {
+  act(() => { press(); text = "first"; pointer(window, "pointerup"); });
+  await settle();
+  expect(write).toHaveBeenCalledExactlyOnceWith("first");
+  act(() => { press(); text = "  \n   "; pointer(window, "pointerup"); });
+  await settle();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(api.getCopyAction()).toBeUndefined();
 });
 
-describe("输入闸的兜底自愈", () => {
-  it("🔴 闸卡在闭合态时，普通点击（pointerup）就能松开——不用靠滚一格滚轮", () => {
-    act(() => {
-      api.attach(term, container);
-    });
-    // 模拟异常路径：右键按在终端上，指针在窗口外松手 → 没有 pointerup，闸一直闭着
-    setSelectHold(term, true);
-    expect(term.options.disableStdin).toBe(true);
-
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    expect(isSelectHold(term)).toBe(false);
-    expect(term.options.disableStdin).toBe(false);
-  });
-
-  it("会话层基础闸不受影响（断开状态不会被一次点击重新放行输入）", () => {
-    act(() => {
-      api.attach(term, container);
-    });
-    setInputHoldBase(term, true);
-    setSelectHold(term, true);
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    expect(isSelectHold(term)).toBe(false);
-    // 基础闸仍然闭着：断开后输入必须继续被拦住
-    expect(term.options.disableStdin).toBe(true);
-    setInputHoldBase(term, false);
-  });
-
-  it("选择手势进行中不会被这次自愈误开闸（走延后一拍的正规路径）", async () => {
-    act(() => {
-      api.attach(term, container);
-    });
-    // 起手带 Shift → 进选择态并闭闸
-    act(() => {
-      container.dispatchEvent(
-        new MouseEvent("mousedown", { button: 0, shiftKey: true, bubbles: true, cancelable: true }),
-      );
-    });
-    setSelectHold(term, true);
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    // 松手走 releaseSelectHoldSoon（0ms 延后）：不当场开闸，保护紧随的 mouseup 报告。
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(term.options.disableStdin).toBe(false);
-  });
+it("停用 TUI 拖拽即选时保留远端点击，Shift 起手才拦，并保留三击次数", async () => {
+  tracked();
+  const down = vi.fn();
+  screen.addEventListener("mousedown", down);
+  act(() => press({ detail: 1 }));
+  expect(isSelectHold(term)).toBe(false);
+  act(() => pointer(window, "pointerup"));
+  expect(down).toHaveBeenCalledTimes(1);
+  act(() => press({ shiftKey: true, detail: 3 }));
+  expect(isSelectHold(term)).toBe(true);
+  expect(down).toHaveBeenCalledTimes(2);
+  expect(down.mock.calls[1][0].detail).toBe(3);
+  act(() => { text = "line"; pointer(window, "pointerup"); });
+  await settle();
+  expect(write).toHaveBeenCalledExactlyOnceWith("line");
+  expect(isSelectHold(term)).toBe(false);
 });
 
-describe("TUI 虚拟滚动条不吃选择手势", () => {
-  /** 滚动条 DOM 与终端共用一个容器；sent 收集所有合成鼠标事件（起选区 / 补点击都会留痕）。 */
-  function setupScrollbar() {
-    const sent: string[] = [];
-    const t = term as unknown as { modes: unknown; element: unknown };
-    t.modes = { mouseTrackingMode: "any" };
-    t.element = { querySelector: () => ({ dispatchEvent: (e: MouseEvent) => (sent.push(e.type), true) }) };
-    const bar = document.createElement("div");
-    bar.setAttribute("data-tui-scrollbar", "");
-    const thumb = document.createElement("div");
-    bar.append(thumb);
-    container.append(bar);
-    act(() => {
-      api.attach(term, container);
-    });
-    return { sent, bar, thumb };
-  }
-
-  it("🔴 拖 thumb 越过 4px：不闭输入闸、不起幻影选区（否则滚动条自己合成的 wheel 全被丢掉）", () => {
-    const { sent, thumb } = setupScrollbar();
-    act(() => {
-      thumb.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true, clientX: 300, clientY: 100 }));
-    });
-    expect(term.options.disableStdin).not.toBe(true);
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointermove", { buttons: 1, clientX: 300, clientY: 160 }));
-    });
-    expect(term.options.disableStdin).not.toBe(true);
-    expect(api.dragSelecting).toBe(false);
-    expect(sent).toEqual([]);
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    expect(sent).toEqual([]);
+it("TUI 普通拖选在关闭自动复制时保留本次文本，重绘后也能手动复制", async () => {
+  tracked();
+  dragSelectEnabled = true;
+  copyOnSelectEnabled = false;
+  act(() => root.render(<Harness/>));
+  act(() => press({ clientX: 10, clientY: 10 }));
+  expect(isSelectHold(term)).toBe(true);
+  act(() => {
+    pointer(screen, "pointermove", { clientX: 50, clientY: 10, buttons: 1 });
+    text = "刚选中的中文";
+    pointer(screen, "pointerup");
+    text = ""; // 远端重绘或 fit 清空 xterm 的 live selection
   });
+  await settle();
+  expect(write).not.toHaveBeenCalled();
+  act(() => api.copySelection());
+  expect(write).toHaveBeenCalledExactlyOnceWith("刚选中的中文");
+  act(() => { press(); pointer(screen, "pointerup"); });
+  await settle();
+  act(() => api.copySelection());
+  expect(write).toHaveBeenCalledTimes(1);
+});
 
-  it("🔴 点轨道翻屏：不闭闸，松手也不补发点击给远端 TUI", async () => {
-    const { sent, bar } = setupScrollbar();
-    act(() => {
-      bar.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true, clientX: 300, clientY: 40 }));
-    });
-    expect(term.options.disableStdin).not.toBe(true);
-    act(() => {
-      window.dispatchEvent(new PointerEvent("pointerup", { button: 0, bubbles: true }));
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(sent).toEqual([]);
-  });
+it("启用 TUI 拖拽即选时仍把单击完整转发给远端", async () => {
+  tracked();
+  dragSelectEnabled = true;
+  act(() => root.render(<Harness/>));
+  const replay = vi.fn();
+  screen.addEventListener("mouseup", replay);
+  act(() => press());
+  expect(isSelectHold(term)).toBe(true);
+  act(() => pointer(window, "pointerup"));
+  await settle();
+  expect(replay).toHaveBeenCalledOnce();
+  expect(isSelectHold(term)).toBe(false);
+});
 
-  it("对照：同一容器里的终端区域按下仍照常闭闸（排除只针对滚动条子树）", () => {
-    setupScrollbar();
-    const screen = document.createElement("div");
-    container.append(screen);
-    act(() => {
-      screen.dispatchEvent(new PointerEvent("pointerdown", { button: 0, bubbles: true }));
-    });
-    expect(term.options.disableStdin).toBe(true);
-  });
+it("忽略其他指针的松手，跨分屏松手取消拖选并保持基础输入锁", async () => {
+  tracked();
+  setInputHoldBase(term, true);
+  act(() => { press({ shiftKey: true }); text = "draft"; });
+  act(() => pointer(window, "pointerup", { pointerId: 2 }));
+  expect(isSelectHold(term)).toBe(true);
+  const other = document.body.appendChild(document.createElement("div"));
+  other.className = "ssh-terminal";
+  act(() => pointer(other, "pointerup"));
+  other.remove();
+  expect(clear).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  expect(isSelectHold(term)).toBe(false);
+  expect(term.options.disableStdin).toBe(true);
+});
+
+it("拖选期间滚轮不会打开输入锁，切换缓冲时停止当前手势", () => {
+  tracked();
+  act(() => press({ shiftKey: true }));
+  const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -1 });
+  act(() => screen.dispatchEvent(wheel));
+  expect(wheel.defaultPrevented).toBe(true);
+  expect(isSelectHold(term)).toBe(true);
+  act(() => bufferChanged());
+  act(() => pointer(window, "pointerup"));
+  expect(clear).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  expect(isSelectHold(term)).toBe(false);
+});
+
+it("相对滚动按钮不启动选区手势", () => {
+  tracked();
+  const rail = container.appendChild(document.createElement("button"));
+  rail.setAttribute("data-tui-scrollbar", "");
+  act(() => { pointer(rail, "pointerdown", { shiftKey: true }); pointer(window, "pointerup"); });
+  expect(isSelectHold(term)).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("拖拽偏好下取消手势时，先在输入锁关闭期间清理原生松手监听", () => {
+  tracked();
+  dragSelectEnabled = true;
+  act(() => root.render(<Harness/>));
+  const held = vi.fn(() => isSelectHold(term));
+  screen.addEventListener("mouseup", held);
+  act(() => { press(); window.dispatchEvent(new Event("blur")); });
+  expect(held).toHaveReturnedWith(true);
+  expect(isSelectHold(term)).toBe(false);
+  expect(write).not.toHaveBeenCalled();
 });

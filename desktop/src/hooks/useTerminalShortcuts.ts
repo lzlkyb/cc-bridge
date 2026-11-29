@@ -4,8 +4,8 @@ import { sendTerminalUserInput } from "../lib/terminalUserInput";
 import { clearTerminalInput } from "../lib/terminalClearInput";
 import { navJump } from "../lib/terminalCommandNav";
 import { decideCtrlC } from "../lib/terminalCtrlC";
-import { trimCopyText } from "../lib/terminalPaste";
-import { copyText, isImeComposing } from "../lib/utils";
+import { copyTerminalSelection } from "../lib/terminalSelection";
+import { isImeComposing } from "../lib/utils";
 import { toast } from "../components/ui/toast";
 
 interface Args {
@@ -14,11 +14,6 @@ interface Args {
   /** 终端是否聚焦（ref：window 级监听只挂一次，闭包必须读到最新值）。 */
   focusedRef: MutableRefObject<boolean>;
   closedRef: MutableRefObject<boolean>;
-  /** 文本粘贴：返回 true = 剪贴板里有文本且已处理（含「等确认」）；false = 没文本。 */
-  pasteRef: MutableRefObject<() => Promise<boolean>>;
-  /** 剪贴板图片上传远端；参数是远端 cwd（未知时 null）。 */
-  pasteImageRef: MutableRefObject<(cwd: string | null) => void>;
-  cwdRef: MutableRefObject<string | null>;
   /** 字号：+1 / -1 / 归位（Ctrl+= / Ctrl+- / Ctrl+0，与 Ctrl+滚轮走同一条 bump）。 */
   fontZoomRef: MutableRefObject<(kind: "in" | "out" | "reset") => void>;
 }
@@ -28,16 +23,13 @@ interface Args {
  *
  * 🔴 WHY window capture 而不是 `attachTerminalKeymap`：xterm 的 custom key handler 是
  * **单槽位**，已被 useSshTerminalSession 的复制/粘贴/搜索键位占用；而且这里要处理的是
- * 非按键类动作（图片上传、命令导航）。capture 阶段先于 xterm 的 textarea 处理。
+ * 命令导航等动作。capture 阶段先于 xterm 的 textarea 处理。
  */
 export function useTerminalShortcuts({
   sessionId,
   termRef,
   focusedRef,
   closedRef,
-  pasteRef,
-  pasteImageRef,
-  cwdRef,
   fontZoomRef,
 }: Args): void {
   // 复制后选区会消失，但同一次按住触发的重复按键仍不能成为远端中断。
@@ -78,17 +70,9 @@ export function useTerminalShortcuts({
         e.stopPropagation();
         if (action === "swallow") return; // 复制后的按住不放：一个字节都不发
         copiedInHoldRef.current = true;
-        const text = trimCopyText(selection);
-        if (!text.trim()) {
-          toast("选区中没有可复制的文字", "info");
-          return;
-        }
-        void copyText(text, () => {
-          if (terminal && termRef.current === terminal && terminal.getSelection() === selection) terminal.clearSelection();
-          toast(`已复制 ${text.length} 字`, "success");
-        },
-          () => toast("复制失败", "error"),
-        );
+        if (terminal) copyTerminalSelection(terminal, { onSuccess: () => {
+          if (termRef.current === terminal && terminal.getSelection() === selection) terminal.clearSelection();
+        }});
         return;
       }
       // 命令导航：Ctrl+Shift+↑/↓ 跳到上一条/下一条命令的提示符行。
@@ -146,18 +130,6 @@ export function useTerminalShortcuts({
         else if (r.count === 0) toast("没有可清空的输入", "info");
         return;
       }
-      // Ctrl+Shift+V：**先当文本粘贴**（Linux/Windows 通行约定），剪贴板里没有文本才
-      // 退化成「上传图片」。以前这里无条件走图片，结果：从网页复制一段文字按
-      // Ctrl+Shift+V，得到一个「剪贴板里没有图片」的红 toast，一个字都粘不进去。
-      if (e.ctrlKey && e.shiftKey && (e.key === "V" || e.key === "v")) {
-        e.preventDefault();
-        e.stopPropagation();
-        void (async () => {
-          const handled = await pasteRef.current();
-          if (!handled) pasteImageRef.current(cwdRef.current);
-        })();
-        return;
-      }
     };
     // 松手复位：下一次按 Ctrl+C 才是「新的一次」。
     const onKeyUp = (e: KeyboardEvent) => {
@@ -169,5 +141,5 @@ export function useTerminalShortcuts({
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("keyup", onKeyUp, true);
     };
-  }, [sessionId, termRef, focusedRef, closedRef, pasteRef, pasteImageRef, cwdRef, fontZoomRef]);
+  }, [sessionId, termRef, focusedRef, closedRef, fontZoomRef]);
 }
