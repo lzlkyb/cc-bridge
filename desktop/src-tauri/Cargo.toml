@@ -260,6 +260,14 @@ axum = "0.8"
 # 而不是正式依赖：feature 只叠加不删除，进正式依赖就会改变 release 构建的
 # tokio 特性集。
 tokio = { version = "1", features = ["test-util"] }
+# 测试要建临时 known_hosts 目录（`commands/ssh_host_trust.rs` 的 tests 模块）。
+# 🔴 必须放这里，不能只靠 `[target.'cfg(windows)'.dependencies]` 那一份：那份只为
+# `commands/update_windows.rs`（`#[cfg(windows)]` 的生产代码）服务，而 ssh_host_trust
+# 的 tests 是**跨平台编译**的 —— 2026-11-29 发版时 macOS 的
+# `clippy --all-targets` 就因此报 E0433「cannot find module or crate tempfile」，
+# Windows 侧因为 windows 段已声明该 crate 而毫无察觉。dev-dependencies 不进 release
+# 构建，macOS 的安装包不会因此变大。
+tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "gzip",
