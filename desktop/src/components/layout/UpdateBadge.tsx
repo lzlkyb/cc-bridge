@@ -27,7 +27,7 @@ import { formatBytes, formatBytesPerSec } from "../../lib/utils";
  * - error       `重试`      → 点击重试
  */
 export function UpdateBadge({ currentVersion }: { currentVersion?: string }) {
-  const { status, update, progress, progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, restarting, error, errorCode, errorToastAllowed, manualCheckForUpdate, openUpdateNotes, manualCheck, acknowledgeUptodate } = useUpdate();
+  const { status, update, progress, progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, restarting, error, errorCode, errorToastAllowed, manualCheckForUpdate, openUpdateNotes, manualCheck, acknowledgeUptodate, restart } = useUpdate();
   const { toast } = useToast();
   const prevStatusRef = useRef(status);
 
@@ -49,7 +49,10 @@ export function UpdateBadge({ currentVersion }: { currentVersion?: string }) {
         acknowledgeUptodate();
       }
     } else if (status === "ready") {
-      toast("更新已安装，准备好后可在更新窗口确认重启", "success");
+      // 带一个「立即重启」：以前只提示「可在更新窗口确认重启」，用户看完就关掉了，
+      // 一直停在「装好了但没生效」。按钮语义不变（仍然是一次明确的点击），
+      // 只是把入口从弹框挪到了通知条上；住留 10 秒，够看完再决定。
+      toast("更新已安装，重启后生效", "success", { label: "立即重启", onClick: () => { void restart(); } }, 10_000);
     } else if (status === "error") {
       const fe = error ? friendlyError(error, errorCode) : null;
       // 自动检查失败不弹：用户没点任何东西，不该收到红色警报（详见 UpdateContext 的
@@ -58,7 +61,7 @@ export function UpdateBadge({ currentVersion }: { currentVersion?: string }) {
         toast(fe?.friendly ?? "更新检查失败，请重试", "error");
       }
     }
-  }, [status]);
+  }, [status, restart]);
 
   // ─── 重启失败提示 ────────────────────────
   // UpdateContext.restart 在 relaunch 抛错时**刻意保留 status = "ready"**（否则徽章
@@ -75,7 +78,7 @@ export function UpdateBadge({ currentVersion }: { currentVersion?: string }) {
     // 刻意不用 friendlyError：那套文案是给「下载/检查」失败写的（网络、DNS、403…），
     // 套到重启失败上会得到「更新失败，请重试」—— 而更新**早已下载安装完成**，
     // 让用户再去「重试」只会白走一轮检查 + 下载。这里说的必须是「重启」这件事。
-    toast("重启失败，请手动重启应用", "error");
+    toast("重启没有生效，可以再试一次；仍然不行就退出软件重新打开", "error");
   }, [restarting, status, error, toast]);
 
   const handleClick = async () => {

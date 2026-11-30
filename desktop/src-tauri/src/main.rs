@@ -1049,6 +1049,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::update_install_kind,
             commands::check_update_policy,
             commands::update_activity,
+            commands::check_restart_readiness,
             commands::export_config,
             commands::export_config_to_file,
             commands::save_export_text,

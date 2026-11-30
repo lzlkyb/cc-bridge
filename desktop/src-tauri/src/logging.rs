@@ -44,6 +44,23 @@ pub const FILE_NAME: &str = "app.log";
 /// 界面异常量很小（有限流），单独一份就能保证「白屏现场」不会先被别的东西覆盖。
 pub const UI_FILE_NAME: &str = "ui.log";
 
+/// `env_logger` 的默认过滤规则。
+///
+/// 基线是 `error`：隧道重连、会话轮询这类后台路径一旦开 `info`，2MB 的 `app.log`
+/// 几小时就被冲掉，真出事时反倒没有现场。需要证据的模块单独按 target 提级：
+///
+/// - `mcp::probe=info`：MCP 探测过程；
+/// - `cc_bridge_desktop::logging=info`：启动时的日志路径提示；
+/// - `cc_bridge_desktop::commands::update_safety=info`：每次点「重启」记一条活动计数。
+///   「点了重启没反应」的反馈没有这条就只能靠猜，而它一条用户一次，不会吵。
+///
+/// ⚠️ target 是 **crate 名（连字符转下划线）+ 模块路径**，拼错不会报错、只会静默
+/// 不输出 —— `filter_covers_the_update_restart_target` 那个测试就是为这件事守着的。
+const DEFAULT_FILTER: &str = concat!(
+    "error,mcp::probe=info,cc_bridge_desktop::logging=info,",
+    "cc_bridge_desktop::commands::update_safety=info"
+);
+
 /// 本次进程实际写入的目录，供 [`confirm_dir`] 与测试读取。
 static ACTIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -109,10 +126,8 @@ pub fn init(app_data_dir: &Path) {
         *UI_FILE.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(ui);
     }
 
-    let mut builder = env_logger::Builder::from_env(
-        env_logger::Env::default()
-            .default_filter_or("error,mcp::probe=info,cc_bridge_desktop::logging=info"),
-    );
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER));
     if let Some(file) = file {
         // dev 下仍然要能在终端看到，所以是双写而不是「只写文件」。
         builder.target(env_logger::Target::Pipe(Box::new(Tee {
@@ -364,5 +379,41 @@ mod tests {
             "应用数据目录必须以 identifier 结尾，实际 {}",
             dir.display()
         );
+    }
+
+    /// 过滤规则拼错 target 不会报错，只会静默不输出 —— 那正是「点了重启没反应」
+    /// 这类问题最难查的地方（日志写了，但没写进去）。
+    #[test]
+    fn filter_covers_the_update_restart_target() {
+        // 用 `Builder::new` + `parse_filters` 而不是 `from_env`：本机或 CI 若设了
+        // RUST_LOG，测的就不是生产那套规则了。
+        let mut builder = env_logger::Builder::new();
+        builder.parse_filters(DEFAULT_FILTER);
+        let logger = builder.build();
+
+        let record = |target: &'static str, level: log::Level| {
+            log::Record::builder()
+                .args(format_args!("probe"))
+                .level(level)
+                .target(target)
+                .build()
+        };
+
+        assert!(
+            logger.matches(&record(
+                "cc_bridge_desktop::commands::update_safety",
+                log::Level::Info
+            )),
+            "重启判定那条 info 必须真的能写进 app.log"
+        );
+        // 基线不放松：别的模块 info 仍然被挡，error 仍然放行。
+        assert!(!logger.matches(&record(
+            "cc_bridge_desktop::commands::other",
+            log::Level::Info
+        )));
+        assert!(logger.matches(&record(
+            "cc_bridge_desktop::commands::other",
+            log::Level::Error
+        )));
     }
 }

@@ -39,15 +39,39 @@ describe("update dialog behavior", () => {
     await mount(props.update, { ...AVAILABLE_PRESENTATION, status: "downloading", indeterminate: true });
     expect(document.querySelector('[role="progressbar"]')?.hasAttribute('aria-valuenow')).toBe(false);
   });
-  it("任务在运行或无法确认时不提供重启动作，空闲时允许确认", async () => {
+  it("有任务在跑时改成「仍要重启」并说明原因，无法确认时只给重新检查", async () => {
     const ready = { ...AVAILABLE_PRESENTATION, status: "ready" as const };
     await mount(props.update, { ...ready, safety: { state: "known", activity: { conversations: 1, agents: 2, commands: 0, transfers: 0 } } });
     expect(document.body.textContent).toContain("1 个对话、2 个后台成员仍在运行");
-    expect([...document.querySelectorAll('button')].some(node => node.textContent?.includes("重启并体验"))).toBe(false);
+    // 以前这里干脆没有重启按钮，用户只能一直「重新检查任务」——那正是「点了没反应」。
+    await act(async () => button("仍要重启").click());
+    expect(restart).toHaveBeenCalledWith(true);
+    restart.mockClear();
     await mount(props.update, { ...ready, safety: { state: "unknown" } });
     await act(async () => button("重新检查任务").click()); expect(refresh).toHaveBeenCalledOnce();
     await mount(props.update, { ...ready, safety: { state: "known", activity: { conversations: 0, agents: 0, commands: 0, transfers: 0 } } });
-    await act(async () => button("重启并体验").click()); expect(restart).toHaveBeenCalledOnce();
+    await act(async () => button("重启并体验").click()); expect(restart).toHaveBeenCalledWith(false);
+  });
+  it("只开着终端或还有中转请求时仍然可以重启（macOS 反馈回归）", async () => {
+    // 「开着空 shell」不等于在跑任务。以前终端的计数也算忙，mac 用户被永久卡在
+    // 「重新检查任务」上，只能自己退出再打开。
+    await mount(props.update, {
+      ...AVAILABLE_PRESENTATION, status: "ready",
+      safety: { state: "known", activity: { conversations: 0, agents: 0, commands: 0, transfers: 0, terminals: 2, terminalNames: ["prod", "test"], relayRequests: 1 } },
+    });
+    expect(document.body.textContent).toContain("2 个 SSH 终端（prod、test）");
+    expect(document.body.textContent).toContain("可以重启");
+    await act(async () => button("重启并体验").click());
+    expect(restart).toHaveBeenCalledWith(false);
+  });
+  it("点击后被后端判定仍有任务时，按钮变成需确认的「仍要重启」", async () => {
+    await mount(props.update, {
+      ...AVAILABLE_PRESENTATION, status: "ready", restartBlocked: "1 个对话",
+      safety: { state: "known", activity: { conversations: 0, agents: 0, commands: 0, transfers: 0 } },
+    });
+    expect(document.body.textContent).toContain("1 个对话仍在运行");
+    await act(async () => button("仍要重启").click());
+    expect(restart).toHaveBeenCalledWith(true);
   });
   it("失败通过统一入口重试更新", async () => {
     await mount(props.update, { ...AVAILABLE_PRESENTATION, status: "error", error: "无法连接更新服务器" });

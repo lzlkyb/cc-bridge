@@ -1,5 +1,5 @@
 import { useUpdateRestartSafety } from "../hooks/useUpdateRestartSafety";
-import { canRestart, meetsUpdateMinimum, type UpdatePresentation } from "../lib/updatePresentation";
+import { restartBlockers, meetsUpdateMinimum, type UpdateActivity, type UpdatePresentation } from "../lib/updatePresentation";
 import { createContext, useContext, useState, useCallback, useEffect, useRef, type ReactNode } from "react";
 import { relaunch, exit } from "@tauri-apps/plugin-process";
 import { invoke } from "../lib/tauri";
@@ -84,7 +84,8 @@ export interface UpdateState {
   downloadPaused: boolean;
   portable: boolean;
   lastCheckedAt: number | null;
-  restart: () => Promise<void>;
+  /** `force` = 用户已看到「仍有任务在运行」的提示并确认重启。 */
+  restart: (force?: boolean) => Promise<void>;
   /** 打开「查看更新内容」弹窗 */
   openUpdateNotes: () => void;
   /** 记住当前可用版本为「忽略此版本」：本版本不再弹框（按版本号记忆，换版本自动解除） */
@@ -225,6 +226,17 @@ function readLastCheck(): number | null {
 }
 /** 「忽略此版本」抑制记忆：记录的版本号（本版本不再弹框，换版本自动解除） */
 const DISMISSED_KEY = "ccbridge_dismissed_update_version";
+
+/**
+ * 点击「重启」后等进程退出的上限。
+ *
+ * macOS 上 `relaunch()` 会替换 .app 再重启，但它可能既不抛错也不真的退出；8 秒足够
+ * 走完正常路径，又短到用户不会以为「卡住了」。超时后必须收掉过渡层并给出退出口，
+ * 否则界面被永久遮住，只能杀进程。
+ */
+const RESTART_TIMEOUT_MS = 8000;
+/** 超时用的标记串：只用于 `error != null` 判定，展示文案在 UpdateProcess 里写死。 */
+const RESTART_TIMEOUT = "restart-timeout";
 // ─── Provider ────────────────────────────
 
 export function UpdateProvider({ children }: { children: ReactNode }) {
@@ -239,10 +251,19 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorToastAllowed, setErrorToastAllowed] = useState(true);
   const [restarting, setRestarting] = useState(false);
+  // 后端在「点击那一刻」判定的阻断原因。与 safety 的 5 秒轮询快照分开：
+  // 快照有可能刚好错过这几秒内新起的对话，那时只有这个字段能解释「为什么没重启」。
+  const [restartBlocked, setRestartBlocked] = useState<string | null>(null);
   // Keep the context contract for existing status consumers; restart is always explicit.
   const autoRestartIn = null;
   const [showNotes, setShowNotes] = useState(false);
   const { safety, refresh: refreshSafety } = useUpdateRestartSafety(showNotes && (status === "ready" || status === "staged"));
+  // 实时状态确认已经没有会丢工作的活动，就清掉「点击那一刻」留下的阻断快照 ——
+  // 否则用户把对话结束后按钮还停在「仍要重启」，配着一条已经过期的原因。
+  useEffect(() => {
+    if (!restartBlocked) return;
+    if (safety.state === "known" && !restartBlockers(safety.activity)) setRestartBlocked(null);
+  }, [safety, restartBlocked]);
   const readyRef = useRef(false);
   const stagedRef = useRef<string | null>(null);
   const installingRef = useRef(false);
@@ -832,24 +853,39 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 
   // ─── 重启应用 ────────────────────────
 
-  const restart = useCallback(async () => {
+  const restart = useCallback(async (force = false) => {
     // 重入防护用 ref 而非 state：state 在同一次渲染里恒为旧值，双击 / 连按 Enter
     // 会在同一帧内拿到两次 `restarting === false` ⇒ 两次 relaunch（双杀进程）。
     // 本文件对下载用的是同一个套路（downloadingRef），保持一致。
     if (restartingRef.current || !readyRef.current) return;
     restartingRef.current = true;
     setError(null);
+    setRestartBlocked(null);
     setShowNotes(true);
     setRestarting(true);
+    // 🔴 兜底：`relaunch()` 在 macOS 上是「替换 .app 之后重启」，它有可能既不抛错
+    // 也不真的退出（用户反馈过：点重启没反应，自己退出再打开才是新版本）。没有这
+    // 个计时器，过渡层会一直盖着，用户只能杀进程。超时后收掉过渡层并给「退出软件」。
+    const timeout = window.setTimeout(() => {
+      restartingRef.current = false;
+      setRestarting(false);
+      setError(RESTART_TIMEOUT);
+    }, RESTART_TIMEOUT_MS);
     try {
-      // Check current activity immediately before relaunch so a stale dialog cannot interrupt work.
-      if (!canRestart(await refreshSafety())) {
+      // 判定放在后端同一时刻完成，避免「前端快照 → relaunch」之间新起的工作被砍断。
+      const verdict = await invoke<{ blocked: boolean; activity: UpdateActivity }>("check_restart_readiness", { force });
+      if (verdict?.blocked) {
+        window.clearTimeout(timeout);
         restartingRef.current = false;
         setRestarting(false);
+        setRestartBlocked(restartBlockers(verdict.activity) || "仍有任务");
+        // 立刻刷一次展示态，让弹框里的计数与后端判定一致（否则用户看到的还是旧快照）。
+        void refreshSafety();
         return;
       }
       await relaunch();
     } catch (e) {
+      window.clearTimeout(timeout);
       // 🔴 必须复位。忘了这一步，过渡层会永久盖住界面、用户只能杀进程 ——
       // 那比现在「闪一下」更糟，也是本方案唯一需要专门验收的失败路径。
       console.error("[Update] 重启失败:", e);
@@ -865,10 +901,21 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
 
   const cancelAutoRestart = useCallback(() => undefined, []);
 
+  /**
+   * 「重新检查任务」：先清掉上次点击留下的阻断说明，再拉一次实时状态。
+   *
+   * 不清会留下一个具体问题：用户看到「1 个对话仍在运行」后结束掉它、点了重新检查，
+   * 实时状态已经空闲，但按钮文案还停在「仍要重启」——那正是这次要消灭的「说的和做的不一致」。
+   */
+  const rescanSafety = useCallback(async () => {
+    setRestartBlocked(null);
+    return refreshSafety();
+  }, [refreshSafety]);
+
   // ─── 更新内容弹窗 ────────────────────────
 
   const openUpdateNotes = useCallback(() => setShowNotes(true), []);
-  const closeUpdateNotes = useCallback(() => setShowNotes(false), []);
+  const closeUpdateNotes = useCallback(() => { setShowNotes(false); setRestartBlocked(null); }, []);
 
   // ─── 「忽略此版本」抑制（按版本号记忆，换版本自动解除）────
   const dismissUpdate = useCallback(() => {
@@ -903,9 +950,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       {children}
       {restarting && <RestartOverlay current={update?.currentVersion} next={update?.version} />}
       <UpdateNotesDialog open={showNotes && !forceUpdate.active} update={update}
-        process={{ status: status === "idle" || status === "uptodate" ? "available" : status, progress, indeterminate: progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, error: status === "ready" || status === "staged" ? error : error ? friendlyError(error, errorCode).friendly : null, safety, restarting, downloadPaused }}
+        process={{ status: status === "idle" || status === "uptodate" ? "available" : status, progress, indeterminate: progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, error: status === "ready" || status === "staged" ? error : error ? friendlyError(error, errorCode).friendly : null, safety, restarting, restartBlocked, downloadPaused }}
         onClose={closeUpdateNotes} onDownload={downloadAndInstall} onDismiss={dismissUpdate}
-        onInstall={installPreparedUpdate} onRestart={restart} onRetry={retryUpdate} onRefreshSafety={refreshSafety} checkingPolicy={checkingPolicy}
+        onInstall={installPreparedUpdate} onRestart={restart} onRetry={retryUpdate} onRefreshSafety={rescanSafety} checkingPolicy={checkingPolicy}
+        onQuit={quitApp}
         onCancelDownload={cancelPreparation} cancelling={cancelling} portable={portable} />
     </UpdateContext.Provider>
   );

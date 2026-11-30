@@ -35,6 +35,10 @@ const h = vi.hoisted(() => {
     if (cmd === "update_activity") {
       return { conversations: 0, agents: 0, commands: 0, transfers: 0 };
     }
+    // 重启判定走的是后端同一时刻的实时口径，默认放行；用例按需覆盖成 blocked。
+    if (cmd === "check_restart_readiness") {
+      return { blocked: false, activity: { conversations: 0, agents: 0, commands: 0, transfers: 0 } };
+    }
     // 默认不强制：绝大多数用例不该因为多了一次策略检查而进入强制态。
     if (cmd === "check_update_policy") {
       return { mandatory: false, currentVersion: "3.4.0", source: "network-miss" };
@@ -537,9 +541,10 @@ describe("确认重启与任务保护", () => {
   });
   it("忙碌或状态查询失败时禁止重启", async () => {
     await mount(); await emit("update:ready");
-    h.invoke.mockResolvedValueOnce({ conversations: 1, agents: 2, commands: 0, transfers: 0 });
+    h.invoke.mockResolvedValueOnce({ blocked: true, activity: { conversations: 1, agents: 2, commands: 0, transfers: 0 } });
     await act(async () => state().restart());
     expect(h.relaunch).not.toHaveBeenCalled();
+    expect(state().restarting).toBe(false);
     h.invoke.mockRejectedValueOnce(new Error("activity unavailable"));
     await act(async () => state().restart());
     expect(h.relaunch).not.toHaveBeenCalled();
@@ -547,13 +552,33 @@ describe("确认重启与任务保护", () => {
   });
   it("安全检查期间立即反馈，检查结果阻止重启时撤掉过渡层", async () => {
     await mount(); await emit("update:ready");
-    let finish!: (activity: unknown) => void;
+    let finish!: (verdict: unknown) => void;
     h.invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     await act(async () => { void state().restart(); });
     expect(state().restarting).toBe(true);
     expect(h.relaunch).not.toHaveBeenCalled();
-    await act(async () => { finish({ conversations: 0, agents: 1, commands: 0, transfers: 0 }); });
+    await act(async () => { finish({ blocked: true, activity: { conversations: 0, agents: 1, commands: 0, transfers: 0 } }); });
     expect(h.relaunch).not.toHaveBeenCalled(); expect(state().restarting).toBe(false);
+  });
+
+  it("用户在提示下确认重启时，force 不再被同一批任务挡住", async () => {
+    await mount(); await emit("update:ready");
+    h.invoke.mockResolvedValueOnce({ blocked: false, activity: { conversations: 1, agents: 0, commands: 0, transfers: 0 } });
+    await act(async () => state().restart(true));
+    expect(h.invoke).toHaveBeenCalledWith("check_restart_readiness", { force: true });
+    expect(h.relaunch).toHaveBeenCalledOnce();
+  });
+
+  it("重启后进程没退出时，8 秒收掉过渡层并留下退出口", async () => {
+    // relaunch 没有抛错、进程却没退 —— 用户反馈的「点重启没反应」在 mac 上就是这个形状。
+    // 没有这个兜底，过渡层会一直盖着界面。
+    await mount(); await emit("update:ready");
+    await act(async () => { void state().restart(); });
+    expect(state().restarting).toBe(true);
+    await act(async () => { vi.advanceTimersByTime(8000); });
+    expect(state().restarting).toBe(false);
+    expect(state().error).toBeTruthy();
+    expect(state().status).toBe("ready");
   });
 
   it("安全检查通过就重启，无需推进动画计时器", async () => {
