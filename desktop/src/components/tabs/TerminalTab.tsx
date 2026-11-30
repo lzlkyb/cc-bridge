@@ -35,7 +35,7 @@ import { forwardPanelOpen, offerForward } from "../../lib/sshTunnelStore";
 import { useSshWorkbench } from "./useSshWorkbench";
 import { SshPersistentDialog, SshTaskList, SshWorkspaceDialog } from "./SshWorkbenchPanels";
 import { TerminalOpenSshImport } from "./TerminalOpenSshImport";
-
+import { emptySshConnection } from "../../lib/sshConnectionForm";
 /** SSH 工作区：共享侧栏，终端保活；首次使用仍需显式启用。 */
 export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCollapsedChange, onNavigate, onChanged, openRequest }: { status?: StaticStatus; sidebarHost: HTMLDivElement | null; sidebarCollapsed: boolean; onSidebarCollapsedChange: Dispatch<SetStateAction<boolean>>; onNavigate?: (tab: string, anchor?: string) => void; onChanged?: () => void; openRequest?: TerminalOpenRequest | null }) {
   const queryClient = useQueryClient();
@@ -188,10 +188,11 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
         confirmingDelete={confirmingDelete}
         onSetCollapsed={setCollapsed}
         onImport={() => bench.setPanel("import")}
-        onNew={() => {
-          setEditing(null);
-          setShowDialog(true);
+        groups={data?.groups ?? []} onGroupChange={async change => {
+          await invoke("ssh_update_group", { change });
+          await queryClient.invalidateQueries({ queryKey: ["sshConnections"] });
         }}
+        onNew={group => { setEditing(group === undefined ? null : { ...emptySshConnection(), group }); setShowDialog(true); }}
         onConnect={connect}
         onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
         onNewTerminal={newTerminal}
@@ -279,14 +280,12 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
         {bench.panel === "tasks" && <SshTaskList tasks={bench.tasks} onClose={closeBench} onSelect={bench.selectTask}/>}
       </div>
       {bench.panel === "workspace" && <SshWorkspaceDialog saved={bench.saved} canSave={!!activeConn} onClose={closeBench} onSave={bench.save} onRestore={(split, files) => void bench.restoreWorkspace(split, files)}/>}
-      {bench.panel === "import" && <TerminalOpenSshImport connections={connections} onClose={closeBench} onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}/>}
+      {bench.panel === "import" && <TerminalOpenSshImport connections={connections} groups={data?.groups} onClose={closeBench} onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}/>}
       {bench.panel === "persistent" && bench.persistentTarget && <SshPersistentDialog connection={bench.persistentTarget.name || bench.persistentTarget.host} onClose={closeBench}
         onOpen={tmuxSession => { if (!bench.persistentTarget) return; closeBench(); closeFiles(); void ssh.connect(bench.persistentTarget, { newTab: true, startup: { tmuxSession, createTmux: true } }); }}/>}
 
-      <SshConnectionDialog
-        open={showDialog}
-        initial={editing}
-        connections={connections}
+      <SshConnectionDialog open={showDialog} initial={editing?.id ? editing : null}
+        defaultGroup={editing?.id ? undefined : editing?.group} connections={connections} groups={data?.groups}
         onClose={() => setShowDialog(false)}
         onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}
         onConnect={(conn, credentials) => {

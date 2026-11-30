@@ -583,6 +583,7 @@ export interface LanProbeItem {
 export interface SshConnection {
   id: string;
   name: string;
+  group?: string;
   host: string;
   port: number;
   username: string;
@@ -659,6 +660,7 @@ export interface SshCheckResult {
 export interface SshConnectionList {
   enabled: boolean;
   connections: SshConnection[];
+  groups?: string[];
 }
 
 /** `ssh_output` 事件载荷：一段终端输出增量。 */

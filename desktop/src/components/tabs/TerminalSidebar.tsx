@@ -4,6 +4,7 @@ import { Button } from "../ui/button";
 import type { SshConnection } from "../../lib/types";
 import { ConnectionListItem, type SshSessionRef } from "./TerminalConnectionItem";
 import { useSidebarWidth } from "../../hooks/useSidebarWidth";
+import { useTerminalConnectionGroups, type SshGroupChange } from "./TerminalConnectionGroups";
 import { TerminalConnectionRow } from "./TerminalConnectionRow";
 import { connectionSessions } from "../../lib/terminalWorkspace";
 
@@ -22,7 +23,9 @@ interface Props {
   connectionErrors?: Record<string, string>;
   confirmingDelete: string | null;
   onSetCollapsed: (v: boolean) => void;
-  onNew: () => void;
+  groups?: string[];
+  onGroupChange?: (change: SshGroupChange) => Promise<void>;
+  onNew: (group?: string) => void;
   onImport?: () => void;
   onConnect: (conn: SshConnection) => void;
   onDisconnect: (sessionId: string) => void;
@@ -50,7 +53,7 @@ export function TerminalSidebar({
   connectingId,
   confirmingDelete, connectingIds, connectionErrors,
   onSetCollapsed,
-  onNew,
+  groups, onGroupChange, onNew,
   onImport,
   onConnect,
   onDisconnect,
@@ -65,6 +68,7 @@ export function TerminalSidebar({
   // 连接多了就靠肉眼找不到了。数量少时不显示搜索框——288px 的侧栏本来就紧，
   // 三两个连接时它只是噪声。
   const [query, setQuery] = useState("");
+  const grouping = useTerminalConnectionGroups(groups, onGroupChange, () => setQuery(""));
   const lastActive = useRef(new Map<string, string>());
   useEffect(() => {
     const active = sessions.find(s => s.sessionId === activeId && !s.splitOnly);
@@ -111,7 +115,7 @@ export function TerminalSidebar({
               <span className="text-sm font-medium">SSH 连接</span>
               <div className="flex items-center gap-1">
                 {onImport && <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" aria-label="导入 SSH" onClick={onImport}><Icon name="upload" size={14}/>导入</Button>}
-                <Button variant={embedded ? "ghost" : "default"} size="sm" className={`h-7 px-2 text-xs ${embedded ? "text-primary" : ""}`} title="新建 SSH 连接" aria-label="新建 SSH 连接" onClick={onNew}>
+                <Button variant={embedded ? "ghost" : "default"} size="sm" className={`h-7 px-2 text-xs ${embedded ? "text-primary" : ""}`} title="新建 SSH 连接" aria-label="新建 SSH 连接" onClick={() => onNew()}>
                   <Icon name="plus" size={14} />新建
                 </Button>
                 <button
@@ -133,12 +137,12 @@ export function TerminalSidebar({
                 </label>
               </div>
             )}
-            {embedded && <div className="terminal-connection-list-caption"><span>{query ? `搜索结果 · ${shown.length}` : `已保存 · ${connections.length}`}</span><span>{connections.filter(c => sessions.some(s => s.conn.id === c.id && !s.closedReason)).length} 个连接在线</span></div>}
+            {embedded && <div className="terminal-connection-list-caption"><span>{query ? `搜索结果 · ${shown.length}` : `已保存 · ${connections.length}`}</span><span>{connections.filter(c => sessions.some(s => s.conn.id === c.id && !s.closedReason)).length} 个连接在线</span>{grouping.tools}</div>}
             <div className={`min-h-0 flex-1 overflow-y-auto p-2 ${embedded ? "space-y-1" : "space-y-2"}`}>
               {isLoading && <p className="p-2 text-xs text-muted-foreground">加载中…</p>}
               {!isLoading && connections.length === 0 && (
                 <p className="p-3 text-center text-xs text-muted-foreground">
-                  还没有保存的连接。<br/><button type="button" className="mt-2 text-primary" onClick={onNew}>添加第一个连接</button>
+                  还没有保存的连接。<br/><button type="button" className="mt-2 text-primary" onClick={() => onNew()}>添加第一个连接</button>
                 </p>
               )}
               {!isLoading && connections.length > 0 && shown.length === 0 && (
@@ -146,7 +150,7 @@ export function TerminalSidebar({
                   没有匹配「{query}」的连接<br/><button type="button" className="mt-2 text-primary" onClick={() => setQuery("")}>清空搜索</button>
                 </p>
               )}
-              {shown.map((c) => {
+              {grouping.render(connections, shown, query.trim(), onNew, rows => rows.map((c) => {
                 const result = connectionSessions(sessions, c.id, activeId);
                 const remembered = sessions.find(s => s.sessionId === lastActive.current.get(c.id) && !s.closedReason && !s.splitOnly);
                 const { liveCount, active } = result;
@@ -167,7 +171,7 @@ export function TerminalSidebar({
                     onActivate={onActivate}
                     isActive={active}
                     connecting={connectingIds ? connectingIds.has(c.id) : connectingId === c.id}
-                    {...(embedded ? { sessions, activeId, connectionError: connectionErrors?.[c.id] } : {})}
+                    {...(embedded ? { sessions, activeId, connectionError: connectionErrors?.[c.id], onMoveToGroup: groups ? grouping.move : undefined } : {})}
                     confirmingDelete={confirmingDelete === c.id}
                     onConnect={onConnect}
                     onDisconnect={onDisconnect}
@@ -179,8 +183,9 @@ export function TerminalSidebar({
                     onCancelDelete={onCancelDelete}
                   />
                 );
-              })}
+              }))}
             </div>
+            {grouping.dialog}
           </>
         )}
       </div>

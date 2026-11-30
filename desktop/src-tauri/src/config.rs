@@ -29,6 +29,8 @@ pub struct SshConnection {
     pub id: String,
     /// 展示名（连接列表左侧）。
     pub name: String,
+    /// 空字符串表示未分组。
+    pub group: String,
     /// 远程主机（域名或 IP）。
     pub host: String,
     /// SSH 端口，默认 22。
@@ -128,6 +130,7 @@ impl Default for SshConnection {
         Self {
             id: String::new(),
             name: String::new(),
+            group: String::new(),
             host: String::new(),
             port: 22,
             username: String::new(),
@@ -264,6 +267,7 @@ pub struct BridgeConfig {
     /// 🔴 只经 Tauri IPC 修改（前端 save_config patch），绝不走 MCP（对齐 external_mcp_servers 注释）。
     /// 凭据以加密形式存于每条连接的 `encrypted_password`，明文密码不经此结构。
     pub ssh_connections: Vec<SshConnection>,
+    pub ssh_groups: Vec<String>,
     pub stable_connect: crate::stable_connect::StableSettings,
     /// 远端使用鼠标追踪时，是否允许不按修饰键进入本地拖选。
     /// 默认在本地拖选，用户可关闭以把拖拽交给远端应用。
@@ -402,6 +406,7 @@ impl Default for BridgeConfig {
             notify_task_complete: true,
             ssh_enabled: false,
             ssh_connections: vec![],
+            ssh_groups: vec![],
             stable_connect: crate::stable_connect::StableSettings::default(),
             ssh_drag_select_enabled: true,
             ssh_copy_on_select_enabled: true,
@@ -544,6 +549,7 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
             "notify_task_complete" => config.notify_task_complete = parse_or_warn(key, value, true),
             "ssh_enabled" => config.ssh_enabled = parse_or_warn(key, value, false),
             "ssh_connections" => config.ssh_connections = parse_or_warn(key, value, vec![]),
+            "ssh_groups" => config.ssh_groups = parse_or_warn(key, value, vec![]),
             "stable_connect" => {
                 config.stable_connect = parse_or_warn(key, value, Default::default())
             }
@@ -987,6 +993,7 @@ pub fn save_full_config(conn: &Connection, config: &BridgeConfig) -> Result<(), 
         "ssh_connections",
         &to_value(&config.ssh_connections).unwrap(),
     )?;
+    save_config_field(conn, "ssh_groups", &to_value(&config.ssh_groups).unwrap())?;
     save_config_field(
         conn,
         "stable_connect",

@@ -19,7 +19,7 @@ const field = (label: string) => [...document.querySelectorAll<HTMLInputElement>
 async function fill(label: string, value: string) {
   await act(async () => { const input = field(label); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
 }
-async function render(initial: typeof saved | null = saved, open = true) { await act(async () => root.render(<SshConnectionDialog open={open} initial={initial} connections={[]} onClose={onClose} onSaved={onSaved} onConnect={onConnect}/>)); }
+async function render(initial: (typeof saved & { group?: string }) | null = saved, open = true, defaultGroup?: string) { await act(async () => root.render(<SshConnectionDialog open={open} initial={initial} connections={[]} groups={["工作", "测试"]} defaultGroup={defaultGroup} onClose={onClose} onSaved={onSaved} onConnect={onConnect}/>)); }
 beforeEach(() => { vi.resetAllMocks(); vi.mocked(invoke).mockResolvedValue(saved); host = document.createElement("div"); document.body.append(host); root = createRoot(host); });
 afterEach(async () => { await act(async () => { button("取消")?.click(); root.unmount(); }); host.remove(); });
 
@@ -79,4 +79,15 @@ it("同帧连点保存只发起一次请求，保存中不能关闭", async () =
   await act(async () => { button("保存").click(); button("保存").click(); document.querySelector<HTMLButtonElement>('[aria-label="关闭 SSH 连接设置"]')!.click(); });
   expect(invoke).toHaveBeenCalledOnce(); expect(onClose).not.toHaveBeenCalled();
   await act(async () => { finish(saved); }); expect(onSaved).toHaveBeenCalledOnce();
+});
+
+it("组内新建会预选分组，编辑时清空可移回未分组", async () => {
+  await render(null, true, "工作");
+  expect(field("分组").value).toBe("工作");
+  await render({ ...saved, group: "工作" });
+  await fill("分组", "");
+  await act(async () => button("保存").click());
+  expect(invoke).toHaveBeenCalledWith("ssh_save_connection", { args: {
+    connection: { ...saved, group: "" }, group: "", password: null, passphrase: null,
+  } });
 });

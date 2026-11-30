@@ -5,25 +5,25 @@ import type { SshConnection } from "../../lib/types";
 import { toast } from "../ui/toast";
 
 interface Props {
-  open: boolean; initial: SshConnection | null; onClose: () => void;
+  open: boolean; initial: SshConnection | null; defaultGroup?: string; onClose: () => void;
   onSaved: (connection: SshConnection, credentials: SshOneTimeCredentials) => void;
   onConnect?: (connection: SshConnection, credentials: SshOneTimeCredentials) => void;
 }
 // Memory only: accidental dismissal should not discard a newly entered connection.
 let draft: { form: SshConnection; password: string; passphrase: string } | null = null;
 
-export function useSshConnectionForm({ open, initial, onClose, onSaved, onConnect }: Props) {
+export function useSshConnectionForm({ open, initial, defaultGroup, onClose, onSaved, onConnect }: Props) {
   const [form, setForm] = useState(emptySshConnection);
   const [password, setPassword] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [status, setStatus] = useState({ saving: false, error: "", errors: {} as SshFieldErrors, restored: false, attempt: 0 });
   const busy = useRef(false);
   useEffect(() => {
-    setForm(initial ? { ...initial } : draft ? { ...draft.form } : emptySshConnection());
+    setForm(initial ? { ...initial } : { ...(draft?.form ?? emptySshConnection()), ...(defaultGroup !== undefined && { group: defaultGroup }) });
     setPassword(open && !initial ? draft?.password ?? "" : "");
     setPassphrase(open && !initial ? draft?.passphrase ?? "" : "");
     setStatus({ saving: false, error: "", errors: {}, restored: open && !initial && !!draft, attempt: 0 });
-  }, [open, initial]);
+  }, [open, initial, defaultGroup]);
   const set = <K extends keyof SshConnection>(key: K, value: SshConnection[K]) => {
     setForm(prev => ({ ...prev, [key]: value }));
     setStatus(prev => ({ ...prev, errors: { ...prev.errors, [key]: undefined }, error: "" }));
@@ -45,10 +45,12 @@ export function useSshConnectionForm({ open, initial, onClose, onSaved, onConnec
     if (Object.keys(errors).length) return;
     busy.current = true;
     setStatus(prev => ({ ...prev, saving: true }));
+    const group = (form.group ?? "").trim();
     let saved: SshConnection;
     try {
       saved = await invoke<SshConnection>("ssh_save_connection", { args: {
         connection: { ...form, name: form.name.trim(), host: form.host.trim(), username: form.username.trim(), keyPath: form.keyPath.trim() },
+        ...(group !== (initial?.group ?? "") && { group }),
         password: form.authType !== "key" && form.rememberPassword ? password : null,
         passphrase: form.authType === "key" && form.rememberPassphrase ? passphrase : null,
       } });

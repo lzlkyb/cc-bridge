@@ -2,6 +2,7 @@ import { useState, type ComponentProps } from "react";
 import { Icon } from "../ui/icon";
 import { Menu, MenuItem } from "../ui/Menu";
 import { toast } from "../ui/toast";
+import type { SshConnection } from "../../lib/types";
 import type { ConnectionListItem, SshSessionRef } from "./TerminalConnectionItem";
 import { setForwardPanelConnId, useTunnelStatus } from "../../lib/sshTunnelStore";
 
@@ -9,11 +10,11 @@ const TUNNEL_LABEL = { connecting: "连接中", up: "运行中", reconnecting: "
 
 type Props = ComponentProps<typeof ConnectionListItem> & {
   liveCount: number; onActivate: (sessionId: string) => void;
-  sessions?: SshSessionRef[]; activeId?: string | null; connectionError?: string;
+  sessions?: SshSessionRef[]; activeId?: string | null; connectionError?: string; onMoveToGroup?: (connection: SshConnection) => void;
 };
 
 /** Host navigation keeps connection actions distinct from per-session actions. */
-export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], activeId, connectionError, liveCount, isActive, connecting, confirmingDelete, onConnect, onDisconnect, onNewTerminal, onActivate, onOpenFiles, onEdit, onDeleteRequest, onConfirmDelete, onCancelDelete }: Props) {
+export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], activeId, connectionError, liveCount, isActive, connecting, confirmingDelete, onConnect, onDisconnect, onNewTerminal, onActivate, onOpenFiles, onEdit, onDeleteRequest, onConfirmDelete, onCancelDelete, onMoveToGroup }: Props) {
   const [expanded, setExpanded] = useState(false);
   const tunnel = useTunnelStatus(conn.id);
   const connected = !!session && !session.closedReason;
@@ -26,7 +27,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
     try { await navigator.clipboard.writeText(`${conn.username}@${conn.host}:${conn.port}`); toast("连接地址已复制", "success"); }
     catch { toast("复制失败，请检查剪贴板权限", "error"); }
   };
-  return <div className="terminal-connection-row" data-active={isActive || undefined} data-status={state}>
+  return <div className="terminal-connection-row" data-ssh-group-row={conn.id} data-active={isActive || undefined} data-status={state}>
     <button className="terminal-connection-pick" disabled={connecting} onClick={() => connected ? onActivate(session.sessionId) : onConnect(conn)} title={`${name} · ${conn.username}@${conn.host}:${conn.port}`} aria-label={`${connected ? "切换到" : "连接"} ${name}`}>
       <span className="terminal-server-symbol"><Icon name={connecting ? "refresh" : "server"} size={23} className={connecting ? "animate-spin" : ""}/></span>
       <span className="terminal-connection-text"><span className="terminal-connection-title"><strong>{name}</strong><span className="terminal-connection-state" role={connecting ? "status" : undefined}>{status}</span></span><small className="terminal-connection-host">{conn.host}{conn.port !== 22 ? `:${conn.port}` : ""}</small></span>
@@ -44,6 +45,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
           {connected && <MenuItem label="文件管理" icon="folder" onClick={() => { onOpenFiles(conn); close(); }}/>}
           <MenuItem label="端口转发" icon="arrowRight" onClick={() => { setForwardPanelConnId(conn.id); close(); }}/>
           <MenuItem label="复制连接地址" icon="copy" onClick={() => { void copyAddress(); close(); }}/>
+          {onMoveToGroup && <MenuItem label="移动到分组" icon="folder" onClick={() => { close(); onMoveToGroup(conn); }}/>}
           <MenuItem label="编辑连接" icon="settings" onClick={() => { onEdit(conn); close(); }}/>
           {connected && <MenuItem label="断开当前会话" icon="power" onClick={() => { onDisconnect(session.sessionId); close(); }}/>}
           <MenuItem label="删除连接" icon="trash" onClick={() => { onDeleteRequest(); close(); }}/>

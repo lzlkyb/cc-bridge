@@ -1086,6 +1086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_output_ack,
             commands::ssh_output_detach,
             commands::ssh_list_connections,
+            commands::ssh_update_group,
             commands::ssh_save_connection,
             commands::ssh_read_openssh_config,
             commands::ssh_delete_connection,

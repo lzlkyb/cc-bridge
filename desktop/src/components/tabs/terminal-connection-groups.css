@@ -1,0 +1,25 @@
+.terminal-group { margin-bottom: 5px; }
+.terminal-group-heading { display:flex; align-items:center; min-height:32px; border-radius:8px; }
+.terminal-group-heading:hover,.terminal-group-heading:focus-within { background:hsl(var(--background) / .42); }
+.terminal-group-toggle { display:flex; flex:1; min-width:0; min-height:32px; align-items:center; gap:7px; padding:0 8px; color:hsl(var(--muted-foreground)); text-align:left; font-size:13px; }
+.terminal-group-toggle svg { flex:none; }
+.terminal-group-toggle span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.terminal-group-toggle small { border-radius:12px; padding:0 6px; background:hsl(var(--background) / .62); font-size:11px; font-variant-numeric:tabular-nums; }
+.terminal-group-toggle[aria-expanded=true] { color:hsl(var(--foreground)); }
+.terminal-group-chevron { transition:transform .18s var(--ease); }
+.terminal-group-toggle[aria-expanded=true] .terminal-group-chevron { transform:rotate(90deg); }
+.terminal-group-unfiled { stroke-dasharray:3 2; }
+.terminal-group-action,.terminal-group-new { display:grid; flex:none; place-items:center; width:28px; height:28px; border-radius:6px; color:hsl(var(--muted-foreground)); }
+.terminal-group-actions { display:flex; opacity:0; }
+.terminal-group-heading:hover .terminal-group-actions,.terminal-group-heading:focus-within .terminal-group-actions { opacity:1; }
+.terminal-group-new { position:relative; }
+.terminal-group-new svg+svg { position:absolute; top:6px; right:3px; border-radius:3px; background:hsl(var(--background)); }
+.terminal-group-new:hover { background:hsl(var(--background) / .62); color:hsl(var(--primary)); }
+.terminal-group-body { display:grid; grid-template-rows:0fr; transition:grid-template-rows .22s var(--ease); }
+.terminal-group-body[data-expanded=true] { grid-template-rows:1fr; }
+.terminal-group-body>div { min-height:0; overflow:hidden; }
+.terminal-group-stack { margin:1px 0 3px 7px; padding-left:6px; border-left:1px solid hsl(var(--muted-foreground) / .24); }
+.terminal-group-stack>p { padding:8px; font-size:12px; color:hsl(var(--muted-foreground)); }
+.terminal-group-field { display:grid; gap:6px; font-size:13px; }
+.terminal-group-field input,.terminal-group-field select { width:100%; border:1px solid hsl(var(--border)); border-radius:8px; padding:8px 10px; background:hsl(var(--background)); }
+@media(prefers-reduced-motion:reduce) { .terminal-group-chevron,.terminal-group-body { transition:none; } }

@@ -168,6 +168,7 @@ async fn saving_forward_rules_preserves_the_access_tunnel() {
     let saved = save_ssh_connection(
         &fixture.state,
         SshSaveArgs {
+            group: None,
             connection,
             password: None,
             passphrase: None,
@@ -202,6 +203,7 @@ async fn saving_unchanged_connection_or_display_name_preserves_the_access_tunnel
         save_ssh_connection(
             &fixture.state,
             SshSaveArgs {
+                group: None,
                 connection,
                 password: None,
                 passphrase: None,
@@ -235,6 +237,7 @@ async fn saving_changed_server_identity_stops_only_the_access_tunnel() {
         save_ssh_connection(
             &fixture.state,
             SshSaveArgs {
+                group: None,
                 connection,
                 password: None,
                 passphrase: None,
@@ -257,6 +260,7 @@ async fn saving_new_password_stops_the_access_tunnel_and_encrypts_the_password()
     let saved = save_ssh_connection(
         &fixture.state,
         SshSaveArgs {
+            group: None,
             connection: fixture.connection.clone(),
             password: Some("fixture-new-password".into()),
             passphrase: None,
@@ -289,6 +293,7 @@ async fn saving_new_key_passphrase_stops_the_access_tunnel_and_encrypts_the_pass
     let saved = save_ssh_connection(
         &fixture.state,
         SshSaveArgs {
+            group: None,
             connection: fixture.connection.clone(),
             password: None,
             passphrase: Some("fixture-new-passphrase".into()),
@@ -320,6 +325,7 @@ async fn invalid_forward_rules_preserve_the_access_tunnel_and_saved_configuratio
     assert!(save_ssh_connection(
         &fixture.state,
         SshSaveArgs {
+            group: None,
             connection,
             password: None,
             passphrase: None,
@@ -332,4 +338,36 @@ async fn invalid_forward_rules_preserve_the_access_tunnel_and_saved_configuratio
         serde_json::to_value(&*fixture.state.config.read().await).unwrap(),
         before
     );
+}
+
+#[tokio::test]
+async fn ssh_groups_survive_a_stale_connection_save_and_do_not_restart_tunnels() {
+    let fixture = SaveFixture::new(saved_connection());
+    let save = |group| SshSaveArgs {
+        group,
+        connection: fixture.connection.clone(),
+        password: None,
+        passphrase: None,
+    };
+    let grouped = save_ssh_connection(&fixture.state, save(Some(" 工作 ".into())))
+        .await
+        .unwrap();
+    assert_eq!(grouped.group, "工作");
+    let saved = save_ssh_connection(&fixture.state, save(None))
+        .await
+        .unwrap();
+    assert_eq!(saved.group, "工作");
+    assert_eq!(
+        saved.encrypted_password,
+        fixture.connection.encrypted_password
+    );
+    fixture.assert_running();
+    let cleared = save_ssh_connection(&fixture.state, save(Some(String::new())))
+        .await
+        .unwrap();
+    assert!(cleared.group.is_empty());
+    let db = fixture.state.db.lock().await;
+    let reloaded = crate::config::load_config(&db).unwrap();
+    assert_eq!(reloaded.ssh_groups, ["工作"]);
+    assert!(reloaded.ssh_connections[0].group.is_empty());
 }

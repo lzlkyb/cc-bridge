@@ -55,6 +55,7 @@ mod ssh_batch_cmds;
 mod ssh_cmds;
 /// SSH 远程文件读/写/本机编辑器打开（A+C 方案，复用 ssh_cmds 的 helper 与 scp 通道）。
 mod ssh_file_cmds;
+mod ssh_group_cmds;
 mod ssh_import;
 mod ssh_output_cmds;
 mod ssh_resume_transfer;
@@ -104,6 +105,7 @@ pub use service_control::*;
 pub use ssh_batch_cmds::*;
 pub use ssh_cmds::*;
 pub use ssh_file_cmds::*;
+pub use ssh_group_cmds::*;
 pub use ssh_import::*;
 pub use ssh_output_cmds::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；

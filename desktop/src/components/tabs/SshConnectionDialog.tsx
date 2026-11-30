@@ -14,6 +14,8 @@ interface Props {
   open: boolean;
   initial: SshConnection | null;
   connections: SshConnection[];
+  groups?: string[];
+  defaultGroup?: string;
   onClose: () => void;
   onSaved: (connection: SshConnection, credentials: SshOneTimeCredentials) => void;
   onConnect?: (connection: SshConnection, credentials: SshOneTimeCredentials) => void;
@@ -60,6 +62,10 @@ export function SshConnectionDialog(props: Props) {
             <Field label="用户名" htmlFor={`${id}-username`} error={status.errors.username}>
               <Input {...inputProps("username")} autoComplete="off" spellCheck={false} value={form.username} placeholder="例如：ubuntu" onChange={e => set("username", e.target.value)}/>
             </Field>
+            {props.groups && <Field label="分组" htmlFor={`${id}-group`}>
+              <Input id={`${id}-group`} list={`${id}-groups`} autoComplete="off" value={form.group ?? ""} placeholder="未分组" onChange={e => set("group", e.target.value)}/>
+              <datalist id={`${id}-groups`}>{props.groups.map(group => <option key={group} value={group}/>)}</datalist>
+            </Field>}
             <SshJumpField form={form} connections={connections} onChange={v => set("proxyJumpId", v)}/>
           </section>
           <section className="ssh-connection-column" aria-label="身份验证">

@@ -7,13 +7,14 @@ import { parseOpenSsh, sameImportHost, type OpenSshSource } from "../../lib/open
 import type { SshConnection, SshConnectionList } from "../../lib/types";
 import { toast } from "../ui/toast";
 
-export function TerminalOpenSshImport({ connections, onClose, onSaved }: {
-  connections: SshConnection[]; onClose: () => void; onSaved: () => void;
+export function TerminalOpenSshImport({ connections, groups, onClose, onSaved }: {
+  connections: SshConnection[]; groups?: string[]; onClose: () => void; onSaved: () => void;
 }) {
   const [source, setSource] = useState<OpenSshSource>();
   const [selected, setSelected] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [group, setGroup] = useState("");
   const submitting = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const parsed = useMemo(() => source ? parseOpenSsh(source) : null, [source]);
@@ -57,7 +58,7 @@ export function TerminalOpenSshImport({ connections, onClose, onSaved }: {
         if (row.jump && !jump) { failures.push(`${row.connection.name}：跳板机未导入`); continue; }
         try {
           const connection = await invoke<SshConnection>("ssh_save_connection", { args: {
-            connection: { ...row.connection, proxyJumpId: jump?.id ?? "" }, password: null, passphrase: null,
+            connection: { ...row.connection, group, proxyJumpId: jump?.id ?? "" }, password: null, passphrase: null,
           } });
           saved.push(connection);
           count++;
@@ -82,6 +83,11 @@ export function TerminalOpenSshImport({ connections, onClose, onSaved }: {
           try { load({ ...source, path: file.name, content: await file.text() }); } catch (err) { setError(String(err)); }
         }}/>
       </div>
+      {!!groups?.length && <label className="flex items-center gap-2">导入到分组
+        <select className="rounded-md border border-border bg-background px-2 py-1" disabled={busy} value={group} onChange={e => setGroup(e.target.value)}>
+          <option value="">未分组</option>{groups.map(name => <option key={name}>{name}</option>)}
+        </select>
+      </label>}
       {unsupported.length > 0 && <p className="text-warning-ink">配置包含未解析的 {unsupported.join("、")}。{parsed?.requiresReview ? "核对地址、身份验证和跳板机后，逐项勾选要导入的主机。" : "请核对下方地址和跳板机。"}</p>}
       {!hosts.length && <p className="py-3 text-muted-foreground">{source ? "没有找到可预览的 Host 别名。" : error ? "未读到配置文件。" : "正在读取本机 OpenSSH 配置…"}</p>}
       {hosts.length > 0 && <table className="w-full text-left">

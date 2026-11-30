@@ -72,6 +72,7 @@ pub struct SshCheckResult {
 pub struct SshConnectionList {
     pub enabled: bool,
     pub connections: Vec<SshConnection>,
+    pub groups: Vec<String>,
 }
 
 /// `ssh_sftp_list` 的单条远程文件/目录条目。
@@ -1631,6 +1632,7 @@ pub async fn ssh_list_connections(
     Ok(SshConnectionList {
         enabled: config.ssh_enabled,
         connections: config.ssh_connections.clone(),
+        groups: super::ssh_group_cmds::group_names(&config),
     })
 }
 
@@ -1639,6 +1641,7 @@ pub async fn ssh_list_connections(
 #[derive(Debug, serde::Deserialize)]
 pub struct SshSaveArgs {
     pub connection: SshConnection,
+    pub group: Option<String>,
     /// 对话框明文密码（可选）。仅在 `connection.remember_password == true` 且密码认证时使用。
     pub password: Option<String>,
     /// 对话框明文密钥密码短语（可选）。仅在 `connection.remember_passphrase == true` 且密钥认证时使用。
@@ -1750,21 +1753,29 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
     let _relay_lock = state.relay_tunnel_lock.lock().await;
     let db = state.db.lock().await;
     let mut config = state.config.write().await;
+    use super::ssh_group_cmds::{normalize_group, persist_groups};
+    let mut connections = config.ssh_connections.clone();
+    let existing = connections.iter_mut().find(|item| item.id == conn.id);
+    // 只有显式编辑分组才覆盖它，避免转发设置的旧快照撤销刚完成的移动。
+    conn.group = match (args.group, existing.as_deref()) {
+        (Some(group), _) => normalize_group(&group)?.to_owned(),
+        (None, Some(item)) => item.group.clone(),
+        (None, None) => normalize_group(&conn.group)?.to_owned(),
+    };
+    let mut groups = super::ssh_group_cmds::group_names(&config);
+    if !conn.group.is_empty() && !groups.contains(&conn.group) {
+        groups.push(conn.group.clone());
+    }
     // 转发规则、自动开启偏好和名称也走这里；它们不改变隧道启动时固定的服务器或凭据。
-    let identity_changed =
-        if let Some(slot) = config.ssh_connections.iter_mut().find(|c| c.id == conn.id) {
-            let changed = !same_login(slot, &conn);
-            *slot = conn.clone();
-            changed
-        } else {
-            config.ssh_connections.push(conn.clone());
-            false
-        };
-    crate::config::save_config_field(
-        &db,
-        "ssh_connections",
-        &serde_json::to_value(&config.ssh_connections).unwrap(),
-    )?;
+    let identity_changed = if let Some(slot) = existing {
+        let changed = !same_login(slot, &conn);
+        *slot = conn.clone();
+        changed
+    } else {
+        connections.push(conn.clone());
+        false
+    };
+    persist_groups(&db, &mut config, groups, connections)?;
     // 🔴 必须拆掉旧 helper：它以 connection_id 为 key、空闲 TTL 300 秒，而里面钉的是
     // **修改前**的主机/用户/端口/跳板。不拆的后果：把 host 从 10.0.1.5 改成 10.0.1.9
     // 并保存，5 分钟内再开文件面板，列目录/建目录/**删除**全部走缓存的旧会话——
