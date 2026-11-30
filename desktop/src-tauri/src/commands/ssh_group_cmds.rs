@@ -32,10 +32,32 @@ pub(super) fn group_names(config: &BridgeConfig) -> Vec<String> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SshGroupChange {
-    Create { name: String },
-    Rename { name: String, target: String },
-    Delete { name: String },
-    Move { id: String, target: String },
+    Create {
+        name: String,
+    },
+    Rename {
+        name: String,
+        target: String,
+    },
+    Delete {
+        name: String,
+    },
+    Move {
+        id: String,
+        target: String,
+    },
+    Reorder {
+        name: String,
+        anchor: String,
+        position: GroupPosition,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupPosition {
+    Before,
+    After,
 }
 
 fn new_name(name: &str, names: &[String]) -> Result<String, String> {
@@ -64,6 +86,13 @@ fn change_groups(
     let mut groups = group_names(config);
     let mut connections = config.ssh_connections.clone();
     match change {
+        SshGroupChange::Reorder {
+            name,
+            anchor,
+            position,
+        } => {
+            return reorder_groups(db, config, groups, &name, &anchor, position);
+        }
         SshGroupChange::Create { name } => groups.push(new_name(&name, &groups)?),
         SshGroupChange::Rename { name, target } => {
             let index = group_index(&name, &groups)?;
@@ -101,6 +130,32 @@ fn change_groups(
         }
     }
     persist_groups(db, config, groups, connections)
+}
+
+fn reorder_groups(
+    db: &Connection,
+    config: &mut BridgeConfig,
+    mut groups: Vec<String>,
+    name: &str,
+    anchor: &str,
+    position: GroupPosition,
+) -> Result<(), String> {
+    let original = group_index(name, &groups)?;
+    let anchor_index = group_index(anchor, &groups)?;
+    if original == anchor_index {
+        return Ok(());
+    }
+    // Resolve the anchor against the current order under the config lock so a stale
+    // sidebar cannot overwrite additions and reorders made by another window.
+    let anchor_after_removal = anchor_index - usize::from(original < anchor_index);
+    let destination = anchor_after_removal + usize::from(matches!(position, GroupPosition::After));
+    if original != destination {
+        let name = groups.remove(original);
+        groups.insert(destination, name);
+        save_config_field(db, "ssh_groups", &serde_json::json!(groups))?;
+        config.ssh_groups = groups;
+    }
+    Ok(())
 }
 
 pub(super) fn persist_groups(
@@ -206,5 +261,82 @@ mod tests {
         assert!(connection.group.is_empty());
         assert_eq!(connection.host, "example.test");
         assert_eq!(connection.encrypted_password, "ciphertext");
+    }
+    #[test]
+    fn ssh_group_order_persists_without_rewriting_connection_membership() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let mut config = BridgeConfig {
+            ssh_groups: ["生产", "测试", "空组"].map(String::from).to_vec(),
+            ssh_connections: vec![SshConnection {
+                id: "host".into(),
+                group: "生产".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::config::save_full_config(&db, &config).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER keep_connections BEFORE INSERT ON config WHEN NEW.key = 'ssh_connections'
+             BEGIN SELECT RAISE(FAIL, 'connection records must not be written by reorder'); END;"
+        ).unwrap();
+        let reorder = |name: &str, anchor: &str, position| SshGroupChange::Reorder {
+            name: name.into(),
+            anchor: anchor.into(),
+            position,
+        };
+        change_groups(
+            &db,
+            &mut config,
+            reorder("空组", "生产", GroupPosition::Before),
+        )
+        .unwrap();
+        change_groups(
+            &db,
+            &mut config,
+            reorder("生产", "测试", GroupPosition::After),
+        )
+        .unwrap();
+        assert!(
+            change_groups(&db, &mut config, reorder("生产", "", GroupPosition::Before)).is_err()
+        );
+        assert!(change_groups(
+            &db,
+            &mut config,
+            reorder("测试", "已删除", GroupPosition::After)
+        )
+        .is_err());
+        let reloaded = crate::config::load_config(&db).unwrap();
+        assert_eq!(reloaded.ssh_groups, ["空组", "测试", "生产"]);
+        assert_eq!(reloaded.ssh_connections[0].group, "生产");
+    }
+
+    #[test]
+    fn ssh_group_order_keeps_last_saved_order_when_persistence_fails() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let mut config = BridgeConfig {
+            ssh_groups: ["第一组", "第二组"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        crate::config::save_full_config(&db, &config).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_reorder BEFORE INSERT ON config WHEN NEW.key = 'ssh_groups'
+             BEGIN SELECT RAISE(FAIL, 'group write failed'); END;",
+        )
+        .unwrap();
+        let change = SshGroupChange::Reorder {
+            name: "第一组".into(),
+            anchor: "第二组".into(),
+            position: GroupPosition::After,
+        };
+        assert!(change_groups(&db, &mut config, change).is_err());
+        assert_eq!(config.ssh_groups, ["第一组", "第二组"]);
+        assert_eq!(
+            crate::config::load_config(&db).unwrap().ssh_groups,
+            config.ssh_groups
+        );
     }
 }

@@ -68,7 +68,7 @@ export function TerminalSidebar({
   // 连接多了就靠肉眼找不到了。数量少时不显示搜索框——288px 的侧栏本来就紧，
   // 三两个连接时它只是噪声。
   const [query, setQuery] = useState("");
-  const grouping = useTerminalConnectionGroups(groups, onGroupChange, () => setQuery(""));
+  const grouping = useTerminalConnectionGroups(groups, onGroupChange, () => setQuery(""), !query.trim() && !collapsed);
   const lastActive = useRef(new Map<string, string>());
   useEffect(() => {
     const active = sessions.find(s => s.sessionId === activeId && !s.splitOnly);
@@ -138,7 +138,7 @@ export function TerminalSidebar({
               </div>
             )}
             {embedded && <div className="terminal-connection-list-caption"><span>{query ? `搜索结果 · ${shown.length}` : `已保存 · ${connections.length}`}</span><span>{connections.filter(c => sessions.some(s => s.conn.id === c.id && !s.closedReason)).length} 个连接在线</span>{grouping.tools}</div>}
-            <div className={`min-h-0 flex-1 overflow-y-auto p-2 ${embedded ? "space-y-1" : "space-y-2"}`}>
+            <div data-ssh-sort-list className={`min-h-0 flex-1 overflow-y-auto p-2 ${embedded ? "space-y-1" : "space-y-2"}`}>
               {isLoading && <p className="p-2 text-xs text-muted-foreground">加载中…</p>}
               {!isLoading && connections.length === 0 && (
                 <p className="p-3 text-center text-xs text-muted-foreground">

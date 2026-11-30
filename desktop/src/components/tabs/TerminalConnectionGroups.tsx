@@ -6,13 +6,15 @@ import { Menu, MenuItem } from "../ui/Menu";
 import { Modal } from "../ui/Modal";
 import { toast } from "../ui/toast";
 import type { SshConnection } from "../../lib/types";
+import { useSshGroupOrder, type SshGroupReorder } from "./useSshGroupOrder";
 import "./terminal-connection-groups.css";
 
 export type SshGroupChange =
   | { kind: "create"; name: string }
   | { kind: "delete"; name: string }
   | { kind: "rename"; name: string; target: string }
-  | { kind: "move"; id: string; target: string };
+  | { kind: "move"; id: string; target: string }
+  | SshGroupReorder;
 
 type Edit = { kind: "create" } | { kind: "rename"; name: string } | { kind: "delete"; name: string } | { kind: "move"; connection: SshConnection };
 const ungrouped = "未分组";
@@ -21,6 +23,7 @@ export function useTerminalConnectionGroups(
   names: string[] | undefined,
   onChange: ((change: SshGroupChange) => Promise<void>) | undefined,
   clearSearch: () => void,
+  orderingEnabled: boolean,
 ) {
   const [expanded, setExpanded] = useState(new Map<string, boolean>());
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -28,6 +31,7 @@ export function useTerminalConnectionGroups(
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [moved, setMoved] = useState<{ id: string }>();
+  const order = useSshGroupOrder(orderingEnabled, onChange);
   const busy = useRef(false);
   const id = useId();
 
@@ -58,15 +62,20 @@ export function useTerminalConnectionGroups(
       items.push(connection);
       visible.set(group, items);
     }
-    const groups = new Set(["", ...names, ...all.keys()]);
-    return [...groups].map((name, index) => {
+    const groups = [...new Set(["", ...names, ...all.keys()])];
+    const canReorder = !!onChange && !query && groups.length > 2;
+    return groups.map((name, index) => {
       const total = all.get(name) ?? 0;
       const items = visible.get(name) ?? [];
       if (query && !items.length) return null;
-      if (!name && !connections.length && groups.size === 1) return null;
+      if (!name && !connections.length && groups.length === 1) return null;
       const show = Boolean(query) || (expanded.get(name) ?? (!name || total <= 10));
       const bodyId = id + "-group-" + index;
-      return <section className="terminal-group" key={name} aria-label={name || ungrouped}>
+      const reorderable = canReorder && !!name && !order.saving;
+      return <section className="terminal-group" key={name} aria-label={name || ungrouped}
+        data-dragging={order.drag?.name === name || undefined}
+        data-insert={reorderable && order.drag?.target?.anchor === name ? order.drag.target.position : undefined}
+        data-ssh-sort-group={reorderable ? name : undefined}>
         <div className="terminal-group-heading">
           <button type="button" className="terminal-group-toggle" aria-expanded={show} aria-controls={bodyId}
             onClick={() => query ? clearSearch() : setExpanded(previous => new Map(previous).set(name, !show))}>
@@ -74,18 +83,9 @@ export function useTerminalConnectionGroups(
             <Icon name="folder" size={15} className={name ? undefined : "terminal-group-unfiled"}/>
             <span>{name || ungrouped}</span><small>{query ? items.length + "/" : ""}{total}</small>
           </button>
-          {onChange && <div className="terminal-group-actions">
-            <button className="terminal-group-action" type="button" aria-label={`在${name || ungrouped}新建连接`} title="在此新建连接" onClick={() => onNew(name)}>
-              <Icon name="plus" size={15}/>
-            </button>
-            {!!name && <Menu portal trigger={(isOpen, toggle) => <button type="button" className="terminal-group-action" aria-label={name + "的分组操作"}
-              aria-haspopup="menu" aria-expanded={isOpen} onClick={toggle}><Icon name="more" size={16}/></button>}>
-              {dismiss => <>
-                <MenuItem label="重命名" icon="settings" onClick={() => { dismiss(); open({ kind: "rename", name }, name); }}/>
-                <MenuItem label="删除分组" icon="trash" onClick={() => { dismiss(); open({ kind: "delete", name }); }}/>
-              </>}
-            </Menu>}
-          </div>}
+          {onChange && <GroupActions name={name} groups={groups} index={index} canReorder={canReorder}
+            order={order} onNew={onNew} onRename={() => open({ kind: "rename", name }, name)}
+            onDelete={() => open({ kind: "delete", name })}/>}
         </div>
         <div className="terminal-group-body" id={bodyId} data-expanded={show} aria-hidden={!show}
           ref={element => { if (element) element.inert = !show; }}>
@@ -159,4 +159,54 @@ export function useTerminalConnectionGroups(
     </form>
   </Modal>;
   return { tools, dialog, render, move: onChange && names?.length ? (connection: SshConnection) => open({ kind: "move", connection }, connection.group) : undefined };
+}
+
+function GroupActions({ name, groups, index, canReorder, order, onNew, onRename, onDelete }: {
+  name: string;
+  groups: string[];
+  index: number;
+  canReorder: boolean;
+  order: ReturnType<typeof useSshGroupOrder>;
+  onNew: (group: string) => void;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const previous = groups[index - 1];
+  const next = groups[index + 1];
+
+  async function move(anchor: string, position: SshGroupReorder["position"], dismiss: () => void) {
+    dismiss();
+    menuButton.current?.focus({ preventScroll: true });
+    await order.reorder(name, anchor, position);
+    // Moving the group in the DOM can drop focus from its action button.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) menuButton.current?.focus({ preventScroll: true });
+    });
+  }
+
+  return <div className="terminal-group-actions">
+    {canReorder && !!name && <span className="terminal-group-grip" title="拖动调整分组顺序" aria-hidden="true"
+      data-drag-disabled={order.saving || undefined}
+      onPointerDown={!order.saving ? event => order.start(event, name, groups) : undefined}
+      onPointerMove={order.move} onPointerUp={order.drop} onPointerCancel={order.cancel} onLostPointerCapture={order.cancel}>
+      <Icon name="gripVertical" size={15}/>
+    </span>}
+    <button className="terminal-group-action" type="button" aria-label={`在${name || ungrouped}新建连接`} title="在此新建连接" onClick={() => onNew(name)}>
+      <Icon name="plus" size={15}/>
+    </button>
+    {!!name && <Menu portal trigger={(isOpen, toggle) => <button ref={menuButton} type="button" className="terminal-group-action"
+      aria-label={name + "的分组操作"} aria-haspopup="menu" aria-expanded={isOpen} onClick={toggle}><Icon name="more" size={16}/></button>}>
+      {dismiss => <>
+        {canReorder && <>
+          <MenuItem label="上移一位" icon="arrowUp" disabled={order.saving || !previous}
+            onClick={() => void move(previous, "before", dismiss)}/>
+          <MenuItem label="下移一位" icon="arrowDown" disabled={order.saving || !next}
+            onClick={() => void move(next, "after", dismiss)}/>
+        </>}
+        <MenuItem label="重命名" icon="settings" onClick={() => { dismiss(); onRename(); }}/>
+        <MenuItem label="删除分组" icon="trash" onClick={() => { dismiss(); onDelete(); }}/>
+      </>}
+    </Menu>}
+  </div>;
 }

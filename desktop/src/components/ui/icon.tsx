@@ -71,6 +71,7 @@ const paths: Record<string, string> = {
   // 三个点靠 strokeLinecap="round" 的零长线段画出来（与 alert/info 的 "h.01" 同一套做法）。
   panelLeft: "M3 4h18v16H3zM9 4v16",
   more: "M5 12h.01M12 12h.01M19 12h.01",
+  gripVertical: "M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01",
   collapse: "M3 8h3a2 2 0 0 0 2-2V3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M21 16h-3a2 2 0 0 0-2 2v3",
   // 终端状态栏的 git 分支段。刻意不用 emoji（依赖 Nerd Font，缺字体就是豆腐块），
   // 与整套图标一样走内联 SVG。
