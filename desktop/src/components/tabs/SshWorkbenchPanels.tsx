@@ -40,7 +40,8 @@ export function SshWorkspaceDialog({ saved, canSave, onClose, onSave, onRestore 
   const [name, setName] = useState(saved?.name ?? "");
   const [restoreSplit, setRestoreSplit] = useState(true);
   const [restoreFiles, setRestoreFiles] = useState(true);
-  return <Modal open onClose={onClose} ariaLabel="恢复工作区" className="terminal-workbench-dialog modal-surface rounded-xl">
+  // 里面有叫「工作区名称」的输入框：点遮罩关掉会把刚敲的名字丢掉，只留 Esc / 关闭两条路径。
+  return <Modal open onClose={onClose} closeOnOverlay={false} ariaLabel="恢复工作区" className="terminal-workbench-dialog modal-surface rounded-xl">
     <header className="flex items-center gap-2 border-b border-border px-4 py-3 text-sm font-semibold"><Icon name="restore" size={16} className="text-primary"/>恢复工作区</header>
     <div className="space-y-3 px-4 py-3 text-xs">
       {saved ? <>
@@ -63,7 +64,7 @@ export function SshWorkspaceDialog({ saved, canSave, onClose, onSave, onRestore 
 
 export function SshPersistentDialog({ connection, onClose, onOpen }: { connection: string; onClose: () => void; onOpen: (name: string) => void }) {
   const [name, setName] = useState("");
-  return <Modal open onClose={onClose} ariaLabel="打开可续接的 tmux 终端" className="terminal-workbench-dialog modal-surface rounded-xl">
+  return <Modal open onClose={onClose} closeOnOverlay={false} ariaLabel="打开可续接的 tmux 终端" className="terminal-workbench-dialog modal-surface rounded-xl">
     <form onSubmit={event => { event.preventDefault(); if (/^[a-zA-Z0-9_-]{1,64}$/.test(name)) onOpen(name); }}>
       <header className="border-b border-border px-4 py-3 text-sm font-semibold">打开可续接的 tmux 终端</header>
       <div className="space-y-2 px-4 py-3 text-xs">

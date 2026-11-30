@@ -154,7 +154,8 @@ export function RelayUsageView({ rows, today, rates, onRequest, onPricing, scope
           empty={filtered ? "没有符合筛选条件的请求。" : "这段时间内没有模型生成请求。"} />
         <p className="relay-work-footnote">保留近 7 天明细，包含今天。Token 预估请求单独出现在请求路由中。</p>
       </section>
-      {custom && <Modal open ariaLabel="自定义时间" onClose={() => setCustom(null)} className="relay-small-dialog modal-surface">
+      {/* 日期是手填的，点遮罩一关就等于把刚选的区间扔了；只允许 Esc / 取消 / 应用日期三条路径。 */}
+      {custom && <Modal open ariaLabel="自定义时间" onClose={() => setCustom(null)} closeOnOverlay={false} className="relay-small-dialog modal-surface">
         <h2>自定义时间</h2><p>可查看 {shortRelayDay(earliest)}–{shortRelayDay(today)} 的记录。</p>
         <div className="relay-date-fields">
           <label>开始日期<input className="relay-work-select" type="date" min={earliest} max={custom.to} value={custom.from} onChange={(e) => setCustom({ ...custom, from: e.target.value })} /></label>

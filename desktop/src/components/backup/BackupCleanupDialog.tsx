@@ -99,6 +99,8 @@ export function BackupCleanupDialog({
   // 关闭时把预览清干净。本组件由 FileControlCard 常驻渲染（只切 open），
   // 不清的话重新打开会先满不透明地闪一下上次的旧数字（刚清理完时尤其误导）。
   // 同时 bump reqId，让关闭后迟到的预览响应彻底作废。
+  // running 也一并复位：清理成功后走的是 `onClose()`，没有经过 setRunning(false)，
+  // 而 running 现在参与「关不掉」的判定 —— 不复位会让下次打开永久锁死。
   useEffect(() => {
     if (open) return;
     reqIdRef.current++;
@@ -106,6 +108,7 @@ export function BackupCleanupDialog({
     setPreviewKey("");
     setPreviewing(false);
     setError("");
+    setRunning(false);
   }, [open]);
 
   const handleConfirm = async () => {
@@ -136,7 +139,17 @@ export function BackupCleanupDialog({
   const stale = !preview || previewKey !== argsKey;
 
   return (
-    <Modal open={open} onClose={onClose} className="w-full max-w-lg rounded-xl modal-surface">
+    <Modal
+      open={open}
+      // 清理正在进行时不许从任何路径关掉（Esc / 遮罩 / X / 取消）：
+      // 删除清单已提交给后端，此刻关窗只会让人误以为删到一半被取消了。
+      onClose={() => {
+        if (!running) onClose();
+      }}
+      dismissible={!running}
+      closeOnOverlay={!running}
+      className="w-full max-w-lg rounded-xl modal-surface"
+    >
       <div className="flex items-center gap-2 border-b border-border px-5 py-3.5">
         <span className="title-chip">
           <Icon name="trash" size={15} />
@@ -145,7 +158,8 @@ export function BackupCleanupDialog({
         <button
           type="button"
           onClick={onClose}
-          className="ml-auto rounded-md p-1 text-muted-foreground hover:bg-muted"
+          disabled={running}
+          className="ml-auto rounded-md p-1 text-muted-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
           aria-label="关闭"
         >
           <Icon name="close" size={15} />
@@ -243,11 +257,11 @@ export function BackupCleanupDialog({
       </div>
 
       <div className="flex items-center gap-2 border-t border-border px-5 py-3">
-        <Button variant="outline" size="sm" onClick={onClose}>
+        <Button variant="outline" size="sm" onClick={onClose} disabled={running}>
           取消
         </Button>
         {!keepLastOne && losingCount > 0 && (
-          <Button variant="outline" size="sm" onClick={() => setKeepLastOne(true)}>
+          <Button variant="outline" size="sm" disabled={running} onClick={() => setKeepLastOne(true)}>
             开启底线重算
           </Button>
         )}
