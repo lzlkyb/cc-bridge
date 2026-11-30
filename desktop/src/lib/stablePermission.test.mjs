@@ -4,6 +4,18 @@ import { platform } from "node:os";
 import process from "node:process";
 import { buildStablePermissionCommand, stableShellQuote } from "./stableAccess";
 
+/**
+ * 子进程用例给足预算。
+ *
+ * 全局默认是 5 秒，而这两条各自 `spawnSync` 一个 python（冷启动就要几百毫秒）；
+ * 本仓全量跑时 260+ 个测试文件并行，机器一忙就会被拖过 5 秒 —— 2026-11-30 首次
+ * `git push` 就是这么被挡的：用例本身零改动、单跑 573ms 通过，却在 pre-push 里
+ * 报 `Test timed out in 5000ms`，白等一轮八分钟的门禁。
+ *
+ * 60 秒不是「容忍慢」，是「只在真的卡死时才报」：这两条正常耗时都在 1 秒内。
+ */
+const SPAWN_TIMEOUT = 60_000;
+
 it("自定义接入的权限命令使用原名称，特殊字符不会成为命令", () => {
   const name = "我的桥'$(touch SHOULD_NOT_EXIST)";
   const command = buildStablePermissionCommand("project", "/work/project with spaces", false, name);
@@ -33,7 +45,7 @@ print('PERMISSION_OK')`;
   expect(executed.status, executed.stderr).toBe(0);
   expect(executed.stdout).toContain("PERMISSION_OK");
   expect(stableShellQuote("a'b")).toBe(`'a'"'"'b'`);
-});
+}, SPAWN_TIMEOUT);
 
 // 写文件成功之后才 print 中文：在 LC_ALL=C 的远端 / cp1252 的 Windows 上，这行会让整条命令
 // 以 UnicodeEncodeError 退出。文件其实已经写好了，用户看到的却是报错 —— 比真失败更误导。
@@ -61,7 +73,7 @@ print('STDOUT_OK')`;
   });
   expect(executed.status, executed.stderr).toBe(0);
   expect(executed.stdout).toContain("STDOUT_OK");
-});
+}, SPAWN_TIMEOUT);
 
 // 本机（中文 Windows，cp936）能编码中文，测不出 cp1252 下的失败；CI 的 en-US runner 才能。
 // 这里钉住「源码必须自带 encoding」，不依赖运行环境 locale。

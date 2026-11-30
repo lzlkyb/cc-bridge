@@ -380,5 +380,7 @@ describe("CLI 退出码", () => {
     expect(output).toContain("PLACEHOLDER_SUMMARY");
     expect(output).toContain("CHANGELOG.md:");
     expect(output).toContain("→");
-  });
+    // 这条要 spawn 一个 node 子进程（冷启动几百毫秒），5 秒默认值在并行高负载下不够稳；
+    // 与 stablePermission / release 的 e2e 统一按 60 秒算。
+  }, 60000);
 });

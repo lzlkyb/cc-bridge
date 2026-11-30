@@ -65,7 +65,9 @@ it.each([[false, false], [true, false], [false, true]])("发版保护，上一�
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-}, 15000);
+  // 真实发版脚本 + 十几次 git 子进程；原来给 15 秒，仍在本仓全量并行时假红过一次。
+  // 改成与 publish-manifest 的 e2e 一致（60 秒），只在真卡死时才报。
+}, 60000);
 
 it.each(["--min", "--grace", "--message"])("强制发版缺少 %s 的参数值时报错", (flag) => {
   const result = spawnSync(
