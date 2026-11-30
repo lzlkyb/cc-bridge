@@ -31,7 +31,8 @@ export function SshConnectionDialog(props: Props) {
     id: `${id}-${key}`, "aria-invalid": !!status.errors[key],
     "aria-describedby": status.errors[key] ? `${id}-${key}-error` : undefined,
   });
-  return <Modal open={open} onClose={() => close(true)} zIndex={50} ariaLabel={initial ? "编辑 SSH 连接" : "新建 SSH 连接"} className="modal-surface ssh-connection-dialog" overlayClassName="ssh-connection-overlay">
+  // 点遮罩不关闭（防误触），Esc 与右上角 X 仍可关闭；关闭时保留草稿。
+  return <Modal open={open} onClose={() => close(true)} closeOnOverlay={false} zIndex={50} ariaLabel={initial ? "编辑 SSH 连接" : "新建 SSH 连接"} className="modal-surface ssh-connection-dialog" overlayClassName="ssh-connection-overlay">
     <header className="ssh-connection-heading">
       <div className="ssh-connection-heading-title"><span className="ssh-connection-mark"><Icon name="server" size={23}/></span><div>
         <h2>{initial ? "编辑 SSH 连接" : "新建 SSH 连接"}</h2>

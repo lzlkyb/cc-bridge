@@ -44,6 +44,16 @@ it("关闭并重新打开恢复草稿，明确取消后清除草稿", async () =
   await act(async () => button("取消").click()); await render(null, false); await render(null, true);
   expect(field("名称").value).toBe(""); expect(field("密码").value).toBe("");
 });
+it("点遮罩不关闭，Esc 仍可关闭", async () => {
+  await render(null);
+  await act(async () => document.querySelector<HTMLElement>(".ui-overlay")!.click());
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => {
+    document.querySelector<HTMLElement>('[role="dialog"]')!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  expect(onClose).toHaveBeenCalledOnce();
+});
 it("保存失败保留表单和密码，并且不会触发连接", async () => {
   vi.mocked(invoke).mockRejectedValue("磁盘写入失败"); await render(); await fill("密码", "retry-secret");
   await act(async () => button("保存并连接").click());
