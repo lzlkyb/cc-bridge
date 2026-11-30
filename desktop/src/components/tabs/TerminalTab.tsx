@@ -34,7 +34,7 @@ import { zoneOf, type DropZone } from "../../lib/dropHit";
 import { forwardPanelOpen, offerForward } from "../../lib/sshTunnelStore";
 import { useSshWorkbench } from "./useSshWorkbench";
 import { SshPersistentDialog, SshTaskList, SshWorkspaceDialog } from "./SshWorkbenchPanels";
-import { TerminalOpenSshImport } from "./TerminalOpenSshImport";
+import { SshImportWizard } from "./SshImportWizard";
 import { emptySshConnection } from "../../lib/sshConnectionForm";
 /** SSH 工作区：共享侧栏，终端保活；首次使用仍需显式启用。 */
 export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCollapsedChange, onNavigate, onChanged, openRequest }: { status?: StaticStatus; sidebarHost: HTMLDivElement | null; sidebarCollapsed: boolean; onSidebarCollapsedChange: Dispatch<SetStateAction<boolean>>; onNavigate?: (tab: string, anchor?: string) => void; onChanged?: () => void; openRequest?: TerminalOpenRequest | null }) {
@@ -280,7 +280,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
         {bench.panel === "tasks" && <SshTaskList tasks={bench.tasks} onClose={closeBench} onSelect={bench.selectTask}/>}
       </div>
       {bench.panel === "workspace" && <SshWorkspaceDialog saved={bench.saved} canSave={!!activeConn} onClose={closeBench} onSave={bench.save} onRestore={(split, files) => void bench.restoreWorkspace(split, files)}/>}
-      {bench.panel === "import" && <TerminalOpenSshImport connections={connections} groups={data?.groups} onClose={closeBench} onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}/>}
+      {bench.panel === "import" && <SshImportWizard connections={connections} groups={data?.groups} onClose={closeBench} onSaved={() => void queryClient.invalidateQueries({ queryKey: ["sshConnections"] })}/>}
       {bench.panel === "persistent" && bench.persistentTarget && <SshPersistentDialog connection={bench.persistentTarget.name || bench.persistentTarget.host} onClose={closeBench}
         onOpen={tmuxSession => { if (!bench.persistentTarget) return; closeBench(); closeFiles(); void ssh.connect(bench.persistentTarget, { newTab: true, startup: { tmuxSession, createTmux: true } }); }}/>}
 

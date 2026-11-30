@@ -201,6 +201,16 @@ png = "0.17"
 # 必须开 tracing——process-wrap 的 job_object 模块无条件调用 debug! 宏，而该宏仅在
 # tracing feature 下 import，关掉会导致编译失败。
 process-wrap = { version = "=8.0.2", default-features = false, features = ["std", "tracing"] }
+# 导入第三方 SSH 客户端时解开它们存的密码（commands/ssh_decrypt.rs）。全部是
+# RustCrypto 的纯 Rust 实现，共用同一份 cipher 0.5 / digest 0.10，不引入第二套生态：
+#   rc4   — Xshell 的密码是 RC4 流密文（标准算法，无替代）
+#   des   — FinalShell 两代格式都用 DES（aes-gcm 里的 AES 顶不了）
+#   md-5  — Xshell 5.0 的 RC4 key 是 MD5(常量)，FinalShell 的 key 派生也走 MD5；
+#           sha2 只有 SHA-2 家族，不含 MD5
+# 三者合计对二进制增量是百 KB 量级，仍符合规则 8 的体积红线。
+rc4 = "0.2"
+des = "0.9"
+md-5 = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # 与 process-wrap (8.0.2) 共用同一份 windows 0.56，避免重复编译导致体积膨胀；
@@ -209,7 +219,11 @@ process-wrap = { version = "=8.0.2", default-features = false, features = ["std"
 windows = { version = "0.56", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
+  "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

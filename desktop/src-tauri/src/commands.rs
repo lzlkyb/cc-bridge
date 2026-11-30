@@ -53,11 +53,15 @@ mod service_control;
 mod ssh_batch_cmds;
 /// SSH 终端（面板内交互终端，首版密码登录）。
 mod ssh_cmds;
+/// 解开第三方 SSH 客户端存的密码（纯计算，不碰磁盘、不碰配置）。
+mod ssh_decrypt;
 /// SSH 远程文件读/写/本机编辑器打开（A+C 方案，复用 ssh_cmds 的 helper 与 scp 通道）。
 mod ssh_file_cmds;
 mod ssh_group_cmds;
 mod ssh_import;
 mod ssh_output_cmds;
+/// 探测本机各 SSH 客户端的会话文件位置（只报路径与数量，不读内容）。
+mod ssh_probe;
 mod ssh_resume_transfer;
 /// D 方案：文件面板的内置 russh 长连接（列目录/读写/传输零握手）。
 /// 旧 helper / scp 路径**保留作降级**，调用方一律先试本模块、失败自动回退。
@@ -104,10 +108,12 @@ pub use server::*;
 pub use service_control::*;
 pub use ssh_batch_cmds::*;
 pub use ssh_cmds::*;
+pub use ssh_decrypt::*;
 pub use ssh_file_cmds::*;
 pub use ssh_group_cmds::*;
 pub use ssh_import::*;
 pub use ssh_output_cmds::*;
+pub use ssh_probe::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；
 // 调用方（ssh_file_cmds / ssh_cmds）用 `super::ssh_russh_file::xxx` 访问。
 pub use ssh_russh_cmds::*;

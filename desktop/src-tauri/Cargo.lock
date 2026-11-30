@@ -843,6 +843,7 @@ dependencies = [
  "cc-bridge-macros",
  "chrono",
  "dashmap",
+ "des",
  "encoding_rs",
  "env_logger",
  "flate2",
@@ -855,11 +856,13 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "md-5",
  "minisign-verify",
  "png 0.17.16",
  "portable-pty",
  "process-wrap",
  "rand 0.8.8",
+ "rc4",
  "rcgen",
  "regex",
  "reqwest",
@@ -3554,6 +3557,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "md5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4955,6 +4968,15 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "rc4"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840038b674daa9f7a7957440d937951d15c0143c056e631e529141fd780e0c92"
+dependencies = [
+ "cipher 0.5.2",
+]
 
 [[package]]
 name = "rcgen"

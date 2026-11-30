@@ -1089,6 +1089,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_update_group,
             commands::ssh_save_connection,
             commands::ssh_read_openssh_config,
+            commands::ssh_probe_clients,
+            commands::ssh_import_read,
+            commands::ssh_decrypt_secret,
             commands::ssh_delete_connection,
             // 端口转发（同一安全闸 ssh_enabled，不进 MCP）。
             commands::ssh_tunnel_start,

@@ -1809,7 +1809,8 @@ async fn save_ssh_connection(state: &AppState, args: SshSaveArgs) -> Result<SshC
 
 /// 面板「显示密码」：把已保存的凭据解密成明文，回给本机前端。
 ///
-/// 🔴 这是唯一一条把明文密码送出去的 IPC 命令，边界必须写死：
+/// 🔴 这是仅有的两条把明文密码送出去的 IPC 命令之一（另一条是导入时用的
+/// `ssh_decrypt_secret`，只解第三方客户端存的密文），边界必须写死：
 /// - **只在本机 WebView 内**：绝不注册为 MCP 工具（`registry.rs` 里没有它），
 ///   远程 AI 无论怎么调都够不到；也绝不进 `audit.log`——能读审计日志的 AI
 ///   等于拿到了凭据。
