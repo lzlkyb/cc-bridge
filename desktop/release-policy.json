@@ -1,5 +1,5 @@
 {
   "enforced": true,
-  "minSupportedVersion": "3.4.3",
+  "minSupportedVersion": "3.4.4",
   "graceDays": 1
 }
