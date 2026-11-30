@@ -103,3 +103,40 @@ it("keeps schedule changes local until saved and disables the run time when auto
   expect(invoke).toHaveBeenCalledWith("save_storage_policy", { policy: { ...data.policy, autoClean: false } });
   expect(host.querySelector(".sm-facts")?.textContent).toContain("已关闭");
 });
+
+/** 输入框清空后 valueAsNumber 是 NaN —— 用原生 setter + input 事件才能让 React 收到。 */
+async function setField(label: string, value: string) {
+  const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("阈值非法时说明是哪一项不合格，而不是只把保存按钮置灰", async () => {
+  await render();
+  await click(button("设置"));
+  await setField("磁盘剩余低于多少 GB", "");
+  expect(button("保存设置").disabled).toBe(true);
+  expect(document.querySelector(".sm-policy-problems")?.textContent).toContain("磁盘剩余阈值需为 1–10000 的整数 GB");
+  expect(document.querySelector('input[aria-label="磁盘剩余低于多少 GB"]')?.getAttribute("aria-invalid")).toBe("true");
+  // 补回合法值后提示消失、按钮恢复可点
+  await setField("磁盘剩余低于多少 GB", "2");
+  expect(document.querySelector(".sm-policy-problems")).toBeNull();
+  expect(button("保存设置").disabled).toBe(false);
+});
+
+it("有未保存改动时 Esc 先确认，放弃修改后才真正关掉设置弹窗", async () => {
+  await render();
+  await click(button("设置"));
+  await click(document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动清理"]')!);
+  await act(async () => {
+    document.querySelector<HTMLElement>('[role="dialog"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await settle();
+  expect(document.body.textContent).toContain("放弃未保存的修改？");
+  expect(document.querySelector('input[type="time"]')).not.toBeNull();
+  await click(button("放弃修改"));
+  expect(document.querySelector('input[type="time"]')).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith("save_storage_policy", expect.anything());
+});

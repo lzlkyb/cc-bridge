@@ -54,11 +54,19 @@ const h = vi.hoisted(() => {
     closeDialog: undefined as (() => void) | undefined,
     invoke: vi.fn<(cmd: string) => Promise<unknown>>(defaultInvoke),
     relaunch: vi.fn(async () => {}),
+    /** 强制更新遮罩的「退出软件」，失败路径要能被观测到 */
+    exit: vi.fn(async (_code?: number) => {}),
+    toast: vi.fn(),
   };
 });
 
 vi.mock("../lib/tauri", () => ({ invoke: h.invoke }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: h.relaunch }));
+vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: h.relaunch, exit: h.exit }));
+// 退出失败要弹提示：toast 是模块级单例，这里换成打桩函数才能断言。
+vi.mock("../components/ui/toast", async importOriginal => ({
+  ...(await importOriginal<typeof import("../components/ui/toast")>()),
+  toast: h.toast,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
     h.order.push(`listen:${event}`);
@@ -180,6 +188,9 @@ beforeEach(() => {
   h.invoke.mockImplementation(h.defaultInvoke);
   h.relaunch.mockClear();
   h.relaunch.mockImplementation(async () => {});
+  h.exit.mockClear();
+  h.exit.mockImplementation(async () => {});
+  h.toast.mockClear();
 });
 
 afterEach(async () => {
@@ -911,5 +922,21 @@ describe("更新恢复与反馈", () => {
     expect(state().portable).toBe(true);
     expect(state().status).toBe("available");
     expect(h.invoke.mock.calls.some(([cmd]) => cmd === "start_update")).toBe(false);
+  });
+});
+
+describe("退出软件（强制更新遮罩的逃生口）", () => {
+  it("退出成功时不打扰，退出失败必须弹提示让用户手动关闭", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    await mount();
+
+    await act(async () => { await state().quitApp(); });
+    expect(h.exit).toHaveBeenCalledWith(0);
+    expect(h.toast).not.toHaveBeenCalled();
+
+    h.exit.mockRejectedValueOnce(new Error("被系统拒绝"));
+    await act(async () => { await state().quitApp(); });
+    expect(h.toast).toHaveBeenCalledWith(expect.stringContaining("退出失败"), "error");
+    quiet.mockRestore();
   });
 });

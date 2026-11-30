@@ -113,6 +113,10 @@ html[data-ui-style="glass"] .sm-dialog.modal-surface { background: hsl(var(--car
 .sm-thresholds { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; padding-block: 11px 3px; border-top: 1px solid var(--line); }
 .sm-thresholds label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11.5px; }
 .sm-policy-note { margin-top: 11px; display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: hsl(var(--muted-foreground)); }
+/* 保存按钮置灰的原因：靠 margin-right:auto 靠左，把两个按钮留在右侧原有位置 */
+.sm-policy-problems { display: flex; align-items: center; gap: 6px; margin-right: auto; color: hsl(var(--warning-ink)); font-size: 11.5px; line-height: 1.5; text-align: left; }
+.sm-policy-problems svg { flex: none; }
+.sm-thresholds input[aria-invalid="true"], .sm-policy-row input[aria-invalid="true"] { border-color: hsl(var(--destructive)); }
 .sm-result, .sm-result-skip, .sm-history-row { display: flex; align-items: center; gap: 10px; }
 .sm-result { background: hsl(var(--success) / .10); border-radius: 9px; padding: 13px; }
 .sm-result svg, .sm-history-row svg { color: hsl(var(--success-ink)); flex: none; }

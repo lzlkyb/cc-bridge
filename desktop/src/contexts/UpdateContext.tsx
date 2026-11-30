@@ -6,6 +6,7 @@ import { invoke } from "../lib/tauri";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { UpdateNotesDialog } from "../components/update/UpdateNotesDialog";
 import { RestartOverlay } from "../components/update/RestartOverlay";
+import { toast } from "../components/ui/toast";
 
 // ─── 类型定义 ────────────────────────────
 
@@ -600,7 +601,9 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     try {
       await exit(0);
     } catch (e) {
+      // 失败必须让用户看见：这个按钮是强制更新遮罩上唯一的出口，静默失败等于把门焊死。
       console.error("[Update] 退出软件失败:", e);
+      toast(`退出失败：${e instanceof Error ? e.message : String(e)}。请手动关闭窗口后重新打开。`, "error");
     }
   }, []);
 
