@@ -298,8 +298,12 @@ fn des_ecb_decrypt(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     }
     let cipher = des::Des::new_from_slice(key).ok()?;
     let mut out = data.to_vec();
-    for chunk in out.chunks_exact_mut(8) {
-        let block: &mut Block<des::Des> = chunk.try_into().ok()?;
+    // 用 `as_chunks_mut::<8>().0` 而不是 `chunks_exact_mut(8)`：clippy 1.100 起
+    // `chunks_exact_to_as_chunks` 会被 `-D warnings` 提升为错误。CI 只有 macOS 那条 job
+    // 跑 clippy，所以是那里先红；本地工具链比 CI 旧（1.96 对 1.100），复现不出来。
+    // 长度上面已校验是 8 的倍数，余数段必为空，取 `.0` 不会丢字节。
+    for chunk in out.as_chunks_mut::<8>().0 {
+        let block: &mut Block<des::Des> = chunk.into();
         cipher.decrypt_block(block);
     }
     Some(out)
@@ -539,8 +543,8 @@ mod tests {
         let mut buf = plain.as_bytes().to_vec();
         let pad = 8 - buf.len() % 8;
         buf.extend_from_slice(&vec![pad as u8; pad]);
-        for chunk in buf.chunks_exact_mut(8) {
-            let block: &mut Block<des::Des> = chunk.try_into().unwrap();
+        for chunk in buf.as_chunks_mut::<8>().0 {
+            let block: &mut Block<des::Des> = chunk.into();
             cipher.encrypt_block(block);
         }
         match head {

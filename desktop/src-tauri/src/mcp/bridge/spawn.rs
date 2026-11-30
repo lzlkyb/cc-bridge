@@ -222,17 +222,18 @@ fn is_executable_file(p: &Path) -> bool {
     let Ok(md) = std::fs::metadata(p) else {
         return false;
     };
-    if !md.is_file() {
-        return false;
-    }
+    // 两个平台分支都必须带 `is_file()`：Windows 上没有可执行位，`is_file()` 就是全部结论；
+    // Unix 上再叠加可执行位。写成尾表达式（而不是提前 return + 尾 `true`）是为了让
+    // clippy 1.100 的 `needless_bool` 通过 —— 它会把「!cond 提前 return false，尾 true」
+    // 直接改写成 `cond`，而那种机械改写会连 Unix 的可执行位判断一起吞掉。
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        md.permissions().mode() & 0o111 != 0
+        md.is_file() && md.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        md.is_file()
     }
 }
 
