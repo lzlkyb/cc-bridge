@@ -1,12 +1,24 @@
-# 固定 stable 通道并预装门禁需要的组件。
+# 固定到一个**具体版本**，而不是 `stable` 通道。
 #
 # 位置说明：放在 desktop/ 而不是 desktop/src-tauri/ —— rustup 是从**当前目录**
 # 逐级向上找 toolchain 文件，不是在 Cargo.toml 旁边找。贡献者在 desktop/ 下跑
 # `npm run check:rust`（cargo --manifest-path src-tauri/Cargo.toml），只有放在这里
 # 才能命中；在 desktop/src-tauri/ 下直接跑 cargo 时也会向上找到本文件。
 #
-# 不锁具体版本：CI 用 dtolnay/rust-toolchain@stable，本地跟随 stable 才不会出现
-# 「本地能编、CI 不能编」的版本漂移；需要复现历史问题时用 rustup override。
+# 🔴 为什么不再写 `channel = "stable"`（2026-11-30 踩到）：
+# 旧注释说「CI 用 stable，本地跟随 stable 就不会版本漂移」，**这句是错的**。
+# stable 是滚动标签：CI runner 每天现拉（当天 1.100.0），本地是本机上次
+# `rustup update` 的（当时 1.96）。两边都叫 stable，却不是同一个快照 ——
+# 于是 clippy 1.100 新增的 `chunks_exact_to_as_chunks` 等 lint 本地完全看不见，
+# pre-push 八项全绿、推上去 CI 红（run 46392344063），白等一轮。
+#
+# 🔴 版本号必须与 `.github/workflows/build.yml` 里 7 处
+# `uses: dtolnay/rust-toolchain@1.100.0` **完全一致**。改版本时两处一起改，
+# `desktop/scripts/toolchain-pin.test.mjs` 会拦住漏改。
+#
+# 顺带：CI 不跑 `cargo fmt`（build.yml 里 grep `fmt` 零命中），格式只在本地
+# pre-push 第 2 项把关；实测 rustfmt 1.11 与 1.9 对本仓输出零差异，升降版本
+# 不会造成重排。
 [toolchain]
-channel = "stable"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]

@@ -30,6 +30,15 @@ on:
 permissions:
   contents: read
 
+# 🔴 Rust 工具链钉版本（2026-11-30）：
+#   原先 7 处都是 `dtolnay/rust-toolchain@stable`。stable 是滚动标签，runner 每天现拉，
+#   而本地 `desktop/rust-toolchain.toml` 的 `channel = "stable"` 解析成**本机已装**的
+#   那个 stable —— 两边都叫 stable 却是不同快照。结果：clippy 1.100 新增的
+#   `chunks_exact_to_as_chunks` / `unnecessary_fallible_conversions` / `needless_bool`
+#   本地一条看不到，pre-push 全绿、推上去 macOS job 红（run 46392344063），白等一轮。
+#   现在两边都钉 `1.100.0`，改版本时必须**同时**改这里 7 处和 desktop/rust-toolchain.toml，
+#   漏改会被 desktop/scripts/toolchain-pin.test.mjs 拦住。
+#   注：钉版本会让 Swatinem/rust-cache 的 key 变化（key 含 rustc 版本），首次运行冷编一次。
 env:
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
@@ -207,7 +216,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       # 见文件头 env 注释：Windows 上 sccache 展开 @argfile 会超 32767 字符上限。
       # 写进 GITHUB_ENV 让后续所有 step 都不带该变量（cargo 把空值视为未设置，已实测）。
       - name: 关闭 sccache（Windows 命令行长度上限）
@@ -261,7 +270,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - name: Sccache Setup
         uses: mozilla/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
@@ -327,7 +336,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - name: Sccache Setup
         if: runner.os == 'macOS'
         uses: mozilla/sccache-action@v0.0.10
@@ -395,7 +404,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - name: Sccache Setup
         uses: mozilla/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
@@ -911,7 +920,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - name: Sccache Setup
         uses: mozilla/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
@@ -1051,7 +1060,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       # 见文件头 env 注释：Windows 上 sccache 展开 @argfile 会超 32767 字符上限。
       # 这里同样不装 sccache —— 发版时冷缓存的概率最高，不能靠热缓存兜。
@@ -1201,7 +1210,7 @@ jobs:
 
       # 下面「确认两端安装包、清单和策略的签名」是 Rust 测试（minisign 验签），要 cargo。
       # 不需要 npm ci：清单脚本是纯 node（fs/path），没有任何第三方依赖。
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       # 🔴 必须清空：文件头 env 把所有 job 的 RUSTC_WRAPPER 设为 sccache，而本 job 不装
       # sccache（Windows 上它会展开 rustc 的 @argfile、超命令行上限，见文件头注释）。
       # 不清空的话 cargo 会报 "could not execute process `sccache`" 直接红。

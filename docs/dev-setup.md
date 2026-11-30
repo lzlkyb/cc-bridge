@@ -8,7 +8,7 @@
 |---|---|---|
 | 系统 | Windows 10/11 x64，或 macOS Apple Silicon | 目前没有 Intel Mac 与 Linux 构建 |
 | Node.js | **22.x**（CI 用 22） | 见 `.nvmrc`；18+ 也能跑，但 CI 对齐 22 |
-| Rust | stable，**MSVC 工具链** | 版本锁在 `desktop/rust-toolchain.toml` |
+| Rust | **1.100.0**，MSVC 工具链 | 钉在 `desktop/rust-toolchain.toml`，与 CI 同一个具体版本；不可改成 `stable`（理由见下） |
 | VS Build Tools | 「使用 C++ 的桌面开发」 | 只需 Windows；提供 MSVC 链接器与 Windows SDK |
 | WebView2 Runtime | 一般系统自带 | 精简版 Windows 需手动装 |
 | macOS | Xcode Command Line Tools | `xcode-select --install` |
@@ -23,6 +23,20 @@ rustup toolchain list          # 确认默认是 *-msvc
 用 GNU 工具链编译出来的测试二进制在本机启动即崩（`0xC0000139` / `ENTRYPOINT_NOT_FOUND`），
 表现为「Rust 测试一条都跑不了」，很容易被误判成代码问题。这个问题已经真实发生过一次，
 排查成本远高于换工具链。
+
+### 🔴 Rust 版本钉死，不要改回 `stable`
+
+`desktop/rust-toolchain.toml` 是 `channel = "1.100.0"`，`.github/workflows/build.yml` 里
+7 处是 `dtolnay/rust-toolchain@1.100.0`。**两处必须同时改**，漏改会被
+`desktop/scripts/toolchain-pin.test.mjs` 拦住。
+
+以前两边都写 `stable`，看起来「自动跟随最新」很省事，实际是：CI 的 stable 由 runner 每天现拉，
+你本地的 stable 是上次 `rustup update` 留下的。2026-11-30 就是这么翻的车 —— clippy 1.100
+新增的 lint 本地一条都看不见，pre-push 八项全绿，推上去 macOS job 直接红。
+
+clone 之后不需要手动装工具链：在 `desktop/` 或 `desktop/src-tauri/` 下跑 `cargo`，rustup 会按
+`rust-toolchain.toml` 自动装 1.100.0 及其 `rustfmt` / `clippy`。需要临时换版本时用
+`cargo +<版本>` 或 `rustup override`，不要 `rustup default stable`。
 
 ## 2. 拉代码与安装依赖
 
