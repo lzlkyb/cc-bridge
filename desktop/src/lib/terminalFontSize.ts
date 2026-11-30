@@ -9,7 +9,7 @@ const KEY = "cc-bridge.terminal-font-size";
 
 export const FONT_SIZE_MIN = 9;
 export const FONT_SIZE_MAX = 24;
-export const FONT_SIZE_DEFAULT = 13;
+export const FONT_SIZE_DEFAULT = 14;
 
 /** 夹到合法区间并取整；非法值（NaN / 非数字）一律回默认值。 */
 export function clampFontSize(n: number): number {
