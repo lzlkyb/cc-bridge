@@ -1168,18 +1168,36 @@ fn discover_capabilities() -> serde_json::Value {
     caps
 }
 
-/// `server/discover` 的 `instructions`：在共用文案后，只给**声明了 skills 扩展**的客户端
-/// 追加一行指向技能的提示；没声明的客户端文案与改动前逐字相同。
+/// 共用文案里「硬规则 4」的原文。必须与 `build_instructions` 里的那一句逐字相同：
+/// 声明了 tasks 扩展的客户端靠它做整句替换，漂移了就会静默退回原文（有单测守着）。
+const RULE4_DEFAULT: &str = "4. 预计 50 秒内能结束的命令直接前台跑：一趟拿到结果，超过约 50 秒会自动转后台并返回 handle。只有明知要跑好几分钟（构建、全量测试、批量处理）、且等待期间确有别的工具调用要做时，才用 background:true；发出后不要立刻 wait。等结果用 wait_command（可带 untilPattern），不要反复轮询 get_command_output。";
+
+/// 声明了 tasks 扩展的客户端用的规则 4：后台命令由客户端接管、完成时通知，
+/// 不该再调 wait_command。2026-11-30 实测：这类客户端接管了 50 次后台命令，
+/// 模型仍照旧文案每次再调一次 wait_command（共 67 次，结果都是几秒内已完成），
+/// 每次白付一整轮上下文；其中 44 次接管还是模型给几秒的命令传了 background:true。
+const RULE4_TASKS: &str = "4. 预计 50 秒内能结束的命令直接前台跑，一趟拿到结果；不要为几秒的命令传 background:true。更久的命令会自动转后台，客户端接管后会在完成时通知你：此时不要调 wait_command、不要轮询，有别的工具调用就继续做，没有就结束这一轮等通知。只有返回的是 handle 而不是接管提示时，才用 wait_command（可带 untilPattern）取结果。";
+
+/// `server/discover` 的 `instructions`：在共用文案上按客户端声明的扩展做两处调整，
+/// 没声明任何扩展的客户端文案与改动前逐字相同——
+/// - 声明 **tasks**：规则 4 换成「客户端接管、完成会通知、不要 wait」的版本；
+/// - 声明 **skills**：末尾追加一行指向技能的提示。
 fn discover_instructions(body: &serde_json::Value, journal: bool) -> String {
     let base = server_instructions(
         crate::mcp::client_kind::ClientKind::from_request(body),
         journal,
     );
-    if crate::mcp::skills::enabled() && crate::mcp::skills::client_declares(body) {
-        format!("{base}{}", crate::mcp::skills::INSTRUCTIONS_POINTER)
+    let mut text = if crate::mcp::tasks::enabled()
+        && crate::mcp::tasks::client_declares(body, crate::mcp::tasks::EXT_TASKS)
+    {
+        base.replacen(RULE4_DEFAULT, RULE4_TASKS, 1)
     } else {
         base.to_string()
+    };
+    if crate::mcp::skills::enabled() && crate::mcp::skills::client_declares(body) {
+        text.push_str(crate::mcp::skills::INSTRUCTIONS_POINTER);
     }
+    text
 }
 
 /// `initialize` 响应里的 `instructions` 字段：告知连接的客户端/模型如何正确使用本服务。
@@ -1423,7 +1441,10 @@ mod tests {
 /// 根目录放在 `std::env::temp_dir()` 下，所有文件操作都收在根内，测试结束即弃。
 #[cfg(test)]
 mod over_wire_tests {
-    use super::{build_router, resolve_tool_name, server_instructions};
+    use super::{
+        build_router, discover_instructions, resolve_tool_name, server_instructions, RULE4_DEFAULT,
+        RULE4_TASKS,
+    };
     use crate::config::BridgeConfig;
     use crate::state::AppState;
     use serde_json::{json, Value};
@@ -1778,6 +1799,47 @@ mod over_wire_tests {
                 assert!(s.contains(key), "instructions 缺少规则片段：{key}");
             }
         }
+    }
+
+    /// 声明了 tasks 扩展的客户端：规则 4 换成「客户端接管、不要 wait」；没声明的与共用文案逐字相同；
+    /// 同时声明 skills 时两处调整叠加，且仍不超客户端 4096 截断线。
+    #[test]
+    fn tasks_clients_get_no_wait_rule() {
+        use crate::mcp::client_kind::ClientKind;
+        let body = |exts: &[&str]| {
+            let mut e = serde_json::Map::new();
+            for x in exts {
+                e.insert((*x).to_string(), json!({}));
+            }
+            json!({ "params": { "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": { "extensions": e }
+            } } })
+        };
+        let shared = server_instructions(ClientKind::from_request(&json!({})), false);
+        // 漂移守卫：RULE4_DEFAULT 必须真的在共用文案里，否则替换会静默落空。
+        assert!(
+            shared.contains(RULE4_DEFAULT),
+            "RULE4_DEFAULT 与共用文案不一致"
+        );
+
+        let plain = discover_instructions(&body(&[]), false);
+        assert_eq!(plain, shared, "没声明扩展的客户端文案必须逐字不变");
+
+        let t = discover_instructions(&body(&["io.modelcontextprotocol/tasks"]), false);
+        assert!(t.contains(RULE4_TASKS) && !t.contains(RULE4_DEFAULT));
+        assert!(t.contains("不要调 wait_command"));
+        // 其余规则与替换前一致：只换了规则 4 这一句。
+        assert_eq!(t, shared.replacen(RULE4_DEFAULT, RULE4_TASKS, 1));
+
+        let both = discover_instructions(
+            &body(&[
+                "io.modelcontextprotocol/tasks",
+                "io.modelcontextprotocol/skills",
+            ]),
+            true,
+        );
+        assert!(both.contains(RULE4_TASKS) && both.contains("skill://"));
+        assert!(both.chars().count() <= 4096, "两处调整叠加后超过 4096 字符");
     }
 
     /// 广度冒烟：注册表里的**每一个**工具都必须真的能通过 `tools/call` 调到，
