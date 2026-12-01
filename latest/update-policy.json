@@ -1,4 +1,0 @@
-{
-  "payload": "CC Bridge update policy v1\n{\"schema\":1,\"latestVersion\":\"3.4.4\",\"minSupportedVersion\":\"3.4.4\",\"enforced\":true,\"graceUntil\":\"2026-12-01T15:25:02.025Z\",\"message\":\"请升级到 v3.4.4 后继续使用。\",\"updatedAt\":\"2026-11-30T15:25:02.025Z\",\"expiresAt\":\"2026-12-08T15:25:02.025Z\"}",
-  "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUdDJ2c2hVUml2V2dwSGc1ZWdxMFE0Umc2ZkJDMmZMUHE4UTZaWnIrbFpPOGRtSTVCdlhreDZxNDBYdlVyVzRSd2doTGVXeGF6dnhjeUtZWVNla1JZREtlcWkwT1lEVXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDUyMzAyCWZpbGU6cG9saWN5LnR4dApaclQ1TEdmLysrSHZrRllQd2x2TGNhU2YxQ1dzYk96QnNBT0lCVk5mWC9IaFNiWnErMFdWSVBDdU9JNndlWXBFb2hYcm5SK0FNOTQ4RDRmRVBLa3JCQT09Cg=="
-}
