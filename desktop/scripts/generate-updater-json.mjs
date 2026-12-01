@@ -24,7 +24,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildUpdateNotes } from "./update-release-notes.mjs";
+import { buildUpdateNotes, extractReleaseBody } from "./update-release-notes.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -176,15 +176,32 @@ function loadMergeBase() {
   }
 }
 
+/**
+ * 决定写进清单的 notes 正文。
+ *
+ * 优先级：显式传入（CI publish 的 `UPDATER_NOTES`）→ CHANGELOG 里本版正文 → 兜底版本号。
+ * 中间那档是必须的：`gitee-mirror` 与 `publish` 分属不同 runner，环境变量跨 job 不生效，
+ * v3.4.4 因此把兜底写进了国内清单，客户端弹框只剩一行「cc-bridge v3.4.4」。
+ * 抽成导出的纯函数是为了让测试能钉住这条优先级，而不是只测辅助函数。
+ */
+export function resolveUpdaterNotes({ explicitNotes, changelog = "", version }) {
+  return buildUpdateNotes(
+    explicitNotes || extractReleaseBody(changelog, version) || `cc-bridge v${version}`,
+    version,
+    changelog,
+  );
+}
+
 function main() {
   const version = readVersionFromConf();
   const tag = process.env.GITHUB_RELEASE_TAG || `v${version}`;
   const changelogPath = path.join(ROOT, "..", "CHANGELOG.md");
-  const notes = buildUpdateNotes(
-    process.env.UPDATER_NOTES || `cc-bridge v${version}`,
+  const changelog = fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, "utf-8") : "";
+  const notes = resolveUpdaterNotes({
+    explicitNotes: process.env.UPDATER_NOTES,
+    changelog,
     version,
-    fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, "utf-8") : "",
-  );
+  });
 
   info(`仓库: ${REPO_OWNER}/${REPO_NAME}`);
   info(`版本: ${version}`);
