@@ -516,6 +516,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 审计落盘 → `audit:appended` 事件（日志页即时刷新的数据源）。
             // 无条件注入：它不走 notifications 那条 feature-gated 通道（见 audit.rs 注释）。
+            //
+            // 注意：注入了句柄**不等于**会发事件——真正要不要发由前端的订阅开关
+            // （`set_audit_stream`，日志页挂载时开）决定，默认是**关**。原因见
+            // `audit::schedule_notify` 的注释（多 agent 时 emit 会打满 UI/JS 线程）。
             crate::audit::set_emit_handle(Some(app.handle().clone()));
 
             // 模型中转冷启动：开关为真就起监听。
@@ -1001,6 +1005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::save_config,
             commands::regenerate_token,
             commands::get_audit_log,
+            commands::set_audit_stream,
             commands::get_audit_export,
             commands::get_token_usage,
             commands::get_tls_status,

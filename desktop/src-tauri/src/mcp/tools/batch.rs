@@ -70,7 +70,7 @@ pub fn validate_batch(args: &BatchArgs) -> Result<(), String> {
     // 100^深度 放大。batch「零新攻击面」的前提就建立在这条拦截上。
     let tools = crate::mcp::tools::registry::all_tools();
     for (idx, op) in args.operations.iter().enumerate() {
-        if let Some(spec) = crate::mcp::http::resolve_tool_name(&op.tool, &tools) {
+        if let Some(spec) = crate::mcp::http::resolve_tool_name(&op.tool, tools) {
             if spec.name == "batch" {
                 return Err(format!("operation[{idx}]: nested batch is not allowed"));
             }
@@ -196,7 +196,7 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
             not_run_from = Some(idx);
             break;
         }
-        let tool = resolve_tool_name(&op.tool, &tools).map_or(op.tool.as_str(), |spec| spec.name);
+        let tool = resolve_tool_name(&op.tool, tools).map_or(op.tool.as_str(), |spec| spec.name);
         // 复用现有分发 → 复用全部安全校验（只读模式 / WRITE_TOOLS / 路径白名单）。
         // 这是 batch 设计的核心：零新文件操作代码 = 零新攻击面。
         // Box::pin 断开与 dispatch_tool 的互递归（async fn 递归必须加间接层）。
@@ -1168,10 +1168,15 @@ mod tests {
             c.shell_enabled = true;
             c.whitelist_enabled = true;
         });
+        // 🔴 命令时长必须**远大于**阈值。这个测试在 1500+ 个测试并行跑时，
+        // 单是 spawn 一个进程就可能花 4~5 秒（Windows + 杀毒软件扫描新进程）：
+        // 原先 7 秒命令配 5 秒阈值，实测 elapsed=5.39s 而 `backgrounded` 已经是
+        // true —— 功能正确、断言假红。拉长到约 19 秒、阈值 9 秒，既保留
+        // 「没有等命令跑完」的语义，又不被调度抖动打翻。
         let slow = if cfg!(windows) {
-            "ping -n 8 127.0.0.1"
+            "ping -n 20 127.0.0.1"
         } else {
-            "sleep 7"
+            "sleep 19"
         };
         let args = BatchArgs {
             operations: vec![BatchOp {
@@ -1185,14 +1190,20 @@ mod tests {
         let out = with_batch_deadline(deadline, handle_inner(args, &state))
             .await
             .expect("batch");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "应在剩余预算处转后台，而不是等命令跑完"
-        );
         let env: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
         let r = &env["results"][0];
         assert_eq!(r["ok"], true, "{env}");
-        assert_eq!(r["data"]["backgrounded"], json!(true), "{env}");
+        assert_eq!(
+            r["data"]["backgrounded"],
+            json!(true),
+            "elapsed={:?} env={env}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(9),
+            "应在剩余预算处转后台，而不是等命令跑完 (elapsed={:?})",
+            started.elapsed()
+        );
         let handle = r["data"]["handle"].as_str().expect("handle").to_string();
         let _ = crate::mcp::tools::stop_command::handle(
             crate::mcp::tools::stop_command::StopCommandArgs { handle },

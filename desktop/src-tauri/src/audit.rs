@@ -1,6 +1,8 @@
 use std::io::{BufRead, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tokio::task_local;
 
 use chrono::Local;
@@ -136,15 +138,49 @@ pub fn take_op_backup() -> Option<(Option<PathBuf>, Option<PathBuf>)> {
 }
 
 /// E-P0-7: 共享审计日志写句柄，避免每次写都 open 文件（高频批量调用下省 1000 open/s）。
-/// 以 data_dir 为键惰性打开，写后 flush；轮换和清空时在锁内释放句柄，避免写入竞态。
-type AuditWriter = Option<(PathBuf, BufWriter<std::fs::File>)>;
+/// 以 data_dir 为键惰性打开；轮换和清空时在锁内释放句柄，避免写入竞态。
+///
+/// 🔴 **为什么直接持 `File` 而不是 `BufWriter<File>`**：
+/// `BufWriter` 的 8KB 缓冲会把一条几百字节的审计攒在用户态，必须 `flush()` 才能落进
+/// 页缓存 —— 也就是每条审计稳定 2 次 syscall，而且**行可能跨两次 write 被切开**，
+/// 让读侧看到半行（增量解析必须为此留出「只消费到最后一个 \n」的处理）。
+/// 直接 `write_all` 一条一次 syscall：写入即进页缓存，其他句柄立刻可见，
+/// 无需 flush，也不会留下半行。多花的那点 syscall 比 flush 少一次。
+type AuditWriter = Option<(PathBuf, std::fs::File)>;
 static AUDIT_WRITER: OnceLock<Mutex<AuditWriter>> = OnceLock::new();
 
-/// E-P4: 审计日志解析缓存。read_page 每 10s 被前端轮询，稳态下日志不再变化时全量
-/// JSON 解析是纯浪费。以 (path, mtime, len) 为键值缓存整份解析结果，仅当文件被追加/
-/// 轮换/清空（mtime 或 len 变化）时才重新解析。clear_all / cleanup_old_entries 在改写
-/// 文件后主动失效，避免 stale。与 AUDIT_WRITER 同构（OnceLock<Mutex<…>>）。
-type AuditCache = Option<(PathBuf, u64, u64, Vec<AuditEntry>)>;
+/// E-P4: 审计日志解析缓存。**增量**维护，不再是「文件一变就整份重解析」。
+///
+/// 🔴 **为什么必须增量**：审计是**追加写**，多 agent 跑起来时文件每秒都在变。
+/// 旧实现以 `(path, mtime, len)` 为键 —— 追加即未命中 ⇒ 重读 + 重解析**整份** audit.log。
+/// 而 `useAuditLog` 的事件驱动让日志页开着时变成 2 次/秒（列表 50 条 + 性能面板 500 条
+/// 同时失效），5MB 日志一次全量 `serde_json` 约 50~100ms ⇒ 越用越卡，且随日志增长线性恶化。
+///
+/// 新键只有 `(path, consumed)`：`consumed` = 已解析到的**字节偏移**，且**一定落在行边界**
+/// （上次读到最后一个 `\n` 之后）。于是：
+/// - `consumed == len` → 命中，零 IO 零解析（稳态下就是这条，多 agent 时也成立）；
+/// - `consumed < len`  → 只 seek 到 consumed 续读新增那段（典型几十~几百字节）；
+/// - `consumed > len`  → 文件被截断/替换 ⇒ 丢弃重建。
+///
+/// ⚠️ **能这么省的前提是本进程只追加审计文件**。目前改写文件的两条路径
+/// （`clear_all` 删文件、`cleanup_old_entries` 临时文件 + rename）都会显式把缓存置 `None`，
+/// 所以「文件被原地改成等长内容」这种用长度发现不了的情况不会发生。
+/// **今后任何新增的原地改写 audit.log 的代码，必须同步失效本缓存**，否则会永久返回旧快照。
+///
+/// 缓存按 **log 路径**分槽（`HashMap`），不是单一槽位：生产只有 `state.data_dir` 这一个
+/// 目录，但单元测试会并发读多个临时目录，单槽会让 A 测试刚建立的快照被 B 测试顶掉，
+/// 表现为「刚解析完 consumed 就查不到」这类假红。按路径分槽顺带也让「交替读两个目录」
+/// 不再互相打穿缓存。
+struct AuditCacheState {
+    /// 已解析到的字节偏移（行边界）。见上方说明。
+    consumed: u64,
+    entries: Vec<AuditEntry>,
+}
+
+/// 缓存槽上限。生产恒为 1；仅防止（测试 / 未来多目录只读场景）无限增长。
+const MAX_CACHED_LOGS: usize = 8;
+
+type AuditCache = std::collections::HashMap<PathBuf, AuditCacheState>;
 static AUDIT_CACHE: OnceLock<Mutex<AuditCache>> = OnceLock::new();
 
 /// 审计落盘 → 前端事件推送的句柄（`audit:appended`）。启动时由 main.rs 无条件注入，
@@ -157,6 +193,36 @@ pub fn set_emit_handle(handle: Option<tauri::AppHandle>) {
     let _ = EMIT_HANDLE.set(handle);
 }
 
+/// 前端是否正在订阅审计流（日志页挂载且窗口可见时为 true）。
+///
+/// 🔴 **为什么必须有这个开关，而不是「一直发、前端自己防抖」**：
+/// `emit` 走的是 `eval` → 每个 WebView 执行一段 JS。macOS 上这段 JS 跑在 **WebContent
+/// 进程**（`WKWebView.evaluateJavaScript`），Windows 上落在 UI 线程的消息泵里 —— 两边都是
+/// 单线程资源。多 agent 跑起来时审计是**每秒几十~几百条**，而 Tauri 的 emit **不看有没有
+/// 监听者**：用户停在别的页面（甚至窗口在后台）也照发。实测把主线程/JS 线程打满，
+/// 表现就是「界面卡死」。
+///
+/// 开关由前端的日志页持有（`set_audit_stream`）：离开日志页或窗口隐藏就关，
+/// 这条链**零成本**。这也顺带解决 macOS App Nap 的问题——后台定时器会被系统合并，
+/// 任何「靠 ticker 限频」的方案在后台都会失真，而「没人订阅就不发」与定时器无关。
+static STREAM_ON: AtomicBool = AtomicBool::new(false);
+
+/// 已有一个「延迟发射」任务在飞（用于把一串突发合并成一次 emit）。
+static NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 合并窗口。前端 `useAuditLog` 的防抖是 500ms，这里取 200ms：
+/// - 足以把多 agent 的突发（几十条/秒）压成 **≤5 次/秒**；
+/// - 又明显小于 500ms，不会让「先到 200ms 再防抖 500ms」叠成 700ms 的观感延迟。
+const NOTIFY_THROTTLE: Duration = Duration::from_millis(200);
+
+/// 前端开关：`true` = 我要审计流；`false` = 我不要了（零成本）。
+///
+/// 幂等。关闭时**不**清理已在飞的任务——它到点会再查一次开关，见 `schedule_notify`。
+pub fn set_audit_stream(on: bool) {
+    STREAM_ON.store(on, Ordering::Relaxed);
+    // 重新打开时若期间积压过审计，前端自己会在挂载时拉一次；这里不补发，避免重复刷新。
+}
+
 fn notify_appended() {
     if let Some(Some(handle)) = EMIT_HANDLE.get() {
         use tauri::Emitter as _;
@@ -164,12 +230,53 @@ fn notify_appended() {
     }
 }
 
+/// 请求一次「有新审计」通知，**合并突发**。
+///
+/// 语义：调用方只说「有新数据了」，不保证「一次调用一次 emit」。前端收到事件后做的是
+/// `invalidateQueries`（重新拉一页），天然幂等，所以合并丢失的中间事件不需要补偿。
+///
+/// 实现是「单飞 + 尾部延迟」：
+/// - 有一个任务在飞时，新事件直接被它吸收（不再 spawn）；
+/// - 任务睡满 `NOTIFY_THROTTLE` 后清标记再发，于是**持续**的写入稳定成 5 次/秒；
+/// - 空闲时**没有**任何常驻定时器/线程（不是 `loop { sleep }`），不耗 CPU、不阻止休眠。
+fn schedule_notify() {
+    // 快路径判定（不订阅时连 CAS 都不做——多 agent 时这是每条审计都要走的一次判断）。
+    if !should_schedule(
+        STREAM_ON.load(Ordering::Relaxed),
+        matches!(EMIT_HANDLE.get(), Some(Some(_))),
+        NOTIFY_PENDING.load(Ordering::Relaxed),
+    ) {
+        return;
+    }
+    // 并发裁决：两个线程同时通过上面的判断时，只有一个能拿到标记，另一个被吸收。
+    if NOTIFY_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(NOTIFY_THROTTLE).await;
+        // 先清标记再判开关：期间新来的事件会再起一个任务，不会被漏掉。
+        NOTIFY_PENDING.store(false, Ordering::Release);
+        if STREAM_ON.load(Ordering::Relaxed) {
+            notify_appended();
+        }
+    });
+}
+
+/// 决定这次要不要起一个「延迟发射」任务。
+///
+/// 抽成纯函数是为了可测：`emit` 本身需要真实窗口（`AppHandle`），单测里造不出来，
+/// 但「什么条件下该发」这个判断恰恰是最容易改错、后果最严重的一环
+/// （判错就是回到了「每条审计一次 IPC」）。见 `notify_scheduling_truth_table`。
+fn should_schedule(stream_on: bool, has_handle: bool, pending: bool) -> bool {
+    stream_on && has_handle && !pending
+}
+
 pub fn write_audit_log(data_dir: &Path, entry: &AuditEntry) -> Result<(), String> {
     let line = serde_json::to_string(entry)
         .map_err(|e| format!("Failed to serialize audit entry: {e}"))?;
 
     let lock = AUDIT_WRITER.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     // 重新打开条件：尚未打开，或目标目录变化（理论单目录，防御性）。
     let reopen = match guard.as_ref() {
         Some((p, _)) => p.as_path() != data_dir,
@@ -181,26 +288,26 @@ pub fn write_audit_log(data_dir: &Path, entry: &AuditEntry) -> Result<(), String
             .append(true)
             .open(data_dir.join("audit.log"))
             .map_err(|e| format!("Failed to open audit log: {e}"))?;
-        *guard = Some((data_dir.to_path_buf(), BufWriter::new(f)));
+        *guard = Some((data_dir.to_path_buf(), f));
     }
-    let (_, w) = guard.as_mut().unwrap();
-    writeln!(w, "{}", line).map_err(|e| format!("Failed to write audit log: {e}"))?;
-    w.flush()
-        .map_err(|e| format!("Failed to flush audit log: {e}"))?;
+    let (_, f) = guard.as_mut().unwrap();
+    // 整行一次写入（含换行），见 `AuditWriter` 的注释：不留半行、不需要 flush。
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    f.write_all(&buf)
+        .map_err(|e| format!("Failed to write audit log: {e}"))?;
     drop(guard);
     // 落盘成功才通知（前端拿去即时刷新日志页；失败静默，由其轮询兜底）。
-    notify_appended();
+    schedule_notify();
     Ok(())
 }
 
 fn lock_audit_rewrite() -> Result<std::sync::MutexGuard<'static, AuditWriter>, String> {
     let lock = AUDIT_WRITER.get_or_init(|| Mutex::new(None));
+    // 取走句柄即关闭：改写（rename/删除）前必须让旧句柄退出，否则 Windows 上 rename 会失败。
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, mut writer)) = guard.take() {
-        writer
-            .flush()
-            .map_err(|e| format!("保存审计日志失败：{e}"))?;
-    }
+    let _ = guard.take();
     Ok(guard)
 }
 
@@ -319,16 +426,41 @@ fn page_slice(all: &[AuditEntry], start: usize, page_size: usize) -> Vec<AuditEn
         .collect()
 }
 
-/// 全量读入 audit.log 并逐行解析为 `AuditEntry`。仅在缓存未命中（文件变更）时调用，
-/// 平时 read_page 直接复用 AUDIT_CACHE 中的已解析结果，跳过本函数。
-fn parse_all_entries(log_path: &Path) -> Result<Vec<AuditEntry>, String> {
-    let file =
+/// 从 `offset` 起读到文件末尾，只解析**完整的行**（切在最后一个 `\n` 为止）。
+/// 返回 `(解析出的条目, 新的 consumed 偏移)`。`parse_all_entries` 的替代者：
+/// `offset = 0` 就是旧的「全量解析」，`offset = consumed` 就是增量。
+///
+/// 🔴 **为什么必须切在最后一个 `\n`，不能把读到的字节全算进 consumed**：
+/// `BufWriter` 的 8KB 缓冲可能在一条 JSON 中间被 flush（行跨两次 write），
+/// 此刻文件末尾躺着半行。若把半行也算进 consumed，那条审计解析失败会被
+/// `filter_map(...ok())` 静默丢掉，而且**永远不会再被读到**（偏移已越过它）——
+/// 表现为「日志页丢了几条」，且只在多 agent 高频写时出现，极难复现。
+///
+/// 解析失败的行静默跳过（与旧实现同策略）：损坏行不该让整个日志页报错。
+fn read_entries_from(log_path: &Path, offset: u64) -> Result<(Vec<AuditEntry>, u64), String> {
+    let mut file =
         std::fs::File::open(log_path).map_err(|e| format!("Failed to open audit log: {e}"))?;
-    Ok(std::io::BufReader::new(file)
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))
+            .map_err(|e| format!("Failed to seek audit log: {e}"))?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read audit log: {e}"))?;
+
+    // 一个完整行都没有（文件刚创建 / 正在写第一行）：一点也不能吞。
+    let Some(cut) = buf.iter().rposition(|b| *b == b'\n') else {
+        return Ok((Vec::new(), offset));
+    };
+    let complete = &buf[..=cut];
+    // offset 恒为行边界、cut 又是 '\n'，所以这里本就合法；lossy 只是防「外部工具
+    // 把日志截断在字符中间」这种脏数据把整页打成 500。
+    let text = String::from_utf8_lossy(complete);
+    let entries = text
         .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
-        .collect())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    Ok((entries, offset + complete.len() as u64))
 }
 
 /// 尾部窗口大小。实测单条审计 JSON 约 200–400 字节（带 O1 耗时拆解字段时偏大），
@@ -388,14 +520,72 @@ pub fn read_recent_tail(data_dir: &Path, n: usize) -> Result<Vec<AuditEntry>, St
         .collect())
 }
 
+/// 拿到「截至此刻的完整审计快照」，在**持锁状态**下把引用交给 `f`。
+///
+/// 这是 `AUDIT_CACHE` 的**唯一**入口：`read_filtered_page` / `with_cached_entries` /
+/// `read_usage_report` 三处原本各自抄了一份「判命中 + 未命中则全量重解析」，
+/// 三份都要跟着增量改造改一遍，且任何一份漏改都会静默退化成全量。合并后只有一条路径。
+///
+/// ## 为什么 IO 也在锁内（与旧实现的差别）
+///
+/// 旧实现「锁外解析、锁内回填」，代价是两个并发读者会各解析一遍同一份文件（日志页
+/// 一条 + 性能面板一条正好同时失效，实测就是两遍 5MB）。改成锁内之后：
+/// - 增量路径只读新增的几十~几百字节（常态），远短于整份重读重解析；
+/// - 需要整份重建的只有**冷启动 / 被截断 / 显式失效**三种，一次性 50~100ms，
+///   换来的是「绝不可能出现两份互相覆盖的半截快照」——这类 bug 的排查成本远高于 100ms。
+///
+/// ## 缓存毒化也不 panic
+///
+/// 拿到的只是一份内存快照，`Mutex` 被毒化（别处持锁时 panic）时直接用 `into_inner`
+/// 继续——比让日志页永久 500 更合理。旧实现在这里用 `lock().unwrap()`。
+fn with_entries<R>(data_dir: &Path, f: impl FnOnce(&[AuditEntry]) -> R) -> Result<R, String> {
+    let log_path = data_dir.join("audit.log");
+    let cache = AUDIT_CACHE.get_or_init(|| Mutex::new(AuditCache::new()));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    let len = match std::fs::metadata(&log_path) {
+        Ok(m) => m.len(),
+        // 文件不存在不是错误：首次启动、或用户刚清空过日志。顺手失效这一槽，
+        // 否则清空后仍会读到清空前的旧快照。
+        Err(_) => {
+            guard.remove(&log_path);
+            return Ok(f(&[]));
+        }
+    };
+
+    // consumed > len ⇒ 文件被截断/替换；没有槽位 ⇒ 冷启动。两者都走整份重建。
+    let needs_rebuild = match guard.get(&log_path) {
+        Some(st) => st.consumed > len,
+        None => true,
+    };
+    if needs_rebuild {
+        let (entries, consumed) = read_entries_from(&log_path, 0)?;
+        if guard.len() >= MAX_CACHED_LOGS && !guard.contains_key(&log_path) {
+            guard.clear();
+        }
+        guard.insert(log_path.clone(), AuditCacheState { consumed, entries });
+    } else {
+        let st = guard.get_mut(&log_path).expect("非重建分支必有槽位");
+        if st.consumed < len {
+            let (delta, consumed) = read_entries_from(&log_path, st.consumed)?;
+            st.entries.extend(delta);
+            st.consumed = consumed;
+        }
+    }
+
+    let st = guard.get(&log_path).expect("上面两个分支都保证已填充");
+    Ok(f(&st.entries))
+}
+
 /// 分页读取审计日志（策略 A：页码分页）。
 /// 读全 JSONL 文件 → `total = 行数` → 倒序（最新在前）→ `skip((page-1)*page_size).take(page_size)`。
 /// 审计量受 30 天保留限制，全读可接受；返回结构供前端算总页数并渲染分页器。
 ///
-/// E-P4 优化：以 (path, mtime, len) 为键值缓存整份解析结果。前端每 10s 轮询本函数，
-/// 稳态下日志不再变化时直接复用缓存（零 JSON 解析）；仅当文件被追加/轮换/清空
-/// （mtime 或 len 变化）时才重新全量解析。clear_all / cleanup_old_entries 在改写文件后
-/// 主动失效缓存，避免返回 stale 数据。
+/// 解析走 [`with_entries`] 的**增量**缓存（见 `AuditCacheState` 注释）：稳态零解析，
+/// 追加时只解析新增行。`clear_all` / `cleanup_old_entries` 在改写文件后主动失效缓存。
 pub fn read_page(data_dir: &Path, page: usize, page_size: usize) -> Result<AuditPage, String> {
     read_filtered_page(data_dir, page, page_size, &AuditFilter::default())
 }
@@ -408,71 +598,16 @@ pub fn read_filtered_page(
 ) -> Result<AuditPage, String> {
     let page = page.max(1);
     let page_size = page_size.max(1);
-    let log_path = data_dir.join("audit.log");
-    if !log_path.exists() {
-        // 文件不存在：清空缓存（避免 stale），返回空页。
-        if let Some(m) = AUDIT_CACHE.get() {
-            if let Ok(mut g) = m.lock() {
-                *g = None;
-            }
-        }
-        return Ok(AuditPage {
-            entries: vec![],
-            total: 0,
-            page,
-            page_size,
-            tool_names: vec![],
-        });
-    }
-
-    let meta =
-        std::fs::metadata(&log_path).map_err(|e| format!("Failed to stat audit log: {e}"))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let len = meta.len();
-
-    // 判定命中与取页必须在同一次持锁内完成，避免 TOCTOU：更早的实现先短锁判 hit 再释锁重锁
-    // 取数，两次之间若 clear_all/cleanup 把缓存置 None，`.as_ref().unwrap()` 会 panic 并在
-    // 持锁时毒化互斥锁，导致后续所有 lock().unwrap() 跟着 panic。
-    let cache = AUDIT_CACHE.get_or_init(|| Mutex::new(None));
     let start = (page - 1).saturating_mul(page_size);
 
-    // 取页务必在持锁内完成，**只克隆本页需要的那几条**。
+    // 取页在持锁内完成，**只克隆本页需要的那几条**。
     //
     // 旧实现是 `Some(entries.clone())`：命中缓存时先把**整份**解析结果克隆一份，再
-    // `rev().skip().take(page_size)` 丢掉0～99%。实测审计日志 4898 条 / 5.2MB，也就是说
-    // 每次只为返回 50 条就要 memcpy 几 MB + 上万次 String 分配；而日志页开着时每 10s
-    // 轮询一次（性能面板那条还是 page_size=500 / 30s）。
-    //
-    // 持锁时长反而变短：从“克隆全量”降为“克隆 page_size 条”。
-    // 仍然是单次持锁完成判命中 + 取数，没有旧实现那种分两次持锁的 TOCTOU 窗口。
-    let hit = {
-        let g = cache.lock().unwrap();
-        match g.as_ref() {
-            Some((p, mt, ln, all))
-                if p.as_path() == log_path.as_path() && *mt == mtime && *ln == len =>
-            {
-                Some(filtered_slice(all, start, page_size, filter))
-            }
-            _ => None,
-        }
-    };
-
-    // 未命中：释锁后做 IO 解析，先取本页再把全量移进缓存（避免旧实现那次额外的
-    // `parsed.clone()`——那是第二次全量克隆）。
-    let (total, entries, tool_names) = match hit {
-        Some(v) => v,
-        None => {
-            let parsed = parse_all_entries(&log_path)?;
-            let selected = filtered_slice(&parsed, start, page_size, filter);
-            *cache.lock().unwrap() = Some((log_path.clone(), mtime, len, parsed));
-            selected
-        }
-    };
+    // `rev().skip().take(page_size)` 丢掉 0～99%。实测审计日志 4898 条 / 5.2MB，也就是说
+    // 每次只为返回 50 条就要 memcpy 几 MB + 上万次 String 分配。
+    let (total, entries, tool_names) = with_entries(data_dir, |all| {
+        filtered_slice(all, start, page_size, filter)
+    })?;
 
     Ok(AuditPage {
         entries,
@@ -490,10 +625,10 @@ pub fn clear_all(data_dir: &Path) -> Result<(), String> {
     if log_path.exists() {
         std::fs::remove_file(&log_path).map_err(|e| format!("Failed to clear audit log: {e}"))?;
     }
-    // E-P4: 文件已删，失效解析缓存（下次读取会重建或返回空）。
+    // E-P4: 文件已删，失效这一槽的解析缓存（下次读取会重建或返回空）。
     if let Some(m) = AUDIT_CACHE.get() {
         if let Ok(mut g) = m.lock() {
-            *g = None;
+            g.remove(&log_path);
         }
     }
     Ok(())
@@ -624,6 +759,8 @@ pub(crate) fn cleanup_before(
 ) -> Result<AuditCleanup, String> {
     // Hold the same lock as the appender until the rename commits, so no audit entry is lost.
     let _guard = lock_audit_rewrite()?;
+    // 供下面「失效解析缓存」用（rename 之后长度可能不变，见那里的注释）。
+    let log_path = data_dir.join("audit.log");
     let rewrite = || -> std::io::Result<AuditCleanup> {
         let preview = preview_expired(data_dir, cutoff)?;
         if preview.entries == 0 {
@@ -668,9 +805,11 @@ pub(crate) fn cleanup_before(
     };
     let removed = rewrite().map_err(|e| format!("清理审计日志失败：{e}"))?;
     if removed.entries != 0 {
+        // 重写用的是「临时文件 + rename」⇒ 新 inode、长度可能**恰好不比旧的小**
+        // （删了旧条目但新条目还在追加）。长度发现不了这种替换，必须显式失效这一槽。
         if let Some(cache) = AUDIT_CACHE.get() {
             if let Ok(mut cache) = cache.lock() {
-                *cache = None;
+                cache.remove(&log_path);
             }
         }
         notify_appended();
@@ -814,58 +953,24 @@ pub(crate) fn is_batch_container(tool: &str) -> bool {
     tool == "batch" || tool.ends_with("__batch")
 }
 
-/// 取全量审计条目（带 mtime/len 缓存），在**持锁期间**把 `&[AuditEntry]` 交给 `f` 聚合。
+/// 取全量审计条目（走增量缓存），在**持锁期间**把 `&[AuditEntry]` 交给 `f` 聚合。
 ///
 /// ## 为什么把聚合塞进闭包，而不是返回 `Vec<AuditEntry>`
 ///
 /// 几千条 `AuditEntry`（每条带 `params` 全文）克隆一次就是几 MB，而调用方都只是
 /// 遍历一遍。给引用就等于给了「零拷贝 + 不可能拿到过期快照」两件事。
 ///
-/// ## 🔴 判命中与聚合必须在同一次持锁内完成
+/// 判命中、补增量、聚合三者都在 [`with_entries`] 的同一次持锁内完成——中间放锁会让
+/// 并发追加的条目落在「刚判过命中、聚合时文件已变」的空隙里，结果既不是旧快照也不是
+/// 新快照。
 ///
-/// 中间放锁会让并发追加写入的条目落在「刚判过命中、聚合时文件已变」的空隙里：
-/// 结果既不是旧快照也不是新快照。这与 `read_page` 是同一条 TOCTOU 防线。
-///
-/// 文件不存在不是错误：首次启动、或用户刚清空过日志就是这个状态（顺手失效缓存，
-/// 否则清空后仍会读到清空前的旧快照）。
+/// 文件不存在不是错误：首次启动、或用户刚清空过日志就是这个状态（`with_entries`
+/// 会顺手失效缓存，否则清空后仍会读到清空前的旧快照）。
 pub(crate) fn with_cached_entries<R>(
     data_dir: &Path,
     f: impl FnOnce(&[AuditEntry]) -> R,
 ) -> Result<R, String> {
-    let log_path = data_dir.join("audit.log");
-    if !log_path.exists() {
-        if let Some(m) = AUDIT_CACHE.get() {
-            if let Ok(mut g) = m.lock() {
-                *g = None;
-            }
-        }
-        return Ok(f(&[]));
-    }
-
-    let meta =
-        std::fs::metadata(&log_path).map_err(|e| format!("Failed to stat audit log: {e}"))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let len = meta.len();
-
-    let cache = AUDIT_CACHE.get_or_init(|| Mutex::new(None));
-    {
-        let g = cache.lock().unwrap();
-        if let Some((p, mt, ln, all)) = g.as_ref() {
-            if p.as_path() == log_path.as_path() && *mt == mtime && *ln == len {
-                return Ok(f(all));
-            }
-        }
-    }
-
-    let parsed = parse_all_entries(&log_path)?;
-    let out = f(&parsed);
-    *cache.lock().unwrap() = Some((log_path, mtime, len, parsed));
-    Ok(out)
+    with_entries(data_dir, f)
 }
 
 /// 把已解析条目聚合进日期桶与工具桶。纯聚合，不做 IO——单独抽出便于单测。
@@ -998,12 +1103,11 @@ fn aggregate_usage(all: &[AuditEntry], date_keys: &[String]) -> TokenUsageReport
 /// 上限 120 覆盖设置页热力图的 90 天视图；实际能取到多少天受审计日志保留期
 /// （`audit_retention_days`，默认 30）限制——窗口内没有数据的天就是 0，前端照实显示。
 ///
-/// 复用 `AUDIT_CACHE`（与日志页 read_page 同一份 (path,mtime,len) 缓存）：
+/// 复用 `AUDIT_CACHE`（与日志页 `read_page` 同一份增量缓存）：
 /// 首页用量卡 30s 轮询，稳态（日志未变）时零解析；日志活跃时与日志页共享同一次
-/// 全量解析成本。聚合本身在持锁内完成——遍历数千条只是内存计数，远快于重新解析。
+/// 增量解析。聚合本身在持锁内完成——遍历数千条只是内存计数，远快于重新解析。
 pub fn read_usage_report(data_dir: &Path, days: u32) -> Result<TokenUsageReport, String> {
     let days = days.clamp(1, 120) as usize;
-    let log_path = data_dir.join("audit.log");
 
     // 日期桶：旧→新，最后一天是今天。
     let today = Local::now().date_naive();
@@ -1016,48 +1120,9 @@ pub fn read_usage_report(data_dir: &Path, days: u32) -> Result<TokenUsageReport,
         })
         .collect();
 
-    if !log_path.exists() {
-        // 与 read_page 同策略：文件不存在先失效缓存，再返回全零报告。
-        if let Some(m) = AUDIT_CACHE.get() {
-            if let Ok(mut g) = m.lock() {
-                *g = None;
-            }
-        }
-        return Ok(aggregate_usage(&[], &date_keys));
-    }
-
-    let meta =
-        std::fs::metadata(&log_path).map_err(|e| format!("Failed to stat audit log: {e}"))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let len = meta.len();
-
-    // 判命中与聚合在同一次持锁内完成（与 read_page 同样的 TOCTOU 防线）。
-    let cache = AUDIT_CACHE.get_or_init(|| Mutex::new(None));
-    let hit: Option<TokenUsageReport> = {
-        let g = cache.lock().unwrap();
-        match g.as_ref() {
-            Some((p, mt, ln, all))
-                if p.as_path() == log_path.as_path() && *mt == mtime && *ln == len =>
-            {
-                Some(aggregate_usage(all, &date_keys))
-            }
-            _ => None,
-        }
-    };
-    if let Some(report) = hit {
-        return Ok(report);
-    }
-
-    // 未命中：全量解析 → 聚合 → 回填缓存。
-    let parsed = parse_all_entries(&log_path)?;
-    let report = aggregate_usage(&parsed, &date_keys);
-    *cache.lock().unwrap() = Some((log_path, mtime, len, parsed));
-    Ok(report)
+    // 判命中、补增量、聚合都在 `with_entries` 的同一次持锁内完成；文件不存在时它
+    // 顺手失效缓存并给空切片，聚合出来就是全零报告（与旧行为一致）。
+    with_entries(data_dir, |all| aggregate_usage(all, &date_keys))
 }
 
 #[cfg(test)]
@@ -1713,6 +1778,158 @@ mod tests {
         let again = read_page(&dir, 1, 50).expect("read again");
         assert_eq!(again.total, page.total);
         assert_eq!(again.entries[0].tool, page.entries[0].tool);
+        let _ = clear_all(&dir);
+    }
+
+    /// 🔴 事件合并的**策略真值表**：这张表就是「多 agent 不卡」的核心开关。
+    ///
+    /// 三条约束各自对应一个曾经的（或差点变成的）线上问题：
+    /// 1. **没订阅 ⇒ 一条都不发**。Tauri 的 emit 不看有没有监听者，若这里放行，
+    ///    用户停在别的页面时也会为每条审计付一次「WebView 执行 JS」（macOS 上是
+    ///    WebContent 进程的 JS 线程），多 agent 必然打满。默认值必须是关。
+    /// 2. **无窗口 ⇒ 不发**。单测/无 GUI 环境注入不到 `AppHandle`。
+    /// 3. **已有在飞 ⇒ 吸收**。这就是「合并」本身：一串突发事件被同一个尾部延迟任务吃掉。
+    ///
+    /// 变异验证：把 `should_schedule` 里的 `stream_on &&` 去掉（即「不管有没有订阅都发」），
+    /// 第一条断言必须 FAILED。
+    #[test]
+    fn notify_scheduling_truth_table() {
+        // 没订阅：一律不发（含「有窗口」「有在飞」两种额外状态）。
+        assert!(!should_schedule(false, true, false));
+        assert!(!should_schedule(false, true, true));
+        assert!(!should_schedule(false, false, false));
+        // 订阅了但没有窗口（单测 / 无 GUI）：不发。
+        assert!(!should_schedule(true, false, false));
+        assert!(!should_schedule(true, false, true));
+        // 订阅 + 有窗口 + 空闲：发。
+        assert!(should_schedule(true, true, false));
+        // 订阅 + 有窗口 + 已有任务在飞：吸收，不再起第二个（合并）。
+        assert!(!should_schedule(true, true, true));
+    }
+
+    /// 读当前缓存里 audit.log 已解析到的偏移（未建立缓存时 None）。
+    fn cached_consumed(dir: &std::path::Path) -> Option<u64> {
+        let cache = AUDIT_CACHE.get()?;
+        let g = cache.lock().ok()?;
+        g.get(&dir.join("audit.log")).map(|st| st.consumed)
+    }
+
+    fn mk_entry(tool: &str) -> AuditEntry {
+        new_entry(
+            tool, "{}", true, None, None, None, None, None, None, None, None, None,
+        )
+    }
+
+    /// 🔴 增量解析：追加一条只解析**新增那段**，且 consumed 必须推进到文件末尾。
+    ///
+    /// 这条同时钉住「稳态零解析」的前提：`consumed == len` 才可能跳过 IO。
+    /// 若哪天有人把 consumed 写成了固定值 / 不推进，这里立刻红。
+    #[test]
+    fn incremental_read_advances_consumed_to_eof() {
+        let dir = tmp_data_dir("incr");
+        let _ = clear_all(&dir);
+        write_audit_log(&dir, &mk_entry("a")).expect("write a");
+
+        let p1 = read_page(&dir, 1, 50).expect("read 1");
+        assert_eq!(p1.total, 1);
+        let len1 = std::fs::metadata(dir.join("audit.log"))
+            .expect("meta")
+            .len();
+        assert_eq!(
+            cached_consumed(&dir),
+            Some(len1),
+            "首次解析后 consumed 必须等于文件长度（否则稳态永远无法命中）; len={len1} content={:?}",
+            std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default()
+        );
+
+        write_audit_log(&dir, &mk_entry("b")).expect("write b");
+        let p2 = read_page(&dir, 1, 50).expect("read 2");
+        assert_eq!(p2.total, 2, "追加的一条必须被增量补进来");
+        assert_eq!(p2.entries[0].tool, "b");
+        let len2 = std::fs::metadata(dir.join("audit.log"))
+            .expect("meta")
+            .len();
+        assert_eq!(cached_consumed(&dir), Some(len2));
+        let _ = clear_all(&dir);
+    }
+
+    /// 🔴 **半行不能被吞进 consumed**（这是增量解析最容易写错、后果最隐蔽的一条）。
+    ///
+    /// 场景：`BufWriter` 的 8KB 缓冲在一条 JSON 中间被 flush，文件末尾躺着半行。
+    /// 若实现把「读到的全部字节」都算作已消费，这条审计解析失败被静默丢弃，且
+    /// 偏移已越过它 ⇒ **永远不会再被读到**（日志页丢条目，且只在多 agent 高频写时出现）。
+    ///
+    /// 正确行为：consumed 停在最后一个 `\n` 之后；等后半行写完后能正常读出来。
+    ///
+    /// 变异验证：把 `read_entries_from` 里的 `rposition(|b| *b == b'\n')` 改成
+    /// `Some(buf.len() - 1)`（即「读到哪算到哪」）——本用例必须在第二次断言处 FAILED。
+    #[test]
+    fn partial_trailing_line_is_not_consumed_then_appears() {
+        use std::io::Write as _;
+        let dir = tmp_data_dir("partial");
+        let _ = clear_all(&dir);
+        write_audit_log(&dir, &mk_entry("first")).expect("write first");
+        let boundary = std::fs::metadata(dir.join("audit.log"))
+            .expect("meta")
+            .len();
+
+        // 半行：合法 JSON 的前半截，故意不带换行。
+        let head = r#"{"timestamp":"2026-12-01T10:00:00+08:00","tool":"half","params":"{}","success":true"#;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("audit.log"))
+                .expect("open append");
+            f.write_all(head.as_bytes()).expect("write half");
+            f.flush().expect("flush");
+        }
+
+        let p = read_page(&dir, 1, 50).expect("read partial");
+        assert_eq!(p.total, 1, "半行不能被当成一条审计");
+        assert_eq!(
+            cached_consumed(&dir),
+            Some(boundary),
+            "consumed 必须停在最后一个换行之后，绝不能吞掉半行"
+        );
+
+        // 补完后半截 → 那条必须能读出来（这条断言就是「吞掉半行」的照妖镜）。
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("audit.log"))
+                .expect("open append 2");
+            f.write_all(b"}\n").expect("write tail");
+            f.flush().expect("flush tail");
+        }
+        let p2 = read_page(&dir, 1, 50).expect("read completed");
+        assert_eq!(p2.total, 2, "补全后的那条审计必须出现在日志里");
+        assert_eq!(p2.entries[0].tool, "half");
+        let _ = clear_all(&dir);
+    }
+
+    /// 🔴 文件被截断/清空后必须重建，不能拿着 `consumed` 返回旧快照。
+    ///
+    /// 判据：`consumed > len` 走重建分支。假如实现只判「相等就命中、不等就增量」，
+    /// 截断后会 seek 到一个越界偏移读回空、却保留旧 entries ⇒ 日志页显示已删除的条目。
+    #[test]
+    fn truncated_log_rebuilds_instead_of_serving_stale() {
+        let dir = tmp_data_dir("trunc");
+        let _ = clear_all(&dir);
+        for t in ["x", "y", "z"] {
+            write_audit_log(&dir, &mk_entry(t)).expect("write");
+        }
+        assert_eq!(read_page(&dir, 1, 50).expect("read 3").total, 3);
+
+        // 原地截断（模拟外部工具 / 日志轮转把文件清空），长度变成 0 < consumed。
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dir.join("audit.log"))
+            .expect("truncate");
+
+        let p = read_page(&dir, 1, 50).expect("read after truncate");
+        assert_eq!(p.total, 0, "截断后必须重建，不得返回旧快照");
+        assert!(p.entries.is_empty());
         let _ = clear_all(&dir);
     }
 

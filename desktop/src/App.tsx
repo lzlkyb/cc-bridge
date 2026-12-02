@@ -523,8 +523,10 @@ function AppContent() {
           </TabsContent>
           <TabsContent value="log" keepMounted className="h-full overflow-hidden">
             <Suspense fallback={<TabFallback kind="table" />}>
-              {/* highlightAnchor 传同一份 pendingAnchor：本页只认 "perf"（展开性能面板）。 */}
-              <LogTab highlightAnchor={pendingAnchor} />
+              {/* highlightAnchor 传同一份 pendingAnchor：本页只认 "perf"（展开性能面板）。
+                  active 必须传：本页 keepMounted（切走不卸载），只有它能让日志页
+                  在用户不在本页时关掉审计事件流与兜底轮询。 */}
+              <LogTab highlightAnchor={pendingAnchor} active={activeTab === "log"} />
             </Suspense>
           </TabsContent>
           {/* 终端常驻挂载：切 app tab 用 CSS 隐藏而非卸载，保活 SSH 会话。

@@ -13,7 +13,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -133,8 +133,36 @@ pub fn annotations_for(name: &str) -> Option<Value> {
 }
 
 /// All registered tools. The ONLY place that lists tools — one line per tool.
-/// Returns an owned `Vec` because `schema` is derived at runtime (not a `&'static`).
-pub fn all_tools() -> Vec<ToolSpec> {
+///
+/// ## 🔴 为什么是 `&'static [ToolSpec]` 而不是每次新建 `Vec`
+///
+/// `schema` 由 `XxxArgs::schema()` **运行时**构建（`macros/src/lib.rs`，每次新建 `Map` 并逐字段
+/// insert），30+ 个工具全量重建实测 **491µs（release）/ 2134µs（debug）**。而这是每条
+/// `tools/call`、每条 `tools/list`、以及 `batch` 的**每个子操作**都会走的热路径
+/// （`http.rs:1130/1288`、`batch.rs:71/184`）——1000 QPS 下约半个 CPU 核纯烧在
+/// 「反复生成同一份常量数据」上。同一文件里 `WRITE_SET` 早已用 `OnceLock` 缓存，
+/// 这里只是把同一个模式套到列表本身。
+///
+/// ## 🔴 缓存的合法前提（改动前必读）
+///
+/// `ToolSpec` 的全部字段都是 `&'static str` / `bool` / `Value` / fn 指针，**没有生命周期
+/// 参数，也没有 `Rc`/`RefCell`**，所以 `Vec<ToolSpec>` 放 `OnceLock` 合法且 `Sync`。
+///
+/// 更要紧的是**语义**前提：这份 schema 必须与「谁在调用」无关。
+/// - `run_command` 的描述是**在 `get_tool_definitions` 里按 `shell_type` 替换**的
+///   （`http.rs:1288` 那段 `Cow`），不在 `schema` 里 ⇒ 不会串味；
+/// - `change_sets` 是按请求过滤掉的（同处 `.filter(|t| journal || ...)`），也是**读侧过滤**。
+///
+/// 因此：**任何「按会话/配置定制 schema」的新需求，必须继续做成读侧覆盖，不许往
+/// `register_tool!` 的 schema 里塞运行时状态**，否则这个缓存会把第一个调用者的配置
+/// 固化成所有人的默认值。守卫测试见本文件 `all_tools_is_cached_not_rebuilt`。
+pub fn all_tools() -> &'static [ToolSpec] {
+    static TOOLS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    TOOLS.get_or_init(build_tools).as_slice()
+}
+
+/// The actual list. Called exactly once per process via [`all_tools`]'s `OnceLock`.
+fn build_tools() -> Vec<ToolSpec> {
     vec![
         register_tool!(
             list_allowed_roots,
@@ -306,7 +334,7 @@ mod tests {
         // 2) Every tool: non-empty name + description + an object schema with a
         //    `properties` object (may legitimately be empty — e.g. list_allowed_roots
         //    takes no args). Type must always be "object".
-        for t in &tools {
+        for t in tools {
             assert!(!t.name.is_empty(), "tool name must not be empty");
             assert!(
                 !t.desc.is_empty(),
@@ -452,6 +480,26 @@ mod tests {
         // （`notifications`，CI 用 --no-default-features 跑），末尾随 feature 变。
     }
 
+    /// 🔴 `all_tools()` 必须是**同一份缓存**，不是每次重建。
+    ///
+    /// 判据用指针相等（`ptr::eq`），不用耗时——耗时断言在高负载 CI 上会抖，
+    /// 而「两次调用是不是同一块内存」是确定性的、且正是性能收益的来源。
+    ///
+    /// 变异验证（必须看到 FAILED）：把 `all_tools` 的实现改成
+    /// `Box::leak(build_tools().into_boxed_slice())`——它能编译、行为也正确，
+    /// 只是每次返回新分配 ⇒ 本断言红。若改成直接返回 `Vec` 则是编译错误，
+    /// 那**不能**算变异验证通过（编译拦住的是类型，不是行为）。
+    #[test]
+    fn all_tools_is_cached_not_rebuilt() {
+        let a = all_tools();
+        let b = all_tools();
+        assert!(
+            std::ptr::eq(a.as_ptr(), b.as_ptr()),
+            "all_tools() 每次返回了不同内存 ⇒ OnceLock 缓存失效，30+ schema 又被重建了"
+        );
+        assert!(!a.is_empty(), "注册表不能为空");
+    }
+
     /// 🔴 `readOnlyHint` 清单必须与注册表对得上，且**不是** `is_write` 的反面。
     ///
     /// 这条测试存在的理由：`is_write` 与 `readOnlyHint` 看着是一对反义词，实际不是——
@@ -468,7 +516,7 @@ mod tests {
                 "annotations 清单里的 {name} 没有注册（改名/删工具后忘同步？）"
             );
         }
-        for t in &tools {
+        for t in tools {
             if READ_ONLY_TOOLS.contains(&t.name) {
                 assert!(
                     !t.is_write,

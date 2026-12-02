@@ -28,6 +28,7 @@ import { auditRowKey, perfSummaryLine } from "../../lib/logFormat";
 
 function LogTabImpl({
   highlightAnchor,
+  active = true,
 }: {
   /**
    * 跳转锚点。与设置页 / Header 安全徽章同一套机制（App 的 `pendingAnchor`）。
@@ -37,8 +38,17 @@ function LogTabImpl({
    * 再开一条平行管线会出现两套“跳转意图”要同步。
    */
   highlightAnchor?: { anchor: string; nonce: number } | null;
+  /**
+   * 本页当前是否**可见**（`activeTab === "log"`）。
+   *
+   * 🔴 必须传：本页是 `keepMounted` 的（切走不卸载，避免丢分页/筛选状态），
+   * 所以「挂载」≠「用户在看」。后端审计事件流与 60s 兜底轮询都要靠它关掉——
+   * 否则用户停在别的页面时仍在为每一批审计刷新、拉 50 行数据（多 agent 时每秒几十次）。
+   * 默认 `true` 只为让测试/孤立使用不必改签名；App 里恒传真实值。
+   */
+  active?: boolean;
 }) {
-  const audit = useAuditLog();
+  const audit = useAuditLog(active);
   const { page, pageSize, search, setSearch, setPage, setToolFilter, setStatusFilter, resetFilters, appHidden } = audit;
   const pageData = audit.data, refetch = audit.refetch;
   // 行骨架的延迟门：本地审计库通常几十毫秒返回，直接画九行灰条等于闪一下。
@@ -65,13 +75,15 @@ function LogTabImpl({
   }, [highlightAnchor?.anchor, highlightAnchor?.nonce, appHidden]);
 
   // 性能分析面板独立拉取最近 500 条（后端 page_size 上限），避免统计口径只覆盖当前分页页。
-  // 仅在面板展开时启用，关闭时不轮询、不占用请求。60s 兜底：新条目主要靠
-  // audit:appended 事件即时失效（见 useAuditLog），这里只防事件丢失。
+  // 仅在「面板展开 + 本页可见 + 窗口可见」时启用；任一不满足都不轮询、不占用请求。
+  // 60s 兜底：新条目主要靠 audit:appended 事件即时失效（见 useAuditLog，那边已按
+  // 5s 节流），这里只防事件丢失。
+  const perfVisible = showPerf && !appHidden && active;
   const { data: perfPage } = useQuery<AuditPage>({
     queryKey: ["auditLogPerf"],
     queryFn: () => invoke<AuditPage>("get_audit_log", { page: 1, page_size: 500 }),
-    enabled: showPerf && !appHidden,
-    refetchInterval: appHidden ? false : 60000,
+    enabled: perfVisible,
+    refetchInterval: perfVisible ? 60000 : false,
   });
   const perfEntries = perfPage?.entries ?? entries;
   // 一键回滚 / 变更 Diff 的弹窗状态（指向被点击的审计条目）。

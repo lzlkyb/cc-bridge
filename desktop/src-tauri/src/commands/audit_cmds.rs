@@ -55,11 +55,24 @@ pub async fn get_audit_export(
     .map_err(|e| e.to_string())?
 }
 
+/// 订阅/取消订阅 `audit:appended` 事件流（日志页挂载且窗口可见时开，离开即关）。
+///
+/// 🔴 **为什么是「订阅制」而不是「一直发、前端自己防抖」**：`emit` 是「每个 WebView 执行
+/// 一段 JS」，macOS 上跑在 WebContent 进程、Windows 上落在 UI 线程的消息泵里，都是单线程
+/// 资源；多 agent 时审计每秒几十~几百条，而 Tauri 的 emit **不看有没有监听者**。
+/// 关掉之后这条链在本进程内零成本（见 `audit::set_audit_stream` 的注释）。
+///
+/// 幂等：重复开/关都是覆盖语义，前端不必判断当前状态。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_audit_stream(on: bool) {
+    audit::set_audit_stream(on);
+}
+
 /// 连接页「最近活动」：尾部读取最近 n 条审计（默认 3）。
 ///
-/// 🔴 **不能用 `get_audit_log` 代替**：那条路径的缓存键含 mtime/len，而审计是追加写，
-/// 远程一活跃就次次缓存未命中 → 全量重解析整个 audit.log。连接页是默认停留页，
-/// 按 5s 轮询会把它变成持续的 CPU 与内存开销。详见 `audit::read_recent_tail` 头注释。
+/// 🔴 **不能用 `get_audit_log` 代替**：`read_filtered_page` 会为了「总数/工具清单」持有
+/// 整份解析快照，连接页是**默认停留页**，没必要为 3 条记录把整个缓存建起来。
+/// 详见 `audit::read_recent_tail` 头注释（O(窗口) 而非 O(文件)）。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_recent_activity(
     state: State<'_, Arc<AppState>>,

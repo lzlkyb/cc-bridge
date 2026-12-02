@@ -1128,7 +1128,7 @@ pub async fn dispatch_tool(
     // 数据驱动：从注册表查找工具并分发（registry.rs 单点维护，加工具不再改此 match）。
     // 查找带前缀容错（见 resolve_tool_name），只读/写判断与分发都用解析后的真名。
     let tools = crate::mcp::tools::registry::all_tools();
-    let spec = resolve_tool_name(name, &tools).ok_or_else(|| format!("Unknown tool: {name}"))?;
+    let spec = resolve_tool_name(name, tools).ok_or_else(|| format!("Unknown tool: {name}"))?;
     // 只读模式：拒绝一切写操作（默认关闭）。读取/列目录/搜索/分析不受影响。
     // 写工具集合由 registry 单一来源驱动（下方一次性缓存），不再硬编码常量，
     // 避免日后新增写工具只改 registry 漏改此处导致只读模式失效。
@@ -2909,31 +2909,31 @@ mod over_wire_tests {
         let tools = crate::mcp::tools::registry::all_tools();
         // 精确名直接命中，不走剥离。
         assert_eq!(
-            resolve_tool_name("search_files", &tools)
+            resolve_tool_name("search_files", tools)
                 .expect("search_files 应存在")
                 .name,
             "search_files"
         );
         // 审计日志实锤的前缀形态。
         assert_eq!(
-            resolve_tool_name("mcp__cc-bridge__search_files", &tools)
+            resolve_tool_name("mcp__cc-bridge__search_files", tools)
                 .expect("前缀名应被剥离解析")
                 .name,
             "search_files"
         );
         // 工具名本身以 mcp_ 开头（mcp_proxy / mcp_list_servers）不与此机制冲突。
         assert_eq!(
-            resolve_tool_name("mcp__cc-bridge__mcp_proxy", &tools)
+            resolve_tool_name("mcp__cc-bridge__mcp_proxy", tools)
                 .expect("mcp_proxy 前缀名应被解析")
                 .name,
             "mcp_proxy"
         );
         // 前缀形态但真名不存在 → None（报 Unknown tool 时保留原始名，便于排错）。
-        assert!(resolve_tool_name("mcp__cc-bridge__no_such_tool", &tools).is_none());
+        assert!(resolve_tool_name("mcp__cc-bridge__no_such_tool", tools).is_none());
         // 畸形前缀：无第二段 / 空真名 → None。
-        assert!(resolve_tool_name("mcp__", &tools).is_none());
-        assert!(resolve_tool_name("mcp__x__", &tools).is_none());
-        assert!(resolve_tool_name("mcp__nodoubleunder", &tools).is_none());
+        assert!(resolve_tool_name("mcp__", tools).is_none());
+        assert!(resolve_tool_name("mcp__x__", tools).is_none());
+        assert!(resolve_tool_name("mcp__nodoubleunder", tools).is_none());
     }
 
     /// SSE 握手拒绝错误 token。
