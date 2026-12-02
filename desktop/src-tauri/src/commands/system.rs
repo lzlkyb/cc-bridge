@@ -12,6 +12,8 @@
 // mac 上这个 trait 不存在，不门控则 `--no-default-features` 的 mac clippy 直接报错。
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 
 #[tauri::command]
 pub fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
@@ -83,49 +85,96 @@ fn create_desktop_shortcut_impl(_app: tauri::AppHandle) -> Result<(), String> {
     Err("桌面快捷方式仅 Windows 支持；macOS 请把 cc-bridge.app 拖到 Dock 或从启动台打开".into())
 }
 
-/// 复用系统 WScript.Shell COM（零 Rust 依赖，守规则8），普通用户权限即可，
-/// 桌面为当前用户可写目录，无需 UAC 提权。用户确认：已存在同名 lnk 直接覆盖。
-/// 桌面路径优先取 USERPROFILE\Desktop，失败回退 Tauri desktop_dir()。
+/// 桌面快捷方式的显示名。与 `installer-hooks.nsh` 的 POSTINSTALL 改名逻辑必须一致。
+///
+/// 🔴 `productName` 保持 `cc-bridge` 不动：改它会牵动安装目录、卸载注册表 DisplayName、
+/// macOS 的 `.app` 名与 build.yml 里 6+ 处写死的路径。这里只让桌面图标叫品牌名。
 #[cfg(windows)]
-fn create_desktop_shortcut_impl(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri::Manager; // app.path()；仅此处需要，见文件顶部 use 行的注释
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位自身路径: {e}"))?;
-    let exe_str = exe.to_string_lossy().into_owned();
-    let dir_str = exe
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or("")
-        .to_string();
+const DESKTOP_SHORTCUT: &str = "CC Bridge.lnk";
+#[cfg(windows)]
+const LEGACY_DESKTOP_SHORTCUT: &str = "cc-bridge.lnk";
 
-    // 桌面路径：优先 USERPROFILE\Desktop（不依赖 Tauri path 插件，最稳）；
-    // 失败则回退到 Tauri 的 desktop_dir() 解析。
-    let desktop = std::env::var("USERPROFILE")
-        .map(|u| std::path::Path::new(&u).join("Desktop"))
-        .or_else(|_| {
-            app.path()
-                .desktop_dir()
-                .map(|p| p.to_path_buf())
-                .map_err(|e| format!("无法解析桌面目录: {e}"))
-        })
-        .map_err(|e| e.to_string())?;
-    let lnk_path = desktop.join("cc-bridge.lnk");
-    let lnk_str = lnk_path.to_string_lossy().into_owned();
+#[cfg(windows)]
+fn ps_quote(s: &str) -> String {
+    // 单引号 PowerShell 字符串：路径里的单引号写成两个（反斜杠在其中是字面量）。
+    s.replace('\'', "''")
+}
 
-    // 单引号 PowerShell 字符串：路径中的单引号转义为两个单引号（反斜杠在单引号中即字面量）。
-    let ps = format!(
+/// 设置页「创建桌面快捷方式」按钮的 PowerShell 脚本。
+///
+/// 抽成纯函数是为了可测：COM / WScript.Shell 在单测里造不出来，但「旧图标改名前
+/// 是否校验了目标、会不会覆盖用户自己的同名文件」恰恰是最容易写错的一环。
+///
+/// 三段语义：① 旧 `cc-bridge.lnk` 若确实指向本程序就改名（Rename 保留 .lnk 的
+/// AppUserModelId 与用户改过的图标/兼容性设置）；② 新名若已被别人的快捷方式占用
+/// 就抛错，绝不覆盖；③ 最后确保 `CC Bridge.lnk` 指向当前 exe。
+#[cfg(windows)]
+fn build_shortcut_script(desktop: &Path, exe: &Path, work_dir: &Path) -> String {
+    let old = desktop.join(LEGACY_DESKTOP_SHORTCUT);
+    let new = desktop.join(DESKTOP_SHORTCUT);
+    format!(
         "$ws=New-Object -ComObject WScript.Shell; \
-         $lnk=$ws.CreateShortcut('{lnk}'); \
-         $lnk.TargetPath='{exe}'; \
+         $exe='{exe}'; $old='{old}'; $new='{new}'; $dir='{dir}'; \
+         if ((Test-Path -LiteralPath $old) -and ($ws.CreateShortcut($old).TargetPath -eq $exe)) {{ \
+           if (Test-Path -LiteralPath $new) {{ \
+             if ($ws.CreateShortcut($new).TargetPath -eq $exe) {{ Remove-Item -LiteralPath $old -Force }} \
+           }} else {{ Rename-Item -LiteralPath $old -NewName '{newname}' -Force -ErrorAction SilentlyContinue }} \
+         }}; \
+         if ((Test-Path -LiteralPath $new) -and ($ws.CreateShortcut($new).TargetPath -ne $exe)) {{ \
+           throw '桌面已存在同名 CC Bridge 快捷方式且不属于本程序，未覆盖' \
+         }}; \
+         $lnk=$ws.CreateShortcut($new); \
+         $lnk.TargetPath=$exe; \
          $lnk.IconLocation='{exe},0'; \
-         $lnk.Description='cc-bridge'; \
-         $lnk.WorkingDirectory='{dir}'; \
+         $lnk.Description='CC Bridge'; \
+         $lnk.WorkingDirectory=$dir; \
          $lnk.Save()",
-        lnk = lnk_str.replace('\'', "''"),
-        exe = exe_str.replace('\'', "''"),
-        dir = dir_str.replace('\'', "''"),
-    );
+        exe = ps_quote(&exe.to_string_lossy()),
+        old = ps_quote(&old.to_string_lossy()),
+        new = ps_quote(&new.to_string_lossy()),
+        newname = ps_quote(DESKTOP_SHORTCUT),
+        dir = ps_quote(&work_dir.to_string_lossy()),
+    )
+}
+
+/// 启动时的**一次性**迁移脚本：只把旧图标改名，不新建。
+///
+/// 覆盖安装器钩子管不到的两种场景：首次交互安装时用户在 finish 页勾选了
+/// 「创建桌面快捷方式」（那个回调在 POSTINSTALL 之后才执行），以及装着旧版、
+/// 暂时没升级的存量用户。绝不覆盖别人的同名文件，也绝不给删掉图标的用户
+/// 硬塞一个回来。
+#[cfg(windows)]
+fn build_migration_script(desktop: &Path, exe: &Path) -> String {
+    let old = desktop.join(LEGACY_DESKTOP_SHORTCUT);
+    let new = desktop.join(DESKTOP_SHORTCUT);
+    format!(
+        "$ws=New-Object -ComObject WScript.Shell; \
+         $exe='{exe}'; $old='{old}'; $new='{new}'; \
+         if ((Test-Path -LiteralPath $old) -and ($ws.CreateShortcut($old).TargetPath -eq $exe)) {{ \
+           if (-not (Test-Path -LiteralPath $new)) {{ \
+             Rename-Item -LiteralPath $old -NewName '{newname}' -Force -ErrorAction SilentlyContinue \
+           }} elseif ($ws.CreateShortcut($new).TargetPath -eq $exe) {{ \
+             Remove-Item -LiteralPath $old -Force \
+           }} \
+         }}",
+        exe = ps_quote(&exe.to_string_lossy()),
+        old = ps_quote(&old.to_string_lossy()),
+        new = ps_quote(&new.to_string_lossy()),
+        newname = ps_quote(DESKTOP_SHORTCUT),
+    )
+}
+
+#[cfg(windows)]
+fn desktop_dir() -> Result<PathBuf, String> {
+    // 与旧实现一致：优先 USERPROFILE\Desktop，不依赖 Tauri path 插件。
+    std::env::var("USERPROFILE")
+        .map(|u| Path::new(&u).join("Desktop"))
+        .map_err(|e| format!("无法解析桌面目录: {e}"))
+}
+
+#[cfg(windows)]
+fn run_shortcut_powershell(script: &str) -> Result<(), String> {
     let mut cmd = std::process::Command::new("powershell");
-    #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：隐藏 powershell 控制台窗口，避免闪黑框
     cmd.args([
         "-NoProfile",
@@ -133,16 +182,16 @@ fn create_desktop_shortcut_impl(app: tauri::AppHandle) -> Result<(), String> {
         "-WindowStyle",
         "Hidden",
         "-Command",
-        &ps,
+        script,
     ]);
     let out = crate::child_proc::output_with_timeout(
         &mut cmd,
         // 建一个 .lnk 实测不到 1s；15s 是给慢盘 / 杀软扫描留的余量。关键是有上限：
         // `create_desktop_shortcut` 是 **sync 命令**（跑在主线程），`output()` 没有
-        // 超时时 powershell 一卡，整个窗口就被判「未响应」。
+        // 超时时 powershell 一卡，整个窗口就被判「未响应」。启动迁移走后台线程，同理。
         std::time::Duration::from_secs(15),
     )
-    .map_err(|e| format!("创建快捷方式失败: {e}"))?;
+    .map_err(|e| format!("创建桌面快捷方式失败: {e}"))?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if msg.is_empty() {
@@ -152,6 +201,115 @@ fn create_desktop_shortcut_impl(app: tauri::AppHandle) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// 复用系统 WScript.Shell COM（零 Rust 依赖，守规则8），普通用户权限即可，
+/// 桌面为当前用户可写目录，无需 UAC 提权。
+#[cfg(windows)]
+fn create_desktop_shortcut_impl(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager; // app.path()；仅此处需要，见文件顶部 use 行的注释
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位自身路径: {e}"))?;
+    let work_dir = exe.parent().unwrap_or_else(|| Path::new(""));
+    let desktop = desktop_dir().or_else(|_| {
+        app.path()
+            .desktop_dir()
+            .map(|p| p.to_path_buf())
+            .map_err(|e| format!("无法解析桌面目录: {e}"))
+    })?;
+    run_shortcut_powershell(&build_shortcut_script(&desktop, &exe, work_dir))
+}
+
+/// 启动时把旧版安装留下的 `cc-bridge.lnk` 改成 `CC Bridge.lnk`。
+///
+/// 只在旧图标**还存在**时才起 PowerShell：改名是一次性的，稳态启动不该每次多起
+/// 一个进程。失败静默（由 main.rs 的调用点决定），一个图标的名字不值得让启动失败。
+#[cfg(windows)]
+pub fn migrate_desktop_shortcut() -> Result<(), String> {
+    let desktop = desktop_dir()?;
+    if !desktop.join(LEGACY_DESKTOP_SHORTCUT).exists() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位自身路径: {e}"))?;
+    run_shortcut_powershell(&build_migration_script(&desktop, &exe))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{
+        build_migration_script, build_shortcut_script, DESKTOP_SHORTCUT, LEGACY_DESKTOP_SHORTCUT,
+    };
+    use std::path::Path;
+
+    fn paths() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        (
+            Path::new(r"C:\Users\tester\Desktop").to_path_buf(),
+            Path::new(r"D:\soft\cc-bridge\cc-bridge-desktop.exe").to_path_buf(),
+            Path::new(r"D:\soft\cc-bridge").to_path_buf(),
+        )
+    }
+
+    /// 🔴 设置页按钮必须同时做三件事：认得新名、清掉旧名、改名前校验目标。
+    /// 变异验证：把 DESKTOP_SHORTCUT 改回 "cc-bridge.lnk" ⇒ 第一条断言 FAILED；
+    /// 删掉 `-eq $exe` ⇒ 第二条 FAILED。
+    #[test]
+    fn shortcut_script_renames_legacy_only_when_target_matches() {
+        let (desktop, exe, dir) = paths();
+        let script = build_shortcut_script(&desktop, &exe, &dir);
+        assert!(
+            script.contains("CC Bridge.lnk"),
+            "新显示名必须出现在脚本里：{script}"
+        );
+        assert!(
+            script.contains("cc-bridge.lnk"),
+            "旧图标必须被处理，否则点一次按钮桌面会有两个图标：{script}"
+        );
+        assert!(
+            script.contains("CreateShortcut($old).TargetPath -eq $exe"),
+            "旧图标改名前必须校验目标指向本程序：{script}"
+        );
+        assert!(
+            script.contains("Rename-Item"),
+            "改名要保留 .lnk 的 AppUserModelId，不能删了重建：{script}"
+        );
+        assert!(
+            script.contains("throw"),
+            "同名被别人占用时必须拒绝覆盖：{script}"
+        );
+        assert!(script.contains("Description='CC Bridge'"), "{script}");
+        assert_ne!(DESKTOP_SHORTCUT, LEGACY_DESKTOP_SHORTCUT);
+    }
+
+    /// 🔴 启动迁移只改名、不新建：不能给主动删掉图标的用户硬塞一个回来。
+    #[test]
+    fn migration_script_only_renames_and_checks_target() {
+        let (desktop, exe, _) = paths();
+        let script = build_migration_script(&desktop, &exe);
+        assert!(script.contains("CC Bridge.lnk"), "{script}");
+        assert!(script.contains("cc-bridge.lnk"), "{script}");
+        assert!(
+            script.contains("-eq $exe"),
+            "不能盲改用户桌面上的同名文件：{script}"
+        );
+        assert!(script.contains("Rename-Item"), "{script}");
+        assert!(
+            !script.contains(".Save()"),
+            "启动迁移不许创建新快捷方式：{script}"
+        );
+        assert!(
+            !script.contains("-NewName 'cc-bridge.lnk'"),
+            "不能把名字改回旧值：{script}"
+        );
+    }
+
+    /// 含单引号的路径不能把 PowerShell 字符串打断。
+    #[test]
+    fn paths_with_single_quotes_are_escaped() {
+        let desktop = Path::new(r"C:\Users\O'Brien\Desktop").to_path_buf();
+        let exe = Path::new(r"D:\it's\cc-bridge-desktop.exe").to_path_buf();
+        let script = build_shortcut_script(&desktop, &exe, exe.parent().unwrap());
+        assert!(script.contains("O''Brien"), "{script}");
+        assert!(script.contains("it''s"), "{script}");
+    }
 }
 
 /// Clipboard upload staging needs a real path for both SSH transports.

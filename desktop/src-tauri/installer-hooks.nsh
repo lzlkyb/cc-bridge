@@ -57,6 +57,37 @@
   ${Else}
     DetailPrint "写入防火墙规则未成功（通常是安装器未提权）。首次启动后在「连接」页点「一键修复」即可。"
   ${EndIf}
+
+  ; ─── 桌面快捷方式显示名：cc-bridge → CC Bridge ───
+  ; productName 保持 "cc-bridge" 不动：改它会牵动安装目录、卸载注册表 DisplayName、
+  ; macOS 的 .app 名，以及 build.yml 里 6+ 处写死的 cc-bridge.app 路径。这里只改
+  ; 桌面图标的名字，安装目录与开始菜单维持原样。
+  ;
+  ; 时序（本机 Tauri CLI 2.12.4 的 installer.nsi）：CreateOrUpdateDesktopShortcut
+  ; 在 NSIS_HOOK_POSTINSTALL 之前调用，所以这里能拿到刚创建/已存在的 cc-bridge.lnk。
+  ; 更新模式 /UPDATE 下那个函数会直接 Return（不重建快捷方式），但本钩子照样执行
+  ; ⇒ 存量用户升级时正好在这里完成改名。
+  ;
+  ; 用 Rename 而不是 Delete + CreateShortcut：保留 .lnk 里模板写好的 AppUserModelId
+  ; 以及用户可能改过的图标/兼容性设置。只处理目标确实指向本程序的旧图标。
+  !insertmacro IsShortcutTarget "$DESKTOP\cc-bridge.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $R0
+  ${If} $R0 = 1
+    ${If} ${FileExists} "$DESKTOP\CC Bridge.lnk"
+      ; 已经改过名：只有新图标也指向本程序时才删旧名，绝不误删用户自己的文件。
+      !insertmacro IsShortcutTarget "$DESKTOP\CC Bridge.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      Pop $R1
+      ${If} $R1 = 1
+        Delete "$DESKTOP\cc-bridge.lnk"
+      ${EndIf}
+    ${Else}
+      ClearErrors
+      Rename "$DESKTOP\cc-bridge.lnk" "$DESKTOP\CC Bridge.lnk"
+      ${If} ${Errors}
+        DetailPrint "桌面快捷方式改名失败，保留原名 cc-bridge。"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -65,4 +96,15 @@
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="cc-bridge" dir=in'
   Pop $0
+
+  ; 卸载时模板只删 productName 同名的 cc-bridge.lnk；品牌名的那个要自己清掉，
+  ; 否则卸载后桌面会留一个指向已删除 exe 的死图标。
+  ; /UPDATE 模式下模板自己也不删快捷方式，这里跟着跳过。
+  ${If} $UpdateMode <> 1
+    !insertmacro IsShortcutTarget "$DESKTOP\CC Bridge.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $R0
+    ${If} $R0 = 1
+      Delete "$DESKTOP\CC Bridge.lnk"
+    ${EndIf}
+  ${EndIf}
 !macroend

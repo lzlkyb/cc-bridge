@@ -522,6 +522,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // `audit::schedule_notify` 的注释（多 agent 时 emit 会打满 UI/JS 线程）。
             crate::audit::set_emit_handle(Some(app.handle().clone()));
 
+            // 桌面快捷方式改名迁移（仅 Windows）：安装器钩子只在安装/更新时执行，
+            // 首次交互安装时 finish 页勾选创建的图标、以及还没升级的存量用户要在这里兜底。
+            // 函数内部只在旧图标仍存在时才起 PowerShell（一次性），后台线程执行、失败静默
+            // —— 不为一个图标推迟窗口出现。`log::warn!` 写这里也进不了 app.log
+            // （DEFAULT_FILTER 基线是 error），所以干脆不记，避免制造「有日志」的错觉。
+            #[cfg(windows)]
+            std::thread::spawn(|| {
+                let _ = commands::migrate_desktop_shortcut();
+            });
+
             // 模型中转冷启动：开关为真就起监听。
             //
             // 🔴 必须 spawn 到异步运行时、且**不 await**：bind 虽然是毫秒级，但失败时
