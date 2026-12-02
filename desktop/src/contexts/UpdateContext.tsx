@@ -1,4 +1,5 @@
 import { useUpdateRestartSafety } from "../hooks/useUpdateRestartSafety";
+import { usePlatform } from "../hooks/usePlatform";
 import { restartBlockers, meetsUpdateMinimum, type UpdateActivity, type UpdatePresentation } from "../lib/updatePresentation";
 import { createContext, useContext, useState, useCallback, useEffect, useRef, type ReactNode } from "react";
 import { relaunch, exit } from "@tauri-apps/plugin-process";
@@ -108,12 +109,14 @@ export interface UpdateState {
    * 此时可能还没跑过一次完整的 `updater.check()`，而用户点「立即更新」不能等。
    */
   startForcedUpdate: () => Promise<void>;
-  installPreparedUpdate: () => Promise<void>;
+  /** `force=true`：用户在「仍有任务在运行」的提示下确认过。 */
+  installPreparedUpdate: (force?: boolean) => Promise<void>;
   autoPreload: boolean;
   setAutoPreload: (enabled: boolean) => void;
   refreshForcePolicy: () => Promise<void>;
   checkingPolicy: boolean;
   finishingWork: boolean;
+  /** 「保存当前工作」是否可用：强制态下恒为 true（5 分钟宽限可反复领，不设次数）。 */
   canFinishWork: boolean;
   workSeconds: number;
   finishCurrentWork: () => void;
@@ -241,6 +244,8 @@ const RESTART_TIMEOUT = "restart-timeout";
 // ─── Provider ────────────────────────────
 
 export function UpdateProvider({ children }: { children: ReactNode }) {
+  // 安装提示要按平台分叉（Windows 安装即退出、macOS 安装不重启），见 lib/platform.ts。
+  const platform = usePlatform();
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [progress, setProgress] = useState(0);
@@ -345,18 +350,26 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const lastPolicyCheckRef = useRef(0);
   const [finishingWork, setFinishingWork] = useState(false);
   const [workSeconds, setWorkSeconds] = useState(0);
-  const [workGraceUsed, setWorkGraceUsed] = useState(false);
   const workDeadlineRef = useRef<number | null>(null);
   const returnToUpdate = useCallback(() => {
     setFinishingWork(false);
   }, []);
+  /**
+   * 「保存当前工作」：收起遮罩，给 5 分钟回工作区关掉那些任务。
+   *
+   * 🔴 **每次点击都重新计时**（原来是 `??=`，一辈子只发一次宽限）。一次性版本有两个
+   * 连锁后果，都发生在用户最需要出口的时候：
+   * 1. 5 分钟一到，`remaining <= 0` ⇒ 本函数静默 `return`，点下去什么都不发生；
+   * 2. 同时 `canFinishWork` 的两个条件都为假 ⇒ 按钮**直接消失**，强制态只剩「退出软件」。
+   * 也就是「用掉一次宽限 = 永久失去回工作区的能力」，而遮罩还盖着，用户只能杀进程。
+   *
+   * 放宽不会让强制更新失效：宽限结束遮罩立刻回来（`returnToUpdate`），没有「本次不再提醒」
+   * 这种出口，想继续用就必须更新。重复给 5 分钟与「退出软件」是同一种成本，不如给得诚实。
+   */
   const finishCurrentWork = useCallback(() => {
     if (!forceActiveRef.current) return;
-    workDeadlineRef.current ??= Date.now() + WORK_GRACE_MS;
-    const remaining = Math.ceil((workDeadlineRef.current - Date.now()) / 1000);
-    if (remaining <= 0) return;
-    setWorkGraceUsed(true);
-    setWorkSeconds(remaining);
+    workDeadlineRef.current = Date.now() + WORK_GRACE_MS;
+    setWorkSeconds(Math.ceil(WORK_GRACE_MS / 1000));
     setFinishingWork(true);
   }, []);
   const workGraceActive = workSeconds > 0;
@@ -390,7 +403,6 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       else if (wasForced) {
         forcedAttemptRef.current = null;
         workDeadlineRef.current = null;
-        setWorkGraceUsed(false);
         setWorkSeconds(0);
         returnToUpdate();
       }
@@ -568,7 +580,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     void requestPreparation(false, minimum);
   }, [status, forceVerdict, autoPreload, requestPreparation, portable]);
 
-  const installPreparedUpdate = useCallback(async () => {
+  const installPreparedUpdate = useCallback(async (force = false) => {
     const version = stagedRef.current;
     if (!version || installingRef.current || policyCheckingRef.current || !meetsUpdateMinimum(version, forceMinRef.current)) return;
     installingRef.current = true;
@@ -576,9 +588,17 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     setErrorCode(null);
     setStatus("installing");
     try {
-      const outcome = await invoke<"installed" | "launching" | "busy" | "unavailable">("install_prepared_update", { version });
+      const outcome = await invoke<"installed" | "launching" | "busy" | "unavailable" | "unverified">("install_prepared_update", { version, force });
       if (outcome === "busy") {
-        setError("暂时无法安装。请查看当前任务，稍后重试。");
+        // 说清「为什么」：只说「暂时无法安装」等于让用户猜。此时按钮已经是
+        // 「仍要更新」，所以文案要给出下一步，而不是让他反复点。
+        setError("仍有任务在运行。结束它们后再试，或点「仍要更新」直接安装。");
+        setStatus("staged");
+        await refreshSafety();
+      } else if (outcome === "unverified") {
+        // 后端读不到活动状态，拒绝盲目安装；但也不能把用户锁死在「检查任务中…」。
+        // 这一档下按钮是「仍要更新」，一次点击即明确同意（后端不再判定）。
+        setError("读不到当前任务状态。确认没有正在运行的任务后，点「仍要更新」。");
         setStatus("staged");
         await refreshSafety();
       } else if (outcome === "unavailable") {
@@ -949,7 +969,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <UpdateContext.Provider value={{ status, update, progress, progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, restarting, autoRestartIn, cancelAutoRestart, error, errorCode, errorToastAllowed, checkForUpdate, manualCheckForUpdate, downloadAndInstall, cancelPreparation, retryUpdate, canCancelPreparation: !cancelling, downloadPaused, portable, lastCheckedAt, restart, openUpdateNotes, dismissUpdate, isDismissed, manualCheck, acknowledgeUptodate: () => setManualCheck(false), forceUpdate, startForcedUpdate, quitApp, installPreparedUpdate, autoPreload, setAutoPreload, refreshForcePolicy: checkForcePolicy, checkingPolicy, finishingWork, canFinishWork: !workGraceUsed || workGraceActive, workSeconds, finishCurrentWork, returnToUpdate }}>
+    <UpdateContext.Provider value={{ status, update, progress, progressIndeterminate, bytesPerSec, downloadedBytes, totalBytes, restarting, autoRestartIn, cancelAutoRestart, error, errorCode, errorToastAllowed, checkForUpdate, manualCheckForUpdate, downloadAndInstall, cancelPreparation, retryUpdate, canCancelPreparation: !cancelling, downloadPaused, portable, lastCheckedAt, restart, openUpdateNotes, dismissUpdate, isDismissed, manualCheck, acknowledgeUptodate: () => setManualCheck(false), forceUpdate, startForcedUpdate, quitApp, installPreparedUpdate, autoPreload, setAutoPreload, refreshForcePolicy: checkForcePolicy, checkingPolicy, finishingWork, canFinishWork: forceUpdate.active, workSeconds, finishCurrentWork, returnToUpdate }}>
       {children}
       {restarting && <RestartOverlay current={update?.currentVersion} next={update?.version} />}
       <UpdateNotesDialog open={showNotes && !forceUpdate.active} update={update}
@@ -957,7 +977,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         onClose={closeUpdateNotes} onDownload={downloadAndInstall} onDismiss={dismissUpdate}
         onInstall={installPreparedUpdate} onRestart={restart} onRetry={retryUpdate} onRefreshSafety={rescanSafety} checkingPolicy={checkingPolicy}
         onQuit={quitApp}
-        onCancelDownload={cancelPreparation} cancelling={cancelling} portable={portable} />
+        onCancelDownload={cancelPreparation} cancelling={cancelling} portable={portable} platform={platform} />
     </UpdateContext.Provider>
   );
 }

@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { AVAILABLE_PRESENTATION, canRestart, type UpdatePresentation } from "../../lib/updatePresentation";
+import { AVAILABLE_PRESENTATION, canProceed, type UpdatePresentation } from "../../lib/updatePresentation";
 import { countReleaseItems, createUpdateNotesModel, type ReleaseContent, type UpdateNotesInfo } from "../../lib/updateNotes";
 import { Icon } from "../ui/icon";
 import { UpdateBrand } from "./UpdateBrand";
@@ -65,12 +65,12 @@ export function UpdateDialogContent({ update, process = AVAILABLE_PRESENTATION, 
     <div className="update-dialog-main">
     <header className="update-dialog-header">
       <h2>{process.status === "installing" ? "正在安装更新" : force ? "需要更新后才能继续使用" : process.status === "staged" ? "更新已就绪" : process.status === "ready" ? "更新已安装" : process.status === "downloading" || process.status === "verifying" ? "正在准备更新" : process.status === "error" ? "更新暂未完成" : "发现新版本"}</h2>
-      {process.status === "staged" && <p>{canRestart(process.safety) ? "安装包已提前下载，点击即可安装。" : "安装包已提前下载，任务结束后可安装。"}</p>}
+      {process.status === "staged" && <p>{process.safety.state === "checking" ? "安装包已提前下载，正在确认任务状态…" : canProceed(process.safety) ? "安装包已提前下载，点击即可安装。" : "安装包已提前下载，仍有任务在运行。"}</p>}
       {requirement && <p>最低支持版本 v{requirement.minimumVersion.replace(/^v/i, "")}</p>}
       {(date || latestCount > 0) && <p>{[date ? `${date}发布` : "", latestCount > 0 ? `${latestCount}条更新` : ""].filter(Boolean).join(" · ")}</p>}
     </header>
     <div className="update-dialog-scroll" tabIndex={0} role="region" aria-label="更新内容">
-      <UpdateProcess process={process} force={force} />
+      <UpdateProcess process={process} force={force} platform={actions.platform} />
       {requirement && <section className="update-release-summary" aria-label="更新原因"><p>{requirement.reason}</p></section>}
       {latest.summary.length > 0 && <section className="update-release-summary" aria-label="本次更新摘要">{latest.summary.map((text, index) => <p key={index}>{textContent(text)}</p>)}</section>}
       {cross && <section className="update-upgrade" aria-label="升级版本与更新范围">

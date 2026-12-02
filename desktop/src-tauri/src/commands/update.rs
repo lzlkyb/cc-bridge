@@ -9,7 +9,7 @@ use super::update_cache::{
     save_metadata, PackageDownloadError, PreparedUpdate,
 };
 use super::update_policy::parse_version;
-use super::update_safety::read_update_activity;
+use super::update_safety::{judge_install_logged, read_update_activity, InstallDecision};
 use super::update_sources::{check_sources, download_sources, updater, CheckError};
 use crate::state::AppState;
 
@@ -481,13 +481,22 @@ pub enum InstallOutcome {
     Launching,
     Busy,
     Unavailable,
+    /// 读不到活动状态（`update_activity` 失败）。与 `Busy` 分开，前端才能区分
+    /// 「确实有任务」和「探测坏了」—— 后者如果也回 `Busy`，强制更新遮罩会死锁在
+    /// 「重新检查任务」上（点多少次结论都不变）。
+    Unverified,
 }
 
+/// 应用已准备好的安装包。
+///
+/// `force`：用户在「仍有任务在运行」的提示下确认过。缺省（老前端不传）按 `false`
+/// 处理 —— 判定只会更保守，不会更激进。
 #[tauri::command]
 pub async fn install_prepared_update(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     version: String,
+    force: Option<bool>,
 ) -> Result<InstallOutcome, String> {
     let Some(_flight) = SingleFlight::acquire(&UPDATE_RUNNING) else {
         return Ok(InstallOutcome::Busy);
@@ -523,9 +532,19 @@ pub async fn install_prepared_update(
     let Some(payload) = payload else {
         return Ok(InstallOutcome::Unavailable);
     };
-    // Check after loading and verifying the bytes: work may have started while disk I/O ran.
-    if !read_update_activity(&state).await?.is_idle() {
-        return Ok(InstallOutcome::Busy);
+    // 判定放在读完并验签之后：磁盘 I/O 期间用户可能刚开了一轮对话。
+    //
+    // 与「重启」共用 `blocks_work_loss`（只拦会丢工作的四类活动），终端与中转请求
+    // 降为警告。曾经的 `is_idle()` 要求完全空闲，于是「开着终端」= 永远不能安装，
+    // 而界面上的「重新检查任务」点多少次结论都一样（2026-12-02 macOS 反馈）。
+    //
+    // 探测失败（None）单独回 `Unverified` 而不是 `Busy`：`Busy` 会让前端一直
+    // 显示「重新检查任务」，在强制更新遮罩上就是死锁。
+    let activity = read_update_activity(&state).await.ok();
+    match judge_install_logged(activity.as_ref(), force.unwrap_or(false)) {
+        InstallDecision::Proceed => {}
+        InstallDecision::Blocked => return Ok(InstallOutcome::Busy),
+        InstallDecision::Unverified => return Ok(InstallOutcome::Unverified),
     }
     let minimum = state
         .update_minimum

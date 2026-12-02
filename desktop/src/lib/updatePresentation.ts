@@ -67,9 +67,37 @@ export function activitySummary(activity: UpdateActivity): string {
   return [restartBlockers(activity), restartWarnings(activity)].filter(Boolean).join("、");
 }
 
-/** 严格口径：任何活动都算忙。「立即更新」（staged）用。 */
-export function canRestart(safety: RestartSafety): boolean {
-  return safety.state === "known" && !activitySummary(safety.activity);
+/**
+ * 「重新检查任务」点完之后的回执文案。
+ *
+ * 为什么需要它：这个按钮的动作是「再查一次」，而多数时候**结论不变** ⇒ 没有 diff ⇒
+ * 界面一个字都不动。用户看到的就是「点了没反应」，于是反复点，或者以为软件卡死。
+ * 回执必须回答两件事：确实查过了（时间感）、现在到底是什么状态（结论），
+ * 这样「还是原来那个按钮」才有解释。
+ *
+ * 三种终态都要有话说，尤其是 `unknown` —— 探测失败时如果只说「已检查」，
+ * 用户会以为「没有任务」，而按钮其实还是不可用（那是第二次死锁）。
+ */
+export function rescanSummary(safety: RestartSafety): string {
+  if (safety.state === "checking") return "正在重新检查…";
+  if (safety.state === "unknown") return "已重新检查，但仍读不到任务状态。";
+  const now = activitySummary(safety.activity);
+  return now ? `已重新检查：仍有 ${now}在运行。` : "已重新检查：当前没有运行中的任务。";
+}
+
+/**
+ * 「可以安装 / 可以重启」：**唯一**的判定入口。
+ *
+ * 只被会丢工作的四类活动拦住，终端与中转请求只算提示（见 `restartWarnings`）。
+ *
+ * ⚠ 这个名字曾经叫 `canRestart`，但它内部用的是 `activitySummary`（含终端与中转），
+ * 所以实际语义是**完全空闲**。于是「staged 走严格口径」这个错误在 2026-12-02
+ * 又踩了一次：开着 2 个 SSH 终端的用户，按钮永远是「重新检查任务」，点多少次结论
+ * 都不变。同一个错误在 11-30 的 `ready` 上已经出现过一次。
+ * 现在只有一个口径，名字必须说清它允许什么。
+ */
+export function canProceed(safety: RestartSafety): boolean {
+  return safety.state === "known" && !restartBlockers(safety.activity);
 }
 
 export function meetsUpdateMinimum(version?: string, minimum?: string | null): boolean {

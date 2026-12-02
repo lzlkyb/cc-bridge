@@ -2,6 +2,7 @@ import { Button } from "../ui/button";
 import { UpdateNotesDialog } from "./UpdateNotesDialog";
 import { friendlyError, useUpdate } from "../../contexts/UpdateContext";
 import { useUpdateRestartSafety } from "../../hooks/useUpdateRestartSafety";
+import { usePlatform } from "../../hooks/usePlatform";
 import { meetsUpdateMinimum, type UpdatePresentation } from "../../lib/updatePresentation";
 
 export function ForceUpdateGate() {
@@ -13,6 +14,7 @@ export function ForceUpdateGate() {
     cancelPreparation, canCancelPreparation, downloadPaused, portable, retryUpdate,
   } = useUpdate();
   const { safety, refresh } = useUpdateRestartSafety(forceUpdate.active && status !== "installing");
+  const platform = usePlatform();
   if (!forceUpdate.active) return null;
 
   if (finishingWork) {
@@ -56,5 +58,6 @@ export function ForceUpdateGate() {
     onCancelDownload={cancelPreparation}
     cancelling={!canCancelPreparation}
     portable={portable}
+    platform={platform}
   />;
 }

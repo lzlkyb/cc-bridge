@@ -76,6 +76,9 @@
 .update-dialog-footer { flex-shrink:0;margin: auto 34px 0;padding:17px 0 25px;border-top:1px solid hsl(var(--border)); }
 .update-restart-note { display:flex;align-items:flex-start;gap:7px;margin:0 0 15px;font-size:11px;line-height:1.75;color:hsl(var(--muted-foreground)); }
 .update-restart-note svg { margin-top:3px;flex-shrink:0; }
+/* 「重新检查任务」的回执：结论不变时也要有反馈，否则按钮看起来毫无作用。 */
+.update-rescan-receipt { display:flex;align-items:flex-start;gap:6px;margin:0 0 12px;font-size:11px;line-height:1.7;color:hsl(var(--muted-foreground)); }
+.update-rescan-receipt svg { margin-top:3px;flex-shrink:0;color:hsl(var(--success-ink)); }
 .update-dialog-actions { display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap; }
 .update-dialog-actions button { min-height:39px;font-size:12px;border-radius:10px; }
 .update-dialog-actions button:last-child { min-width:124px; }

@@ -9,8 +9,8 @@ import type { UpdateNotesInfo } from "../../lib/updateNotes";
 vi.mock("../../hooks/usePrefersReducedMotion", () => ({ usePrefersReducedMotion: () => true }));
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
-const close = vi.fn(), download = vi.fn(), dismiss = vi.fn(), restart = vi.fn(), retry = vi.fn(), refresh = vi.fn();
-const props = { open: true, update: { version: "99.0.0", currentVersion: "2.9.1", body: "### 亮点\n- **更稳定**：可靠复制\n### 修复\n- <img src=x onerror=alert(1)>" }, onClose: close, onDownload: download, onDismiss: dismiss };
+const close = vi.fn(), download = vi.fn(), dismiss = vi.fn(), restart = vi.fn(), retry = vi.fn(), refresh = vi.fn(), install = vi.fn();
+const props = { open: true, update: { version: "99.0.0", currentVersion: "2.9.1", body: "### 亮点\n- **更稳定**：可靠复制\n### 修复\n- <img src=x onerror=alert(1)>" }, onClose: close, onDownload: download, onDismiss: dismiss, onInstall: install };
 const button = (text: string) => [...document.querySelectorAll("button")].find(node => node.textContent?.includes(text))!;
 
 beforeEach(() => { vi.clearAllMocks(); root = createRoot(document.createElement("div")); });
@@ -80,15 +80,39 @@ describe("update dialog behavior", () => {
     expect(retry).toHaveBeenCalledOnce(); expect(download).not.toHaveBeenCalled();
   });
 
-  it("有中转请求时保留已就绪的安装包，提示用户等待请求结束", async () => {
+  it("只开着终端或有中转请求时不再阻断安装，直接给「立即更新」", async () => {
+    // 2026-12-02 的回归点：以前这两类算「忙」⇒ 按钮只能是「重新检查任务」，
+    // 点多少次结论都不变。现在与重启同档：只作为提示，不拦人。
     await mount(props.update, {
       ...AVAILABLE_PRESENTATION, status: "staged",
-      safety: { state: "known", activity: { conversations: 0, agents: 0, commands: 0, transfers: 0, relayRequests: 1 } },
+      safety: { state: "known", activity: { conversations: 0, agents: 0, commands: 0, transfers: 0, terminals: 2, terminalNames: ["prod", "test"], relayRequests: 1 } },
     });
-    expect(document.body.textContent).toContain("1 个中转请求仍在运行");
-    expect(document.body.textContent).toContain("任务结束后可安装");
-    expect(button("重新检查任务")).toBeTruthy();
+    expect(document.body.textContent).toContain("2 个 SSH 终端（prod、test）");
+    expect(document.body.textContent).toContain("1 个中转请求");
+    expect(button("重新检查任务")).toBeUndefined();
+    await act(async () => button("立即更新").click());
+    expect(install).toHaveBeenCalledWith(false);
+  });
+
+  it("仍有会话在跑时改给「仍要更新」，点一次即明确同意", async () => {
+    await mount(props.update, {
+      ...AVAILABLE_PRESENTATION, status: "staged",
+      safety: { state: "known", activity: { conversations: 1, agents: 0, commands: 0, transfers: 0 } },
+    });
+    expect(document.body.textContent).toContain("1 个对话仍在运行");
     expect(button("立即更新")).toBeUndefined();
+    await act(async () => button("仍要更新").click());
+    expect(install).toHaveBeenCalledWith(true);
+  });
+
+  it("读不到任务状态时也给「仍要更新」，不退回死循环按钮", async () => {
+    // 探测挂掉时若只给「重新检查任务」，在强制更新遮罩上就是死锁：
+    // 点多少次结论都是「读不到状态」。所以这一档的出口必须是能走下去的按钮。
+    await mount(props.update, { ...AVAILABLE_PRESENTATION, status: "staged", safety: { state: "unknown" } });
+    expect(document.body.textContent).toContain("暂时无法确认任务状态");
+    expect(button("重新检查任务")).toBeUndefined();
+    await act(async () => button("仍要更新").click());
+    expect(install).toHaveBeenCalledWith(true);
   });
 
   it("关闭不抑制当前版本，也不会触发下载", async () => {

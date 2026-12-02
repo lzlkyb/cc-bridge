@@ -478,9 +478,9 @@ describe("后台预下载", () => {
     await emit("update:staged", { ...available("3.5.0"), size: 12000 });
     expect(state().status).toBe("staged");
     expect(dialogOpen()).toBe(true);
-    expect(h.invoke).not.toHaveBeenCalledWith("install_prepared_update", { version: "3.5.0" });
+    expect(h.invoke).not.toHaveBeenCalledWith("install_prepared_update", { version: "3.5.0", force: false });
     await act(async () => state().installPreparedUpdate());
-    expect(h.invoke).toHaveBeenCalledWith("install_prepared_update", { version: "3.5.0" });
+    expect(h.invoke).toHaveBeenCalledWith("install_prepared_update", { version: "3.5.0", force: false });
     expect(h.invoke.mock.calls.filter(([cmd]) => cmd === "start_update")).toHaveLength(1);
   });
 
@@ -910,7 +910,17 @@ describe("更新恢复与反馈", () => {
     await emit("update:staged", { ...available(), size: 4096 });
     await act(async () => { await state().installPreparedUpdate(); });
     expect(state().status).toBe("staged");
-    expect(state().error).toContain("暂时无法安装");
+    expect(state().error).toContain("仍有任务在运行");
+  });
+
+  it("确认「仍要更新」时把 force 传给后端，而不是只在前端改个文案", async () => {
+    // 前端判定与后端口径必须同时放开：只说「仍要更新」而不传 force，后端仍会回 busy ——
+    // 那就是「按钮说谎」，比没有按钮更糟。
+    h.invoke.mockImplementation(async cmd => cmd === "install_prepared_update" ? "busy" : h.defaultInvoke(cmd));
+    await mount();
+    await emit("update:staged", { ...available(), size: 4096 });
+    await act(async () => { await state().installPreparedUpdate(true); });
+    expect(h.invoke).toHaveBeenCalledWith("install_prepared_update", { version: "99.9.9", force: true });
   });
 
   it("便携版仍可检查更新但不会触发安装器下载", async () => {

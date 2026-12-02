@@ -16,31 +16,61 @@ pub struct UpdateActivity {
 }
 
 impl UpdateActivity {
-    /// 「立即更新」（`staged`）的严格口径：只要有任何活动就不安装。
-    ///
-    /// 它走的是**装进当前进程**的路径（Windows 起 NSIS、macOS 替换 .app），
-    /// 之后进程会被结束，任何在飞的东西都会被拦腰砍断，所以口径不能放宽。
-    pub(super) fn is_idle(&self) -> bool {
-        self.conversations == 0
-            && self.agents == 0
-            && self.commands == 0
-            && self.transfers == 0
-            && self.terminals == 0
-            && self.relay_requests == 0
-    }
-
-    /// 「重启」（`ready`）的口径：只拦**真正会丢工作**的活动。
+    /// 「更新」与「重启」共用的**唯一**口径：只拦真正会丢工作的活动。
     ///
     /// 终端与中转请求刻意不在此列：
-    /// - 重启本来就会断开终端，底栏已经写明「重启会关闭终端连接，请先保存终端中的工作」；
+    /// - 安装/重启本来就会断开终端，界面已经把这件事写在提示里；
     /// - 中转请求的客户端会重试。
     ///
     /// 反过来，把它们算作「忙」的代价是：只要用户开着一个空 shell，按钮就永远停在
-    /// 「重新检查任务」，点下去结果不变 —— 表现出来就是「点重启没反应」，用户只能
-    /// 自己退出再打开（2026-11-30 macOS 反馈）。开着不等于在跑任务。
-    pub(super) fn blocks_restart(&self) -> bool {
+    /// 「重新检查任务」，点下去结果不变 —— 表现出来就是「点重启没反应」。
+    /// **这条错误被踩过两次**：2026-11-30 的 `ready`（重启）、2026-12-02 的 `staged`
+    /// （立即更新，`is_idle` 严格口径）。两次都是「开着终端 ≠ 在干活」这一个判断。
+    /// 所以这里只有一份实现，`staged` 与 `ready` 必须走同一份。
+    pub(super) fn blocks_work_loss(&self) -> bool {
         self.conversations > 0 || self.agents > 0 || self.commands > 0 || self.transfers > 0
     }
+}
+
+/// 安装（`staged`）之前的判定结果。
+///
+/// 与重启共用 `blocks_work_loss`：两个动作都会让「在跑的东西」中断（Windows 是
+/// `app.exit(0)` 立刻断，macOS 是替换 `.app` 后等用户重启才断），没有理由两套口径。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InstallDecision {
+    Proceed,
+    /// 有会丢工作的活动。`force`（用户已确认「仍要更新」）可越过。
+    Blocked,
+    /// 读不到活动状态。既不能当「空闲」（会在探测坏掉时悄悄丢掉在跑的对话），
+    /// 也不能当「有活」（那会在探测坏掉时把强制更新遮罩焊死 —— 用户点多少次
+    /// 「重新检查任务」结论都不变）。所以单独一档，前端据此给出「仍要更新」。
+    Unverified,
+}
+
+pub(super) fn judge_install(activity: Option<&UpdateActivity>, force: bool) -> InstallDecision {
+    if force {
+        return InstallDecision::Proceed;
+    }
+    match activity {
+        None => InstallDecision::Unverified,
+        Some(activity) if activity.blocks_work_loss() => InstallDecision::Blocked,
+        Some(_) => InstallDecision::Proceed,
+    }
+}
+
+/// 判定 + 落日志。
+///
+/// 🔴 日志**必须**写在本模块：`logging.rs` 的 `DEFAULT_FILTER` 只放行
+/// `cc_bridge_desktop::commands::update_safety` 这一个 target，写在 `update.rs` 里的
+/// `log::info!` 一个字都进不了 `app.log`。而「点了立即更新没反应」这类反馈最需要的
+/// 就是当前的活动计数 —— 它能直接回答是哪些计数把安装挡住了。
+pub(super) fn judge_install_logged(
+    activity: Option<&UpdateActivity>,
+    force: bool,
+) -> InstallDecision {
+    let decision = judge_install(activity, force);
+    log::info!("更新安装请求：force={force} 判定={decision:?} 活动={activity:?}");
+    decision
 }
 
 /// 「重启」按钮的实时判定结果。
@@ -65,7 +95,7 @@ pub async fn check_restart_readiness(
     force: bool,
 ) -> Result<RestartVerdict, String> {
     let activity = read_update_activity(&state).await?;
-    let blocked = !force && activity.blocks_restart();
+    let blocked = !force && activity.blocks_work_loss();
     log::info!("更新重启请求：force={force} blocked={blocked} 活动={activity:?}");
     Ok(RestartVerdict { blocked, activity })
 }
@@ -109,7 +139,7 @@ pub(super) async fn read_update_activity(state: &AppState) -> Result<UpdateActiv
 
 #[cfg(test)]
 mod tests {
-    use super::UpdateActivity;
+    use super::{judge_install, InstallDecision, UpdateActivity};
 
     fn work(
         conversations: usize,
@@ -136,27 +166,51 @@ mod tests {
         }
     }
 
-    /// 这是本次 macOS 反馈的核心回归点：开着终端必须仍能重启。
+    /// 两次 macOS 反馈（11-30 重启、12-02 立即更新）的同一个回归点：
+    /// 开着终端必须两条路都能走。
     #[test]
-    fn restart_is_allowed_while_terminals_are_open() {
+    fn open_terminals_block_neither_install_nor_restart() {
         let busy = ssh(0, 2, 1);
-        assert!(!busy.blocks_restart());
-        // 严格口径不动：`staged` 的「立即更新」仍然要求完全空闲。
-        assert!(!busy.is_idle());
+        assert!(!busy.blocks_work_loss());
+        assert_eq!(judge_install(Some(&busy), false), InstallDecision::Proceed);
     }
 
     #[test]
-    fn restart_is_blocked_by_work_that_would_be_lost() {
-        assert!(ssh(1, 0, 0).blocks_restart());
-        assert!(work(0, 1, 0, 0).blocks_restart());
-        assert!(work(0, 0, 1, 0).blocks_restart());
-        assert!(work(0, 0, 0, 1).blocks_restart());
+    fn work_that_would_be_lost_blocks_both_paths() {
+        for activity in [
+            ssh(1, 0, 0),
+            work(0, 1, 0, 0),
+            work(0, 0, 1, 0),
+            work(0, 0, 0, 1),
+        ] {
+            assert!(activity.blocks_work_loss());
+            assert_eq!(
+                judge_install(Some(&activity), false),
+                InstallDecision::Blocked
+            );
+        }
     }
 
     #[test]
     fn idle_activity_allows_both_paths() {
         let idle = ssh(0, 0, 0);
-        assert!(!idle.blocks_restart());
-        assert!(idle.is_idle());
+        assert!(!idle.blocks_work_loss());
+        assert_eq!(judge_install(Some(&idle), false), InstallDecision::Proceed);
+    }
+
+    /// 探测失败不能当成「有活」：那会让强制更新遮罩在 `update_activity` 挂掉时死锁
+    /// （按钮永远是「重新检查任务」，点多少次结论都不变）。
+    #[test]
+    fn unreadable_activity_is_its_own_verdict_not_blocked() {
+        assert_eq!(judge_install(None, false), InstallDecision::Unverified);
+    }
+
+    /// `force` 是用户在「仍有任务」提示下确认过，两档都必须能越过；
+    /// 否则强制更新在探测坏掉时会退化成「退出软件」一条路。
+    #[test]
+    fn force_overrides_blocked_and_unverified() {
+        let busy = work(1, 1, 1, 1);
+        assert_eq!(judge_install(Some(&busy), true), InstallDecision::Proceed);
+        assert_eq!(judge_install(None, true), InstallDecision::Proceed);
     }
 }

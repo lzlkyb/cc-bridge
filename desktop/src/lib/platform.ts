@@ -168,3 +168,32 @@ export function aboutCopy(platform: string | undefined): AboutCopy {
     sandbox: "路径白名单 + 危险命令拦截 + Job Object 进程隔离",
   };
 }
+
+/* ─── 「立即更新」到底会发生什么 ─────────────────────────── */
+
+/**
+ * 安装更新在两个平台上**不是同一个动作**，所以这句话不能共用。
+ *
+ * - **Windows**：`launch_nsis` 之后立刻 `app.exit(0)`（`commands/update.rs`），
+ *   `RunEvent::Exit` 统一收掉 MCP / SSH / 隧道 ⇒ **点下去那一秒**终端就断，
+ *   装完由 NSIS 自动重开。
+ * - **macOS**：`Update::install()` 只是把当前 `.app` 挪到临时目录、再把新包放进去，
+ *   进程继续跑、**不退出也不自动重启**（只发 `update:ready`）⇒ 终端要到用户
+ *   点「重启」那一刻才断。
+ *
+ * 写「安装会关闭应用」在 mac 上不成立；写「安装不影响终端」在 Windows 上会让
+ * 用户以为连接还在。这条差异是 2026-12-02 那次反馈里查出来的。
+ *
+ * @param warnings `restartWarnings` 的结论（如「2 个 SSH 终端（prod、test）」）；
+ *                 空串表示没有终端与中转请求。
+ */
+export function installHint(platform: string | undefined, warnings: string): string {
+  if (isMac(platform)) {
+    return warnings
+      ? `安装后需要重启才生效，重启会断开 ${warnings}。`
+      : "安装后需要重启才会生效。";
+  }
+  return warnings
+    ? `安装会关闭应用并断开 ${warnings}，装好后需要重新连接。`
+    : "安装会关闭应用，请先保存当前工作。";
+}

@@ -154,7 +154,9 @@ describe("强制更新遮罩", () => {
 
     expect(text).toContain("最低支持版本");
     expect(text).toContain("v3.5.0");
-    expect(text).toContain("安装时将关闭应用");
+    // 文案按平台分叉（见 lib/platform.ts 的 installHint）；测试环境拿不到 platform，
+    // 落到「非 mac」这一档。mac 上是「安装后需要重启才生效」。
+    expect(text).toContain("安装会关闭应用");
   });
 
   it("初始焦点在主按钮，不落在可滚动区", async () => {
@@ -201,7 +203,7 @@ describe("强制更新遮罩", () => {
     expect(text).not.toContain("关闭弹框后仍会继续下载");
   });
 
-  it("活动状态未知也能返回工作区，限时结束后恢复强制更新", async () => {
+  it("宽限到点后「保存当前工作」不消失，再点一次重新领 5 分钟", async () => {
     vi.useFakeTimers();
     try {
       await mount();
@@ -210,13 +212,17 @@ describe("强制更新遮罩", () => {
         if (cmd === "update_activity") throw new Error("activity unavailable");
       });
       await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
-      const save = Array.from(document.querySelectorAll("button")).find(b => b.textContent === "保存当前工作");
-      expect(save).toBeDefined();
-      await act(async () => save?.click());
+      const save = () => Array.from(document.querySelectorAll("button")).find(b => b.textContent === "保存当前工作");
+      expect(save()).toBeDefined();
+      await act(async () => save()?.click());
       expect(bodyText()).toContain("剩余 5:00");
       await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
       expect(bodyText()).toContain("需要更新后才能继续使用");
-      expect(Array.from(document.querySelectorAll("button")).some(b => b.textContent === "保存当前工作")).toBe(false);
+      // 🔴 这里是原来的 bug：宽限用 `??=` 只发一次，到点后本函数静默 return、按钮同时消失
+      // ⇒ 用掉唯一一次宽限就永久失去回工作区的能力，遮罩还盖着，只能杀进程。
+      expect(save()).toBeDefined();
+      await act(async () => save()?.click());
+      expect(bodyText()).toContain("剩余 5:00");
     } finally {
       vi.useRealTimers();
     }
