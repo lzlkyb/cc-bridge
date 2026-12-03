@@ -54,10 +54,17 @@ tell application "System Events"
       set w to item 1 of ws
       set p to position of w
       set s to size of w
-      return ((item 1 of p) as integer) & " " & ((item 2 of p) as integer) & " " & ((item 1 of s) as integer) & " " & ((item 2 of s) as integer)
+      -- 🔴 必须逐个 `as text` 再拼：AppleScript 的 `&` 在「数字 & 字符串」时会返回
+      -- **列表**而不是字符串，osascript 于是打印 `-128,  , -52,  , 1280,  , 840`
+      -- 这种 7 元素列表（第一轮 CI 就栽在这，白跑 13 分钟）。先转 text 才是拼串。
+      set px to (item 1 of p) as integer
+      set py to (item 2 of p) as integer
+      set sw to (item 1 of s) as integer
+      set sh to (item 2 of s) as integer
+      return (px as text) & " " & (py as text) & " " & (sw as text) & " " & (sh as text)
     end tell
   on error errm number errn
-    return "ERR: " & errm & " (" & errn & ")"
+    return "ERR: " & errm & " (" & (errn as text) & ")"
   end try
 end tell
 APPLESCRIPT
@@ -82,7 +89,7 @@ tell application "System Events"
     tell (first process whose unix id is $PID) to set position of window 1 to {$1, $2}
     return "OK"
   on error errm number errn
-    return "ERR: " & errm & " (" & errn & ")"
+    return "ERR: " & errm & " (" & (errn as text) & ")"
   end try
 end tell
 APPLESCRIPT
@@ -95,7 +102,7 @@ tell application "System Events"
     tell (first process whose unix id is $PID) to set size of window 1 to {$1, $2}
     return "OK"
   on error errm number errn
-    return "ERR: " & errm & " (" & errn & ")"
+    return "ERR: " & errm & " (" & (errn as text) & ")"
   end try
 end tell
 APPLESCRIPT
@@ -103,6 +110,22 @@ APPLESCRIPT
 
 activate_app() {
   osascript >/dev/null 2>&1 -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true"
+}
+
+# 把尺寸设成同一个值 N 次，制造「连续多次同尺寸的 Resized」。
+#
+# 为什么要 N 次而不是 1 次：`window_guard` 的稳定判定要求**连续两次观测到完全相同的
+# rect** 才动手（为的是不打断全屏/拖拽动画）。而 AX 写一次尺寸会产生几个 Resized
+# 事件并不确定（macOS 可能按 frame 发一次、按 content 再发一次，也可能只发一次），
+# 只写一次的话可能永远等不到「连续两次一致」，那 R4 就成了「永远测不到」而不是
+# 「测到没修」。写 4 次能把两种情形都覆盖：无论一次写发 1 个还是 2 个事件，
+# 第 2 次写之后必然出现连续同一尺寸的观测。
+resize_repeat() {
+  local w="$1" h="$2" n="${3:-4}" i
+  for i in $(seq 1 "$n"); do
+    echo "set size[$i/$n] → $(set_size "$w" "$h")"
+    sleep 0.6
+  done
 }
 
 echo "== 0 前置：激活应用并等主窗口的 AX 树就绪 =="
@@ -178,11 +201,8 @@ if [ "$p2x" -eq "$mx" ] && [ "$p2y" -eq "$my" ]; then
   # 明确 SKIP 而不是 PASS —— 否则就是「什么都没测到却给绿灯」。
   skip R2 "AX 无法移动窗口（position 仍为 $p2x,$p2y），Resize 不摆位这一条只能在真机用鼠标验"
 else
-  # 制造两次同尺寸的 Resized：guard 的稳定判定要求连续两次观察一致才动手，
-  # 只发一次的话「没动」可能只是因为还没稳定，测不到 allow_snap=false。
-  echo "set size（同尺寸再设一次，制造第二次 Resized）→ $(set_size "$p2w" "$p2h")"
-  sleep 0.8
-  echo "set size（确认）→ $(set_size "$p2w" "$p2h")"
+  # 制造多次同尺寸的 Resized（见 resize_repeat 的注释）。
+  resize_repeat "$p2w" "$p2h" 4
   sleep 1.5
   R2=$(geom)
   if ! is_geom "$R2"; then
@@ -225,34 +245,81 @@ else
 fi
 
 echo
-echo "== 4 把尺寸撑到超大：Resize 路径必须收回工作区 =="
-BIG_W=$((mw + 240))
-BIG_H=$((mh + 240))
-echo "set size（撑大）→ $(set_size "$BIG_W" "$BIG_H")"
-sleep 0.8
-echo "set size（确认）→ $(set_size "$BIG_W" "$BIG_H")"
-sleep 2.5
-R4=$(geom)
-if ! is_geom "$R4"; then
-  echo "FAIL[R4a] 撑大后读不到几何"
+echo "== 4a 能力探针：AX 到底能不能改窗口尺寸 =="
+# 先改成一个**合法**尺寸（比工作区小 300），guard 绝不会碰它，所以读回来必须精确
+# 等于写入值。这一步是为了给后面 R4 去假绿：
+#   「撑大后尺寸 ≤ 工作区」有两种完全不同的原因 —— ① guard 收回了；② AX 压根没
+#   写进去、尺寸还留在最大化那一档。不先证明写尺寸有效，② 会被读成 ①。
+PROBE_W=$((mw - 300))
+PROBE_H=$((mh - 300))
+resize_repeat "$PROBE_W" "$PROBE_H" 2
+sleep 1.2
+P4=$(geom)
+if ! is_geom "$P4"; then
+  echo "FAIL[P4] 探针后读不到几何"
   exit 1
 fi
-read -r r4x r4y r4w r4h <<<"$R4"
-echo "撑大后: x=$r4x y=$r4y w=$r4w h=$r4h（期望不超过 ${mw}x${mh}）"
-
-if [ "$r4w" -eq "$BIG_W" ] && [ "$r4h" -eq "$BIG_H" ]; then
-  skip R4 "AX 无法放大窗口（size 仍为 ${r4w}x${r4h}），尺寸收回这一条只能在真机验"
+read -r p4x p4y p4w p4h <<<"$P4"
+echo "探针后: w=$p4w h=$p4h（期望 $PROBE_W $PROBE_H）"
+SIZE_WRITABLE=0
+if [ "$p4w" -eq "$PROBE_W" ] && [ "$p4h" -eq "$PROBE_H" ]; then
+  SIZE_WRITABLE=1
+  echo "→ AX 可写尺寸，后面的 R4 结论可信"
 else
-  if [ "$r4w" -le "$mw" ] && [ "$r4h" -le "$mh" ]; then
-    pass R4 "超尺寸被收回：${r4w}x${r4h} ≤ ${mw}x${mh}"
-  else
-    fail R4 "尺寸未收回：${r4w}x${r4h} > ${mw}x${mh}"
+  skip R4 "AX 写尺寸无效（写入 ${PROBE_W}x${PROBE_H}，读回 ${p4w}x${p4h}）—— 「撑大后没变大」只能是写入失败，不能当成 guard 收回"
+fi
+
+if [ "$SIZE_WRITABLE" = "1" ]; then
+  echo
+  echo "== 4b 撑到超工作区，只发 Resize：必须收回 =="
+  BIG_W=$((mw + 240))
+  BIG_H=$((mh + 240))
+  echo "目标尺寸 ${BIG_W}x${BIG_H}（超工作区 ${mw}x${mh} 各 240）"
+  resize_repeat "$BIG_W" "$BIG_H" 4
+  sleep 2.5
+  R4=$(geom)
+  if ! is_geom "$R4"; then
+    echo "FAIL[R4b1] 撑大后读不到几何"
+    exit 1
   fi
-  # 右下角必须落在工作区右下角之内 —— 这是「按钮被推出屏幕」的直接原因。
-  if [ $((r4x + r4w)) -le $((mx + mw)) ] && [ $((r4y + r4h)) -le $((my + mh)) ]; then
-    pass R4b "右下角在铺满区之内（${r4x}+${r4w} ≤ $((mx + mw))，${r4y}+${r4h} ≤ $((my + mh))）"
+  read -r r4x r4y r4w r4h <<<"$R4"
+  echo "撑大后（仅 Resize）: x=$r4x y=$r4y w=$r4w h=$r4h"
+
+  if [ "$r4w" -le "$mw" ] && [ "$r4h" -le "$mh" ]; then
+    pass R4b "Resize 路径收回了超尺寸：${r4w}x${r4h} ≤ ${mw}x${mh}"
+    FINAL4=("$r4x" "$r4y" "$r4w" "$r4h")
   else
-    fail R4b "右下角越界"
+    # 这一条红代表 `window_guard` 的**稳定判定把一次性的 resize 挡在外面**：
+    # `note_and_check_stable` 要求连续两次 Resized 尺寸完全一致才动手，而一次
+    # 尺寸变更通常只产生一个事件（尺寸变了就不再相等），于是 Resize 路径事实上
+    # 永不触发，只有切焦点才会修。这不是「AX 测不出来」，而是设计缺陷。
+    fail R4b "Resize 路径没收回超尺寸：${r4w}x${r4h} > ${mw}x${mh}（稳定判定可能让 Resize 路径永不触发）"
+    echo
+    echo "== 4c 同一状态下切一次焦点：Focus 路径必须收回 =="
+    osascript >/dev/null 2>&1 -e 'tell application "Finder" to activate'
+    sleep 2
+    activate_app
+    sleep 3
+    R4C=$(geom)
+    if ! is_geom "$R4C"; then
+      echo "FAIL[R4c1] 切焦点后读不到几何"
+      exit 1
+    fi
+    read -r r4x r4y r4w r4h <<<"$R4C"
+    echo "切焦点后: x=$r4x y=$r4y w=$r4w h=$r4h"
+    if [ "$r4w" -le "$mw" ] && [ "$r4h" -le "$mh" ]; then
+      echo "→ 对照结论：Focus 能收回、Resize 不能 —— 问题在稳定判定，不在几何算法"
+    else
+      fail R4c "Focus 路径也没收回：${r4w}x${r4h} > ${mw}x${mh}"
+    fi
+    FINAL4=("$r4x" "$r4y" "$r4w" "$r4h")
+  fi
+
+  # 右下角必须落在铺满区之内 —— 这是「右上角按钮被推出屏幕」的直接原因。
+  if [ $((FINAL4[0] + FINAL4[2])) -le $((mx + mw)) ] && [ $((FINAL4[1] + FINAL4[3])) -le $((my + mh)) ]; then
+    pass R4d "右下角在铺满区之内（${FINAL4[0]}+${FINAL4[2]} ≤ $((mx + mw))，${FINAL4[1]}+${FINAL4[3]} ≤ $((my + mh))）"
+  else
+    fail R4d "右下角越界：${FINAL4[0]}+${FINAL4[2]} vs $((mx + mw))，${FINAL4[1]}+${FINAL4[3]} vs $((my + mh))"
   fi
 fi
 
@@ -269,8 +336,12 @@ if [ "$FAILS" -eq 0 ] && [ "$SKIPS" -eq 0 ]; then
   exit 0
 fi
 if [ "$FAILS" -eq 0 ]; then
-  echo "⚠️ 无失败，但有 $SKIPS 条被跳过 —— 别把这次结果当成全绿"
-  exit 0
+  # 🔴 跳过**必须**是非零退出：这套脚本存在的唯一价值就是「跑绿 = 真的验过了」。
+  # 一旦允许 SKIP 也返回 0，CI 上那个绿勾就退化成了「脚本没崩」，而「AX 写不了
+  # 尺寸」这类「什么都没测到」的结果会被当成通过 —— 那比没有这个 workflow 更糟。
+  # 用 3 而不是 1 是为了和「断言不成立」区分开：一个要改代码，一个要改验证手法。
+  echo "⚠️ 没有失败断言，但有 $SKIPS 条被跳过 —— 这次**不算验过**（退出码 3）"
+  exit 3
 fi
 echo "❌ 有 $FAILS 条断言不成立（跳过 $SKIPS 条）"
 exit 1
