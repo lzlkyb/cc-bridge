@@ -48,12 +48,18 @@ export function useWindowSizePersistence(): void {
     void (async () => {
       try {
         const saved = parseSavedSize(localStorage.getItem(WINDOW_SIZE_KEY));
-        if (!saved || (await win.isMaximized())) return;
 
+        // macOS：**即使没有历史尺寸也要夹一次**。首次启动用的是 tauri.conf 的
+        // 1280x840，而 13 寸 MacBook 的默认逻辑分辨率是 1280x800——窗口一出生就
+        // 比屏幕高，底部那条（含终端底部工具条）永远露在屏幕外。CI 的 1024x768
+        // runner 上实测同样溢出（2026-12-03，窗口 1280x840 @ -128,-52）。
+        // 这里也不拿 `isMaximized()` 当开关：它对无边框窗口只是尺寸比对，不可信。
         if (mac) {
           await restoreOnMac(win, saved);
           return;
         }
+
+        if (!saved || (await win.isMaximized())) return;
 
         // ── Windows / 其它平台：维持原有口径 ──
         // 按当前显示器尺寸夹取（审查 P2）：换到更小的屏幕后，上次的 2400×1400
@@ -141,18 +147,35 @@ export function useWindowSizePersistence(): void {
  * 单独抽出来是因为它比 Windows 多两次 IPC（读工作区、读当前位置），
  * 塞在闭包里会让那条 if/else 难以对照检查。
  *
+ * `saved` 为 `null`（首次启动 / 清理过 localStorage）时以**当前尺寸**为基准，
+ * 也就是 tauri.conf 里那条默认值——它可能比屏幕还大，同样必须夹。
+ *
  * 🔴 `setSize` 在 macOS 上是 `setContentSize:`——只改尺寸，左上角不动。
  * 所以尺寸被夹小之后，若窗口原本贴着屏幕下沿，缩小只是把内容往上收，
  * 位置仍然是错的；必须配合 `setPosition`（工作区内居中）。
  */
 async function restoreOnMac(
   win: ReturnType<typeof getCurrentWindow>,
-  saved: { width: number; height: number },
+  saved: { width: number; height: number } | null,
 ): Promise<void> {
   const monitor = await readCurrentMonitorArea();
   if (!monitor) return;
 
-  const fit = fitToWorkArea(saved, monitor.area);
+  let base = saved;
+  if (!base) {
+    try {
+      const inner = await win.innerSize();
+      base = {
+        width: inner.width / monitor.scale,
+        height: inner.height / monitor.scale,
+      };
+    } catch {
+      // 读不到当前尺寸：放弃这次修正（宁可不动，也不要拿猜的尺寸去写窗口）
+      return;
+    }
+  }
+
+  const fit = fitToWorkArea(base, monitor.area);
 
   // 读当前位置：只在「设完尺寸后会越界」时才 setPosition，否则每次启动
   // 窗口都会被拽回中间，用户会以为位置没记住（虽然本来也没记）。
@@ -172,7 +195,12 @@ async function restoreOnMac(
     // 读不到位置：按需要摆正处理，安全侧
   }
 
-  await win.setSize(new LogicalSize(fit.size.width, fit.size.height));
+  const sizeChanged = fit.size.width !== base.width || fit.size.height !== base.height;
+  // 不写成「无条件 setSize」：尺寸本来就合规时再写一次同值，会在每次启动都
+  // 触发一轮 Resized（进而惊动窗口守卫），白白多一次几何复核。
+  if (sizeChanged) {
+    await win.setSize(new LogicalSize(fit.size.width, fit.size.height));
+  }
   if (overflows) {
     await win.setPosition(new LogicalPosition(fit.position.x, fit.position.y));
   }

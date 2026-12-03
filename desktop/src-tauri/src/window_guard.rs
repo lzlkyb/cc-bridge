@@ -45,6 +45,15 @@
 //!
 //! 夹取逻辑是纯函数 [`clamp_rect`]，全平台编译、可单测；只有 [`guard`] 是 macOS
 //! 专属（它要读 `Monitor::work_area()`，也就是 `NSScreen.visibleFrame`）。
+//!
+//! # 为什么不靠「连续两次观测一致」判断停稳
+//!
+//! 那个判定在真实事件流下**永不成立**：一次尺寸变更通常只产生一个 `Resized`，
+//! 尺寸一变就不再与上一次相等。2026-12-03 的 CI 把它抓了出来（1024x768 的屏上
+//! 应用以 1280x840 启动，比屏幕还大，guard 全程没动过手）。现在改成时间意义上的
+//! 静置窗口，见 [`guard`]。
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 物理像素矩形（屏幕坐标）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +105,12 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    /// 是否要求「连续两次观察到同一尺寸」才动手。
+    /// 是否要「等窗口先静下来」再动手（见 [`guard`] 的静置窗口）。
     ///
     /// 只对 `Resize` 要求：拖动边框与全屏动画期间尺寸每帧都在变，此时写入会打断
-    /// 动画。`Focus` 不能要求——切应用回来可能只有这一个事件，等不到第二次观察。
-    fn require_stable(self) -> bool {
+    /// 动画。`Focus` 不能等——切应用回来可能只有这一个事件，也没有后续事件能证明
+    /// 「已经静下来」，必须当场修。
+    fn needs_settle(self) -> bool {
         matches!(self, Trigger::Resize)
     }
 
@@ -189,15 +199,30 @@ pub fn clamp_rect(rect: Rect, area: Rect, allow_snap: bool) -> Option<Rect> {
     })
 }
 
-/// 稳定态判定：把本次观察写进 `slot`，返回它是否与上一次完全一致。
+/// 静置窗口：最后一次 `Resized` 之后多久没有新事件，才认为尺寸停下来了。
 ///
-/// 用途见 [`guard`] 的 `require_stable`：全屏切换、系统窗口动画、用户拖拽期间
-/// 尺寸每帧都在变，此时插手一定会打断动画。真实需要修正的场景（切应用回来、
-/// 拔插外接屏）最终会停在一个固定尺寸上，下一次同尺寸观察即可确认「已经稳定」。
-fn note_and_check_stable(slot: &mut Option<Rect>, rect: Rect) -> bool {
-    let same = *slot == Some(rect);
-    *slot = Some(rect);
-    same
+/// 取 400ms：macOS 的窗口动画（全屏进出、台前调度）通常在 250~300ms 内结束，
+/// 留一档余量，避免动画刚结束就写尺寸导致画面回弹。
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// 每次 `Resized` 自增，静置线程用它判断「等的时候有没有又来事件」。
+static SETTLE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 是否已经有一个静置线程在等。避免一次拖拽里几百个事件各起一个线程。
+static SETTLE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 静置循环：一个静置窗口里没有新事件才算停稳，否则再等一个窗口。
+///
+/// 抽成带注入的函数是为了能单测「一直有事件就永远不动手」这个关键行为——
+/// 用假时钟推进代次，不真的 sleep。返回最终停稳时的代次。
+fn wait_until_quiet<W: FnMut(), G: Fn() -> u64>(mut wait: W, gen: G) -> u64 {
+    loop {
+        let seen = gen();
+        wait();
+        if gen() == seen {
+            return seen;
+        }
+    }
 }
 
 /// 复核并修正主窗口几何（**只由 macOS 调用**，见 `main.rs` 的 `cfg`）。
@@ -215,7 +240,45 @@ fn note_and_check_stable(slot: &mut Option<Rect>, rect: Rect) -> bool {
 /// 尺寸一律走**物理像素**：`outer_size()` / `work_area()` 都是物理量，中间插一层
 /// 逻辑像素换算（除 scale 再乘回去）只会在奇怪 scale（1.5 / 1.75）下丢 1~2px，
 /// 让「刚好夹到工作区」的结果又溢出去。
+///
+/// # 为什么要静置，而不是「连续两次观测一致」
+///
+/// 早期版本要求「连续两次 Resized 观察到完全相同的 rect」才动手，结果 `Resize`
+/// 这条路径**事实上永不触发**：一次尺寸变更通常只产生一个事件，尺寸一变就不再
+/// 相等，于是永远等不到第二次。2026-12-03 的 CI 实测到了这一点 —— 应用在
+/// 1024x768 的屏上以 1280x840 启动（比屏幕还大），guard 全程没动过手。
+///
+/// 换成时间意义上的「静置」：事件还在来就说明没停，等 400ms 没有新事件才动手。
+/// 拖拽与动画期间持续有事件 ⇒ 一直被推迟；动画结束后 `is_fullscreen()` 已经
+/// 置位 ⇒ 在 [`guard_now`] 里被挡掉。一次性 resize（换屏、AX/脚本改尺寸、
+/// 程序设尺寸）也能被覆盖到。
 pub fn guard(window: &tauri::Window, trigger: Trigger) {
+    if !trigger.needs_settle() {
+        guard_now(window, trigger);
+        return;
+    }
+
+    SETTLE_GEN.fetch_add(1, Ordering::SeqCst);
+    // 已经有线程在等了：它每轮都会重新读 GEN，所以它会把这次事件也算进去。
+    if SETTLE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let win = window.clone();
+    std::thread::spawn(move || {
+        wait_until_quiet(
+            || std::thread::sleep(SETTLE),
+            || SETTLE_GEN.load(Ordering::SeqCst),
+        );
+        // 先放掉「有人在等」再去修：修的过程中若又来事件，会另起一个线程跟进，
+        // 而 guard_now 本来就是读当前现场再判断，重复一次不会写出错误结果。
+        SETTLE_PENDING.store(false, Ordering::SeqCst);
+        guard_now(&win, Trigger::Resize);
+    });
+}
+
+/// [`guard`] 的同步主体：读现场、判定、写入。`Focus` 直接走这里。
+fn guard_now(window: &tauri::Window, trigger: Trigger) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tauri::{PhysicalPosition, PhysicalSize};
@@ -243,8 +306,6 @@ pub fn guard(window: &tauri::Window, trigger: Trigger) {
     const DEBOUNCE: Duration = Duration::from_millis(300);
 
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    /// 上一次在 `Resized` 里观察到的矩形，用于稳定态判定（见 `require_stable`）。
-    static LAST_RECT: Mutex<Option<Rect>> = Mutex::new(None);
 
     let is_cooling = || match LAST.lock() {
         Ok(slot) => (*slot).is_some_and(|prev| prev.elapsed() < DEBOUNCE),
@@ -302,20 +363,6 @@ pub fn guard(window: &tauri::Window, trigger: Trigger) {
     let screen = monitor.size();
     if rect.width >= screen.width && rect.height >= screen.height {
         return;
-    }
-
-    // 动画与拖拽期间尺寸每帧都在变，此时插手会打断动画（最典型的是全屏）。
-    if trigger.require_stable() {
-        let stable = {
-            let mut slot = match LAST_RECT.lock() {
-                Ok(inner) => inner,
-                Err(poison) => poison.into_inner(),
-            };
-            note_and_check_stable(&mut slot, rect)
-        };
-        if !stable {
-            return;
-        }
     }
 
     let Some(fixed) = clamp_rect(rect, area_rect, trigger.allow_snap()) else {
@@ -519,12 +566,52 @@ mod tests {
 
     #[test]
     fn trigger_separates_resize_from_focus() {
-        // 两个开关的语义锁在这里：`Resize` 要求稳定、不摆位；`Focus` 不要求稳定、
-        // 可以摆位。方向被改反（比如给 Focus 也加上稳定要求）这里立刻红。
-        assert!(Trigger::Resize.require_stable());
+        // 两个开关的语义锁在这里：`Resize` 要静置、不摆位；`Focus` 不静置、可以
+        // 摆位。方向被改反（比如给 Focus 也加上静置）这里立刻红。
+        assert!(Trigger::Resize.needs_settle());
         assert!(!Trigger::Resize.allow_snap());
-        assert!(!Trigger::Focus.require_stable());
+        assert!(!Trigger::Focus.needs_settle());
         assert!(Trigger::Focus.allow_snap());
+    }
+
+    #[test]
+    fn settle_keeps_waiting_while_events_keep_coming() {
+        // 拖拽/全屏动画期间事件连续到来 ⇒ 必须一直推迟，不能「等一次就动手」。
+        use std::cell::Cell;
+        let gen = Cell::new(0u64);
+        let ticks = Cell::new(0u32);
+        let settled_at = wait_until_quiet(
+            || {
+                ticks.set(ticks.get() + 1);
+                // 前三个静置窗口里都还有新事件
+                if ticks.get() <= 3 {
+                    gen.set(gen.get() + 1);
+                }
+            },
+            || gen.get(),
+        );
+        assert_eq!(ticks.get(), 4, "必须等到第一个真正安静的窗口");
+        assert_eq!(settled_at, 3);
+    }
+
+    #[test]
+    fn settle_returns_in_one_window_when_already_quiet() {
+        use std::cell::Cell;
+        let gen = Cell::new(7u64);
+        let ticks = Cell::new(0u32);
+        let settled_at = wait_until_quiet(|| ticks.set(ticks.get() + 1), || gen.get());
+        assert_eq!(ticks.get(), 1, "已经安静就不该多等");
+        assert_eq!(settled_at, 7);
+    }
+
+    #[test]
+    fn settle_window_outlasts_a_macos_window_animation() {
+        // macOS 的窗口/全屏动画在 250~300ms 内结束。静置窗口短于它的话，动画刚
+        // 结束就被写入尺寸，画面会回弹一次。这里只锁下限，不锁具体值。
+        assert!(
+            SETTLE >= std::time::Duration::from_millis(350),
+            "静置窗口 {SETTLE:?} 太短，盖不住窗口动画"
+        );
     }
 
     #[test]
@@ -537,27 +624,6 @@ mod tests {
             height: 700,
         };
         assert_eq!(clamp_rect(rect, AREA, true), None);
-    }
-
-    #[test]
-    fn stability_needs_two_identical_observations() {
-        // 动画 / 拖拽的中间帧：每次尺寸都不同 ⇒ 永远不稳定 ⇒ guard 不动手。
-        let mut slot = None;
-        let a = Rect {
-            x: 0,
-            y: 25,
-            width: 1200,
-            height: 700,
-        };
-        let b = Rect { width: 1300, ..a };
-        assert!(!note_and_check_stable(&mut slot, a), "第一次观察不该算稳定");
-        assert!(!note_and_check_stable(&mut slot, b), "尺寸变了，仍不稳定");
-        assert!(
-            note_and_check_stable(&mut slot, b),
-            "连续两次同尺寸才算停下，这时才允许修正"
-        );
-        // 停下之后再变一次（用户又拖了）→ 回到不稳定
-        assert!(!note_and_check_stable(&mut slot, a));
     }
 
     #[test]
