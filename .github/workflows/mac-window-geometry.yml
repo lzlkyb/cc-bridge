@@ -7,8 +7,14 @@ name: macOS 窗口几何自愈验证
 # 等于白跑。独立 workflow 只跑一个 job，5~8 分钟出结论，也方便以后当回归探针反复跑。
 #
 # 何时该跑：改了 `window_guard` / 自绘标题栏 / 主进程窗口相关代码之后。
-# 手动触发（分支或 main 都行）：
-#   gh workflow run mac-window-geometry.yml --ref <分支>
+#
+# 🔴 触发方式的坑（2026-12-03 踩）：`workflow_dispatch` 只有在**默认分支**上存在
+# 本文件时才会被 GitHub 注册，否则 `gh workflow run` 与
+# `POST /actions/workflows/<file>/dispatches` 一律 404（提示 `not found on the
+# default branch`）。而 `push` 事件按**被推 ref 里的** workflow 文件执行，不看默认
+# 分支 —— 所以本文件先靠 push 跑起来，合进 main 之后 dispatch 才会生效。
+#
+# 手动触发（仅当本文件已在 main 上）：gh workflow run mac-window-geometry.yml --ref <分支>
 #
 # 它验的是 `window_guard` 的行为契约（2026-12-03 的方案 A），断言窗口 frame 的
 # **数值变化**，不靠人眼看截图：
@@ -22,6 +28,25 @@ name: macOS 窗口几何自愈验证
 
 on:
   workflow_dispatch: {}
+  push:
+    # `test/**` 是为了这份验证设施自己的迭代分支也能跑；合进 main 后可以删掉它，
+    # 但保留也无害（分支不存在就永远不匹配）。
+    branches:
+      - main
+      - 'test/**'
+    # 只在这些文件变了的时候跑：本 workflow 一次约 8 分钟 macOS 机时，不该被
+    # 一次纯前端文案提交点亮。列表第一项是本文件自身，所以改这里也会重跑。
+    paths:
+      - '.github/workflows/mac-window-geometry.yml'
+      - '.github/scripts/mac-window-geometry.sh'
+      - '.github/scripts/mac-ax-*.sh'
+      - 'desktop/src-tauri/src/window_guard.rs'
+      - 'desktop/src-tauri/src/main.rs'
+      - 'desktop/src-tauri/tauri.conf.json'
+      - 'desktop/src/components/layout/TitleBarControls.tsx'
+      - 'desktop/src/hooks/useWindowSizePersistence.ts'
+      - 'desktop/src/lib/windowArea.ts'
+      - 'desktop/src/lib/windowState.ts'
 
 # GitHub 的 mac runner 有自动登录的 Aqua 会话，AX 能穿进 WKWebView 点到自绘标题栏
 # 按钮（smoke-macos 已证实），所以「最大化 → 摆偏 → 切走 → 切回」可以在 CI 里复现。
