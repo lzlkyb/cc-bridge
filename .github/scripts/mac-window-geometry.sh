@@ -34,6 +34,25 @@ fi
 FAILS=0
 SKIPS=0
 
+# 自检：heredoc 正文里出现反引号 = bash 会把它当命令替换**真去执行**。
+# 2026-12-03 白跑两轮 CI 就是栽在这（详见 geom 的注释）。这里在跑之前先拦下来，
+# 免得又花 20 分钟才发现是自己脚本的语法坑。
+#
+# 开头的匹配写成 [<][<] 而不是直接写两个小于号：直接写的话，awk 源码里这一行
+# 自己就会被匹配到，状态位从第 1 行起就是 1，于是文件里所有 bash 注释都被当成
+# heredoc 正文，满屏假报（变异验证时第一次就踩了）。
+BAD=$(awk '
+  /[<][<]APPLESCRIPT/ { h = 1; next }
+  /^APPLESCRIPT$/ { h = 0; next }
+  h && /`/ { printf "第 %d 行：%s\n", NR, $0; bad = 1 }
+  END { exit bad ? 1 : 0 }
+' "$0")
+if [ -n "$BAD" ]; then
+  echo "❌ heredoc 正文里出现了反引号，bash 会把它当命令替换执行："
+  echo "$BAD"
+  exit 9
+fi
+
 pass() { echo "PASS[$1] $2"; }
 warn() { echo "WARN[$1] $2"; }
 skip() { echo "SKIP[$1] $2"; SKIPS=$((SKIPS + 1)); }
@@ -41,9 +60,15 @@ fail() { echo "FAIL[$1] $2"; FAILS=$((FAILS + 1)); }
 
 # 读窗口几何：成功输出 "x y w h"（AX 口径，逻辑像素），失败输出 "ERR: ..."。
 #
-# 为何用 try 把错误变成**返回值**而不是放 stderr：上一轮 `2>/dev/null` 让「读不到」
-# 只剩一句无信息量的 FAIL，白跑一轮。现在错误文本会进 `is_geom` 判失败的分支并
-# 被打印出来，能区分「没有窗口」与「取 position 失败」。
+# 为何用 try 把错误变成返回值：`2>/dev/null` 会让「读不到」只剩一句无信息量的
+# FAIL。现在错误文本会进 `is_geom` 判失败的分支并被打印出来。
+#
+# 🔴 heredoc 正文里**禁止出现反引号**。定界符不带引号 ⇒ bash 会对正文做 `$` 和
+# 反引号展开。2026-12-03 实测：正文注释里写了一句 `as text` / `&` / `-128, ...`，
+# bash 真的去执行了这三个「命令」——mac 上 `as` 是汇编器，于是 stderr 冒出
+# `clang: error: no such file or directory: 'text'`，那串报错又被吞进返回值，
+# 后面每条断言都在拿 "clang:" 当数字比大小，白跑两轮 CI。
+# 想写变量名就用普通引号或中文引号，绝不用反引号。
 geom() {
   osascript 2>&1 <<APPLESCRIPT
 tell application "System Events"
@@ -54,9 +79,8 @@ tell application "System Events"
       set w to item 1 of ws
       set p to position of w
       set s to size of w
-      -- 🔴 必须逐个 `as text` 再拼：AppleScript 的 `&` 在「数字 & 字符串」时会返回
-      -- **列表**而不是字符串，osascript 于是打印 `-128,  , -52,  , 1280,  , 840`
-      -- 这种 7 元素列表（第一轮 CI 就栽在这，白跑 13 分钟）。先转 text 才是拼串。
+      -- 必须逐个转 text 再拼：AppleScript 的取串运算符在「数字 + 字符串」时返回
+      -- 列表，osascript 会打印 "-128,  , -52,  , 1280,  , 840" 这种 7 元素列表。
       set px to (item 1 of p) as integer
       set py to (item 2 of p) as integer
       set sw to (item 1 of s) as integer
@@ -70,10 +94,17 @@ end tell
 APPLESCRIPT
 }
 
-# 校验几何串格式：`x y w h`，前两个允许负号（副屏在主屏左侧时原点为负）。
-# 不校验的话，格式异常会让下面的整数比较退化成 "integer expression expected"，
-# 断言照样"跑完"，结论却毫无意义。
+# 校验几何串格式：**单行** `x y w h`，前两个允许负号（副屏在主屏左侧时原点为负）。
+#
+# 🔴 必须显式拒绝多行：`grep` 是逐行匹配的，返回值里一旦混进 stderr（比如 osascript
+# 的报错），只要其中有一行长得像几何就会判通过 —— 2026-12-03 实测正是这样把
+# "clang: error: no such file or directory: 'text'" 当成了几何读进去，后面每条
+# 断言都在拿 "clang:" 和整数比大小。不校验格式的话，整数比较会退化成
+# "integer expression expected" 而「跑完」，结论毫无意义。
 is_geom() {
+  case "$1" in
+    *$'\n'*) return 1 ;;
+  esac
   printf '%s' "$1" | grep -Eq '^-?[0-9]+ -?[0-9]+ [0-9]+ [0-9]+$'
 }
 
