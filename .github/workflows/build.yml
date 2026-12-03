@@ -960,7 +960,7 @@ jobs:
           PID=$!
           echo "APP_PID=$PID" >> "$GITHUB_ENV"
           echo "APP_BIN=$BIN" >> "$GITHUB_ENV"
-          echo "第一实例 pid=$PID（窗口隐藏）"
+          echo "第一实例 pid=[$PID] 窗口隐藏"
           sleep 8
           if ! kill -0 "$PID" 2>/dev/null; then
             echo "❌ 第一实例已退出，启动路径就失败了。日志："
@@ -968,36 +968,51 @@ jobs:
             exit 1
           fi
           "$BIN" > "$RUNNER_TEMP/app-2.log" 2>&1
-          echo "第二实例退出码=$?（应为 0，由 single-instance 拉起主窗口）"
+          echo "第二实例退出码=[$?] 应为 0，由 single-instance 拉起主窗口"
           sleep 12
           # 硬前提：AX 必须能看到 1 个窗口，否则后面所有几何断言都无从谈起。
           WINS=$(osascript -e "tell application \"System Events\" to tell (first process whose unix id is $PID) to return count of windows" 2>&1)
-          echo "AX 看到的窗口数=$WINS（预期 1）"
+          echo "AX 看到的窗口数=[$WINS] 预期 1"
           if [ "$WINS" != "1" ]; then
             echo "❌ 窗口没显示出来，几何验证无法进行。app-2.log："
             cat "$RUNNER_TEMP/app-2.log"
             exit 1
           fi
 
-      # 主界面才渲染自绘标题栏（引导页没有「最大化」按钮），所以必须先跳过引导。
-      # 注意 mac-ax-click.sh 找不到按钮时**退出码仍是 0**（内部 set +e），所以不能
-      # 只看 step 绿不绿——必须自己判输出，否则「没进主界面」会静默滑到下一步，
-      # 几何验证在一张没有标题栏的页面上跑出毫无意义的结论。
-      - name: 跳过引导页
+      # 主界面才渲染自绘标题栏（引导页没有「最大化」按钮），所以要先跳过引导。
+      #
+      # 两处刻意的鲁棒性处理：
+      #  1. **重试 30 秒**：引导弹窗要等 status 加载完才渲染，启动 12 秒后不一定出现；
+      #     单次点击失败就判死，会把「还没渲染」误判成「按钮改名了」。
+      #  2. **不把「没有引导页」当失败**：真正的前置条件是「最大化按钮在」，引导页
+      #     只是到达它的一条路。哪天引导页被删掉，这里不该红。
+      - name: 进入主界面
         run: |
           set +e
-          OUT=$(bash .github/scripts/mac-ax-click.sh "$APP_PID" "跳过引导" 2>&1)
-          echo "$OUT"
-          case "$OUT" in
-            OK*)
-              echo "✅ 已进入主界面"
-              sleep 3
-              ;;
-            *)
-              echo "❌ 没点到「跳过引导」——主界面没出来，后面的几何验证没有意义。"
-              exit 1
-              ;;
-          esac
+          ok=0
+          for i in $(seq 1 15); do
+            OUT=$(bash .github/scripts/mac-ax-click.sh "$APP_PID" "跳过引导" 2>&1)
+            echo "[$i] $OUT"
+            case "$OUT" in
+              OK*) ok=1; break ;;
+            esac
+            sleep 2
+          done
+          if [ "$ok" = "1" ]; then
+            echo "✅ 已跳过引导，等主界面渲染"
+            sleep 3
+            exit 0
+          fi
+          # 诊断：把当前可访问元素全打出来。下一次如果哪个按钮改了名，这里能直接
+          # 看到真实名字，不用再猜（这轮就是靠「最大化」这条兜底才没白跑）。
+          BTNS=$(bash .github/scripts/mac-ax-buttons.sh "$APP_PID" "诊断 · 跳过引导失败时的可访问元素" 2>&1)
+          echo "$BTNS"
+          if printf '%s' "$BTNS" | grep -q "最大化"; then
+            echo "⚠️ 没点到引导按钮，但已经在主界面（最大化在），继续"
+            exit 0
+          fi
+          echo "❌ 既没跳过引导，也没看到最大化按钮 —— 几何验证没有起点"
+          exit 1
 
       - name: 窗口几何验证
         run: bash .github/scripts/mac-window-geometry.sh "$APP_PID"

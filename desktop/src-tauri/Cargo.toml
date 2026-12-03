@@ -193,8 +193,6 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
 ] }
 
-# Image decoding (tray icon overlay)
-png = "0.17"
 # 进程树治理（真跨平台）：run_command 用它接管子进程，stop_command 靠 start_kill() 杀整树。
 # trait（StdChildWrapper / StdCommandWrap）与 std feature 两个平台都要，所以声明在这里；
 # 而“怎么杀整树”的实现是平台专属的，分到下面两个 target 段（Windows: job-object +
@@ -250,6 +248,15 @@ libc = "0.2"
 # 一起杀——等价于 Windows 侧 TerminateJobObject 的效果，而且该 feature 是纯标记
 # （`process-group = []`）、不拉任何额外依赖。
 process-wrap = { version = "=8.0.2", default-features = false, features = ["process-group"] }
+
+# 托盘图标的 PNG 解码只服务 `build_tray_icon`，而 mac 走 `tray_shape` 的形状图标、
+# 不解码 PNG。放通用 dependencies 会让 mac 上的 clippy 输出
+#   `cc-bridge-desktop` (manifest) generated 1 warning: unused_dependencies
+# —— 这类 **cargo 级**警告不受 `-D warnings` 管（所以那份 job 仍是绿的），
+# 而 Windows 上 png 有人用、永远看不见，只能在依赖声明层修。
+# 2026-12-03 由 verify-mac-window-geometry 的 mac job 首次暴露。
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+png = "0.17"
 
 # 集成测试：真实起 MCP server + reqwest 客户端做 over-the-wire 验证
 # （gzip 响应头 / batch 合并 / 审计留痕）。
