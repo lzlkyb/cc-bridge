@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use dashmap::DashMap;
 use rusqlite::Connection;
@@ -32,6 +32,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::autoapprove;
+use super::coalesce::Coalescer;
 use super::proto::CcEvent;
 use super::ring::{EventRing, RingSnapshot};
 use super::session::{EventSink, Run, Transport, UserImage, Verdict};
@@ -165,6 +166,15 @@ pub struct Shared {
     /// 🔴 临界区**不得**包含 `maybe_auto_approve`：它会再走 `record_local` 拿同一把锁，
     /// `std::sync::Mutex` 不可重入，多持一步就是死锁。
     emit_order: StdMutex<()>,
+    /// 流式碎片合批器：连续同 block 的 `streaming: true` 碎片先攒着，窗满或遇到
+    /// 边界事件才合成一条进 ring + emit。见 [`super::coalesce`]。
+    ///
+    /// 🔴 攒着的碎片**暂时不在 ring 里**，所以任何读 ring 的路径（快照 / 落盘 /
+    /// 换会话）都必须先 `flush_pending` / `clear_coalesced`，否则最后半句话会丢。
+    coalescer: Coalescer,
+    /// 第一次 `publish` 时记下的 handle。`flush_pending` 只有 `&Shared` 可用，
+    /// 需要它才能把冲刷出来的事件也 emit 给当前正打开的前端。
+    app_handle: OnceLock<AppHandle>,
     /// 上一次「等你批准」通知的时间（毫秒，0 = 本次运行内还没弹过）。节流用。
     ///
     /// 为什么必须节流：默认权限模式下几乎每个 Bash / Edit 都要批准，一次重构就是
@@ -186,6 +196,57 @@ pub struct PendingAsk {
 }
 
 impl Shared {
+    /// 发布一条事件：先过合批器，再把该发的（可能是「冲刷出来的」+「当前这条」）
+    /// 在 `emit_order` 临界区内逐条 `ring.push` + `emit`。
+    ///
+    /// 改之前是「一条事件一次跨进程 emit」；合批后一次调用可能发 0 条（攒着）、
+    /// 1 条（窗满 / 边界）、2 条（先冲刷再发边界）。seq 仍逐条连续分配，
+    /// push 与 emit 的到达顺序也严格一致 —— 前端的单向去重靠的就是这一点。
+    pub(super) fn publish(&self, app: &AppHandle, event: CcEvent) {
+        let _ = self.app_handle.set(app.clone());
+        let events = self.coalescer.accept(event);
+        if events.is_empty() {
+            return;
+        }
+        let _order = self.emit_order.lock().ok();
+        for e in events {
+            self.publish_one(app, e);
+        }
+    }
+
+    /// 只在持有 `emit_order` 时调用。
+    fn publish_one(&self, app: &AppHandle, event: CcEvent) {
+        let seq = self.ring.push(event.clone()).unwrap_or(u64::MAX);
+        // 前端没在听是正常的（切走页签时监听器已卸），事件已在 ring 里，
+        // 回来靠快照重放。错误照旧忽略。
+        let _ = app.emit(
+            CC_EVENT,
+            &CcEventPayload {
+                seq,
+                session_id: self.internal_id(),
+                event,
+            },
+        );
+    }
+
+    /// 快照 / 落盘前把攒着的碎片发掉。**不能只 push 不 emit**：实时路径的前端
+    /// 还没收到这几个字，只进 ring 的话它要等下一次跳号自愈才补得上。
+    pub(super) fn flush_pending(&self) {
+        let Some(app) = self.app_handle.get() else {
+            return;
+        };
+        let Some(event) = self.coalescer.take_event() else {
+            return;
+        };
+        let _order = self.emit_order.lock().ok();
+        self.publish_one(app, event);
+    }
+
+    /// 换会话时丢弃旧会话的碎片（不能 flush：那条会话的 id 已经作废了）。
+    pub(super) fn clear_coalesced(&self) {
+        self.coalescer.clear();
+    }
+
     pub(super) fn is_deleted(&self) -> bool {
         self.deleted.load(Ordering::SeqCst)
     }
@@ -376,6 +437,9 @@ pub fn persist_shared(conn: &Connection, shared: &Shared) -> Result<Option<i64>,
     if shared.deleted.load(Ordering::SeqCst) {
         return Ok(None);
     }
+    // 合批器里可能还攒着最后几个字，它们既不在 ring 里也没 emit 出去。
+    // 落盘前先冲刷，否则「聊到一半直接关 app」会存下一份缺尾的会话。
+    shared.flush_pending();
     let events = shared.ring.snapshot().events;
     if events.is_empty() {
         // 从没聊过（比如刚开新对话就退出）—— 不要往库里插一条空会话。
@@ -429,7 +493,7 @@ pub fn persist_later(app: &AppHandle, shared: &Arc<Shared>) {
         match persist_shared(&conn, &sh) {
             Ok(row) => {
                 if let Some(row_id) = row.filter(|id| Some(*id) != previous_row) {
-                    publish(&app, &sh, CcEvent::SessionStored { row_id });
+                    sh.publish(&app, CcEvent::SessionStored { row_id });
                 }
                 // 顺手清理：会话数只增不减会把库撑大，保留最近 100 条足够。
                 if let Err(e) = store::prune(&conn, store::KEEP_SESSIONS) {
@@ -452,24 +516,10 @@ pub fn record_local(app: &AppHandle, shared: &Arc<Shared>, event: CcEvent) {
     if matches!(event, CcEvent::InputStatus { .. }) {
         shared.refresh_input_activity();
     }
-    publish(app, shared, event);
+    // 与读线程共用一个出口：本地产生的事件也要先过流式碎片合批器，
+    // 否则「用户发消息」这类边界事件不会冲刷上一段回答攒着的尾巴。
+    shared.publish(app, event);
     persist_later(app, shared);
-}
-
-/// Publish metadata without scheduling another save of that same metadata.
-fn publish(app: &AppHandle, shared: &Arc<Shared>, event: CcEvent) {
-    // push + emit 绑成原子（与读线程的 TauriSink::emit 互斥），见 `Shared::emit_order`。
-    let _order = shared.emit_order.lock().ok();
-    let seq = shared.ring.push(event.clone()).unwrap_or(u64::MAX);
-    let _ = app.emit(
-        CC_EVENT,
-        &CcEventPayload {
-            seq,
-            session_id: shared.internal_id(),
-            event,
-        },
-    );
-    drop(_order);
 }
 
 /// 推到 Tauri 事件，同时落进环形缓冲。
@@ -567,24 +617,12 @@ impl EventSink for TauriSink {
         // 一轮落定（正常结束 / 进程退出）就把内容写下去。
         // `Exit` 也要：崩在 `result` 之前的那半轮同样是用户打出来的东西。
         let settled = matches!(event, CcEvent::TurnEnd { .. } | CcEvent::Exit { .. });
-        {
-            // push + emit 绑成原子（与命令线程的 record_local 互斥），见
-            // `Shared::emit_order`。临界区到这里为止 —— 下面的 autoapprove 会再走
-            // record_local 拿同一把锁，std::sync::Mutex 不可重入。
-            let _order = self.shared.emit_order.lock().ok();
-            let seq = self.shared.ring.push(event.clone()).unwrap_or(u64::MAX);
-            self.seen.fetch_add(1, Ordering::Relaxed);
-            // 前端没在听是**正常**的（切到终端页时监听器已卸）。忽略错误，
-            // 事件已经在 ring 里，回来靠快照重放。
-            let _ = self.app.emit(
-                CC_EVENT,
-                &CcEventPayload {
-                    seq,
-                    session_id: self.shared.internal_id(),
-                    event: event.clone(),
-                },
-            );
-        }
+        // push + emit 绑成原子（与命令线程的 record_local 互斥），见
+        // `Shared::emit_order`；合批器决定这一条是立刻发还是先攒着。
+        // 临界区在 `Shared::publish` 内部结束 —— 下面的 autoapprove 会再走
+        // record_local 拿同一把锁，std::sync::Mutex 不可重入。
+        self.seen.fetch_add(1, Ordering::Relaxed);
+        self.shared.publish(&self.app, event.clone());
         // 审批规则命中就在这条 Ask 进流水**之后**代替用户回 allow：前端会先看到
         // 卡片、再收到一条 auto 的 Resolved，卡片自己落定成「已自动放行」。
         // 🔴 只对 PermissionAsk 生效：Question（AskUserQuestion）的答案只能用户给。
@@ -1037,6 +1075,9 @@ impl CcSession {
     }
 
     pub fn snapshot(&self) -> SnapshotDto {
+        // 切页回来 / 断线重连时前端只认这份快照。攒着的碎片必须先发掉，
+        // 否则重放出来的回答会缺最后半句（而实时路径又已经把它们跳过去了）。
+        self.shared.flush_pending();
         let RingSnapshot {
             events,
             next_seq,
@@ -1057,6 +1098,8 @@ impl CcSession {
     pub fn reset(&self) {
         self.steering_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.interrupt();
+        // 旧会话攒着的碎片不能串进新会话（发出来会挂到已作废的流水上）。
+        self.shared.clear_coalesced();
         self.shared.ring.clear();
         self.shared.clear_resume();
         self.shared.clear_pending();

@@ -224,6 +224,23 @@ function nextUserId(messages: CcMessage[]): string {
 }
 
 /**
+ * 找流式 delta 的目标消息。
+ *
+ * 流式碎片几乎总落在数组**最后一条**（同一个 block 连续输出）：先看尾部，
+ * 命中就是 O(1)；只有重放老事件、或正文与工具卡交错输出时才回退到全量
+ * `findIndex`。一轮长回答几百条 delta ⇒ 省下几百次带回调的全数组扫描。
+ *
+ * 🔴 快路径只改「怎么找」，不改「找哪一个」：命中条件必须与回退的判据
+ *    （kind + id）完全一致，否则重放时可能把文本追加到错的 block 上。
+ */
+function findStreamIndex(messages: CcMessage[], kind: "assistant" | "thinking", blockId: string): number {
+  const lastIdx = messages.length - 1;
+  const last = messages[lastIdx];
+  if (last && last.kind === kind && last.id === blockId) return lastIdx;
+  return messages.findIndex((m) => m.kind === kind && m.id === blockId);
+}
+
+/**
  * 一轮里「最近一条记录」的时间戳来源。
  *
  * 🔴 必须由**调用方**传入，不能在 reducer 里 `Date.now()`：reducer 是纯函数，
@@ -232,7 +249,7 @@ function nextUserId(messages: CcMessage[]): string {
  *    见 `TurnActivity` 的停滞提示：它靠 `Date.parse(at)` 算「多久没新记录了」。
  */
 function upsertText(messages: CcMessage[], blockId: string, text: string, streaming: boolean, model: string | null, at?: string): CcMessage[] {
-  const idx = messages.findIndex((m) => m.kind === "assistant" && m.id === blockId);
+  const idx = findStreamIndex(messages, "assistant", blockId);
   if (idx < 0) {
     return [...messages, { kind: "assistant", id: blockId, at: at ?? "", text, ...(model ? { model } : {}) }];
   }
@@ -251,7 +268,7 @@ function upsertText(messages: CcMessage[], blockId: string, text: string, stream
  * 两条链路将来会长出不同的折叠/计时行为，共用一份只会让分支越叠越深。
  */
 function upsertThinking(messages: CcMessage[], blockId: string, text: string, streaming: boolean, at?: string): CcMessage[] {
-  const idx = messages.findIndex((m) => m.kind === "thinking" && m.id === blockId);
+  const idx = findStreamIndex(messages, "thinking", blockId);
   if (idx < 0) {
     return [...messages, { kind: "thinking", id: blockId, at: at ?? "", text }];
   }

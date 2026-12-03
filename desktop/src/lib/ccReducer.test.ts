@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   buildAnswers,
@@ -875,5 +876,71 @@ describe("settleOpen 的取消态", () => {
     if (tool?.kind !== "tool") throw new Error("no tool");
     expect(tool.tool.canceled).toBeUndefined();
     expect(tool.tool.status).toBe("ok");
+  });
+});
+
+/**
+ * 流式 delta 的尾部快路径是纯性能优化（改坏也不会改变正文），所以除了
+ * 「结果与逐条 apply 等价」，还要有一条静态守卫盯住它真的还在：
+ * 悄悄退化成全量 findIndex 的话，长回答里每个 token 都会重新扫一遍消息数组。
+ */
+describe("流式 delta 的尾部快路径", () => {
+  // vitest 各版本把 import.meta.url 指向 src/ 或测试文件所在目录，两种基址都试。
+  // 类型声明只补了 node:fs 的 existsSync/readFileSync（见 src/vite-env.d.ts）。
+  const reducerUrl = (() => {
+    for (const rel of ["./ccReducer.ts", "../lib/ccReducer.ts"]) {
+      const u = new URL(rel, import.meta.url);
+      if (existsSync(u)) return u;
+    }
+    throw new Error("找不到 ccReducer.ts");
+  })();
+  const reducerSrc = readFileSync(reducerUrl, "utf8");
+
+  it("findStreamIndex 同时保留尾部命中与全量回退", () => {
+    const body = reducerSrc.split("function findStreamIndex(")[1]?.split("\n}")[0] ?? "";
+    expect(body).toContain("messages.length - 1");
+    expect(body).toContain("last.kind === kind && last.id === blockId");
+    expect(body).toContain("messages.findIndex");
+    // 两个 upsert 都必须改走它，不能只改一个。
+    expect(reducerSrc).toContain('findStreamIndex(messages, "assistant", blockId)');
+    expect(reducerSrc).toContain('findStreamIndex(messages, "thinking", blockId)');
+  });
+
+  it("连续 200 条 text delta：batch 与逐条 event 的正文逐字相同", () => {
+    const events: CcEvent[] = Array.from({ length: 200 }, (_, i) => ({
+      kind: "text", blockId: "m:0", text: `字${i}`, streaming: true,
+    }));
+    const oneByOne = run(events);
+    const batched = ccReducer(initialCcView, { type: "batch", events });
+    expect(batched.messages).toEqual(oneByOne.messages);
+    const text = oneByOne.messages.find((m) => m.kind === "assistant");
+    expect(text?.kind === "assistant" ? text.text : "").toBe(
+      events.map((e) => (e.kind === "text" ? e.text : "")).join(""),
+    );
+  });
+
+  it("目标不在尾部时回退 findIndex，不会追加到错的 block", () => {
+    const v = run([
+      { kind: "text", blockId: "m:0", text: "A", streaming: true },
+      { kind: "text", blockId: "m:1", text: "B", streaming: true },
+      // 交错：回头给第一个 block 补一个 delta，尾部快路径此时不该命中。
+      { kind: "text", blockId: "m:0", text: "+", streaming: true },
+    ] as CcEvent[]);
+    const texts = v.messages.filter((m) => m.kind === "assistant");
+    expect(texts.map((m) => (m.kind === "assistant" ? m.text : ""))).toEqual(["A+", "B"]);
+  });
+
+  it("thinking 也走快路径，且 batch 与逐条结果一致", () => {
+    const events: CcEvent[] = Array.from({ length: 120 }, (_, i) => ({
+      kind: "thinking", blockId: "t:0", text: `想${i}`, streaming: true,
+    }));
+    const oneByOne = run(events);
+    const batched = ccReducer(initialCcView, { type: "batch", events });
+    expect(batched.messages).toEqual(oneByOne.messages);
+    expect(oneByOne.messages).toHaveLength(1);
+    expect(oneByOne.messages[0]).toMatchObject({
+      kind: "thinking",
+      text: events.map((e) => (e.kind === "thinking" ? e.text : "")).join(""),
+    });
   });
 });

@@ -5,6 +5,7 @@
 //! | 文件 | 职责 |
 //! |---|---|
 //! | `proto.rs` | NDJSON 一行 → 归一化 `CcEvent`。**纯函数**，可用录制样本回归 |
+//! | `coalesce.rs` | 发布前把连续的流式碎片合成一条，压掉跨进程 emit 与 ring 膨胀 |
 //! | `channel.rs` | 「在哪跑、跑什么」→ 一条可执行命令（本机直跑 / SSH base64 引导） |
 //! | `session.rs` | 一轮进程的生死、stdin 写入、stdout 泵 |
 //! | `ring.rs` | 事件流水（切页回来 / 断线重连靠它重放） |
@@ -31,6 +32,8 @@
 
 pub mod autoapprove;
 pub mod channel;
+/// `proto` 的逐 delta 事件在发布前合批，压掉跨进程 emit 洪泛与 ring 膨胀。
+pub mod coalesce;
 pub mod context_tax;
 pub mod input_control;
 pub mod manager;
