@@ -39,16 +39,27 @@ warn() { echo "WARN[$1] $2"; }
 skip() { echo "SKIP[$1] $2"; SKIPS=$((SKIPS + 1)); }
 fail() { echo "FAIL[$1] $2"; FAILS=$((FAILS + 1)); }
 
-# 读窗口几何：输出 "x y w h"（AX 口径，逻辑像素）。失败返回空串。
+# 读窗口几何：成功输出 "x y w h"（AX 口径，逻辑像素），失败输出 "ERR: ..."。
+#
+# 为何用 try 把错误变成**返回值**而不是放 stderr：上一轮 `2>/dev/null` 让「读不到」
+# 只剩一句无信息量的 FAIL，白跑一轮。现在错误文本会进 `is_geom` 判失败的分支并
+# 被打印出来，能区分「没有窗口」与「取 position 失败」。
 geom() {
-  osascript <<APPLESCRIPT 2>/dev/null
-with timeout of 30 seconds
-  tell application "System Events" to tell (first process whose unix id is $PID)
-    set p to position of window 1
-    set s to size of window 1
-    return ((item 1 of p) as integer) & " " & ((item 2 of p) as integer) & " " & ((item 1 of s) as integer) & " " & ((item 2 of s) as integer)
-  end tell
-end timeout
+  osascript 2>&1 <<APPLESCRIPT
+tell application "System Events"
+  try
+    tell (first process whose unix id is $PID)
+      set ws to windows
+      if (count of ws) = 0 then return "ERR: no windows"
+      set w to item 1 of ws
+      set p to position of w
+      set s to size of w
+      return ((item 1 of p) as integer) & " " & ((item 2 of p) as integer) & " " & ((item 1 of s) as integer) & " " & ((item 2 of s) as integer)
+    end tell
+  on error errm number errn
+    return "ERR: " & errm & " (" & errn & ")"
+  end try
+end tell
 APPLESCRIPT
 }
 
@@ -59,23 +70,34 @@ is_geom() {
   printf '%s' "$1" | grep -Eq '^-?[0-9]+ -?[0-9]+ [0-9]+ [0-9]+$'
 }
 
+# 设置位置 / 尺寸，成功输出 "OK"，失败输出 "ERR: ..."。
+#
+# 为什么要把结果打出来：无边框窗口的 AXPosition / AXSize 可能**不可写**，那种
+# 情况下 R2 / R4 测不到东西。静默失败会让脚本把「没移动」当成「Resize 没摆位」
+# 而误判 PASS —— 这是最坏的一种假绿。
 set_pos() {
-  osascript >/dev/null 2>&1 <<APPLESCRIPT
-with timeout of 30 seconds
-  tell application "System Events" to tell (first process whose unix id is $PID)
-    set position of window 1 to {$1, $2}
-  end tell
-end timeout
+  osascript 2>&1 <<APPLESCRIPT
+tell application "System Events"
+  try
+    tell (first process whose unix id is $PID) to set position of window 1 to {$1, $2}
+    return "OK"
+  on error errm number errn
+    return "ERR: " & errm & " (" & errn & ")"
+  end try
+end tell
 APPLESCRIPT
 }
 
 set_size() {
-  osascript >/dev/null 2>&1 <<APPLESCRIPT
-with timeout of 30 seconds
-  tell application "System Events" to tell (first process whose unix id is $PID)
-    set size of window 1 to {$1, $2}
-  end tell
-end timeout
+  osascript 2>&1 <<APPLESCRIPT
+tell application "System Events"
+  try
+    tell (first process whose unix id is $PID) to set size of window 1 to {$1, $2}
+    return "OK"
+  on error errm number errn
+    return "ERR: " & errm & " (" & errn & ")"
+  end try
+end tell
 APPLESCRIPT
 }
 
@@ -83,12 +105,25 @@ activate_app() {
   osascript >/dev/null 2>&1 -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true"
 }
 
-echo "== 0 前置：激活应用并读取初始几何 =="
+echo "== 0 前置：激活应用并等主窗口的 AX 树就绪 =="
 activate_app
-sleep 1
-INIT=$(geom)
+# 重试而不是睡固定时长：跳过引导弹窗会销毁一大片 AX 节点，webview 的 AX 树要
+# 重建，`window 1` 在这段时间里可能暂时不可读（上一轮就是在这里直接判死的）。
+INIT=""
+for i in $(seq 1 12); do
+  INIT=$(geom)
+  if is_geom "$INIT"; then
+    echo "[$i] 读到几何：$INIT"
+    break
+  fi
+  echo "[$i] 暂时读不到：$(printf '%s' "$INIT" | tr '\n' ' ')"
+  sleep 1.5
+done
 if ! is_geom "$INIT"; then
   echo "FAIL[P0] 读不到 window 1 的几何 —— AX 不可用或主窗口没显示，后面的断言都不必看"
+  echo "::group::诊断 · 读不到几何时的可访问元素"
+  bash "$(dirname "$0")/mac-ax-buttons.sh" "$PID" "诊断 · 读不到几何时的可访问元素"
+  echo "::endgroup::"
   exit 1
 fi
 read -r ix iy iw ih <<<"$INIT"
@@ -124,7 +159,8 @@ echo "（参考）铺满原点 x=$mx y=$my —— 后续 R2/R3 都以它为基�
 
 echo
 echo "== 2 人为摆偏 60px，只发 Resize（不许摆位）=="
-set_pos $((mx - 60)) "$my"
+SETP=$(set_pos $((mx - 60)) "$my")
+echo "set position → $SETP"
 sleep 0.8
 P2=$(geom)
 if ! is_geom "$P2"; then
@@ -134,6 +170,9 @@ fi
 read -r p2x p2y p2w p2h <<<"$P2"
 echo "摆偏后（Resize 前）: x=$p2x y=$p2y"
 
+# 是否真的构造出了「铺满但偏移」的状态。R3 依赖它 —— 没摆偏时窗口本来就在
+# 原点，那时 R3 会「通过」但什么都没验到，必须 SKIP 而不是 PASS。
+MOVED=0
 if [ "$p2x" -eq "$mx" ] && [ "$p2y" -eq "$my" ]; then
   # AX 没能移动窗口（无边框窗口的 AXPosition 可能不可写），这一轮验不了。
   # 明确 SKIP 而不是 PASS —— 否则就是「什么都没测到却给绿灯」。
@@ -141,9 +180,9 @@ if [ "$p2x" -eq "$mx" ] && [ "$p2y" -eq "$my" ]; then
 else
   # 制造两次同尺寸的 Resized：guard 的稳定判定要求连续两次观察一致才动手，
   # 只发一次的话「没动」可能只是因为还没稳定，测不到 allow_snap=false。
-  set_size "$p2w" "$p2h"
+  echo "set size（同尺寸再设一次，制造第二次 Resized）→ $(set_size "$p2w" "$p2h")"
   sleep 0.8
-  set_size "$p2w" "$p2h"
+  echo "set size（确认）→ $(set_size "$p2w" "$p2h")"
   sleep 1.5
   R2=$(geom)
   if ! is_geom "$R2"; then
@@ -153,6 +192,7 @@ else
   read -r r2x r2y r2w r2h <<<"$R2"
   echo "Resize 后: x=$r2x y=$r2y w=$r2w h=$r2h"
   if [ "$r2x" -eq "$p2x" ] && [ "$r2y" -eq "$p2y" ]; then
+    MOVED=1
     pass R2 "Resize 路径没有摆位（仍是 x=$r2x y=$r2y）—— 方案 A 的核心行为"
   else
     fail R2 "Resize 路径动了位置：期望 $p2x,$p2y，实际 $r2x,$r2y（allow_snap 没有生效）"
@@ -161,32 +201,36 @@ fi
 
 echo
 echo "== 3 切到 Finder 再切回来：Focus 路径必须摆回原点 =="
-osascript >/dev/null 2>&1 -e 'tell application "Finder" to activate'
-sleep 2
-activate_app
-sleep 3
-R3=$(geom)
-if ! is_geom "$R3"; then
-  echo "FAIL[R3a] 切回焦点后读不到几何"
-  exit 1
-fi
-read -r r3x r3y r3w r3h <<<"$R3"
-echo "切回后: x=$r3x y=$r3y w=$r3w h=$r3h"
-if [ "$r3x" -eq "$mx" ] && [ "$r3y" -eq "$my" ]; then
-  pass R3 "Focus 路径把窗口摆回工作区原点（$mx,$my）—— 用户报的「按钮点不到」已修"
-elif [ "$r3x" -eq "$ix" ] && [ "$r3y" -eq "$iy" ]; then
-  fail R3 "切回焦点后位置回到初始值（$ix,$iy），说明 Focus 没触发或 guard 没执行（窗口可能没真的失去/获得焦点）"
+if [ "$MOVED" != "1" ]; then
+  skip R3 "上一段没构造出「铺满但偏移」（窗口没被移动），Focus 摆位这一条无法验证"
 else
-  fail R3 "切回焦点后位置是 $r3x,$r3y，既不是工作区原点 $mx,$my 也不是初始 $ix,$iy"
+  osascript >/dev/null 2>&1 -e 'tell application "Finder" to activate'
+  sleep 2
+  activate_app
+  sleep 3
+  R3=$(geom)
+  if ! is_geom "$R3"; then
+    echo "FAIL[R3a] 切回焦点后读不到几何"
+    exit 1
+  fi
+  read -r r3x r3y r3w r3h <<<"$R3"
+  echo "切回后: x=$r3x y=$r3y w=$r3w h=$r3h"
+  if [ "$r3x" -eq "$mx" ] && [ "$r3y" -eq "$my" ]; then
+    pass R3 "Focus 路径把窗口摆回工作区原点（$mx,$my）—— 用户报的「按钮点不到」已修"
+  elif [ "$r3x" -eq "$p2x" ] && [ "$r3y" -eq "$p2y" ]; then
+    fail R3 "切回焦点后位置仍是摆偏值（$p2x,$p2y），说明 Focus 没触发或 guard 没执行（窗口可能没真的失去/获得焦点）"
+  else
+    fail R3 "切回焦点后位置是 $r3x,$r3y，既不是工作区原点 $mx,$my 也不是摆偏值 $p2x,$p2y"
+  fi
 fi
 
 echo
 echo "== 4 把尺寸撑到超大：Resize 路径必须收回工作区 =="
 BIG_W=$((mw + 240))
 BIG_H=$((mh + 240))
-set_size "$BIG_W" "$BIG_H"
+echo "set size（撑大）→ $(set_size "$BIG_W" "$BIG_H")"
 sleep 0.8
-set_size "$BIG_W" "$BIG_H"
+echo "set size（确认）→ $(set_size "$BIG_W" "$BIG_H")"
 sleep 2.5
 R4=$(geom)
 if ! is_geom "$R4"; then
