@@ -93,8 +93,10 @@ fn default_deadline_ms() -> u64 {
 const MAX_DEADLINE_MS: u64 = 120_000;
 
 /// 文件内容 Grep 的输出模式（对标 native Claude Code 的 Grep `output_mode`）。
+///
+/// Phase 0 起公开给 `search_core` 构造 `GrepOptions` 用；字段仍由构造函数校验。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputMode {
+pub enum OutputMode {
     /// 返回每个匹配行（含行号/上下文），默认。
     Content,
     /// 只返回含匹配的文件路径（去重）。
@@ -124,6 +126,41 @@ impl Default for GrepOptions {
             head_limit: usize::MAX,
             output_mode: OutputMode::Content,
             encoding: None,
+        }
+    }
+}
+
+impl GrepOptions {
+    /// 条数上限（`search_core::index` 需要与 walker 共用同一个截断口径）。
+    pub fn head_limit(&self) -> usize {
+        self.head_limit
+    }
+
+    /// 非 UTF-8 转码编码。索引按原始字节建 trigram，转码查询必须回退扫描，
+    /// 否则 GBK 等文件会出现假阴性。
+    pub fn encoding(&self) -> Option<&'static encoding_rs::Encoding> {
+        self.encoding
+    }
+
+    /// 显式构造（Phase 0 起供 `search_core` 测试/基准使用；字段保持私有）。
+    ///
+    /// 生产路径仍从 `SearchFilesArgs` 解析后直接构造，避免把「上下文/条数上限」的
+    /// 压值逻辑散到多个入口；这里只做字段搬运。
+    pub fn new(
+        before: usize,
+        after: usize,
+        line_numbers: bool,
+        head_limit: usize,
+        output_mode: OutputMode,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> Self {
+        Self {
+            before,
+            after,
+            line_numbers,
+            head_limit,
+            output_mode,
+            encoding,
         }
     }
 }
@@ -936,7 +973,7 @@ fn walk_search_blocking_tracked(spec: WalkSpec<'_>) -> (Vec<Value>, bool, bool) 
 /// 否则 `outputMode=content` 单文件模式可绕过白名单逐行读 .env/.pem 等敏感文件。
 /// 区别在于违规时**不静默跳过**而是返回带 reason 的说明块：这是客户端点名的文件，
 /// 静默空结果会让模型误判「无匹配」。无 content_pattern 时文件本身即 name 命中。
-fn search_single_file_blocking(
+pub(crate) fn search_single_file_blocking(
     file: &Path,
     content_regex: Option<&grep_regex::RegexMatcher>,
     grep: &GrepOptions,

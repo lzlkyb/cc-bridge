@@ -98,6 +98,9 @@ globset = "0.4"
 # 不引 grep-cli（会拉入额外体积，冲击「14MB exe」卖点，见 规则8）。
 grep-searcher = "0.1"
 grep-regex = "0.1"
+# 只做正则 HIR 解析，供索引规划器抽取「必须出现的字面量」；与 grep-regex 共用同一
+# 版本（已在依赖树中），不新增编译单元。
+regex-syntax = "0.8"
 
 # Encoding detection/transcoding (GBK/GB18030 等非 UTF-8 文件读写)
 encoding_rs = "0.8"

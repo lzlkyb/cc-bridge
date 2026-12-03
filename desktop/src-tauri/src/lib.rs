@@ -27,6 +27,9 @@ pub mod mcp;
 pub mod network;
 /// 模型中转：上游 Anthropic 请求透传（P0 阶段只有探测骨架）。
 pub mod relay;
+/// 统一搜索核心：Phase 0 先提供与 `search_files` 行为一致的扫描门面，
+/// 后续索引/规划/验证都从这里接入（见 docs/统一搜索索引整体方案-2026-12-02.md）。
+pub mod search_core;
 pub mod security;
 /// SSH 终端密码加密（S1 凭据加密落盘）。
 pub mod ssh_crypto;

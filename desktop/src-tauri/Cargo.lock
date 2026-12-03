@@ -865,6 +865,7 @@ dependencies = [
  "rc4",
  "rcgen",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rusqlite",
  "russh",
