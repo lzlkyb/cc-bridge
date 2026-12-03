@@ -80,3 +80,92 @@ export function clampToWorkArea(
     height: Math.min(Math.max(saved.height, MIN_HEIGHT), maxH),
   };
 }
+
+// ─── macOS：按系统工作区夹取 ─────────────────────────────
+//
+// 上面 `clampToWorkArea` 用的是「整块屏幕 - 80」，那是 Windows 的既有口径
+// （任务栏高度不固定，留 80 够用）。macOS 不一样：菜单栏约 25pt + Dock 通常
+// 50~90pt，80 不一定够；而且 `setSize` 在 mac 上等价 `setContentSize:`，
+// **只改尺寸、左上角不动**，多出来的高度全部向右下溢出屏幕，自绘标题栏的
+// 三个按钮就点不到了。
+//
+// 所以 mac 走下面这组：直接吃 `Monitor.workArea`（tauri 在 macOS 上取的就是
+// NSScreen.visibleFrame，见 tauri-runtime-wry/src/monitor/macos.rs），
+// 并把摆放位置一起算出来。
+
+/** 显示器工作区（逻辑像素，屏幕坐标）。macOS 上即 NSScreen.visibleFrame。 */
+export interface WorkArea {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * 尺寸是否已经铺满工作区（容差覆盖 DPI 取整误差）。
+ *
+ * 用它替代 `isMaximized()` 在 mac 上的判定：无边框窗口没有系统级最大化状态，
+ * tao 只能比较 frame 与 visibleFrame（tao-0.37.2/.../window.rs:960-966），
+ * 而 visibleFrame 会随 Dock 显隐 / 菜单栏 / 台前调度变化（Apple 文档明确说
+ * 不要缓存），比对就会翻成 false。
+ */
+export function isWorkAreaSize(
+  size: SavedSize,
+  area: Pick<WorkArea, "width" | "height">,
+  tolerance = 2,
+): boolean {
+  return (
+    Math.abs(size.width - area.width) <= tolerance &&
+    Math.abs(size.height - area.height) <= tolerance
+  );
+}
+
+/**
+ * 把保存的尺寸夹进工作区，并给出它应当摆放的位置（工作区内居中）。
+ *
+ * 为什么要返回位置：mac 上 `setSize` 不动左上角。只改尺寸时，若窗口原本
+ * 位于屏幕下半部分，缩小后的窗口仍然压在 Dock 上；若尺寸没被夹小但位置
+ * 已经溢出，也需要一次性摆正。
+ */
+export function fitToWorkArea(
+  saved: SavedSize,
+  area: WorkArea,
+): { size: SavedSize; position: { x: number; y: number } } {
+  const width = Math.min(
+    Math.max(saved.width, MIN_WIDTH),
+    Math.max(MIN_WIDTH, Math.floor(area.width)),
+  );
+  const height = Math.min(
+    Math.max(saved.height, MIN_HEIGHT),
+    Math.max(MIN_HEIGHT, Math.floor(area.height)),
+  );
+  return {
+    size: { width, height },
+    position: {
+      x: Math.round(area.x + (area.width - width) / 2),
+      y: Math.round(area.y + (area.height - height) / 2),
+    },
+  };
+}
+
+/**
+ * 窗口是否已经越出工作区（尺寸超出，或位置整块偏出）。
+ *
+ * 用于决定恢复尺寸后要不要额外 `setPosition`：没有越界就别动，避免每次
+ * 启动窗口都跳一下。
+ */
+export function overflowsWorkArea(
+  rect: { x: number; y: number; width: number; height: number },
+  area: WorkArea,
+  tolerance = 2,
+): boolean {
+  if (rect.width > area.width + tolerance || rect.height > area.height + tolerance) {
+    return true;
+  }
+  return (
+    rect.x < area.x - tolerance ||
+    rect.y < area.y - tolerance ||
+    rect.x + rect.width > area.x + area.width + tolerance ||
+    rect.y + rect.height > area.y + area.height + tolerance
+  );
+}

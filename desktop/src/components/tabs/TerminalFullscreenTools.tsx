@@ -1,6 +1,7 @@
 import { Icon } from "../ui/icon";
 import { MenuItem } from "../ui/Menu";
 import { MoreMenu, ButtonIcon } from "./SshTerminalMoreMenu";
+import { terminalClipboardHint } from "../../lib/platform";
 import { setCmdPanelOpen } from "../../lib/terminalPanelStore";
 import { useTerminalFullscreenActions } from "./TerminalFullscreenContext";
 import type { SshTerminalToolbarProps } from "./SshTerminalToolbar";
@@ -15,8 +16,8 @@ export function TerminalFullscreenTools(p: SshTerminalToolbarProps & {cmdOpen: b
     <ButtonIcon title="查找当前终端（Ctrl+Shift+F）" onClick={p.onSearch}><Icon name="search" size={16}/></ButtonIcon>
     <MoreMenu portal appearance selectMode={p.selectMode} onCopyRaw={p.onCopyRaw} onCopyScreen={p.onCopyScreen} onToggleSelectMode={p.onToggleSelectMode} onClear={p.onClear} onClearInput={p.onClearInput} onRepaint={p.onRepaint} onExport={p.onExport}
       extraItems={close => <>
-        <MenuItem label="复制选中" icon="copy" hint="Ctrl+Shift+C" onClick={() => { p.onCopy(); close(); }}/>
-        <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={p.closed} onClick={() => { p.onPaste(); close(); }}/>
+        <MenuItem label="复制选中" icon="copy" hint={terminalClipboardHint("copy")} onClick={() => { p.onCopy(); close(); }}/>
+        <MenuItem label="粘贴" icon="clipboard" hint={terminalClipboardHint("paste")} disabled={p.closed} onClick={() => { p.onPaste(); close(); }}/>
         <MenuItem label="发送剪贴板图片" icon="image" disabled={p.closed || p.imgBusy} onClick={() => { p.onPasteImage(); close(); }}/>
         <MenuItem label="命令历史" icon="history" active={p.cmdOpen} onClick={() => { setCmdPanelOpen(!p.cmdOpen); close(); }}/>
         {actions.terminalItems?.(close)}

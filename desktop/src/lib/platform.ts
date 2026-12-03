@@ -23,6 +23,25 @@ export function isMac(platform: string | undefined): boolean {
 }
 
 /**
+ * 渲染进程内直接判断是否 macOS——**不依赖后端 `get_status` 的首帧**。
+ *
+ * 为什么要另开一个：`isMac` 吃的是后端状态字段，首帧一定是 `undefined`；
+ * 而窗口几何修正必须在 React 挂载那一刻就知道平台，等不到 IPC 回来
+ * （`useWindowSizePersistence` 的恢复只跑一次，晚了就错过）。
+ *
+ * 判据用 UA 而不是 `navigator.platform`：WKWebView 的 UA 里必然含
+ * `Macintosh`，而 `navigator.platform` 在新版 Safari 已被冻结成
+ * `MacIntel`，两者都能用，但 UA 更早可用（`userAgentData` 是异步的）。
+ *
+ * 🔴 只认 `Macintosh`，**不要**把 `Mac OS X` 也算进去：iOS 的 UA 是
+ * `(iPhone; CPU iPhone OS 17_0 like Mac OS X)`，它含后者但不含前者。
+ * 将来若做 iPad 版，这段判定不会被误触。
+ */
+export function isMacRuntime(userAgent: string | undefined): boolean {
+  return typeof userAgent === "string" && userAgent.includes("Macintosh");
+}
+
+/**
  * 修饰键的**显示标签**：mac 用 `⌘`，其余用 `Ctrl`。
  *
  * 注意：这只影响文案。**快捷键功能本身早已兼容 mac**——键盘监听用的是
@@ -39,6 +58,43 @@ export function modKeyLabel(platform: string | undefined): string {
  */
 export function shortcutLabel(platform: string | undefined, key: string): string {
   return isMac(platform) ? `⌘${key}` : `Ctrl+${key}`;
+}
+
+/** 终端剪贴板动作。 */
+export type TerminalClipboardAction = "copy" | "paste" | "selectAll";
+
+/**
+ * 终端「复制 / 粘贴 / 全选」的快捷键提示文案。
+ *
+ * 为什么不能直接用 [`shortcutLabel`]：Windows 上复制必须是 `Ctrl+Shift+C`（不带 shift 的
+ * `Ctrl+C` 是 SIGINT，会打断正在跑的命令），粘贴却是 `Ctrl+V`。两个键的组合规则不同，
+ * 拼不出来。
+ *
+ * 为什么 mac 上这条尤其重要：功能早就支持 ⌘（`terminalKeymap.ts` 用
+ * `ctrlKey || metaKey`），但菜单里一直写「Ctrl+V」。而 **Control+V 在 shell 里是
+ * quoted-insert**——用户照着提示按下去，看到的是一串 `^V` 或毫无反应，很容易判成
+ * 「粘贴坏了」，然后放弃用按钮。
+ *
+ * `userAgent` 可注入（默认取 `navigator.userAgent`）是为了单测；
+ * 平台判据复用 [`isMacRuntime`]，与窗口几何那套保持一致。
+ */
+export function terminalClipboardHint(
+  action: TerminalClipboardAction,
+  userAgent: string | undefined = typeof navigator === "undefined"
+    ? undefined
+    : navigator.userAgent,
+): string {
+  const mac = isMacRuntime(userAgent);
+  switch (action) {
+    case "copy":
+      return mac ? "⌘C" : "Ctrl+Shift+C";
+    case "paste":
+      return mac ? "⌘V" : "Ctrl+V";
+    case "selectAll":
+      // 全选在 mac 上没有裸 ⌘A 的处理（会落到 WebView 的页内全选），
+      // 真正生效的是带 shift 的这条，所以照实写。
+      return mac ? "⌘⇧A" : "Ctrl+Shift+A";
+  }
 }
 
 /* ─── 设置页的平台相关文案 ──────────────────────────────────────

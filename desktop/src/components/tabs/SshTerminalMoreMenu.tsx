@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../ui/icon";
 import { Menu, MenuItem } from "../ui/Menu";
 import { Modal } from "../ui/Modal";
+import { terminalClipboardHint } from "../../lib/platform";
 import { TerminalAppearanceOptions } from "./TerminalAppearanceMenu";
 
 /**
@@ -22,10 +23,10 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: "Ctrl+Shift+↑ / ↓", desc: "跳到上一条 / 下一条命令的提示符行" },
   { keys: "Shift+Enter", desc: "输入框内换行（LF，Claude Code 多行输入）" },
   { keys: "Alt+Enter", desc: "换行并转义（ESC+CR）" },
-  { keys: "Ctrl+Shift+C", desc: "复制选中" },
-  { keys: "Ctrl+Shift+A", desc: "全选" },
+  { keys: terminalClipboardHint("copy"), desc: "复制选中" },
+  { keys: terminalClipboardHint("selectAll"), desc: "全选" },
   { keys: "Ctrl+Shift+U", desc: "清空已输入的文本（多行粘贴也能一次清掉）" },
-  { keys: "Ctrl+V / Ctrl+Shift+V", desc: "粘贴文本（无文本时 Ctrl+Shift+V 上传剪贴板图片）" },
+  { keys: `${terminalClipboardHint("paste")} / Ctrl+Shift+V`, desc: "粘贴文本（无文本时 Ctrl+Shift+V 上传剪贴板图片）" },
   { keys: "Shift+滚轮", desc: "在普通终端翻本地历史" },
   { keys: "Shift+方向键", desc: "在选择模式中扩展选区" },
   { keys: "Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0", desc: "缩放字号（9–24px，全局生效；Ctrl+0 归位）" },

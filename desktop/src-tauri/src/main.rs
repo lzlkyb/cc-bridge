@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+// PNG 解码只服务于 `build_tray_icon`，而 mac 走 `tray_shape` 的形状图标，
+// 那边不解码 PNG —— 不加 cfg 就是未使用导入，`clippy -D warnings` 在 mac CI 上会红。
+#[cfg(not(target_os = "macos"))]
 use png::Decoder;
 use tauri::tray::TrayIconBuilder;
 use tauri::Emitter;
@@ -46,6 +49,29 @@ fn notify_toast(_handle: &tauri::AppHandle, _body: &str) {}
 /// 就是「宁可漏暂停，也不能把用户正看着的界面冻住」。
 fn window_is_visible(visible: bool, minimized: bool) -> bool {
     visible && !minimized
+}
+
+/// 收到 `RunEvent::ExitRequested { code }` 时是否要拦下这次退出。
+///
+/// 两条规则的来源不同，别合并：
+///
+/// - `code: Some(_)` = 程序自己调了 `exit()`（托盘「退出」、更新安装后的重启）⇒ **永远放行**。
+///   这里拦一下，用户从托盘点「退出」就会毫无反应。
+/// - `code: None` = 用户交互触发的退出。tauri 的字段语义就是
+///   「`None` when the exit is requested by user interaction」，**Cmd+Q 也算**。
+///   此时看窗口还在不在：
+///   - 窗口没了 ⇒ Windows 上「关掉最后一个窗口」的默认行为。cc-bridge 是常驻托盘服务，
+///     MCP 服务不能跟着窗口一起死 ⇒ **拦下**。
+///   - 窗口还在 ⇒ 只能是 Cmd+Q 这类显式退出（mac 上关窗只 hide 不 destroy，
+///     永远不会走到这里）⇒ **放行**，让 `RunEvent::Exit` 去清理 SSH / MCP / claude 子进程。
+///
+/// 这段曾经无条件 `prevent_exit()`，代价是 **mac 上 Cmd+Q 彻底失效**，而且退出路径上的
+/// 子进程清理从未被 Cmd+Q 触发过（用户只能强退，留下活的 sshd 会话）。
+fn should_prevent_exit(code: Option<i32>, window_alive: bool) -> bool {
+    match code {
+        Some(_) => false,
+        None => !window_alive,
+    }
 }
 
 /// 主窗口「是否对用户不可见」的模块级状态。
@@ -173,6 +199,11 @@ fn apply_window_decorations(window: &tauri::WebviewWindow) {
 /// 生成托盘图标：透明底 + 居中状态色圆点（运行时绿、停止灰）。
 /// 用代码绘制，避免额外打包二进制图标资源。两份图标缓存在 static 中，
 /// 仅泄露一次 4KB 数据，后续所有刷新都 clone 复用。
+///
+/// 仅非 mac：mac 菜单栏要求模板图标（只取 alpha、系统上色），这套彩色图标在那里
+/// 会被压成一团纯色剪影，连「绿点 = 在跑」的语义都会丢掉。mac 走 [`tray_icon`] 的
+/// 形状版本（实心/空心圆环），见 `tray_shape` 模块。
+#[cfg(not(target_os = "macos"))]
 fn build_tray_icon(running: bool) -> tauri::image::Image<'static> {
     const S: u32 = 64;
     const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
@@ -234,6 +265,8 @@ fn build_tray_icon(running: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::new(leaked, S, S)
 }
 
+/// 图标 PNG 解码失败时的兜底：纯色圆点。只被 `build_tray_icon`（非 mac）用到。
+#[cfg(not(target_os = "macos"))]
 fn fallback_dot(running: bool) -> tauri::image::Image<'static> {
     const S: u32 = 64;
     let mut rgba = vec![0u8; (S * S * 4) as usize];
@@ -269,6 +302,27 @@ fn fallback_dot(running: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::new(leaked, S, S)
 }
 
+/// 托盘图标。mac 走形状版，其余平台走彩色版。
+///
+/// mac 为什么不能用彩色版：菜单栏图标必须是模板图标（`setTemplate:`，系统只取 alpha、
+/// 自己按浅色/深色/高亮上色），彩色图会被压成纯色剪影，「绿点 = 在跑」的语义直接丢失。
+/// 所以那边另画一对用**形状**表达状态的图标：运行 = 实心圆 ●，停止 = 空心圆环 ○
+/// （见 `tray_shape`）。
+#[cfg(target_os = "macos")]
+fn tray_icon(running: bool) -> tauri::image::Image<'static> {
+    /// 菜单栏图标是 22pt，@2x 取 44px。
+    const S: u32 = 44;
+    static ICONS: std::sync::OnceLock<(&'static [u8], &'static [u8])> = std::sync::OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        (
+            Box::leak(tray_shape::mac_status_rgba(S, true).into_boxed_slice()),
+            Box::leak(tray_shape::mac_status_rgba(S, false).into_boxed_slice()),
+        )
+    });
+    tauri::image::Image::new(if running { icons.0 } else { icons.1 }, S, S)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn tray_icon(running: bool) -> tauri::image::Image<'static> {
     static ICONS: std::sync::OnceLock<(
         tauri::image::Image<'static>,
@@ -370,7 +424,7 @@ async fn refresh_and_report_ip_change(
 /// 复核主窗口「是否对用户不可见」，仅在状态翻转时通知前端暂停 / 恢复轮询与动画。
 ///
 /// **为何需要它（而不是只靠窗口事件）**：mac 上最小化到 Dock **不产生任何 tao 窗口事件**。
-/// 查过 tao 0.35.3 的 macOS 实现，三条都对不上：
+/// 查过 tao 0.37.2 的 macOS 实现，三条都对不上：
 ///   1. `WindowEvent::Resized` 全平台只从 `window_delegate.rs:122`（`windowDidResize:`）
 ///      一处发出，而 AppKit 最小化时窗口尺寸没变，根本不会调它；
 ///   2. 那份 window delegate 里没有 `windowDidMiniaturize` / `windowDidDeminiaturize`；
@@ -380,9 +434,12 @@ async fn refresh_and_report_ip_change(
 /// `app:visibility = false`，3s / 5s 两条轮询和 CSS 动画在最小化后照常跑。
 ///
 /// **为何查状态而不是补事件**：状态检查天然覆盖「任何没发事件的隐藏路径」，比逐个平台
-/// 补事件更不容易漏，也不必写 objc（那种代码在 Windows 上一行都测不到）。代价是最长 5s
-/// 才暂停——这是省电优化不是正确性问题，可以接受。Windows 侧的 `Resized` 分支保留，
-/// 它给的是 0 延迟；两条路径同真值、且前端 `recompute()` 自带去重，不会互相打架。
+/// 补事件更不容易漏，也不必写 objc（那种代码在 Windows 上一行都测不到）。
+///
+/// **延迟**：mac 侧由 `setup` 里那个 1s 的轻量 tick 驱动（只做本函数的两次状态查询，
+/// 不跑 5s tick 那套 IP 刷新 / 提示 / 通知），所以最小化后最多 1s 暂停。Windows 侧靠
+/// 上面的 `Resized` 分支，是 0 延迟。三条路径读的是同一个真值，且前端 `recompute()`
+/// 与 [`set_main_window_hidden`] 都自带去重，不会互相打架。
 ///
 /// **两项必须都查**：只查 `is_minimized()` 会**破坏现有的托盘隐藏暂停**——收进托盘时窗口
 /// `is_minimized()` 是 false，会误发 `visibility = true`，把已经暂停的轮询重新打开。
@@ -433,6 +490,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = tauri::generate_context!();
     let log_hint = logging::default_app_data_dir(context.config().identifier.as_str());
     logging::init(&log_hint);
+
+    // macOS：从 Finder / Dock / 启动台启动时，进程是 launchd 拉起来的，`PATH` 只有
+    // `/usr/bin:/bin:/usr/sbin:/sbin`。用户装的 claude（`~/.local/bin`）、Homebrew、
+    // nvm 目录一个都不在里面 —— 表现是「终端里能跑，双击图标就报找不到 claude」，
+    // 而且从终端 `open -a` 启动又正常，属于最难排查的那类时好时坏。
+    //
+    // 放在这里（而不是 `setup` 里）：必须在**任何子进程 spawn 之前**改好环境，
+    // 外挂 MCP server 与 AI 执行命令的壳层都靠继承。放在日志之后是为了让失败留痕。
+    // 代价：一次登录 shell 启动（典型 100~300ms，2s 硬上限），见 `path_env` 模块注释。
+    #[cfg(target_os = "macos")]
+    path_env::hydrate_from_login_shell();
 
     // 抑制子进程（如 netsh）初始化失败时的「应用程序错误」硬弹窗（0xc0000142）。
     // 必须在 spawn 任何 netsh 之前调用，错误模式会被其后创建的子进程继承。
@@ -842,8 +910,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                             // 顺带复核窗口可见性（原因见该函数头注释：mac 最小化不发任何窗口事件）。
-                            // 搭在这个已有的 5s tick 上，而不是为两次廉价的状态查询再起一个 task。
+                            // 这条是**所有平台**的兜底（事件丢失时仍能纠回来）；mac 另有上面那个
+                            // 1s 的专用轻量 tick，负责把最小化后的暂停延迟压进 1s。
                             sync_window_visibility(&poll_handle);
+                        }
+                    })
+                });
+            }
+            // macOS：最小化到 Dock 时 tao 不发任何窗口事件（依据见 `sync_window_visibility`
+            // 头注释），只能轮询。搭在上面那个 5s tick 上的话，最小化后前端动画与轮询最长
+            // 还会白跑 5 秒；这里为 mac 单起一个 1s 的**轻量** tick —— 只做两次状态查询，
+            // 翻转时才发一次 IPC，不碰 5s tick 那套缓存刷新 / 托盘提示 / 桌面通知。
+            // Windows 不需要：它最小化会真发 `Resized`，已经是 0 延迟。
+            #[cfg(target_os = "macos")]
+            {
+                let vis_handle = app.handle().clone();
+                spawn_supervised("mac 窗口可见性复核", move || {
+                    let vis_handle = vis_handle.clone();
+                    Box::pin(async move {
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                        loop {
+                            tick.tick().await;
+                            sync_window_visibility(&vis_handle);
                         }
                     })
                 });
@@ -1239,6 +1327,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // 的注释：几处各写一个 static 会互相抢状态）。
                 let minimized = window.is_minimized().unwrap_or(false);
                 set_main_window_hidden(window.app_handle(), minimized);
+                // macOS：无边框窗口没有系统级最大化状态，tao 把 frame 硬设成
+                // visibleFrame；Dock 显隐 / 台前调度改掉 visibleFrame 之后窗口
+                // 可能比工作区还大，自绘标题栏按钮被推出屏幕。这里复核并夹回。
+                // 详见 `window_guard` 头注释；防抖在 guard 内部。
+                //
+                // `Trigger::Resize` 只「收尺寸 / 救回整块跑丢」，**不**把「铺满但
+                // 偏移」的窗口摆回原点：拖边框、系统换屏、台前调度收缩全都挤在这
+                // 条事件上，此刻移动窗口是在跟用户/系统抢方向盘。摆正交给下面的
+                // `Focused(true)`。
+                //
+                // `cfg` 只包住**调用**、不包住整个 `if`：包住整条语句的话，
+                // Windows 上这段代码（包括 `guard` 的实参类型）连编译都不过一遍，
+                // mac 专属分支就只剩「推上去等 CI 才发现」这一种验证方式。
+                if window.label() == "main" {
+                    #[cfg(target_os = "macos")]
+                    window_guard::guard(window, window_guard::Trigger::Resize);
+                }
+            }
+            // macOS：切回前台时系统可能已经改过 frame，而这一步不一定补发
+            // Resized（台前调度/切 Space 时尤其），所以焦点回来也复核一次。
+            tauri::WindowEvent::Focused(true) if window.label() == "main" => {
+                // 这里要立刻修：切应用回来可能只来这一个事件，等不到第二次。
+                // `Trigger::Focus` 允许把铺满但偏移的窗口摆回工作区原点 ——
+                // 「点最大化 → 切走 → 回来按钮点不到」正是这条路径修掉的。
+                #[cfg(target_os = "macos")]
+                window_guard::guard(window, window_guard::Trigger::Focus);
             }
             _ => {}
         })
@@ -1306,8 +1420,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             //
             // 只拦 `code: None`：那是“窗口全关”触发的退出。托盘菜单「退出」走的是
             // `tray_app.exit(0)`，会带 `code: Some(0)`，不在此列，因此真退出仍然正常。
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                api.prevent_exit();
+            //
+            // 🔴 但 `code: None` ≠ 窗口全关。tauri 的字段语义是
+            // 「`None` = 退出由**用户交互**触发」（`tauri-2.12.5/src/app.rs:226-228`），
+            // 而 **macOS 的 Cmd+Q 正是 user interaction**。原来无条件 `prevent_exit`
+            // 的后果：mac 上按 Cmd+Q 毫无反应（窗口不关、进程不退、也无报错），用户
+            // 只能去强制退出；而强退不跑 `RunEvent::Exit`，于是上面那段 SSH / MCP /
+            // claude 子进程清理在 mac 上从未被 Cmd+Q 触发过，留下一堆活着的 sshd 会话。
+            //
+            // 判据改成「主窗口是否还活着」：
+            // - mac：`CloseRequested` 只 hide 不 destroy（见上），窗口永远存在 ⇒ 这里
+            //   的 `code: None` 只可能来自 Cmd+Q ⇒ 放行，让退出走到 `Exit` 做清理。
+            // - Windows：关掉最后一个窗口会真的销毁窗口 ⇒ `is_some()` 为 false ⇒ 拦住，
+            //   常驻托盘的 MCP 服务不被带走（原有行为逐字不变）。
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                let window_alive = app_handle.get_webview_window("main").is_some();
+                if should_prevent_exit(code, window_alive) {
+                    api.prevent_exit();
+                }
+                // 放行时**不写日志**：main.rs 的日志 target 是 crate 根
+                // （`cc_bridge_desktop`），而 `logging::DEFAULT_FILTER` 的基线只有
+                // `error` ⇒ 这里的 info 永远进不了 app.log。与其留一条永远不会出现的
+                // 日志（下一个人会以为它在工作），不如把判断依据全留在
+                // `should_prevent_exit` 的文档与三条单测里。
             }
         });
 
@@ -1330,5 +1465,30 @@ mod window_state_tests {
         assert!(window_is_visible(true, false));
         assert!(!window_is_visible(false, false));
         assert!(!window_is_visible(false, true));
+    }
+
+    /// mac 上 Cmd+Q 必须能退出。
+    ///
+    /// 这是 P0：曾经无条件 `prevent_exit()`，用户按 Cmd+Q 毫无反应，只能强退；
+    /// 而强退不跑 `RunEvent::Exit`，SSH / MCP / claude 子进程清理在 mac 上从未被
+    /// Cmd+Q 触发过。谁把这里改回「`code: None` 一律拦」，这条必须变红。
+    #[test]
+    fn cmd_q_with_window_alive_is_allowed() {
+        assert!(!should_prevent_exit(None, true));
+    }
+
+    /// Windows 上关掉最后一个窗口**不能**退出：常驻托盘的 MCP 服务要活着。
+    /// 这一条与上一条方向相反，正是「按平台分两套判定」的坑——两者必须同时成立。
+    #[test]
+    fn last_window_closed_keeps_service_alive() {
+        assert!(should_prevent_exit(None, false));
+    }
+
+    /// 托盘「退出」/ 更新重启走的是 `exit(0)`，带 code，永远放行。
+    #[test]
+    fn explicit_exit_is_never_blocked() {
+        assert!(!should_prevent_exit(Some(0), true));
+        assert!(!should_prevent_exit(Some(0), false));
+        assert!(!should_prevent_exit(Some(1), false));
     }
 }

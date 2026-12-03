@@ -1,5 +1,6 @@
 import { Icon } from "../ui/icon";
 import { MenuItem } from "../ui/Menu";
+import { terminalClipboardHint } from "../../lib/platform";
 import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import type { SshConnection } from "../../lib/types";
 import { MoreMenu, ButtonIcon } from "./SshTerminalMoreMenu";
@@ -144,11 +145,11 @@ export function SshTerminalToolbar({
           焦点状态仍保留：进 aria-label，屏幕阅读器用户能听到。 */}
       <div className={onSearchAll ? "flex shrink-0 items-center" : "ml-auto flex shrink-0 items-center gap-1 border-l border-border pl-2"}>
         {!onSearchAll && <>
-        <ButtonIcon title="复制选中（Ctrl+Shift+C）" onClick={onCopy}>
+        <ButtonIcon title={`复制选中（${terminalClipboardHint("copy")}）`} onClick={onCopy}>
           <Icon name="copy" size={14} />
         </ButtonIcon>
         <ButtonIcon
-          title={closed ? "连接已断开，无法粘贴" : "粘贴（Ctrl+V / 右键）"}
+          title={closed ? "连接已断开，无法粘贴" : `粘贴（${terminalClipboardHint("paste")} / 右键）`}
           disabled={closed}
           onClick={onPaste}
         >

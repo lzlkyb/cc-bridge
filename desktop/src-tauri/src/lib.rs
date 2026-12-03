@@ -25,6 +25,8 @@ pub mod journal;
 pub mod logging;
 pub mod mcp;
 pub mod network;
+/// macOS GUI 启动时的 `PATH` 补全（launchd 给的 PATH 里没有 Homebrew / nvm 目录）。
+pub mod path_env;
 /// 模型中转：上游 Anthropic 请求透传（P0 阶段只有探测骨架）。
 pub mod relay;
 /// 统一搜索核心：Phase 0 先提供与 `search_files` 行为一致的扫描门面，
@@ -45,6 +47,10 @@ pub mod stable_discovery;
 pub mod state;
 pub mod storage_maintenance;
 pub mod timing;
+/// macOS 菜单栏状态图标的形状绘制（模板图标只取 alpha，颜色传不了状态）。
+pub mod tray_shape;
 /// 托管隧道的本地转发中继：统计双向字节，供接入卡片展示实时流量。
 mod tunnel_traffic;
 pub mod utf8_stream;
+/// macOS 主窗口几何自愈（`decorations: false` 下最大化后可能越出工作区）。
+pub mod window_guard;

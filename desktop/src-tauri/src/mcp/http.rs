@@ -1240,6 +1240,10 @@ fn build_instructions(strong_notify: bool, journal: bool) -> String {
     };
     let shells = if cfg!(windows) {
         "cmd 或 Git Bash"
+    } else if cfg!(target_os = "macos") {
+        // mac 上用户的交互 shell 是 zsh，但 run_command 一律走 /bin/sh（`build_invocation_unix`）。
+        // 不点明这一层，模型会按 zsh/bash 写 `[[ ]]`、数组、`shopt`，然后被 sh 语法吊死。
+        "/bin/sh（POSIX；用户交互 shell 通常是 zsh，但命令一律走 sh）"
     } else {
         "/bin/sh 或 bash"
     };

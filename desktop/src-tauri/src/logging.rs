@@ -58,7 +58,9 @@ pub const UI_FILE_NAME: &str = "ui.log";
 /// 不输出 —— `filter_covers_the_update_restart_target` 那个测试就是为这件事守着的。
 const DEFAULT_FILTER: &str = concat!(
     "error,mcp::probe=info,cc_bridge_desktop::logging=info,",
-    "cc_bridge_desktop::commands::update_safety=info"
+    "cc_bridge_desktop::commands::update_safety=info,",
+    "cc_bridge_desktop::window_guard=info,",
+    "cc_bridge_desktop::path_env=info"
 );
 
 /// 本次进程实际写入的目录，供 [`confirm_dir`] 与测试读取。
@@ -405,6 +407,18 @@ mod tests {
                 log::Level::Info
             )),
             "重启判定那条 info 必须真的能写进 app.log"
+        );
+        // 窗口自愈只在真的修过几何时记一条，频率极低但排障必需 ——
+        // 没有它，「窗口自己变大了」的反馈就只能靠猜。
+        assert!(
+            logger.matches(&record("cc_bridge_desktop::window_guard", log::Level::Info)),
+            "窗口几何修正那条 info 必须真的能写进 app.log"
+        );
+        // PATH 补全只在启动时记一条（成功/无需补偿/失败），但它是 mac 上
+        // 「装了 claude 却说找不到」唯一的现场证据，必须放行。
+        assert!(
+            logger.matches(&record("cc_bridge_desktop::path_env", log::Level::Info)),
+            "PATH 补全那条 info 必须真的能写进 app.log"
         );
         // 基线不放松：别的模块 info 仍然被挡，error 仍然放行。
         assert!(!logger.matches(&record(

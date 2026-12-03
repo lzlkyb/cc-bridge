@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { terminalClipboardHint } from "../../lib/platform";
 
 /** 菜单锚点（视口坐标，即 MouseEvent 的 clientX/clientY）。 */
 export interface TerminalMenuPos {
@@ -82,10 +83,12 @@ export function SshTerminalMenu({
     >
       {/* 快捷键提示必须与 useSshTerminalSession 里真正拦下的组合键一致。
           曾经这里写的是 Ctrl+Shift+C / Ctrl+A 但一个都没实现，而 xterm 会把它们发成
-          \x03（SIGINT，中断命令）与 \x01（跳行首 / tmux 前缀）——相当于教用户按一个会打断自己任务的键。 */}
-      <Item label="复制" hint={onCopy ? "Ctrl+Shift+C" : "无选中"} disabled={!onCopy} primary={!!onCopy} onClick={onCopy ? run(onCopy) : () => {}} />
-      <Item label="粘贴" hint={pasteDisabled ? "已断开" : "Ctrl+V"} disabled={pasteDisabled} onClick={run(onPaste)} />
-      <Item label="全选" hint="Ctrl+Shift+A" onClick={run(onSelectAll)} />
+          \x03（SIGINT，中断命令）与 \x01（跳行首 / tmux 前缀）——相当于教用户按一个会打断自己任务的键。
+          mac 上文案换成 ⌘：功能本来就支持（见 terminalKeymap.ts 的 `ctrlKey || metaKey`），
+          但写着 Ctrl+V 会让人真去按 Control+V —— 那个在 shell 里是 quoted-insert。 */}
+      <Item label="复制" hint={onCopy ? terminalClipboardHint("copy") : "无选中"} disabled={!onCopy} primary={!!onCopy} onClick={onCopy ? run(onCopy) : () => {}} />
+      <Item label="粘贴" hint={pasteDisabled ? "已断开" : terminalClipboardHint("paste")} disabled={pasteDisabled} onClick={run(onPaste)} />
+      <Item label="全选" hint={terminalClipboardHint("selectAll")} onClick={run(onSelectAll)} />
     </div>
   );
 }

@@ -4,11 +4,13 @@ import {
   aboutCopy,
   dangerousCommandExample,
   isMac,
+  isMacRuntime,
   isWindows,
   modKeyLabel,
   notifyCommandCompleteSub,
   shellTypeCopy,
   shortcutLabel,
+  terminalClipboardHint,
 } from "./platform";
 
 describe("平台判定", () => {
@@ -108,5 +110,66 @@ describe("aboutCopy", () => {
     expect(aboutCopy("windows").stats).toHaveLength(3);
     expect(aboutCopy("macos").stats).toHaveLength(3);
     expect(aboutCopy("macos").stats[2]).toEqual(aboutCopy("windows").stats[2]);
+  });
+});
+
+describe("isMacRuntime（渲染进程内的 UA 判定）", () => {
+  it("WKWebView 的 UA 认得出 mac", () => {
+    expect(
+      isMacRuntime(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+      ),
+    ).toBe(true);
+    // Apple Silicon 的 UA 仍然写 Intel Mac OS X
+    expect(
+      isMacRuntime(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+      ),
+    ).toBe(true);
+  });
+
+  it("Windows / Linux / iOS 的 UA 不误判", () => {
+    expect(
+      isMacRuntime("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"),
+    ).toBe(false);
+    expect(isMacRuntime("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")).toBe(false);
+    // iOS 的 UA 含 "like Mac OS X"，但它不是 macOS——后续若上 iPad 版本要留意
+    expect(
+      isMacRuntime(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+      ),
+    ).toBe(false);
+  });
+
+  it("undefined / 空串不抛错", () => {
+    expect(isMacRuntime(undefined)).toBe(false);
+    expect(isMacRuntime("")).toBe(false);
+  });
+});
+
+describe("terminalClipboardHint", () => {
+  const MAC_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+  const WIN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+
+  it("mac 上写 ⌘，不再教用户按 Control+V", () => {
+    // 这条是本次修复的核心：Control+V 在 shell 里是 quoted-insert，
+    // 用户照着「Ctrl+V」按下去会以为粘贴坏了。
+    expect(terminalClipboardHint("copy", MAC_UA)).toBe("⌘C");
+    expect(terminalClipboardHint("paste", MAC_UA)).toBe("⌘V");
+    expect(terminalClipboardHint("selectAll", MAC_UA)).toBe("⌘⇧A");
+  });
+
+  it("Windows 上复制必须带 Shift（裸 Ctrl+C 是 SIGINT）", () => {
+    expect(terminalClipboardHint("copy", WIN_UA)).toBe("Ctrl+Shift+C");
+    expect(terminalClipboardHint("paste", WIN_UA)).toBe("Ctrl+V");
+    expect(terminalClipboardHint("selectAll", WIN_UA)).toBe("Ctrl+Shift+A");
+  });
+
+  it("复制与粘贴的组合规则确实不同（不能用一个模板拼）", () => {
+    // 防止有人「简化」成 `Ctrl+Shift+${key}`：那样 Windows 粘贴会写成 Ctrl+Shift+V，
+    // 而真实键位是 Ctrl+V。
+    expect(terminalClipboardHint("copy", WIN_UA)).not.toBe(
+      terminalClipboardHint("paste", WIN_UA),
+    );
   });
 });
