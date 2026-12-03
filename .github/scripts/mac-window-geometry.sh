@@ -277,12 +277,17 @@ fi
 
 echo
 echo "== 4a 能力探针：AX 到底能不能改窗口尺寸 =="
-# 先改成一个**合法**尺寸（比工作区小 300），guard 绝不会碰它，所以读回来必须精确
-# 等于写入值。这一步是为了给后面 R4 去假绿：
+# 先改成一个**合法**尺寸，guard 绝不会碰它，所以读回来必须精确等于写入值。这一步
+# 是为了给 R4 去假绿：
 #   「撑大后尺寸 ≤ 工作区」有两种完全不同的原因 —— ① guard 收回了；② AX 压根没
 #   写进去、尺寸还留在最大化那一档。不先证明写尺寸有效，② 会被读成 ①。
-PROBE_W=$((mw - 300))
-PROBE_H=$((mh - 300))
+#
+# 🔴 探针值必须落在 tauri.conf 的 minWidth/minHeight（560x600）之内，且小于工作区。
+# 第一版写成 (mw-300, mh-300) = 724x377，高度被最小高度夹成 600，探针「读回不等」
+# 于是把 R4 判成 SKIP —— 明明是尺子的问题，却被记成「AX 写不了尺寸」。
+# 这里只改宽度、不动高度，彻底避开上下限。
+PROBE_W=$((mw - 200))
+PROBE_H="$mh"
 resize_repeat "$PROBE_W" "$PROBE_H" 2
 sleep 1.2
 P4=$(geom)
@@ -297,7 +302,7 @@ if [ "$p4w" -eq "$PROBE_W" ] && [ "$p4h" -eq "$PROBE_H" ]; then
   SIZE_WRITABLE=1
   echo "→ AX 可写尺寸，后面的 R4 结论可信"
 else
-  skip R4 "AX 写尺寸无效（写入 ${PROBE_W}x${PROBE_H}，读回 ${p4w}x${p4h}）—— 「撑大后没变大」只能是写入失败，不能当成 guard 收回"
+  skip R4 "AX 写尺寸无效（写入 ${PROBE_W}x${PROBE_H}，读回 ${p4w}x${p4h}）—— 「撑大后没变大」只能是写入失败，不能当成 guard 收回。若读回值偏小，先查 tauri.conf 的 minWidth/minHeight（560x600）是否夹住了探针值"
 fi
 
 if [ "$SIZE_WRITABLE" = "1" ]; then
