@@ -1,0 +1,174 @@
+name: macOS 窗口几何自愈验证
+
+# 为什么单独一个 workflow，而不是 build.yml 里的一个 job：
+# 2026-12-03 实测，把它挂在 build.yml 里按需触发时，会与同时启动的 smoke-macos
+# 抢同一个 macOS runner —— 两次 tauri build 各自的 target 目录都是几 GB，几何
+# job 在跑满 15 分钟时被 GitHub 标成 `cancelled`，而 run 未结束时 API 取不到日志，
+# 等于白跑。独立 workflow 只跑一个 job，5~8 分钟出结论，也方便以后当回归探针反复跑。
+#
+# 何时该跑：改了 `window_guard` / 自绘标题栏 / 主进程窗口相关代码之后。
+# 手动触发（分支或 main 都行）：
+#   gh workflow run mac-window-geometry.yml --ref <分支>
+#
+# 它验的是 `window_guard` 的行为契约（2026-12-03 的方案 A），断言窗口 frame 的
+# **数值变化**，不靠人眼看截图：
+#   R1 点最大化 → 尺寸真的变大
+#   R2 人为摆偏 + 两次同尺寸 Resized → 位置不动（Resize 不许摆位）
+#   R3 切到 Finder 再切回 → 位置摆回工作区原点（Focus 负责摆位）
+#   R4 尺寸撑大 → 收回工作区且右下角不越界
+#
+# 验不了的（必须在真机手动做，别把 CI 绿当全绿）：Dock 显隐 / 台前调度 /
+# 多显示器切换导致的 visibleFrame 变化，以及真实鼠标拖边框的手感。
+
+on:
+  workflow_dispatch: {}
+
+# GitHub 的 mac runner 有自动登录的 Aqua 会话，AX 能穿进 WKWebView 点到自绘标题栏
+# 按钮（smoke-macos 已证实），所以「最大化 → 摆偏 → 切走 → 切回」可以在 CI 里复现。
+permissions:
+  contents: read
+
+jobs:
+  verify-window-geometry:
+    name: 窗口几何契约（最大化 / 摆偏 / 切焦点 / 撑大）
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # 🔴 必须与 desktop/rust-toolchain.toml 的 channel 一致；本地化守卫在
+      # desktop/scripts/toolchain-pin.test.mjs（它同时扫 build.yml 与本文件）。
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Sccache Setup
+        uses: mozilla/sccache-action@v0.0.10
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 与 build.yml 同一个 workspaces 口径，才能读到 main 侧预热的缓存。
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install frontend deps
+        run: |
+          npm ci
+          # 与 smoke-macos 同一个 npm optionalDependencies 坑（npm/cli#4828）：
+          # Tauri CLI 的平台 native binding 可能不被装上，显式补一次，不写回 lock。
+          if [ "$(uname -m)" = "arm64" ]; then
+            npm install @tauri-apps/cli-darwin-arm64 --no-save || true
+          else
+            npm install @tauri-apps/cli-darwin-x64 --no-save || true
+          fi
+        working-directory: desktop
+
+      # createUpdaterArtifacts=true 时没有私钥会直接构建失败。这里不做更新验签，
+      # 所以只需要私钥存在——公钥与配置里那一把不配对也没关系（那是客户端升级时
+      # 才校验的事，本 workflow 不碰）。
+      - name: 一次性签名私钥（仅为让 tauri build 通过）
+        run: |
+          set -e
+          npx tauri signer generate -w "$RUNNER_TEMP/geom.key" -p "" -f
+          echo "TAURI_SIGNING_PRIVATE_KEY=$RUNNER_TEMP/geom.key" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+        working-directory: desktop
+
+      - name: 构建 .app（ad-hoc 签名）
+        run: |
+          npm run prebuild
+          npx tauri build --bundles app
+        working-directory: desktop
+
+      # 窗口配置是 visible:false（启动即收托盘），CI 里没有 TCC 辅助权限点不到托盘。
+      # 再启动一次同一个二进制会走 single-instance 回调把主窗口拉起来——这是
+      # smoke-macos 已经验证过的唯一免 TCC 途径。
+      - name: 启动应用并显示主窗口
+        run: |
+          set +e
+          APP="$PWD/desktop/src-tauri/target/release/bundle/macos/cc-bridge.app"
+          # .app 目录名是 productName，里面的可执行文件名是 Cargo 包名，两者不同，
+          # 必须从 Info.plist 取真值（第一轮 CI 就栽在这）。
+          BIN_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
+          BIN="$APP/Contents/MacOS/$BIN_NAME"
+          echo "CFBundleExecutable=$BIN_NAME"
+          "$BIN" > "$RUNNER_TEMP/app-1.log" 2>&1 &
+          PID=$!
+          echo "APP_PID=$PID" >> "$GITHUB_ENV"
+          echo "APP_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "第一实例 pid=[$PID] 窗口隐藏"
+          sleep 8
+          if ! kill -0 "$PID" 2>/dev/null; then
+            echo "❌ 第一实例已退出，启动路径就失败了。日志："
+            cat "$RUNNER_TEMP/app-1.log"
+            exit 1
+          fi
+          "$BIN" > "$RUNNER_TEMP/app-2.log" 2>&1
+          echo "第二实例退出码=[$?] 应为 0，由 single-instance 拉起主窗口"
+          sleep 12
+          # 硬前提：AX 必须能看到 1 个窗口，否则后面所有几何断言都无从谈起。
+          WINS=$(osascript -e "tell application \"System Events\" to tell (first process whose unix id is $PID) to return count of windows" 2>&1)
+          echo "AX 看到的窗口数=[$WINS] 预期 1"
+          if [ "$WINS" != "1" ]; then
+            echo "❌ 窗口没显示出来，几何验证无法进行。app-2.log："
+            cat "$RUNNER_TEMP/app-2.log"
+            exit 1
+          fi
+
+      # 主界面才渲染自绘标题栏（引导页没有「最大化」按钮），所以要先进主界面。
+      #
+      # 两处刻意的鲁棒性处理：
+      #  1. **重试 30 秒**：引导弹窗要等 status 加载完才渲染，启动 12 秒后不一定出现；
+      #     单次点击失败就判死，会把「还没渲染」误判成「按钮改名了」（实测第 2 次
+      #     才命中）。
+      #  2. **不把「没有引导页」当失败**：真正的前置条件是「最大化按钮在」，引导页
+      #     只是到达它的一条路。哪天引导页被删掉，这里不该红。
+      - name: 进入主界面
+        run: |
+          set +e
+          ok=0
+          for i in $(seq 1 15); do
+            OUT=$(bash .github/scripts/mac-ax-click.sh "$APP_PID" "跳过引导" 2>&1)
+            echo "[$i] $OUT"
+            case "$OUT" in
+              OK*) ok=1; break ;;
+            esac
+            sleep 2
+          done
+          if [ "$ok" = "1" ]; then
+            echo "✅ 已跳过引导，等主界面渲染"
+            sleep 3
+            exit 0
+          fi
+          # 诊断：把当前可访问元素全打出来。下一次哪个按钮改了名，这里能直接看到
+          # 真实名字，不用再猜。
+          BTNS=$(bash .github/scripts/mac-ax-buttons.sh "$APP_PID" "诊断 · 跳过引导失败时的可访问元素" 2>&1)
+          echo "$BTNS"
+          if printf '%s' "$BTNS" | grep -q "最大化"; then
+            echo "⚠️ 没点到引导按钮，但已经在主界面（最大化在），继续"
+            exit 0
+          fi
+          echo "❌ 既没跳过引导，也没看到最大化按钮 —— 几何验证没有起点"
+          exit 1
+
+      - name: 窗口几何验证
+        run: bash .github/scripts/mac-window-geometry.sh "$APP_PID"
+
+      - name: 截图与日志存档
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          screencapture -x "$RUNNER_TEMP/shots/window-geometry.png"
+          cp "$RUNNER_TEMP"/app-*.log "$RUNNER_TEMP/shots/" 2>/dev/null
+          cp -R "$HOME/Library/Logs/com.ccbridge.desktop" "$RUNNER_TEMP/shots/app-logs" 2>/dev/null
+          # 自愈只在真的修过几何时记一条 info（logging.rs 的 DEFAULT_FILTER 放行了
+          # `cc_bridge_desktop::window_guard`），它是「guard 有没有被调用」的直接证据。
+          grep -i "window_guard" "$HOME/Library/Logs/com.ccbridge.desktop/"*.log 2>/dev/null | tail -20
+          ls -lR "$RUNNER_TEMP/shots"
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: macos-window-geometry
+          path: ${{ runner.temp }}/shots/**
+          if-no-files-found: warn

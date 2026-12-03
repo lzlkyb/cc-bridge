@@ -54,10 +54,14 @@ export function collectWorkflowRefs(workflowText) {
 /**
  * 判定两边是否一致。返回 `{ errors, tomlChannel, refs }`，errors 为空才算通过。
  *
+ * `workflowLabel` 只用于错误信息里的文件名。2026-12-03 增了第二个 workflow
+ * （`mac-window-geometry.yml`）后，两个文件要分别校验——把两段文本拼起来校验会让
+ * 行号失去意义，而「哪一行漂了」正是这条守卫最有用的时候。
+ *
  * 🔴 特意加了「一个引用都没找到」也算错：否则一旦 action 被改名/换掉，
  * 正则失配会让守卫**永远绿**，那比没有守卫更糟。
  */
-export function checkToolchainPin({ tomlText, workflowText }) {
+export function checkToolchainPin({ tomlText, workflowText, workflowLabel = "build.yml" }) {
   const errors = [];
   const tomlChannel = parseToolchainChannel(tomlText);
   const refs = collectWorkflowRefs(workflowText);
@@ -77,7 +81,7 @@ export function checkToolchainPin({ tomlText, workflowText }) {
 
   if (refs.length === 0) {
     errors.push(
-      "build.yml 里一个 dtolnay/rust-toolchain@ 引用都没找到：" +
+      `${workflowLabel} 里一个 dtolnay/rust-toolchain@ 引用都没找到：` +
         "要么工具链步骤被换成了别的 action，要么这个守卫的正则已经失配（需要同步修改）",
     );
   }
@@ -85,13 +89,13 @@ export function checkToolchainPin({ tomlText, workflowText }) {
   for (const { line, ref } of refs) {
     if (ROLLING_CHANNELS.has(ref)) {
       errors.push(
-        `build.yml:${line} 用了滚动通道 @${ref}，必须写成具体版本，否则 CI 会悄悄换版本`,
+        `${workflowLabel}:${line} 用了滚动通道 @${ref}，必须写成具体版本，否则 CI 会悄悄换版本`,
       );
     } else if (!EXACT_VERSION.test(ref)) {
-      errors.push(`build.yml:${line} 的 @${ref} 不是 x.y.z 形式的具体版本`);
+      errors.push(`${workflowLabel}:${line} 的 @${ref} 不是 x.y.z 形式的具体版本`);
     } else if (tomlChannel && ref !== tomlChannel) {
       errors.push(
-        `build.yml:${line} 钉的是 ${ref}，与 desktop/rust-toolchain.toml 的 ${tomlChannel} 不一致`,
+        `${workflowLabel}:${line} 钉的是 ${ref}，与 desktop/rust-toolchain.toml 的 ${tomlChannel} 不一致`,
       );
     }
   }

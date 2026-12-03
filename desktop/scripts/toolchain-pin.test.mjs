@@ -14,23 +14,47 @@ const toml = (channel) => `[toolchain]\nchannel = "${channel}"\ncomponents = ["r
 const workflow = (ref, count = 2) =>
   Array.from({ length: count }, () => `      - uses: dtolnay/rust-toolchain@${ref}`).join("\n");
 
-describe("真实仓库：CI 与本地钉同一个具体版本", () => {
-  const result = checkToolchainPin({
-    tomlText: read("desktop/rust-toolchain.toml"),
-    workflowText: read(".github/workflows/build.yml"),
-  });
+/**
+ * 所有含工具链步骤的 workflow。
+ *
+ * 🔴 新增 workflow 文件时必须加进来：`checkToolchainPin` 只看得见你喂给它的文本，
+ * 漏登记的文件里 pin 漂了也没人拦（2026-12-03 加的 mac-window-geometry.yml 就是
+ * 靠这条清单才被覆盖到的）。
+ */
+const WORKFLOWS = ["build.yml", "mac-window-geometry.yml"];
 
-  it("没有任何不一致", () => {
-    expect(result.errors).toEqual([]);
+describe("真实仓库：CI 与本地钉同一个具体版本", () => {
+  const tomlText = read("desktop/rust-toolchain.toml");
+  const results = WORKFLOWS.map((name) => ({
+    name,
+    ...checkToolchainPin({
+      tomlText,
+      workflowText: read(`.github/workflows/${name}`),
+      workflowLabel: name,
+    }),
+  }));
+
+  it("每个 workflow 都没有不一致", () => {
+    for (const r of results) expect(r.errors, r.name).toEqual([]);
   });
 
   it("toml 是具体版本，不是 stable 这类滚动通道", () => {
-    expect(result.tomlChannel).toMatch(/^\d+\.\d+\.\d+$/);
+    for (const r of results) expect(r.tomlChannel, r.name).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
-  it("build.yml 里的工具链步骤都拼在这个版本上（不是零命中）", () => {
-    expect(result.refs.length).toBeGreaterThanOrEqual(5);
-    for (const { ref } of result.refs) expect(ref).toBe(result.tomlChannel);
+  it("每个 workflow 都真的有工具链步骤（零命中说明守卫失配或路径写错）", () => {
+    for (const r of results) expect(r.refs.length, r.name).toBeGreaterThanOrEqual(1);
+  });
+
+  it("每个引用都钉在这个版本上", () => {
+    for (const r of results) {
+      for (const { ref } of r.refs) expect(ref, r.name).toBe(r.tomlChannel);
+    }
+  });
+
+  it("build.yml 的工具链步骤不少于 5 处（防止正则只匹配到一条就绿）", () => {
+    const build = results.find((r) => r.name === "build.yml");
+    expect(build.refs.length).toBeGreaterThanOrEqual(5);
   });
 });
 
