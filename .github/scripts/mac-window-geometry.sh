@@ -8,7 +8,7 @@
 #
 # 验的是 2026-12-03 「方案 A」的四条契约：
 #   R1 点「最大化」→ 尺寸变大（真铺满，不是只改图标）
-#   R2 人为摆偏 + 两次同尺寸 Resized → **位置不动**（Resize 路径不许摆位）
+#   R2 人为摆偏 + 多次 Resized 后静置 → **位置不动**（Resize 路径不许摆位）
 #   R3 切到 Finder 再切回来 → 位置摆回工作区原点（Focus 路径负责摆位）
 #      这条就是用户报的「点最大化 → 切应用回来 → 右上角三个按钮点不到」
 #   R4 尺寸撑到超大 → 被收回工作区，且右下角压回屏内
@@ -143,14 +143,14 @@ activate_app() {
   osascript >/dev/null 2>&1 -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true"
 }
 
-# 把尺寸设成同一个值 N 次，制造「连续多次同尺寸的 Resized」。
+# 把尺寸设成同一个值 N 次，制造「静置后仍是同一尺寸」的 Resized 序列。
 #
-# 为什么要 N 次而不是 1 次：`window_guard` 的稳定判定要求**连续两次观测到完全相同的
-# rect** 才动手（为的是不打断全屏/拖拽动画）。而 AX 写一次尺寸会产生几个 Resized
-# 事件并不确定（macOS 可能按 frame 发一次、按 content 再发一次，也可能只发一次），
-# 只写一次的话可能永远等不到「连续两次一致」，那 R4 就成了「永远测不到」而不是
-# 「测到没修」。写 4 次能把两种情形都覆盖：无论一次写发 1 个还是 2 个事件，
-# 第 2 次写之后必然出现连续同一尺寸的观测。
+# 为什么要 N 次而不是 1 次：window_guard 现在是 400ms 静置判定——连续事件会不断
+# 重置计时器，必须等一整个静默窗口没有新事件才动手（为的是不打断全屏/拖拽动画）。
+# AX 写一次尺寸产生几个 Resized 事件并不确定（macOS 可能按 frame 发一次、按
+# content 再发一次），写 4 次并在每次之间 sleep 0.6s，能保证至少有一段 400ms 的
+# 静默窗口让 guard 有机会复核。只写一次时事件间隔不稳定，R4 会变成「永远测不到」
+# 而不是「测到没修」。
 resize_repeat() {
   local w="$1" h="$2" n="${3:-4}" i
   for i in $(seq 1 "$n"); do
@@ -184,22 +184,40 @@ read -r ix iy iw ih <<<"$INIT"
 echo "初始几何: x=$ix y=$iy w=$iw h=$ih"
 
 echo
-echo "== 1 点「最大化」，取工作区口径的铺满原点 =="
-# 复用已有脚本：它用 entire contents 扫，能点到 webview 深层的按钮。
-CLICK_LOG=$(bash "$(dirname "$0")/mac-ax-click.sh" "$PID" "最大化" 2>&1)
-echo "$CLICK_LOG"
-if ! printf '%s' "$CLICK_LOG" | grep -q "OK clicked"; then
-  echo "FAIL[M1] 点不到「最大化」按钮（可访问名称可能变了，检查 TitleBarControls.tsx 的 aria-label）"
-  exit 1
+echo "== 1 取工作区口径的铺满原点（起点可能已铺满）=="
+# 🔴 不能无条件点「最大化」：按钮名由「尺寸是否铺满工作区」决定（无边框窗口的
+# isMaximized 不可信，见 TitleBarControls.tsx）。首次启动若被夹到恰好铺满，
+# 按钮就叫「还原」，点它会**缩小**，脚本便拿不到工作区口径。
+# 2026-12-04 main 上那条红就是这么来的：首次启动夹取上线后按钮变「还原」，
+# 脚本固定找「最大化」→ NOTFOUND → FAIL[M1]，但产品界面本身完全正常。
+# 这里先看 AX 树里的按钮名；已铺满就直接用当前几何，不点任何按钮。
+BTNS=$(bash "$(dirname "$0")/mac-ax-buttons.sh" "$PID" "诊断 · 取铺满原点前的按钮名" 2>&1)
+echo "$BTNS"
+ALREADY_MAX=0
+if printf '%s' "$BTNS" | grep -Fq "AXButton | 还原"; then
+  ALREADY_MAX=1
 fi
-sleep 2.5
+
+if [ "$ALREADY_MAX" = "1" ]; then
+  echo "起点已铺满（按钮为「还原」），直接以当前几何作为工作区口径，不点任何按钮"
+else
+  # 复用已有脚本：它用 entire contents 扫，能点到 webview 深层的按钮。
+  CLICK_LOG=$(bash "$(dirname "$0")/mac-ax-click.sh" "$PID" "最大化" 2>&1)
+  echo "$CLICK_LOG"
+  if ! printf '%s' "$CLICK_LOG" | grep -q "OK clicked"; then
+    echo "FAIL[M1] 既不是「还原」起点，也点不到「最大化」（检查 TitleBarControls.tsx 的 aria-label）"
+    exit 1
+  fi
+  sleep 2.5
+fi
+
 M=$(geom)
 if ! is_geom "$M"; then
-  echo "FAIL[M2] 最大化后读不到几何"
+  echo "FAIL[M2] 取铺满几何时读不到"
   exit 1
 fi
 read -r mx my mw mh <<<"$M"
-echo "最大化后: x=$mx y=$my w=$mw h=$mh"
+echo "铺满几何: x=$mx y=$my w=$mw h=$mh"
 
 if [ "$mw" -gt "$iw" ] || [ "$mh" -gt "$ih" ]; then
   pass M1 "最大化真的改了尺寸：${iw}x${ih} → ${mw}x${mh}"
@@ -325,11 +343,10 @@ if [ "$SIZE_WRITABLE" = "1" ]; then
     pass R4b "Resize 路径收回了超尺寸：${r4w}x${r4h} ≤ ${mw}x${mh}"
     FINAL4=("$r4x" "$r4y" "$r4w" "$r4h")
   else
-    # 这一条红代表 `window_guard` 的**稳定判定把一次性的 resize 挡在外面**：
-    # `note_and_check_stable` 要求连续两次 Resized 尺寸完全一致才动手，而一次
-    # 尺寸变更通常只产生一个事件（尺寸变了就不再相等），于是 Resize 路径事实上
-    # 永不触发，只有切焦点才会修。这不是「AX 测不出来」，而是设计缺陷。
-    fail R4b "Resize 路径没收回超尺寸：${r4w}x${r4h} > ${mw}x${mh}（稳定判定可能让 Resize 路径永不触发）"
+    # 这一条红说明 Resize 路径没有把超尺寸收回：要么静置判定没等到静默窗口，
+    # 要么 clamp_rect 没把尺寸夹回工作区。下面的 4c 切一次焦点做对照——
+    # Focus 能收回而 Resize 不能，问题就在 Resize 的触发/计时，不在几何算法。
+    fail R4b "Resize 路径没收回超尺寸：${r4w}x${r4h} > ${mw}x${mh}（静置判定 / clamp_rect 可能没生效）"
     echo
     echo "== 4c 同一状态下切一次焦点：Focus 路径必须收回 =="
     osascript >/dev/null 2>&1 -e 'tell application "Finder" to activate'

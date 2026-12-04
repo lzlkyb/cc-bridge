@@ -19,7 +19,7 @@ name: macOS 窗口几何自愈验证
 # 它验的是 `window_guard` 的行为契约（2026-12-03 的方案 A），断言窗口 frame 的
 # **数值变化**，不靠人眼看截图：
 #   R1 点最大化 → 尺寸真的变大
-#   R2 人为摆偏 + 两次同尺寸 Resized → 位置不动（Resize 不许摆位）
+#   R2 人为摆偏 + 多次 Resized 后静置 → 位置不动（Resize 不许摆位）
 #   R3 切到 Finder 再切回 → 位置摆回工作区原点（Focus 负责摆位）
 #   R4 尺寸撑大 → 收回工作区且右下角不越界
 #
@@ -168,11 +168,13 @@ jobs:
           # 真实名字，不用再猜。
           BTNS=$(bash .github/scripts/mac-ax-buttons.sh "$APP_PID" "诊断 · 跳过引导失败时的可访问元素" 2>&1)
           echo "$BTNS"
-          if printf '%s' "$BTNS" | grep -q "最大化"; then
-            echo "⚠️ 没点到引导按钮，但已经在主界面（最大化在），继续"
+          # 起点可能已铺满（首次启动夹取/历史尺寸），那时按钮叫「还原」而非
+          # 「最大化」——两者都证明主界面已经在，不能只认一个名字。
+          if printf '%s' "$BTNS" | grep -Fq "AXButton | 最大化" || printf '%s' "$BTNS" | grep -Fq "AXButton | 还原"; then
+            echo "⚠️ 没点到引导按钮，但已经在主界面（最大化/还原在），继续"
             exit 0
           fi
-          echo "❌ 既没跳过引导，也没看到最大化按钮 —— 几何验证没有起点"
+          echo "❌ 既没跳过引导，也没看到最大化/还原按钮 —— 几何验证没有起点"
           exit 1
 
       - name: 窗口几何验证
