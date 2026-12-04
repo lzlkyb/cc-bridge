@@ -1194,6 +1194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_read_openssh_config,
             commands::ssh_probe_clients,
             commands::ssh_import_read,
+            commands::ssh_import_pick_securecrt,
+            commands::ssh_import_decode_file,
             commands::ssh_decrypt_secret,
             commands::ssh_delete_connection,
             // 端口转发（同一安全闸 ssh_enabled，不进 MCP）。

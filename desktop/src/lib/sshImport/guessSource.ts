@@ -1,11 +1,14 @@
 /**
- * 手动选文件时按扩展名猜该用哪个解析器。
+ * 手动选文件时按扩展名与已解码的原生标记选择解析器。
  *
- * 猜不准也没关系：`json` / `ini` 这两个入口本身就是「先严格后宽容」的
- * 组合解析器，猜错最多是多试一次，不会导不出来。
+ * 原生 XML/点号键 JSON 先分流，防止加密字段进入通用 JSON 的明文回退。
  */
-export function guessSourceId(fileName: string): string {
+export function guessSourceId(fileName: string, content = ""): string {
   const lower = fileName.toLowerCase();
+  if (lower.endsWith(".sessions")) return "windterm";
+  if (lower === "sshconfig" || lower.endsWith(".sshconfig")) return "termius";
+  if (lower.endsWith(".xml")) return /<Connections(?:\s|>)/i.test(content) || lower === "confcons.xml" ? "mremoteng" : "securecrt";
+  if (lower.endsWith(".json") && /"session\.[^"]+"\s*:/.test(content)) return "windterm";
   if (lower.endsWith(".reg")) return "putty";
   if (lower.endsWith(".xsh")) return "xshell";
   if (lower.endsWith(".json")) return "json";

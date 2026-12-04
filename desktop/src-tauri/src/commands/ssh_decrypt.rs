@@ -54,16 +54,39 @@ const FINALSHELL_LEGACY_KEY: &[u8] = b"Smart$S!";
 /// FinalShell 派生 key 时用来除 `nextInt(127)` 结果的魔数，客户端里写死的常量。
 const FINALSHELL_KEY_MAGIC: i64 = 3_680_984_568_597_093_857;
 
-/// 解一条密码。`client` 取 `xshell` / `finalshell`，其余一律返回 `None`（不做通用解密）。
+/// 解一条密码。仅分派已明确支持的客户端与格式，其余返回 `None`。
 ///
 /// 返回 `None` 表示「这条没有可用密码」，不是错误——客户端本来就可能不存密码、
 /// 版本不认识、或密钥不属于当前用户。
 #[tauri::command]
-pub fn ssh_decrypt_secret(
+pub async fn ssh_decrypt_secret(
     client: String,
     secret: String,
     session_version: Option<String>,
     login: Option<String>,
+    config_passphrase: Option<String>,
+) -> Option<String> {
+    // SecureCRT 03 的 bcrypt 派生是 CPU 计算，不能在 GUI 线程中逐条执行。
+    tauri::async_runtime::spawn_blocking(move || {
+        decrypt_secret(
+            &client,
+            &secret,
+            session_version.as_deref(),
+            login.as_deref(),
+            config_passphrase.as_deref(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn decrypt_secret(
+    client: &str,
+    secret: &str,
+    session_version: Option<&str>,
+    login: Option<&str>,
+    config_passphrase: Option<&str>,
 ) -> Option<String> {
     // 正常密文是几十到几百字节。设上限只为挡「前端被注入后传一个上百 MB 的串进来」，
     // 不是业务约束。
@@ -71,17 +94,30 @@ pub fn ssh_decrypt_secret(
     if secret.trim().is_empty() || secret.len() > MAX_SECRET_LEN {
         return None;
     }
-    match client.as_str() {
+    if config_passphrase.is_some_and(|value| value.len() > MAX_SECRET_LEN) {
+        return None;
+    }
+    match client {
         "xshell" => {
             let sid = super::ssh_probe::current_sid()?;
             xshell_password(
-                &secret,
-                session_version.as_deref().unwrap_or_default(),
+                secret,
+                session_version.unwrap_or_default(),
                 &sid,
-                login.as_deref().unwrap_or_default(),
+                login.unwrap_or_default(),
             )
         }
-        "finalshell" => finalshell_password(&secret),
+        "finalshell" => finalshell_password(secret),
+        "mremoteng" => super::ssh_mremoteng::password(
+            secret,
+            session_version.unwrap_or_default(),
+            config_passphrase,
+        ),
+        "securecrt" => super::ssh_securecrt::password(
+            secret,
+            session_version.unwrap_or_default(),
+            config_passphrase.unwrap_or_default(),
+        ),
         _ => None,
     }
 }
@@ -387,6 +423,18 @@ mod tests {
 
     const SID: &str = "S-1-5-21-1111-2222-3333-1001";
     const LOGIN: &str = "alice";
+
+    #[test]
+    fn securecrt_dispatch_uses_the_explicit_format_without_windows_identity() {
+        let stored = "02:9c4a5f8e74cd052183e95b58b4562cacacdc2166509d762d10aa42cf981ca37274148c843ed126ce9ececc7f9c236db21e641a660ae0c8ae2f0a4d85c85a13c9";
+        assert_eq!(
+            decrypt_secret("securecrt", stored, Some("v2"), None, None).as_deref(),
+            Some("fixture-password")
+        );
+        assert!(decrypt_secret("securecrt", stored, None, None, None).is_none());
+        assert!(decrypt_secret("securecrt", stored, Some("v2"), None, Some("wrong")).is_none());
+        assert!(decrypt_secret("unknown", stored, Some("v2"), None, None).is_none());
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

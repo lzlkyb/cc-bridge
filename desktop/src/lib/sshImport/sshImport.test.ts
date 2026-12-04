@@ -228,7 +228,7 @@ S:"Password V2"=02:1234
       // 8 位十六进制
       port: 22,
     });
-    expect(host.issue).toContain("绑定");
+    expect(host.secret).toEqual({ client: "securecrt", value: "02:1234", sessionVersion: "v2" });
   });
 
   it("reads every Sessions entry in a WinSCP ini", () => {

@@ -7,10 +7,11 @@ export type ImportSummary = {
   ok: number;
   withPassword: number;
   failed: { name: string; reason: string }[];
+  passwordFailed?: { name: string; reason: string }[];
 };
 
 /**
- * 逐条保存。密码只在勾了「同时导入密码」时才取：
+ * 逐条保存连接，自动携带来源已保存的密码：
  * 密文凭据交给后端解密，明文立刻随保存请求交给后端重新加密，不在前端留存。
  */
 export function useImportRun() {
@@ -18,10 +19,11 @@ export function useImportRun() {
   const [summary, setSummary] = useState<ImportSummary>();
   const [error, setError] = useState("");
 
-  const run = useCallback(async (chosen: ParsedHost[], withSecrets: boolean) => {
+  const run = useCallback(async (chosen: ParsedHost[], configPassphrase = "", mremotePassphrase = "") => {
     setBusy(true);
     setError("");
     const failed: { name: string; reason: string }[] = [];
+    const passwordFailed: { name: string; reason: string }[] = [];
     let ok = 0;
     let withPassword = 0;
 
@@ -35,6 +37,7 @@ export function useImportRun() {
       );
 
       for (const host of ordered) {
+        if (host.blocked) { failed.push({ name: host.connection.name, reason: host.issue || "会话不受支持" }); continue; }
         const jump = host.jump
           ? saved.find(
               conn => !conn.proxyJumpId && conn.name.toLowerCase() === host.jump.toLowerCase(),
@@ -46,7 +49,11 @@ export function useImportRun() {
         }
 
         try {
-          const password = withSecrets ? await resolvePassword(host) : null;
+          let password: string | null = null;
+          if (host.connection.authType === "password") {
+            // 密码失败和连接保存失败分开，不能把空凭据计成迁移成功。
+            try { password = await resolvePassword(host, configPassphrase, mremotePassphrase); } catch { /* 统一在保存成功后报告 */ }
+          }
           const connection = await invoke<SshConnection>(
             "ssh_save_connection",
             toSaveArgs(host, password, jump?.id ?? ""),
@@ -54,14 +61,17 @@ export function useImportRun() {
           saved.push(connection);
           ok += 1;
           if (password) withPassword += 1;
+          if (host.connection.authType === "password" && host.secret && !password) passwordFailed.push({ name: host.connection.name, reason: host.secret.client === "securecrt" ? "连接已导入，密码未解开；请核对配置口令或密码格式，连接前需重新填写" : "连接已导入，密码未解开，连接前需重新填写" });
         } catch (reason) {
           failed.push({ name: host.connection.name, reason: String(reason) });
         }
       }
 
-      setSummary({ ok, withPassword, failed });
+      setSummary({ ok, withPassword, failed, passwordFailed });
+      return true;
     } catch (reason) {
       setError(String(reason));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -104,7 +114,7 @@ export function toSaveArgs(
 }
 
 /** 取这条连接要一起存的密码；没有或解不开都返回 null（仍导入，只是不带密码）。 */
-async function resolvePassword(host: ParsedHost): Promise<string | null> {
+async function resolvePassword(host: ParsedHost, configPassphrase: string, mremotePassphrase: string): Promise<string | null> {
   if (host.plainPassword) return host.plainPassword;
   if (!host.secret) return null;
   return invoke<string | null>("ssh_decrypt_secret", {
@@ -112,5 +122,6 @@ async function resolvePassword(host: ParsedHost): Promise<string | null> {
     secret: host.secret.value,
     sessionVersion: host.secret.sessionVersion ?? null,
     login: host.secret.login ?? null,
+    configPassphrase: host.secret.client === "securecrt" ? configPassphrase : host.secret.client === "mremoteng" ? mremotePassphrase : null,
   });
 }

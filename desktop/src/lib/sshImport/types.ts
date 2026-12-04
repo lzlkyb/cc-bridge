@@ -10,6 +10,8 @@ export type ImportFile = {
   encoding: string;
   /** 非空表示这份文件读不了，解析器应直接跳过。 */
   error: string | null;
+  /** 相对 Sessions 根目录的路径，用于保留来源分组。 */
+  relativePath?: string | null;
 };
 
 /**
@@ -19,7 +21,7 @@ export type ImportFile = {
  * 接触密钥材料，也让「解密失败」只可能发生在有单测保护的那一侧。
  */
 export type SecretRef = {
-  client: "xshell" | "finalshell";
+  client: "xshell" | "finalshell" | "securecrt" | "mremoteng";
   /** 客户端原始密文串。 */
   value: string;
   /** Xshell：决定 RC4 key 派生档位（`<5.1` / `5.1` / `6.0` / `>=7.1`）。 */
@@ -46,6 +48,8 @@ export type ParsedHost = {
   plainPassword?: string;
   /** 不能直接导入、或需要用户确认的原因。 */
   issue?: string;
+  /** 已确认不支持的协议不能通过手动勾选绕过。 */
+  blocked?: boolean;
   /** 来源展示名，界面「来源」列用。 */
   origin: string;
 };

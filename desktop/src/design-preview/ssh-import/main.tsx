@@ -127,7 +127,6 @@ function App() {
   const [dark, setDark] = useState(initialDark);
   const [selected, setSelected] = useState<string[]>(["xshell", "finalshell", "mobaxterm", "openssh"]);
   const [picked, setPicked] = useState<string[]>(["生产-跳板机", "web-01", "db-main"]);
-  const [withSecrets, setWithSecrets] = useState(false);
 
   const titles = {
     sources: ["导入连接", "从本机已安装的 SSH 客户端读取会话，不会修改原客户端的数据"],
@@ -193,8 +192,6 @@ function App() {
                 hosts={hosts}
                 failures={failures}
                 picked={picked}
-                withSecrets={withSecrets}
-                secretCount={3}
                 loading={false}
                 onToggle={name =>
                   setPicked(list =>
@@ -202,7 +199,6 @@ function App() {
                   )
                 }
                 onToggleAll={names => setPicked(names)}
-                onSecrets={setWithSecrets}
               />
             )}
             {phase === "done" && <ImportDoneStep summary={summary} />}
@@ -211,7 +207,7 @@ function App() {
               <span className="text-[11px] text-muted-foreground">
                 {phase === "sources" && `${selected.length} 个来源`}
                 {phase === "preview" &&
-                  `已选 ${picked.length} 条${withSecrets ? " · 其中 3 条带密码" : ""}`}
+                  `已选 ${picked.length} 条`}
               </span>
               <span className="flex items-center gap-2">
                 <span className="rounded-lg border border-border px-3 py-1 text-xs">

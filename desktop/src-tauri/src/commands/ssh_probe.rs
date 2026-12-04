@@ -69,6 +69,9 @@ fn probe() -> ProbeReport {
     sources.push(winscp_source());
     sources.push(electerm_source(home.as_deref()));
     sources.push(tabby_source());
+    sources.push(termius_source(home.as_deref()));
+    sources.push(scan_source("windterm", "WindTerm", vec![], &[], None, None));
+    sources.push(mremoteng_source());
 
     ProbeReport {
         platform: std::env::consts::OS,
@@ -203,8 +206,20 @@ fn putty_source() -> ProbeSource {
 
 fn securecrt_source(home: Option<&Path>) -> ProbeSource {
     let mut dirs = Vec::new();
+    if let Some(config) = reg_string("Software\\VanDyke\\SecureCRT", "Config Path") {
+        if let Some(path) = securecrt_sessions_path(&config) {
+            dirs.push(path);
+        }
+    }
     if let Some(roaming) = env_path("APPDATA") {
         dirs.push(roaming.join("VanDyke").join("Config").join("Sessions"));
+        dirs.push(
+            roaming
+                .join("VanDyke")
+                .join("SecureCRT")
+                .join("Config")
+                .join("Sessions"),
+        );
     }
     if let Some(home) = home {
         dirs.push(
@@ -222,7 +237,37 @@ fn securecrt_source(home: Option<&Path>) -> ProbeSource {
                 .join("Sessions"),
         );
     }
-    scan_source("securecrt", "SecureCRT", dirs, &["ini"], None, None)
+    let mut source = scan_source("securecrt", "SecureCRT", dirs, &["ini"], None, None);
+    source.files.retain(|path| securecrt_session_file(path));
+    source.session_count = source.files.len();
+    source
+}
+
+fn securecrt_sessions_path(config: &str) -> Option<PathBuf> {
+    let config = config.trim().trim_matches('"');
+    if config.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(config);
+    Some(
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Sessions"))
+        {
+            path
+        } else {
+            path.join("Sessions")
+        },
+    )
+}
+
+pub(super) fn securecrt_session_file(path: &Path) -> bool {
+    matches_extension(path, &["ini"])
+        && !path.file_name().is_some_and(|name| {
+            ["Default.ini", "__FolderData__.ini"]
+                .iter()
+                .any(|skip| name.to_string_lossy().eq_ignore_ascii_case(skip))
+        })
 }
 
 fn winscp_source() -> ProbeSource {
@@ -261,6 +306,21 @@ fn tabby_source() -> ProbeSource {
         dirs.push(roaming.join("tabby").join("config.yaml"));
     }
     scan_source("tabby", "Tabby", dirs, &["yaml", "yml"], None, None)
+}
+
+fn termius_source(home: Option<&Path>) -> ProbeSource {
+    // 官方 CLI 的导出文件，不探测 Electron 的私有凭据数据库。
+    let paths = home
+        .map(|h| vec![h.join(".termius").join("sshconfig")])
+        .unwrap_or_default();
+    scan_source("termius", "Termius", paths, &[], None, None)
+}
+
+fn mremoteng_source() -> ProbeSource {
+    let paths = env_path("APPDATA")
+        .map(|p| vec![p.join("mRemoteNG").join("confCons.xml")])
+        .unwrap_or_default();
+    scan_source("mremoteng", "mRemoteNG", paths, &["xml"], None, None)
 }
 
 // ---------------------------------------------------------------- 通用扫描
@@ -547,6 +607,24 @@ pub(super) fn current_sid() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn securecrt_custom_config_path_selects_sessions_without_double_appending() {
+        let config = std::env::temp_dir().join("Custom CRT");
+        assert_eq!(
+            securecrt_sessions_path(&config.to_string_lossy()),
+            Some(config.join("Sessions"))
+        );
+        let sessions = config.join("Sessions");
+        assert_eq!(
+            securecrt_sessions_path(&format!("\"{}\"", sessions.display())),
+            Some(sessions)
+        );
+        assert!(securecrt_sessions_path("  ").is_none());
+        assert!(!securecrt_session_file(Path::new("DEFAULT.INI")));
+        assert!(!securecrt_session_file(Path::new("__FolderData__.ini")));
+        assert!(securecrt_session_file(Path::new("生产.INI")));
+    }
 
     /// 不用 tempfile：它只声明在 windows 的 `[dependencies]` 段，
     /// `#[cfg(test)]` 模块没有平台 cfg，用到它会让 macOS 编不过（R21）。

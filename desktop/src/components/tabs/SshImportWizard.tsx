@@ -2,8 +2,6 @@ import { useState } from "react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
-import { toast } from "../ui/toast";
-import { guessSourceId } from "../../lib/sshImport/guessSource";
 import type { ImportFile } from "../../lib/sshImport";
 import type { SshConnection } from "../../lib/types";
 import { ImportDoneStep } from "./ssh-import/ImportDoneStep";
@@ -12,6 +10,7 @@ import { ImportSourcesStep } from "./ssh-import/ImportSourcesStep";
 import { useImportPreview } from "./ssh-import/useImportPreview";
 import { useImportRun } from "./ssh-import/useImportRun";
 import { useSshProbe } from "./ssh-import/useSshProbe";
+import { useImportFiles } from "./ssh-import/useImportFiles";
 
 type Phase = "sources" | "preview" | "done";
 
@@ -26,9 +25,6 @@ const SUBTITLES: Record<Phase, string> = {
   preview: "取消勾选可以不导入某一条；重复的连接已自动标记",
   done: "以下是本次导入的结果",
 };
-
-/** 手动选的文件上限，与后端单文件限制保持一致。 */
-const MAX_LOCAL_BYTES = 512 * 1024;
 
 /**
  * 导入向导：选来源 → 预览 → 完成。
@@ -55,10 +51,13 @@ export function SshImportWizard({
   const [selected, setSelected] = useState<string[] | null>(null);
   // 空 = 按各来源自带的分组；选了值则整批归到这一个组
   const [targetGroup, setTargetGroup] = useState("");
+  const [configPassphrase, setConfigPassphrase] = useState("");
+  const [mremotePassphrase, setMremotePassphrase] = useState("");
+  const files = useImportFiles(extra => goPreview(extra));
 
   const found = probe.sources.filter(source => source.found);
   const chosen = selected ?? found.map(source => source.id);
-  const busy = preview.loading || runner.busy;
+  const busy = preview.loading || runner.busy || files.busy;
 
   const toggleSource = (id: string) => {
     setSelected(list => {
@@ -71,31 +70,14 @@ export function SshImportWizard({
 
   const goPreview = async (extra: ImportFile[] = []) => {
     await preview.load(
-      chosen,
+      extra.length ? [] : chosen,
       probe.sources,
       probe.username,
       connections.map(connection => connection.name),
       extra,
+      connections,
     );
     setPhase("preview");
-  };
-
-  const pickFiles = async (files: File[]) => {
-    const extras: ImportFile[] = [];
-    for (const file of files) {
-      if (file.size > MAX_LOCAL_BYTES) {
-        toast(`${file.name} 超过 512 KiB，已跳过`, "error");
-        continue;
-      }
-      extras.push({
-        path: file.name,
-        sourceId: guessSourceId(file.name),
-        content: await file.text(),
-        encoding: "UTF-8",
-        error: null,
-      });
-    }
-    if (extras.length) await goPreview(extras);
   };
 
   const submit = async () => {
@@ -103,8 +85,10 @@ export function SshImportWizard({
       .filter(host => preview.picked.includes(host.connection.name))
       // 指定了目标分组就整批覆盖：用户明确选了组，就该听他的
       .map(host => (targetGroup ? { ...host, group: targetGroup } : host));
-    await runner.run(targets, preview.withSecrets);
-    setPhase("done");
+    const done = await runner.run(targets, configPassphrase, mremotePassphrase);
+    setConfigPassphrase("");
+    setMremotePassphrase("");
+    if (done) setPhase("done");
   };
 
   const close = () => {
@@ -113,11 +97,6 @@ export function SshImportWizard({
   };
 
   const pickedCount = preview.picked.length;
-  const pickedSecrets = preview.hosts.filter(
-    host =>
-      preview.picked.includes(host.connection.name) &&
-      (host.secret || host.plainPassword),
-  ).length;
 
   return (
     <Modal
@@ -125,7 +104,7 @@ export function SshImportWizard({
       onClose={busy ? () => undefined : close}
       dismissible={!busy}
       ariaLabel={TITLES[phase]}
-      className="terminal-workbench-dialog modal-surface w-[min(880px,94vw)] rounded-xl"
+      className="terminal-workbench-dialog terminal-import-dialog modal-surface rounded-xl"
     >
       <header className="flex items-start gap-2 border-b border-border px-4 py-3">
         <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
@@ -151,9 +130,11 @@ export function SshImportWizard({
           sources={probe.sources}
           selected={chosen}
           onToggle={toggleSource}
-          onPickFiles={files => void pickFiles(files)}
+          onPickFiles={(picked, sourceId) => void files.pickFiles(picked, sourceId)}
+          onPickSecureCrt={kind => void files.pickSecureCrt(kind)}
+          busy={busy}
           loading={probe.loading}
-          error={probe.error}
+          error={files.error || probe.error}
         />
       )}
 
@@ -162,12 +143,13 @@ export function SshImportWizard({
           hosts={preview.hosts}
           failures={preview.failures}
           picked={preview.picked}
-          withSecrets={preview.withSecrets}
-          secretCount={preview.secretCount}
           loading={preview.loading}
           onToggle={preview.toggle}
           onToggleAll={preview.toggleAll}
-          onSecrets={preview.setWithSecrets}
+          passphrase={configPassphrase}
+          onPassphrase={setConfigPassphrase}
+          mremotePassphrase={mremotePassphrase}
+          onMremotePassphrase={setMremotePassphrase}
         />
       )}
 
@@ -193,7 +175,7 @@ export function SshImportWizard({
           ) : null}
           {phase === "sources" && `${chosen.length} 个来源`}
           {phase === "preview" &&
-            `已选 ${pickedCount} 条${preview.withSecrets ? ` · 其中 ${pickedSecrets} 条带密码` : ""}`}
+            `已选 ${pickedCount} 条`}
         </span>
 
         <span className="flex items-center gap-2">
@@ -213,7 +195,7 @@ export function SshImportWizard({
                 variant="outline"
                 size="sm"
                 disabled={busy}
-                onClick={() => setPhase("sources")}
+                onClick={() => { setPhase("sources"); setConfigPassphrase(""); setMremotePassphrase(""); }}
               >
                 上一步
               </Button>

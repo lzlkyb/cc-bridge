@@ -59,6 +59,8 @@ mod ssh_decrypt;
 mod ssh_file_cmds;
 mod ssh_group_cmds;
 mod ssh_import;
+mod ssh_import_picker;
+mod ssh_mremoteng;
 mod ssh_output_cmds;
 /// 探测本机各 SSH 客户端的会话文件位置（只报路径与数量，不读内容）。
 mod ssh_probe;
@@ -68,6 +70,7 @@ mod ssh_resume_transfer;
 mod ssh_russh_cmds;
 /// D 方案：russh 长连接上的文件操作层（列目录/读写/传输）。
 mod ssh_russh_file;
+mod ssh_securecrt;
 /// SSH 端口转发（-L / -R / -D）。
 mod ssh_tunnel_cmds;
 mod ssh_tunnel_process;
@@ -113,6 +116,7 @@ pub use ssh_decrypt::*;
 pub use ssh_file_cmds::*;
 pub use ssh_group_cmds::*;
 pub use ssh_import::*;
+pub use ssh_import_picker::*;
 pub use ssh_output_cmds::*;
 pub use ssh_probe::*;
 pub use terminal_history_cmds::*;

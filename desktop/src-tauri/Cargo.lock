@@ -835,11 +835,13 @@ dependencies = [
 name = "cc-bridge-desktop"
 version = "3.4.5"
 dependencies = [
+ "aes 0.9.4",
  "aes-gcm 0.10.3",
  "arboard",
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "blowfish",
  "cc-bridge-macros",
  "chrono",
  "dashmap",
@@ -858,6 +860,7 @@ dependencies = [
  "log",
  "md-5",
  "minisign-verify",
+ "pbkdf2",
  "png 0.17.16",
  "portable-pty",
  "process-wrap",
@@ -875,6 +878,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "shell-words",
  "similar",

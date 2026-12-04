@@ -10,6 +10,8 @@ import type {
   ProbeSource,
 } from "../../../lib/sshImport";
 import type { OpenSshSource } from "../../../lib/opensshImport";
+import type { SshConnection } from "../../../lib/types";
+import { markDuplicates } from "../../../lib/sshImport/markDuplicates";
 
 type PreviewPart = { hosts: ParsedHost[]; failures: ParseFailure[] };
 
@@ -24,7 +26,6 @@ export function useImportPreview() {
   const [hosts, setHosts] = useState<ParsedHost[]>([]);
   const [failures, setFailures] = useState<ParseFailure[]>([]);
   const [picked, setPicked] = useState<string[]>([]);
-  const [withSecrets, setWithSecrets] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -35,9 +36,11 @@ export function useImportPreview() {
       username: string,
       taken: string[],
       extraFiles: ImportFile[] = [],
+      existing: SshConnection[] = [],
     ) => {
       setLoading(true);
       setError("");
+      setHosts([]); setPicked([]); setFailures([]);
       try {
         const parts = await Promise.all([
           // OpenSSH 单独走原命令：它的配置是一个文件多段 Host，
@@ -53,11 +56,11 @@ export function useImportPreview() {
           ),
         ]);
 
-        const merged = uniqueNames(parts.flatMap(part => part.hosts), taken);
+        const merged = uniqueNames(markDuplicates(parts.flatMap(part => part.hosts), existing), taken);
         setHosts(merged);
         setFailures(parts.flatMap(part => part.failures));
         // 默认勾上「可导入」的；有 issue 的留给用户自己判断
-        setPicked(merged.filter(host => !host.issue).map(host => host.connection.name));
+        setPicked(merged.filter(host => !host.issue && !host.blocked).map(host => host.connection.name));
       } catch (reason) {
         setError(String(reason));
       } finally {
@@ -83,21 +86,17 @@ export function useImportPreview() {
   // issue 只作为提示，不禁止勾选：像「私钥是 .ppk」这种地址本身是好的，
   // 用户可能就想先把连接导进来，之后再换私钥。
   const importable = hosts;
-  const secretCount = hosts.filter(host => host.secret || host.plainPassword).length;
 
   return {
     hosts,
     failures,
     picked,
-    withSecrets,
     loading,
     error,
     importable,
-    secretCount,
     load,
     toggle,
     toggleAll,
-    setWithSecrets,
   };
 }
 

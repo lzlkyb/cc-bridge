@@ -212,6 +212,12 @@ process-wrap = { version = "=8.0.2", default-features = false, features = ["std"
 rc4 = "0.2"
 des = "0.9"
 md-5 = "0.10"
+# SecureCRT 密码读取：两者已随 russh / ssh-key 链入同版本，不新增加密生态。
+aes = "0.9"
+blowfish = { version = "0.10", features = ["bcrypt"] }
+# mRemoteNG AES-GCM: match the PBKDF2/SHA-1 versions already linked by russh.
+pbkdf2 = "0.13"
+sha1 = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # 与 process-wrap (8.0.2) 共用同一份 windows 0.56，避免重复编译导致体积膨胀；

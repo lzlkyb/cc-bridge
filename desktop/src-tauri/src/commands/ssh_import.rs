@@ -8,11 +8,11 @@ use super::ssh_probe::{allowed_session_files, normalize_path, AllowedFiles};
 
 /// 一次最多读多少个文件。几百条会话常见，取 200 够用且能挡住「前端传一万个路径」
 /// 造成的长时间阻塞。
-const MAX_IMPORT_FILES: usize = 200;
+pub(super) const MAX_IMPORT_FILES: usize = 200;
 /// 单个会话文件上限。真实会话文件是几 KB 量级，512 KiB 只用于挡住误读了大二进制。
-const MAX_IMPORT_FILE_BYTES: usize = 512 * 1024;
+pub(super) const MAX_IMPORT_FILE_BYTES: usize = 512 * 1024;
 /// 单次读取总量上限，防止几百个大文件一起塞满内存。
-const MAX_IMPORT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_IMPORT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +69,8 @@ fn read_openssh_config() -> Result<OpenSshSource, String> {
 #[serde(rename_all = "camelCase")]
 pub struct ImportFile {
     pub path: String,
+    /// SecureCRT Sessions 下的相对路径，保留大小写与目录层级用于分组。
+    pub relative_path: Option<String>,
     /// 来源客户端 id（`xshell` / `finalshell` …），前端据此选解析器。
     pub source_id: String,
     /// 已统一解码为 UTF-8 的文本（LF 换行）。
@@ -91,7 +93,7 @@ pub struct ImportReadResult {
 
 /// 读取探测到的会话文件内容，供前端解析。
 ///
-/// 🔴 这是本模块唯一按路径读文件的地方，边界必须写死：路径集合由 `ssh_probe`
+/// 🔴 这里的路径集合必须由 `ssh_probe`
 /// **自己重新算一遍**，不在其中的一律拒绝（见 `allowed_session_files`）。
 /// 绝不能改成「前端传什么就读什么」——那等于一个任意文件读取后门。
 #[tauri::command]
@@ -117,12 +119,14 @@ fn read_import_files(
     let mut files = Vec::new();
     let mut rejected = Vec::new();
     let mut total = 0usize;
+    let mut seen = std::collections::HashSet::new();
 
     for requested in paths {
         // 探测返回的大多是目录（Xshell 的 Sessions、FinalShell 的 conn），
         // 所以这里允许传目录：展开成「白名单中位于它下面的文件」。
         // 无论传目录还是文件，最终读写范围都不超出白名单。
-        let targets = resolve(&requested, allowed);
+        let mut targets = resolve(&requested, allowed);
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
         if targets.is_empty() {
             // 注册表路径（PuTTY / WinSCP 的会话不在文件系统里）不是越权，
             // 只是这一来源没有可读文件，不该混进 rejected 里制造噪音。
@@ -132,7 +136,26 @@ fn read_import_files(
             continue;
         }
         for (path, source_id) in targets {
-            read_one(&path, source_id, &mut files, &mut total);
+            if !seen.insert(normalize_path(&path.to_string_lossy())) {
+                continue;
+            }
+            if seen.len() > MAX_IMPORT_FILES {
+                return Err(format!(
+                    "展开目录后超过 {MAX_IMPORT_FILES} 个文件，请分批导入"
+                ));
+            }
+            let root = Path::new(&requested)
+                .canonicalize()
+                .ok()
+                .filter(|root| root.is_dir());
+            let relative = root.and_then(|root| {
+                path.canonicalize().ok().and_then(|path| {
+                    path.strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                })
+            });
+            read_one(&path, source_id, relative, &mut files, &mut total);
         }
     }
 
@@ -164,30 +187,51 @@ fn is_registry_path(path: &str) -> bool {
     head.starts_with("HKEY_") || head.starts_with("HKCU") || head.starts_with("HKLM")
 }
 
-fn read_one(path: &Path, source_id: &'static str, files: &mut Vec<ImportFile>, total: &mut usize) {
+fn read_one(
+    path: &Path,
+    source_id: &'static str,
+    relative: Option<String>,
+    files: &mut Vec<ImportFile>,
+    total: &mut usize,
+) {
+    let relative = if source_id == "securecrt" {
+        relative.or_else(|| securecrt_relative(path))
+    } else {
+        None
+    };
+    read_one_with_limit(
+        path,
+        source_id,
+        relative,
+        MAX_IMPORT_FILE_BYTES,
+        files,
+        total,
+    );
+}
+
+fn securecrt_relative(path: &Path) -> Option<String> {
+    path.ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Sessions"))
+        })
+        .and_then(|root| path.strip_prefix(root).ok())
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+pub(super) fn read_one_with_limit(
+    path: &Path,
+    source_id: &str,
+    relative_path: Option<String>,
+    limit: usize,
+    files: &mut Vec<ImportFile>,
+    total: &mut usize,
+) {
     let shown = path.display().to_string();
     {
         let requested = &shown;
-        // 先按上限 +1 读：既避免把超大文件整个读进内存，又能判断是否真的超限。
-        let mut bytes = Vec::new();
-        let read = File::open(path).and_then(|file| {
-            file.take((MAX_IMPORT_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-        });
-        if let Err(e) = read {
-            files.push(skipped(requested, source_id, format!("无法读取：{e}")));
-            return;
-        }
-        if bytes.len() > MAX_IMPORT_FILE_BYTES {
-            files.push(skipped(
-                requested,
-                source_id,
-                format!("文件超过 {} KiB，已跳过", MAX_IMPORT_FILE_BYTES / 1024),
-            ));
-            return;
-        }
-        *total += bytes.len();
-        if *total > MAX_IMPORT_TOTAL_BYTES {
+        if *total >= MAX_IMPORT_TOTAL_BYTES {
             files.push(skipped(
                 requested,
                 source_id,
@@ -195,6 +239,34 @@ fn read_one(path: &Path, source_id: &'static str, files: &mut Vec<ImportFile>, t
             ));
             return;
         }
+        // 先按上限 +1 读：既避免把超大文件整个读进内存，又能判断是否真的超限。
+        let remaining = MAX_IMPORT_TOTAL_BYTES - *total;
+        let read_limit = limit.min(remaining);
+        let mut bytes = Vec::new();
+        let read = File::open(path)
+            .and_then(|file| file.take((read_limit + 1) as u64).read_to_end(&mut bytes));
+        if let Err(e) = read {
+            files.push(skipped(requested, source_id, format!("无法读取：{e}")));
+            return;
+        }
+        if bytes.len() > limit {
+            files.push(skipped(
+                requested,
+                source_id,
+                format!("文件超过 {} KiB，已跳过", limit / 1024),
+            ));
+            return;
+        }
+        if bytes.len() > remaining {
+            *total = MAX_IMPORT_TOTAL_BYTES;
+            files.push(skipped(
+                requested,
+                source_id,
+                "本次导入总量超过 8 MiB，剩余文件已跳过".into(),
+            ));
+            return;
+        }
+        *total += bytes.len();
 
         // 编码统一在这里收口：PuTTY 的 .reg 是 UTF-16LE，中文会话名的 SecureCRT /
         // MobaXterm INI 可能是 GBK。解码有损时 read_text 会报错而不是塞 U+FFFD，
@@ -202,6 +274,7 @@ fn read_one(path: &Path, source_id: &'static str, files: &mut Vec<ImportFile>, t
         files.push(match crate::encoding::read_text(&bytes, None) {
             Ok(text) => ImportFile {
                 path: requested.clone(),
+                relative_path,
                 source_id: source_id.to_string(),
                 content: text.text,
                 encoding: text.encoding.name().to_string(),
@@ -215,6 +288,7 @@ fn read_one(path: &Path, source_id: &'static str, files: &mut Vec<ImportFile>, t
 fn skipped(path: &str, source_id: &str, error: String) -> ImportFile {
     ImportFile {
         path: path.to_string(),
+        relative_path: None,
         source_id: source_id.to_string(),
         content: String::new(),
         encoding: String::new(),
@@ -226,6 +300,85 @@ fn skipped(path: &str, source_id: &str, error: String) -> ImportFile {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn securecrt_automatic_read_keeps_relative_group_and_deduplicates_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let group = tmp
+            .path()
+            .join("Sessions")
+            .join("生产")
+            .join("Sessions")
+            .join("华东");
+        std::fs::create_dir_all(&group).unwrap();
+        let path = group.join("Web.ini");
+        std::fs::write(&path, b"Hostname=10.0.0.1").unwrap();
+        let shown = path.to_string_lossy().to_string();
+        let allowed = [(normalize_path(&shown), ("securecrt", path))]
+            .into_iter()
+            .collect();
+        let result = read_import_files(
+            vec![
+                tmp.path().join("Sessions").to_string_lossy().into_owned(),
+                shown,
+            ],
+            &allowed,
+        )
+        .unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(
+            result.files[0].relative_path.as_deref(),
+            Some("生产/Sessions/华东/Web.ini")
+        );
+    }
+
+    #[test]
+    fn file_count_limit_applies_after_expanding_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = (0..=MAX_IMPORT_FILES)
+            .map(|index| {
+                let path = tmp.path().join(format!("{index}.ini"));
+                std::fs::write(&path, b"Hostname=host").unwrap();
+                (normalize_path(&path.to_string_lossy()), ("securecrt", path))
+            })
+            .collect();
+        assert!(
+            read_import_files(vec![tmp.path().to_string_lossy().into_owned()], &allowed).is_err()
+        );
+    }
+
+    #[test]
+    fn exhausted_batch_budget_stops_before_opening_more_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("remaining.ini");
+        std::fs::write(&path, b"more than the remaining byte").unwrap();
+        let mut total = MAX_IMPORT_TOTAL_BYTES - 1;
+        let mut files = Vec::new();
+        read_one_with_limit(
+            &path,
+            "securecrt",
+            None,
+            MAX_IMPORT_FILE_BYTES,
+            &mut files,
+            &mut total,
+        );
+        assert_eq!(total, MAX_IMPORT_TOTAL_BYTES);
+        assert!(files[0].content.is_empty());
+        assert!(files[0].error.as_deref().unwrap().contains("8 MiB"));
+        std::fs::remove_file(&path).unwrap();
+        read_one_with_limit(
+            &path,
+            "securecrt",
+            None,
+            MAX_IMPORT_FILE_BYTES,
+            &mut files,
+            &mut total,
+        );
+        assert!(
+            files[1].error.as_deref().unwrap().contains("8 MiB"),
+            "预算耗尽后应跳过读取，而不是报告文件不存在"
+        );
+    }
 
     /// 不用 tempfile：它只声明在 windows 的 `[dependencies]` 段，`#[cfg(test)]`
     /// 模块没有平台 cfg，别的平台会编不过（R21）。

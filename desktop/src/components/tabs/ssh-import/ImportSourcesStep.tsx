@@ -6,9 +6,11 @@ type Props = {
   sources: ProbeSource[];
   selected: string[];
   onToggle: (id: string) => void;
-  onPickFiles: (files: File[]) => void;
+  onPickFiles: (files: File[], sourceId?: string) => void;
   loading: boolean;
   error: string;
+  onPickSecureCrt?: (kind: "folder" | "files") => void;
+  busy?: boolean;
 };
 
 /**
@@ -23,9 +25,14 @@ export function ImportSourcesStep({
   onPickFiles,
   loading,
   error,
+  onPickSecureCrt, busy,
 }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
+  const manualSource = useRef<string | undefined>(undefined);
+  const manual = new Set(["securecrt", "termius", "windterm", "mremoteng"]);
   const found = sources.filter(source => source.found);
+  const displayed = sources.filter(source => source.found || manual.has(source.id));
+  const pick = (id?: string) => { manualSource.current = id; fileInput.current?.click(); };
 
   return (
     <>
@@ -39,17 +46,18 @@ export function ImportSourcesStep({
           </p>
         )}
 
-        {found.map(source => {
+        {displayed.map(source => {
           const on = selected.includes(source.id);
           return (
-            <label
+            <div
               key={source.id}
-              className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-2.5 transition-colors hover:border-primary/40"
+              className="flex items-start gap-3 rounded-lg border border-border bg-card p-2.5 transition-colors hover:border-primary/40"
             >
               <input
                 type="checkbox"
                 className="mt-1"
                 checked={on}
+                disabled={!source.found || busy}
                 onChange={() => onToggle(source.id)}
                 aria-label={`选择 ${source.label}`}
               />
@@ -57,11 +65,11 @@ export function ImportSourcesStep({
                 <span className="flex items-center gap-2 text-sm font-medium">
                   {source.label}
                   <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
-                    {source.sessionCount > 0 ? `${source.sessionCount} 个会话` : "暂无会话"}
+                    {!source.found ? "未找到默认配置" : source.sessionCount > 0 ? `${source.sessionCount} 个候选会话` : "暂无会话"}
                   </span>
                 </span>
                 <span className="block truncate font-mono text-[11px] text-muted-foreground">
-                  {source.paths[0] ?? "—"}
+                  {source.paths[0] ?? ({ termius: "官方 CLI 导出的 sshconfig", windterm: ".wind/profiles/default.v10/terminal/user.sessions", mremoteng: "confCons.xml 或原生 XML 导出" }[source.id] ?? "可手动选择配置目录或备份文件")}
                 </span>
                 {source.note && (
                   <span className="flex items-start gap-1 text-[11px] text-warning-ink">
@@ -69,14 +77,24 @@ export function ImportSourcesStep({
                     {source.note}
                   </span>
                 )}
+                {source.id === "securecrt" && <span className="flex flex-wrap gap-2 pt-2">
+                  <button type="button" disabled={busy} onClick={() => onPickSecureCrt?.("folder")} className="rounded-md border border-border px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-40">选择配置目录</button>
+                  <button type="button" disabled={busy} onClick={() => onPickSecureCrt?.("files")} className="rounded-md border border-border px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-40">选择会话文件 / XML 备份</button>
+                </span>}
+                {["termius", "windterm", "mremoteng"].includes(source.id) && <span className="block pt-2">
+                  <button type="button" disabled={busy} onClick={() => pick(source.id)} className="rounded-md border border-border px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-40">
+                    {source.id === "termius" ? "选择 SSH 配置" : source.id === "mremoteng" ? "选择 XML 文件" : "选择会话文件"}
+                  </button>
+                </span>}
               </span>
-            </label>
+            </div>
           );
         })}
 
         <button
           type="button"
-          onClick={() => fileInput.current?.click()}
+          disabled={busy}
+          onClick={() => pick()}
           className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-border py-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
         >
           <Icon name="plus" size={13} />
@@ -91,7 +109,7 @@ export function ImportSourcesStep({
           onChange={event => {
             const files = Array.from(event.currentTarget.files ?? []);
             event.currentTarget.value = "";
-            if (files.length) onPickFiles(files);
+            if (files.length) onPickFiles(files, manualSource.current);
           }}
         />
 
