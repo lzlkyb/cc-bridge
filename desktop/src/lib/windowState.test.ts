@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  fitMarginFor,
   fitToWorkArea,
+  INITIAL_WINDOW_MARGIN,
   isWorkAreaSize,
   overflowsWorkArea,
   parseSavedSize,
@@ -98,6 +100,48 @@ describe("fitToWorkArea", () => {
   it("工作区带偏移（副屏）时位置跟着偏移", () => {
     const fit = fitToWorkArea({ width: 800, height: 600 }, { x: 1512, y: 0, width: 1440, height: 900 });
     expect(fit.position).toEqual({ x: 1512 + (1440 - 800) / 2, y: (900 - 600) / 2 });
+  });
+
+  it("传 margin 时夹到工作区减边距，并在工作区内居中", () => {
+    // 工作区 1440x775 留 80 → 1360x695；居中 x=40，y=25+40=65
+    const fit = fitToWorkArea({ width: 1920, height: 1000 }, AREA, INITIAL_WINDOW_MARGIN);
+    expect(fit.size).toEqual({ width: 1360, height: 695 });
+    expect(fit.position).toEqual({ x: 40, y: 65 });
+  });
+
+  it("margin 把上限压到最小尺寸以下时，仍以最小尺寸为准", () => {
+    const fit = fitToWorkArea(
+      { width: 1920, height: 1000 },
+      { x: 0, y: 0, width: 400, height: 300 },
+      INITIAL_WINDOW_MARGIN,
+    );
+    expect(fit.size).toEqual({ width: MIN_WIDTH, height: MIN_HEIGHT });
+  });
+
+  it("margin=0（恢复历史尺寸）仍然允许铺满工作区", () => {
+    // 锁住「恢复上次尺寸」的既有行为，不被首次启动的留白改动带偏
+    const fit = fitToWorkArea({ width: 1920, height: 1000 }, AREA, 0);
+    expect(fit.size).toEqual({ width: AREA.width, height: AREA.height });
+  });
+});
+
+describe("fitMarginFor", () => {
+  it("首次启动（无历史尺寸）留边距", () => {
+    expect(fitMarginFor(null)).toBe(INITIAL_WINDOW_MARGIN);
+    expect(INITIAL_WINDOW_MARGIN).toBeGreaterThan(0);
+  });
+
+  it("有历史尺寸时不留边距，保持既有恢复口径", () => {
+    expect(fitMarginFor({ width: 1000, height: 700 })).toBe(0);
+  });
+
+  it("组合：首次启动的默认尺寸夹完不等于工作区（防「一出生就铺满」回归）", () => {
+    // tauri.conf 默认 1280x840，在 1024x677 的 runner 上曾被夹成铺满，
+    // 按钮随即从「最大化」变成「还原」，CI 脚本点不到（2026-12-04）。
+    const small = { x: 0, y: 31, width: 1024, height: 677 };
+    const fit = fitToWorkArea({ width: 1280, height: 840 }, small, fitMarginFor(null));
+    expect(fit.size).toEqual({ width: 944, height: 600 });
+    expect(isWorkAreaSize(fit.size, small)).toBe(false);
   });
 });
 

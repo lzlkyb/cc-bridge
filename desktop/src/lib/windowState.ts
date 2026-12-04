@@ -121,24 +121,46 @@ export function isWorkAreaSize(
 }
 
 /**
+ * 首次启动（没有历史尺寸）时给窗口留出的边距，逻辑像素。
+ *
+ * 为什么需要：`fitToWorkArea` 的上限是「恰好等于工作区」，这对「恢复上次尺寸」
+ * 没问题（上次本来就不是铺满态），但首次启动拿的是 tauri.conf 的 1280×840，
+ * 在小屏上会被夹到**恰好铺满工作区**——用户第一眼看到的是「还原」按钮而不是
+ * 「最大化」，四周也没有一点留白，像软件默认开了最大化。CI 的 1024×768 runner
+ * 上实测到了这个行为（2026-12-04）。留 80px 与 Windows 的 `clampToWorkArea`
+ * 口径一致。
+ */
+export const INITIAL_WINDOW_MARGIN = 80;
+
+/**
+ * 该次恢复用多大的边距：首次启动留白，恢复历史尺寸时保持原口径（0）。
+ *
+ * 单独抽成纯函数是为了让「哪条路径留白」这件事可单测——调用点写
+ * `saved ? 0 : 80` 的话，把条件写反/漏传都只有真机才看得出来。
+ */
+export function fitMarginFor(saved: SavedSize | null): number {
+  return saved ? 0 : INITIAL_WINDOW_MARGIN;
+}
+
+/**
  * 把保存的尺寸夹进工作区，并给出它应当摆放的位置（工作区内居中）。
  *
  * 为什么要返回位置：mac 上 `setSize` 不动左上角。只改尺寸时，若窗口原本
  * 位于屏幕下半部分，缩小后的窗口仍然压在 Dock 上；若尺寸没被夹小但位置
  * 已经溢出，也需要一次性摆正。
+ *
+ * `margin` 默认 0：上限就是工作区本身。首次启动传 [`INITIAL_WINDOW_MARGIN`]
+ * 留出四周空白，避免一出生就铺满。
  */
 export function fitToWorkArea(
   saved: SavedSize,
   area: WorkArea,
+  margin = 0,
 ): { size: SavedSize; position: { x: number; y: number } } {
-  const width = Math.min(
-    Math.max(saved.width, MIN_WIDTH),
-    Math.max(MIN_WIDTH, Math.floor(area.width)),
-  );
-  const height = Math.min(
-    Math.max(saved.height, MIN_HEIGHT),
-    Math.max(MIN_HEIGHT, Math.floor(area.height)),
-  );
+  const maxW = Math.max(MIN_WIDTH, Math.floor(area.width) - margin);
+  const maxH = Math.max(MIN_HEIGHT, Math.floor(area.height) - margin);
+  const width = Math.min(Math.max(saved.width, MIN_WIDTH), maxW);
+  const height = Math.min(Math.max(saved.height, MIN_HEIGHT), maxH);
   return {
     size: { width, height },
     position: {

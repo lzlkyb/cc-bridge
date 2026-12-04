@@ -3,6 +3,7 @@ import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
 import {
   clampToWorkArea,
+  fitMarginFor,
   fitToWorkArea,
   isWorkAreaSize,
   overflowsWorkArea,
@@ -175,7 +176,10 @@ async function restoreOnMac(
     }
   }
 
-  const fit = fitToWorkArea(base, monitor.area);
+  // 首次启动（saved=null）留一圈边距：否则 tauri.conf 的默认尺寸在小屏上会被
+  // 夹到恰好铺满工作区，用户看到的是「还原」按钮 + 四周零留白，像默认开了最大化
+  // （2026-12-04 CI 实测）。恢复历史尺寸时 fitMarginFor 返回 0，行为不变。
+  const fit = fitToWorkArea(base, monitor.area, fitMarginFor(saved));
 
   // 读当前位置：只在「设完尺寸后会越界」时才 setPosition，否则每次启动
   // 窗口都会被拽回中间，用户会以为位置没记住（虽然本来也没记）。
