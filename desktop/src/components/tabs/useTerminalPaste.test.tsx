@@ -38,7 +38,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   termRef.current = {
     focus: focusSpy,
-    modes: { bracketedPasteMode: false },
+    options: {}, modes: { bracketedPasteMode: false },
   } as unknown as Terminal;
   host = document.createElement("div");
   document.body.append(host);
@@ -120,4 +120,15 @@ describe("useTerminalPaste 两段式确认", () => {
     });
     expect(sentData()).toHaveLength(1);
   });
+});
+
+it("拖选手势期间拦住直接粘贴和已经确认的多行粘贴", async () => {
+  clip.text = "a\nb";
+  await act(async () => api.paste());
+  termRef.current!.options.disableStdin = true;
+  await act(async () => api.paste());
+  clip.text = "git status";
+  await act(async () => api.paste());
+  expect(sentData()).toEqual([]);
+  expect(toastMock).toHaveBeenLastCalledWith("正在拖选，请松开鼠标后再粘贴", "info");
 });

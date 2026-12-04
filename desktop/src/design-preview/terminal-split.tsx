@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { ToastProvider } from "../components/ui/toast";
+import "../appearance.css";
 import { TerminalPanes } from "../components/tabs/TerminalPanes";
 import { TerminalTabsBar } from "../components/tabs/TerminalTabsBar";
 import { TerminalSplitControls } from "../components/tabs/TerminalSplitControls";
@@ -9,6 +11,7 @@ import { useTerminalSplit } from "../components/tabs/useTerminalSplit";
 import { useTerminalWorkspace } from "../hooks/useTerminalWorkspace";
 import { getTerminal } from "../lib/terminalRegistry";
 import { applyTheme } from "../lib/theme";
+import { setInjectEnabled } from "../lib/terminalPreset";
 import { setTerminalMode } from "../lib/terminalAppearance";
 import type { SshConnection } from "../lib/types";
 import "../index.css";
@@ -27,7 +30,7 @@ function Preview() {
   const [dark, setDark] = useState(false), [fullscreen, setFullscreen] = useState(false);
   useEffect(() => { void ssh.connect(conn); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (active && !opened.current) { opened.current = true; ctl.toggleSplit(); }
+    if (!location.search.includes("single") && active && !opened.current) { opened.current = true; ctl.toggleSplit(); }
   }, [active, ctl]);
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -50,12 +53,14 @@ function Preview() {
     <div className="split-preview-shell">
       <aside className="split-preview-sidebar"><div className="split-preview-brand"><img src="/icon.png" alt=""/>CC Bridge</div><TerminalSidebar embedded connections={[conn]} sessions={ssh.sessions} activeId={ssh.activeId} isLoading={false} collapsed={false} connectingId={ssh.connectingId} confirmingDelete={null} onSetCollapsed={noop} onNew={noop} onConnect={c => { void ssh.connect(c); }} onDisconnect={id => { void ssh.disconnect(id); }} onNewTerminal={c => { void ssh.connect(c, { newTab: true }); }} onActivate={ssh.setActiveId} onOpenFiles={noop} onEdit={noop} onDeleteRequest={noop} onConfirmDelete={noop} onCancelDelete={noop}/></aside>
       <main className={`terminal-workspace split-preview-workspace ${fullscreen ? "split-preview-fullscreen" : ""}`} ref={area}>
-        <TerminalTabsBar sessions={ssh.sessions} activeId={ssh.activeId} metaBySession={ssh.metaBySession} onActivate={ssh.setActiveId} onDisconnect={id => { void ssh.disconnect(id); }} onCloseTab={ssh.closeTab} onNewTerminal={() => { void ssh.connect(conn, { newTab: true }); }} onToggleSplit={ctl.toggleSplit} splitActive={!!ctl.split} onToolbarReady={workspace.setToolbarHost}
-          splitControls={ctl.split && <TerminalSplitControls split={ctl.split} onDirection={ctl.setDirection} onEqualize={() => ctl.setRatio(50)} onCollapse={collapse}/>}/>
-        <TerminalPanes sessions={ssh.sessions} activeId={ssh.activeId} split={ctl.split} toolbarHost={workspace.toolbarHost} focusedTabId={workspace.focusedTabId} onFocusPane={workspace.setFocusedTabId} connections={[conn]} connectingId={ssh.connectingId} emptyState={<div/>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={() => setFullscreen(v => !v)} onClosed={(s, reason) => ssh.markClosed(s.sessionId, reason)} onReconnect={s => { void ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly }); }} onCloseTab={s => ssh.closeTab(s.sessionId)} onCwd={noop} onMeta={ssh.patchMeta} onOpenFilePath={noop} onPickSplitConn={c => { void ctl.openSplit(c, ctl.split?.dir ?? "h"); }} onCloseSplit={collapse} onToggleDir={ctl.toggleDir} onSplitRatio={ctl.setRatio} onZoomPane={ctl.toggleZoom} onDisconnect={id => { void ssh.disconnect(id); }}/>
+        <TerminalTabsBar workbench={{ onWorkspace: noop, onTasks: noop, waiting: 0, registerSearch: () => noop, activateSearchHit: ssh.setActiveId }} sessions={ssh.sessions} activeId={ssh.activeId} metaBySession={ssh.metaBySession} onActivate={ssh.setActiveId} onDisconnect={id => { void ssh.disconnect(id); }} onCloseTab={ssh.closeTab} onNewTerminal={() => { void ssh.connect(conn, { newTab: true }); }} onToggleSplit={ctl.toggleSplit} splitActive={!!ctl.split} onToolbarReady={workspace.setToolbarHost}
+          splitControls={ctl.split && <TerminalSplitControls workbench split={ctl.split} onDirection={ctl.setDirection} onEqualize={() => ctl.setRatio(50)} onCollapse={collapse}/>}/>
+        <TerminalPanes onSearchAll={noop} retainedSessions={ssh.retainedSessions} sessions={ssh.sessions} activeId={ssh.activeId} split={ctl.split} toolbarHost={workspace.toolbarHost} focusedTabId={workspace.focusedTabId} onFocusPane={workspace.setFocusedTabId} connections={[conn]} connectingId={ssh.connectingId} emptyState={<div/>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={() => setFullscreen(v => !v)} onClosed={(s, reason) => ssh.markClosed(s.sessionId, reason)} onReconnect={s => { void ssh.connect(s.conn, { intoTab: s.tabId, forSplit: !!s.splitOnly }); }} onCloseTab={s => ssh.closeTab(s.sessionId)} onCwd={noop} onMeta={ssh.patchMeta} onOpenFilePath={noop} onPickSplitConn={c => { void ctl.openSplit(c, ctl.split?.dir ?? "h"); }} onCloseSplit={collapse} onToggleDir={ctl.toggleDir} onSplitRatio={ctl.setRatio} onZoomPane={ctl.toggleZoom} onDisconnect={id => { void ssh.disconnect(id); }}/>
       </main>
     </div>
   </div>;
 }
+// 本地预览没有 Shell 回执，关闭自动探针以便独立验收用户输入。
+setInjectEnabled(false);
 applyTheme("light"); setTerminalMode("light");
-createRoot(document.getElementById("root")!).render(<Preview/>);
+createRoot(document.getElementById("root")!).render(<ToastProvider><Preview/></ToastProvider>);

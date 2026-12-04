@@ -1,3 +1,4 @@
+import { shouldOpenCommandPalette } from "./lib/terminalKeyRouting";
 import { useEffect, useRef, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "./lib/tauri";
@@ -338,8 +339,8 @@ function AppContent() {
   // 全局键盘快捷键
   useEffect(() => {
     const openPalette = (e: KeyboardEvent) => {
-      if ((!e.ctrlKey && !e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "k") return;
-      // Capture before xterm can send Ctrl+K to the remote program.
+      if (!shouldOpenCommandPalette(e)) return;
+      // 终端聚焦时 Ctrl+K 交给程序，应用命令仍可从标题栏打开。
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat) setShowCommandPalette(value => !value);

@@ -10,7 +10,6 @@ import { useTerminalSearch } from "./useTerminalSearch";
 import { useTerminalTypography } from "./useTerminalTypography";
 import { SshTerminalFind } from "./SshTerminalFind";
 import { TerminalStatusBar } from "./TerminalStatusBar";
-import { TuiGuideBar } from "./TuiGuideBar";
 import { WheelOwnerPopover } from "./WheelOwnerPopover";
 import { useWheelGuide } from "../../hooks/useWheelGuide";
 import { registerPathLinkProvider } from "../../lib/terminalPathLink";
@@ -22,8 +21,7 @@ import { useTerminalTabMeta, type TermTabMetaPatch } from "../../hooks/useTermin
 import { useSshClipboardPaste } from "./useSshClipboardPaste";
 import { SshImagePasteConfirm } from "./SshImagePasteConfirm";
 import { forceRepaint } from "../../lib/terminalRepaint";
-import { clearTerminalInput } from "../../lib/terminalClearInput";
-import { releaseTerminalInputThrottle, sendTerminalUserInput } from "../../lib/terminalUserInput";
+import { releaseTerminalInputThrottle } from "../../lib/terminalUserInput";
 import { toast } from "../ui/toast";
 import { flashWindow } from "../../lib/windowAttention";
 import { useTerminalShortcuts } from "../../hooks/useTerminalShortcuts";
@@ -133,7 +131,7 @@ export function SshTerminal({
   onCwdRef.current = onCwd;
   useEffect(() => onCwdRef.current(status.cwd), [status.cwd]);
 
-  // 滚轮归属四态 + 翻转引导 + 救急面板开关（逻辑在 hooks/useWheelGuide.ts，这里只消费）。
+  // 滚轮路径由终端状态驱动；屏幕模式变化不代表程序故障。
   const wheel = useWheelGuide({ sessionId, closed, termRef, containerRef });
   // 输出里的远端绝对路径 → 可点击（注册在 web-links 之后，URL 仍归它）。
   const onOpenFilePathRef = useRef(onOpenFilePath);
@@ -224,11 +222,6 @@ export function SshTerminal({
         onSearchAll={onSearchAll} onOpenPersistent={onOpenPersistent}
         onToggleSelectMode={select.toggleSelectMode}
         onClear={() => termRef.current?.clear()}
-        onClearInput={() => {
-          const t = termRef.current;
-          if (!t) return;
-          clearTerminalInput(t, (d) => void sendTerminalUserInput(sessionId, d).catch(() => toast("输入失败，请检查终端连接", "error")));
-        }}
         onToggleFullscreen={onToggleFullscreen}
         onExport={exportSession}
       />, toolbarHost)}
@@ -245,8 +238,6 @@ export function SshTerminal({
         owner={wheel.owner}
         onDeadClick={wheel.openPopover}
         deadBadgeExpanded={wheel.popoverOpen}
-        tuiGuideHint={wheel.guide === "collapsed"}
-        onGuideHintClick={wheel.expandGuide}
       />
       {/* 槽位化横幅（2026-10-17）：reason 为 null 时收起为 0 高，展开/收起 200ms 平滑 */}
       <SshDisconnectedBar reason={closedReason} tmuxSession={tmuxSession} onOpenNew={onOpenNew} onReconnect={onReconnect} onCloseTab={onCloseTab} />
@@ -263,13 +254,8 @@ export function SshTerminal({
           <SshSessionHistoryPanel key={sessionId} termRef={termRef} connectionId={conn.id} cwd={status.cwd} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />
         )}
         {/* 不占布局，避免远端 TUI 重排。 */}
-        {wheel.guide === "open" && !closed && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 p-2">
-            <TuiGuideBar flips={wheel.flips} onSend={wheel.openSendConfirm} onDismiss={wheel.dismissForever} onCollapse={wheel.collapseGuide} />
-          </div>
-        )}
         {wheel.popoverOpen && !closed && (
-          <WheelOwnerPopover sessionId={sessionId} initialStep={wheel.popStep} onSent={wheel.markSent} onClose={wheel.closePopover} />
+          <WheelOwnerPopover onClose={wheel.closePopover} />
         )}
         {font.badge !== null && (
           <div className="pointer-events-none absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2 rounded-lg bg-black/70 px-3.5 py-1.5 text-xs tracking-wide text-white">

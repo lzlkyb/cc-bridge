@@ -37,6 +37,10 @@ export function useTerminalPaste({ sessionId, closedRef, termRef }: Args) {
         toast("连接已断开，无法输入", "error");
         return;
       }
+      if (termRef.current?.options.disableStdin) {
+        toast("正在拖选，请松开鼠标后再粘贴", "info");
+        return;
+      }
       // 每次都读远端当前模式，不缓存：同一会话里 vi / less / cat 各会开关各的。
       const data = preparePaste(text, termRef.current?.modes.bracketedPasteMode === true);
       try {

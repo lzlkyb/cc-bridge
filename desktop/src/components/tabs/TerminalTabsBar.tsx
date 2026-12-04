@@ -223,7 +223,7 @@ export function TerminalTabsBar({
                   onCloseTab(s.sessionId);
                 }}
                 className="terminal-session-close rounded p-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink"
-                title="关闭标签——该终端的历史输出会一起清除，不可恢复"
+                title="关闭标签；8 秒内可撤销并恢复原输出，不会自动重连"
               >
                 <Icon name="close" size={16} />
               </button>

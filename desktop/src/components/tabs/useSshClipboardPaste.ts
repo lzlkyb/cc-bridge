@@ -43,7 +43,8 @@ export function useSshClipboardPaste({ sessionId, conn, cwd, closedRef, termRef,
       toast("连接已断开，无法粘贴", "error");
       return;
     }
-    const isLive = () => current.current.sessionId === sessionId && termRef.current === term && !closedRef.current;
+    if (term.options.disableStdin) { reset(); toast("正在拖选，请松开鼠标后再粘贴", "info"); return; }
+    const isLive = () => current.current.sessionId === sessionId && termRef.current === term && !closedRef.current && !term.options.disableStdin;
     const canShow = () => isLive() && current.current.paneVisible && (!active || current.current.active);
     const focus = () => {
       const focused = document.activeElement;

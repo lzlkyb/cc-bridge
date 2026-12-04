@@ -1,14 +1,16 @@
 import type { Terminal } from "@xterm/xterm";
 import { isSelectHold, setSelectHold } from "./terminalInputHold";
 import { releaseFit } from "./terminalFitGate";
-export type WheelOwner = "local" | "forward" | "forwardMain" | "dead";
+export type WheelOwner = "local" | "forward" | "forwardMain" | "arrows" | "unknown";
 
 /**
  * 滚轮归属判定：纯函数便于单测；接线层负责喂这两个信号（零轮询）。
  */
-export function wheelOwner(bufferType: string, mouseEventsClass: boolean): WheelOwner {
-  if (bufferType === "alternate") return mouseEventsClass ? "forward" : "dead";
-  return mouseEventsClass ? "forwardMain" : "local";
+export function wheelOwner(bufferType: string, mouseWheel: boolean | undefined, scrollback = 1000): WheelOwner {
+  if (!["normal", "alternate"].includes(bufferType) || mouseWheel === undefined) return "unknown";
+  if (mouseWheel) return bufferType === "alternate" ? "forward" : "forwardMain";
+  // xterm 在没有 scrollback 的缓冲中把滚轮转换成方向键；这不意味着能翻完整历史。
+  return bufferType === "alternate" || scrollback === 0 ? "arrows" : "local";
 }
 
 /**
@@ -122,7 +124,9 @@ export function attachTerminalScrollControls(term: Terminal, container: HTMLElem
 
   const refresh = () => {
     const active = term.buffer.active;
-    const next = wheelOwner(active.type, element.classList.contains("enable-mouse-events"));
+    const mode = term.modes?.mouseTrackingMode;
+    // X10 只报告按下，不报告滚轮；不能仅凭 CSS 类判为程序接收滚轮。
+    const next = wheelOwner(active.type, mode === undefined ? undefined : mode !== "none" && mode !== "x10", term.options.scrollback);
     if (next !== owner) {
       pointer = null;
       owner = next;
@@ -134,6 +138,7 @@ export function attachTerminalScrollControls(term: Terminal, container: HTMLElem
   };
   const buffer = term.buffer.onBufferChange(refresh);
   const scroll = term.onScroll(refresh);
+  const parsed = term.onWriteParsed(refresh);
   const observer = new MutationObserver(refresh);
   observer.observe(element, { attributes: true, attributeFilter: ["class"] });
   element.addEventListener("mousemove", rememberTarget);
@@ -141,6 +146,7 @@ export function attachTerminalScrollControls(term: Terminal, container: HTMLElem
   return () => {
     buffer.dispose();
     scroll.dispose();
+    parsed.dispose();
     observer.disconnect();
     element.removeEventListener("mousemove", rememberTarget);
     controls.remove();

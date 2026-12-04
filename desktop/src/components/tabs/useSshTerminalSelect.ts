@@ -78,6 +78,8 @@ export function useSshTerminalSelect(args: Args) {
       // The preference path starts with a native down while input is held. Remove its
       // xterm mouseup listener before reopening input, or a late release can reach the TUI.
       if (aborted?.deferred && isSelectHold(term)) replayMouseUp(term, aborted.x, aborted.y);
+      // 原生程序已收到按下时，取消也必须结束那次手势，避免远端按钮一直处于按住状态。
+      if (aborted && !aborted.deferred && !aborted.selecting) replayMouseUp(term, aborted.x, aborted.y);
       if (aborted?.selecting) term.clearSelection();
       abortPointerGesture(term);
       setDragSelecting(false);

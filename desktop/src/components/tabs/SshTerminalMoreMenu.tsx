@@ -20,19 +20,19 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: "Ctrl+Shift+F", desc: "查找终端内容（Enter / Shift+Enter 切下/上一个）" },
   { keys: "Ctrl+Shift+G", desc: "搜索所有标签的终端内容（跨会话滚动历史）" },
   { keys: "Ctrl+Tab / Ctrl+Shift+Tab", desc: "切到下一个 / 上一个标签" },
-  { keys: "Ctrl+Shift+↑ / ↓", desc: "跳到上一条 / 下一条命令的提示符行" },
-  { keys: "Shift+Enter", desc: "输入框内换行（LF，Claude Code 多行输入）" },
-  { keys: "Alt+Enter", desc: "换行并转义（ESC+CR）" },
+  { keys: "Ctrl+Shift+↑ / ↓", desc: "普通屏且存在命令标记时跳转提示符，其余交给程序" },
+  { keys: "Shift+Enter", desc: "发送换行（LF，Claude Code 多行输入）" },
+  { keys: "Alt+Enter", desc: "发送转义换行（ESC+CR）" },
   { keys: terminalClipboardHint("copy"), desc: "复制选中" },
   { keys: terminalClipboardHint("selectAll"), desc: "全选" },
-  { keys: "Ctrl+Shift+U", desc: "清空已输入的文本（多行粘贴也能一次清掉）" },
   { keys: `${terminalClipboardHint("paste")} / Ctrl+Shift+V`, desc: "粘贴文本（无文本时 Ctrl+Shift+V 上传剪贴板图片）" },
   { keys: "Shift+滚轮", desc: "在普通终端翻本地历史" },
   { keys: "Shift+方向键", desc: "在选择模式中扩展选区" },
   { keys: "Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0", desc: "缩放字号（9–24px，全局生效；Ctrl+0 归位）" },
   { keys: "Ctrl+Shift+B", desc: "折叠 / 展开会话侧栏" },
   { keys: "F11", desc: "终端全屏 / 退出全屏" },
-  { keys: "Ctrl+K", desc: "全局命令面板（应用级）" },
+  { keys: "Ctrl+K", desc: "终端焦点交给程序；其他焦点打开应用命令面板" },
+  { keys: "Ctrl+C", desc: "有实时选区时复制，无选区时中断程序" },
 ];
 
 export function MoreMenu({
@@ -41,7 +41,6 @@ export function MoreMenu({
   onCopyScreen,
   onToggleSelectMode,
   onClear,
-  onClearInput,
   onRepaint,
   onExport,
   extraItems,
@@ -55,8 +54,6 @@ export function MoreMenu({
   onCopyScreen: () => void;
   onToggleSelectMode: () => void;
   onClear: () => void;
-  /** 清空已输入但还没提交的文本（区别于「清屏」：那个是清显示）。 */
-  onClearInput: () => void;
   onRepaint: () => void;
   /** 导出整个滚动历史为 .txt（断开态也能用——读的是本地缓冲区）。 */
   onExport: () => void;
@@ -104,13 +101,7 @@ export function MoreMenu({
               active={selectMode}
               onClick={() => { onToggleSelectMode(); close(); }}
             />
-            <MenuItem
-              label="清空输入"
-              hint="Ctrl+Shift+U"
-              icon="trash"
-              onClick={() => { onClearInput(); close(); }}
-            />
-            <MenuItem label="清屏" icon="refresh" onClick={() => { onClear(); close(); }} />
+            <MenuItem label="清空本地显示" icon="refresh" onClick={() => { onClear(); close(); }} />
             <MenuItem
               label="强制重绘"
               hint="画面残影/花屏时用"
@@ -157,7 +148,7 @@ function TerminalShortcutsModal({ onClose }: { onClose: () => void }) {
         ))}
       </div>
       <p className="mt-3 border-t border-border pt-2.5 text-xs leading-relaxed text-muted-foreground">
-        Ctrl+K、Ctrl+Shift+G、Ctrl+Shift+B、F11 与 Ctrl+Tab 不要求终端聚焦，其余快捷键
+        Ctrl+Shift+G、Ctrl+Shift+B、F11 与 Ctrl+Tab 不要求终端聚焦，其余快捷键
         在终端聚焦时生效。全屏应用的历史由远端程序管理。
       </p>
     </Modal>

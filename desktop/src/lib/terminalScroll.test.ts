@@ -13,10 +13,15 @@ describe("wheelOwner（滚轮归属四态，设计稿屏6）", () => {
   it("normal × 跟踪开 = forwardMain（xterm 原生转发给 less 等）", () => {
     expect(wheelOwner("normal", true)).toBe("forwardMain");
   });
-  it("alternate × 无跟踪 = dead（备用屏无 scrollback，滚轮无处可去）", () => {
-    expect(wheelOwner("alternate", false)).toBe("dead");
+  it("alternate × 无跟踪 = 方向键模拟", () => {
+    expect(wheelOwner("alternate", false)).toBe("arrows");
   });
 
+  it("正常屏禁用历史缓冲也使用方向键模拟；未知信号不猜测", () => {
+    expect(wheelOwner("normal", false, 0)).toBe("arrows");
+    expect(wheelOwner("missing", false)).toBe("unknown");
+    expect(wheelOwner("alternate", undefined)).toBe("unknown");
+  });
 });
 
 describe("shiftWheelLines（Shift+滚轮 → 本地滚动行数）", () => {

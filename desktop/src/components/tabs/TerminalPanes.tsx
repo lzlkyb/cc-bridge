@@ -13,6 +13,7 @@ import { useTerminalPaneLayout } from "../../hooks/useTerminalPaneLayout";
 
 interface TerminalPanesProps {
   sessions: SshSessionRef[];
+  retainedSessions?: SshSessionRef[];
   activeId: string | null;
   /** 活动标签的分屏信息；null = 单格。 */
   split: SplitInfo | null;
@@ -55,6 +56,7 @@ interface TerminalPanesProps {
  */
 export function TerminalPanes({
   sessions,
+  retainedSessions = [],
   activeId,
   split,
   toolbarHost,
@@ -82,6 +84,7 @@ export function TerminalPanes({
   onDisconnect,
 }: TerminalPanesProps) {
   const areaRef = useRef<HTMLDivElement>(null);
+  const retained = new Set(retainedSessions.map(s => s.tabId));
   const primary = split ? (sessions.find((s) => s.sessionId === activeId) ?? null) : null;
   const sec = split?.secTabId ? (sessions.find((s) => s.tabId === split.secTabId) ?? null) : null;
   const splitActive = split !== null && primary !== null;
@@ -92,6 +95,7 @@ export function TerminalPanes({
 
   // 会话包装 div 的定位：非分屏 = 绝对定位叠放（原行为）；分屏的两个格 = flex 项。
   const wrapStyle = (s: SshSessionRef): CSSProperties => {
+    if (retained.has(s.tabId)) return { display: "none" };
     if (zoomed && (s.tabId === primary?.tabId || s.tabId === sec?.tabId)) {
       return { display: s.tabId === zoomed ? "flex" : "none", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 };
     }
@@ -109,11 +113,9 @@ export function TerminalPanes({
       ref={areaRef}
       className={`terminal-panes relative min-h-0 flex-1 ${splitActive ? (vertical ? "flex flex-col" : "flex") : ""}`}
     >
-      {sessions.length === 0 ? (
-        emptyState
-      ) : (
+      {sessions.length === 0 && emptyState}
         <>
-          {sessions.map((s) => {
+          {[...sessions, ...retainedSessions].map((s) => {
             const isSec = splitActive && sec != null && s.tabId === sec.tabId;
             const isPane = splitActive && (isSec || s.sessionId === activeId);
             const ordinal = terminalSessionOrdinal(sessions, s);
@@ -131,7 +133,7 @@ export function TerminalPanes({
                   <SshTerminal
                     sessionId={s.sessionId}
                     toolbarHost={isPane && !fullscreen && !onSearchAll ? localHost : toolbarHost}
-                    toolbarActive={focused?.tabId === s.tabId}
+                    toolbarActive={!retained.has(s.tabId) && focused?.tabId === s.tabId}
                     pane={isPane ? (vertical ? "stacked" : "pane") : undefined}
                     onDisconnect={() => onDisconnect(s.sessionId)}
                     conn={s.conn}
@@ -144,7 +146,7 @@ export function TerminalPanes({
                     onOpenPersistent={onOpenPersistent && (() => onOpenPersistent(s.conn))}
                     onOpenNew={onOpenNew && (() => onOpenNew(s.conn))}
                     onCloseTab={() => onCloseTab(s)}
-                    visible={zoomed ? s.tabId === zoomed : s.sessionId === activeId || isSec}
+                    visible={!retained.has(s.tabId) && (zoomed ? s.tabId === zoomed : s.sessionId === activeId || isSec)}
                     dragSelectEnabled={dragSelectEnabled}
                     copyOnSelectEnabled={copyOnSelectEnabled}
                     fullscreen={fullscreen}
@@ -184,7 +186,6 @@ export function TerminalPanes({
             </div>
           )}
         </>
-      )}
     </div>
   );
 }

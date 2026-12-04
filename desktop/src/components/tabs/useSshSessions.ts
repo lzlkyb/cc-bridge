@@ -49,6 +49,8 @@ export function useSshSessions() {
     setSessions(sessionsRef.current);
   }, []);
 
+  const { retainedSessions, markClosed: markPendingClosed, liveCount, schedule, dropConnection: dropPendingConnection } = useTabCloseUndo(patch, setActiveId);
+
   /** 上报/修改某会话的标签 meta（标题、进度、铃、OSC 7501 程序状态）。浅合并，只写传入的字段。 */
   const patchMeta = useCallback((sessionId: string, p: Partial<TermTabMeta>) => {
     setMetaBySession((m) => {
@@ -68,6 +70,7 @@ export function useSshSessions() {
    */
   const markClosed = useCallback(
     (sessionId: string, reason: string) => {
+      if (markPendingClosed(sessionId, reason)) return;
       const cur = sessionsRef.current.find((s) => s.sessionId === sessionId);
       if (!cur || cur.closedReason) return;
       patch((prev) =>
@@ -75,7 +78,7 @@ export function useSshSessions() {
       );
       toast(`${cur.conn.name || cur.conn.host}：${reason}`, "error");
     },
-    [patch],
+    [patch, markPendingClosed],
   );
 
   /**
@@ -101,7 +104,7 @@ export function useSshSessions() {
       if (connectingIdsRef.current.has(conn.id)) return null;
       // 会话数闸：到顶后**一次都不发** ssh_connect——远端的拒绝信息只是「失败」，
       // 远不如提前说清「已达上限，先断开不用的标签」。断开的标签不计入（它们不占 sshd 会话）。
-      const overLimit = sessionLimitMessage(sessionsRef.current.filter((s) => !s.closedReason).length + connectingIdsRef.current.size);
+      const overLimit = sessionLimitMessage(sessionsRef.current.filter((s) => !s.closedReason).length + liveCount() + connectingIdsRef.current.size);
       if (overLimit) {
         toast(overLimit, "info");
         return null;
@@ -154,7 +157,7 @@ export function useSshSessions() {
         setConnectingIds(new Set(connectingIdsRef.current));
       }
     },
-    [patch],
+    [patch, liveCount],
   );
 
   /**
@@ -196,9 +199,6 @@ export function useSshSessions() {
     [patch],
   );
 
-  /** 关闭标签的撤销窗口：撤回时按原位置塞回列表并激活，不需要重连（理由见 useTabCloseUndo 头注）。 */
-  const closeUndo = useTabCloseUndo(patch, setActiveId);
-
   /** 真正移除标签（已断开的会话）。 */
   const closeTab = useCallback(
     (sessionId: string) => {
@@ -224,11 +224,10 @@ export function useSshSessions() {
             })()
           : cur,
       );
-      // 活着的会话给撤销窗口：8 秒内连接仍在，撤回只是把标签塞回去。
-      // 已断开的会话后端早没连接了，撤销没有意义（要它回来是「重连」，走恢复路径）。
-      if (!session.closedReason) closeUndo.schedule(session, idx);
+      // 断开标签也保留画布；撤销恢复阅读，不会建立新连接。
+      schedule(session, idx);
     },
-    [patch, closeUndo],
+    [patch, schedule],
   );
 
   /** 收起分屏仅把副格变为独立标签；稳定的 tabId 让画布与历史继续存活。 */
@@ -242,6 +241,7 @@ export function useSshSessions() {
   /** 连接被删除：断掉它的全部会话并移除标签（连接都没了，留着死标签无意义）。 */
   const dropConnection = useCallback(
     (connId: string) => {
+      dropPendingConnection(connId);
       const linked = sessionsRef.current.filter((s) => s.conn.id === connId);
       for (const s of linked) {
         void invoke("ssh_disconnect", { sessionId: s.sessionId }).catch(() => {});
@@ -265,7 +265,7 @@ export function useSshSessions() {
         linked.some((s) => s.sessionId === cur) ? (next[0]?.sessionId ?? null) : cur,
       );
     },
-    [patch],
+    [patch, dropPendingConnection],
   );
 
   /** 重命名标签（双击标签名）。空字符串（含纯空格）= 恢复默认名（连接名或主机名）。 */
@@ -282,6 +282,7 @@ export function useSshSessions() {
 
   return {
     sessions,
+    retainedSessions,
     activeId,
     connectingId, connectingIds, connectionErrors,
     metaBySession,

@@ -31,6 +31,6 @@ export function TerminalInteractionSettings({ status, onSaved = noop }: { status
       saved={feedback.isSaved("speed")} error={feedback.errorFor("speed")}
       control={<SettingsChoice label="TUI 滚动速度" value={String(speed)} options={TUI_SCROLL_SPEEDS.map(v => ({ value: String(v), label: `${v} 步` }))}
         onChange={value => { const next = Number(value) as TuiScrollSpeed; setSpeed(next); feedback.apply("speed", () => saveTuiScrollSpeed(next)); }} />} />
-    <InlineNotice variant="info" className="mt-3">全屏程序管理自己的历史。按住 Shift 拖动可选中当前画面的文字。Claude Code 可运行 <code>/tui default</code>。</InlineNotice>
+    <InlineNotice variant="info" className="mt-3">全屏程序管理自己的历史。沿用拖选、右键复制与选中即复制设置，按住 Shift 可临时选字。</InlineNotice>
   </section>;
 }

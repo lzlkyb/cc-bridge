@@ -15,7 +15,7 @@ export function TerminalPaneActions(p: Props) {
     <ButtonIcon title="查找此窗格" onClick={p.onSearch}><Icon name="search" size={14}/></ButtonIcon>
     <ButtonIcon title="会话记录（Ctrl+Shift+H）" highlight={p.cmdOpen} onClick={() => setCmdPanelOpen(!p.cmdOpen)}><Icon name="history" size={14}/></ButtonIcon>
     <MoreMenu portal selectMode={p.selectMode} onCopyRaw={p.onCopyRaw} onCopyScreen={p.onCopyScreen} onToggleSelectMode={p.onToggleSelectMode}
-      onClear={p.onClear} onClearInput={p.onClearInput} onRepaint={p.onRepaint} onExport={p.onExport} extraItems={close => <>
+      onClear={p.onClear} onRepaint={p.onRepaint} onExport={p.onExport} extraItems={close => <>
         <MenuItem label="复制选中" icon="copy" hint="Ctrl+Shift+C" onClick={() => { p.onCopy(); close(); }}/>
         <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={p.closed} onClick={() => { p.onPaste(); close(); }}/>
         <MenuItem label="粘贴剪贴板图片" icon="image" disabled={p.closed || p.imgBusy} onClick={() => { p.onPasteImage(); close(); }}/>

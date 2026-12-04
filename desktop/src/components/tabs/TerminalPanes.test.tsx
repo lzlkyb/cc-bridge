@@ -21,11 +21,11 @@ const sessions: SshSessionRef[] = ["a", "b", "c"].map(id => ({ sessionId: id, ta
 const split: SplitInfo = { secTabId: "tab-b", ratio: 58, dir: "h" };
 let root: Root, container: HTMLDivElement, host: HTMLDivElement;
 const noop = () => {};
-function Harness({ activeId, splitState, data = sessions, fullscreen=false }: { activeId: string; splitState: SplitInfo | null; data?: SshSessionRef[]; fullscreen?: boolean }) {
+function Harness({ activeId, splitState, data = sessions, fullscreen=false, retainedData=[] }: { activeId: string; splitState: SplitInfo | null; data?: SshSessionRef[]; fullscreen?: boolean; retainedData?: SshSessionRef[] }) {
   const [focus, setFocus] = useState<string | null>(null);
-  return <TerminalPanes sessions={data} activeId={activeId} split={splitState} toolbarHost={host} focusedTabId={focus} onFocusPane={setFocus} connections={[conn]} connectingId={null} emptyState={<div>空态</div>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={noop} onClosed={noop} onReconnect={noop} onCloseTab={noop} onCwd={noop} onMeta={noop} onOpenFilePath={noop} onPickSplitConn={noop} onCloseSplit={h.closeSplit} onToggleDir={noop} onSplitRatio={h.ratio} onZoomPane={h.zoom} onDisconnect={noop}/>;
+  return <TerminalPanes retainedSessions={retainedData} sessions={data} activeId={activeId} split={splitState} toolbarHost={host} focusedTabId={focus} onFocusPane={setFocus} connections={[conn]} connectingId={null} emptyState={<div>空态</div>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={noop} onClosed={noop} onReconnect={noop} onCloseTab={noop} onCwd={noop} onMeta={noop} onOpenFilePath={noop} onPickSplitConn={noop} onCloseSplit={h.closeSplit} onToggleDir={noop} onSplitRatio={h.ratio} onZoomPane={h.zoom} onDisconnect={noop}/>;
 }
-async function render(activeId = "a", splitState: SplitInfo | null = null, data = sessions, fullscreen=false) { await act(async () => root.render(<Harness activeId={activeId} splitState={splitState} data={data} fullscreen={fullscreen}/>)); }
+async function render(activeId = "a", splitState: SplitInfo | null = null, data = sessions, fullscreen=false, retainedData: SshSessionRef[] = []) { await act(async () => root.render(<Harness activeId={activeId} splitState={splitState} data={data} fullscreen={fullscreen} retainedData={retainedData}/>)); }
 async function focus(id: string) { await act(async () => container.querySelector<HTMLElement>(`[data-session="${id}"]`)!.focus()); }
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
@@ -125,4 +125,23 @@ describe("terminal workspace lifecycle and shared actions", () => {
     await act(async () => frames.forEach(fn => fn(0)));
     expect(h.focus).toHaveBeenCalledExactlyOnceWith(id);
   });
+});
+
+it("关闭最后一个断开标签时保留同一终端节点，撤销后缓冲标记仍在，到期才卸载", async () => {
+  const closed = { ...sessions[0], closedReason: "网络断开" };
+  await render("a", null, [closed]);
+  const original = container.querySelector<HTMLElement>('[data-session="a"]')!;
+  original.dataset.buffer = "original output and selection";
+  await render("", null, [], false, [closed]);
+  expect(container.querySelector('[data-session="a"]')).toBe(original);
+  expect(original.getAttribute("data-visible")).toBe("false");
+  expect(host.textContent).toBe("");
+  expect(h.unmount).not.toHaveBeenCalled();
+  await render("a", null, [closed]);
+  expect(container.querySelector('[data-session="a"]')).toBe(original);
+  expect(original.dataset.buffer).toBe("original output and selection");
+  expect(h.mount).toHaveBeenCalledTimes(1);
+  await render("", null, [], false, [closed]);
+  await render("", null, []);
+  expect(h.unmount).toHaveBeenCalledExactlyOnceWith("a");
 });

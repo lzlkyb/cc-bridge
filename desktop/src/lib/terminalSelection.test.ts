@@ -54,7 +54,7 @@ it("备用屏只发送相对滚动，普通屏只有离开底部才提供回到�
   let refresh = () => {};
   const scrollToBottom = vi.fn(() => { active.viewportY = active.baseY; refresh(); });
   const input = vi.fn();
-  const term = { element, input, scrollToBottom, focus: vi.fn(), onScroll: () => ({ dispose() {} }),
+  const term = { element, options: { scrollback: 1000 }, modes: { mouseTrackingMode: "vt200" }, onWriteParsed: () => ({ dispose() {} }), input, scrollToBottom, focus: vi.fn(), onScroll: () => ({ dispose() {} }),
     buffer: { active, onBufferChange(cb: () => void) { refresh = cb; return { dispose() {} }; } },
   } as unknown as Terminal;
   const off = attachTerminalScrollControls(term, host, { speed: () => 3 });

@@ -173,6 +173,39 @@ it("相对滚动按钮不启动选区手势", () => {
   expect(write).not.toHaveBeenCalled();
 });
 
+it("停用拖拽即选时完整放行原生拖动，Shift 仍可临时选字", async () => {
+  tracked();
+  const down = vi.fn(), move = vi.fn(), up = vi.fn();
+  screen.addEventListener("mousedown", down);
+  screen.addEventListener("mousemove", move);
+  screen.addEventListener("mouseup", up);
+  act(() => {
+    press({ clientX: 10, clientY: 10 });
+    pointer(screen, "pointermove", { clientX: 40, buttons: 1 });
+    screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1 }));
+    pointer(screen, "pointerup");
+    screen.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  });
+  await settle();
+  expect(down).toHaveBeenCalledOnce(); expect(move).toHaveBeenCalledOnce(); expect(up).toHaveBeenCalledOnce();
+  expect(isSelectHold(term)).toBe(false); expect(write).not.toHaveBeenCalled();
+  act(() => { press({ shiftKey: true }); text = "临时文字"; pointer(window, "pointerup"); });
+  await settle();
+  expect(write).toHaveBeenCalledWith("临时文字");
+  expect(api.selectMode).toBe(false);
+});
+
+it("程序拖动取消补齐抬起，原有菜单选择模式仍可用", () => {
+  tracked();
+  const up = vi.fn(); screen.addEventListener("mouseup", up);
+  act(() => { press(); pointer(window, "pointercancel"); });
+  expect(up).toHaveBeenCalledOnce(); expect(isSelectHold(term)).toBe(false);
+  act(() => api.toggleSelectMode());
+  expect(api.selectMode).toBe(true);
+  act(() => { press(); text = "本地"; pointer(window, "pointerup"); });
+  expect(write).toHaveBeenCalledWith("本地");
+});
+
 it("拖拽偏好下取消手势时，先在输入锁关闭期间清理原生松手监听", () => {
   tracked();
   dragSelectEnabled = true;
@@ -183,4 +216,20 @@ it("拖拽偏好下取消手势时，先在输入锁关闭期间清理原生松�
   expect(held).toHaveReturnedWith(true);
   expect(isSelectHold(term)).toBe(false);
   expect(write).not.toHaveBeenCalled();
+});
+
+it("启用既有拖拽即选与选中即复制时，无需切换模式即可复制", async () => {
+  tracked();
+  dragSelectEnabled = true;
+  act(() => root.render(<Harness/>));
+  act(() => {
+    press({ clientX: 10, clientY: 10 });
+    pointer(screen, "pointermove", { clientX: 50, clientY: 10, buttons: 1 });
+    text = "沿用拖选复制";
+    pointer(screen, "pointerup");
+  });
+  await settle();
+  expect(write).toHaveBeenCalledExactlyOnceWith("沿用拖选复制");
+  expect(api.selectMode).toBe(false);
+  expect(isSelectHold(term)).toBe(false);
 });

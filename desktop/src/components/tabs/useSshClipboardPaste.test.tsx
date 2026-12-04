@@ -27,7 +27,7 @@ vi.mock("@tauri-apps/api/image", () => ({
 
 const a = { id: "host-a", host: "server-a" } as SshConnection;
 const b = { id: "host-b", host: "server-b" } as SshConnection;
-const termRef = { current: { modes: { bracketedPasteMode: false }, focus: vi.fn() } as unknown as Terminal };
+const termRef = { current: { options: {}, modes: { bracketedPasteMode: false }, focus: vi.fn() } as unknown as Terminal };
 const closedRef = { current: false };
 const png = { type: "image", value: 9 };
 const files = [
@@ -67,7 +67,7 @@ beforeEach(() => {
   vi.stubGlobal("URL", Object.assign(class extends URL {}, {
     createObjectURL: mocks.createUrl, revokeObjectURL: mocks.revokeUrl,
   }));
-  termRef.current = { modes: { bracketedPasteMode: false }, focus: vi.fn() } as unknown as Terminal;
+  termRef.current = { options: {}, modes: { bracketedPasteMode: false }, focus: vi.fn() } as unknown as Terminal;
   closedRef.current = false;
   host = document.createElement("div");
   document.body.append(host);
@@ -166,4 +166,18 @@ it("读取结果返回时已重连，释放原图片资源并不打开预览", a
   expect(mocks.close).toHaveBeenCalledOnce();
   expect(mocks.rgba).not.toHaveBeenCalled();
   expect(api.image.pending).toBeNull();
+});
+
+it("拖选手势期间不读剪贴板，读取途中开始拖选也不向程序输入", async () => {
+  termRef.current.options.disableStdin = true;
+  await act(async () => api.paste());
+  expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(mocks.toast).toHaveBeenLastCalledWith("正在拖选，请松开鼠标后再粘贴", "info");
+  termRef.current.options.disableStdin = false;
+  let resolve!: (value: unknown) => void;
+  mocks.invoke.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+  act(() => api.paste());
+  termRef.current.options.disableStdin = true;
+  await act(async () => { resolve({ type: "text", value: "git status" }); });
+  expect(mocks.send).not.toHaveBeenCalled();
 });

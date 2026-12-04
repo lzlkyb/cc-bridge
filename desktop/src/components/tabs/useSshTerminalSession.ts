@@ -144,10 +144,7 @@ export function useSshTerminalSession({
 
   useTerminalRuntimeOptions(termRef, mode, preset); // 主题/回滚缓冲热切换（只改 options，不重建终端）
 
-  // 断开后禁掉键入与光标闪烁：终端保留只是为了让历史输出可读可复制，
-  // 再让它看起来像能敲东西就是误导（敲下去只会得到一堆「输入失败」）。
-  // 🔴 走 setInputHoldBase 而不是直接写 options：选择手势也用这个开关（terminalInputHold
-  // 求和两路来源），各写各的会互相覆盖。
+  // 仅断开状态锁定输入；选择模式不锁键盘，拖选手势仍有独立的临时输入锁。
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;

@@ -6,6 +6,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useTerminalShortcuts } from "./useTerminalShortcuts";
 import { toast } from "../components/ui/toast";
 import { isCmdPanelOpen, setCmdPanelOpen } from "../lib/terminalPanelStore";
+import { navCmdStart } from "../lib/terminalCommandNav";
+
+const sendInput = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("../lib/terminalUserInput", () => ({ sendTerminalUserInput: sendInput }));
 
 vi.mock("../components/ui/toast", () => ({ toast: vi.fn() }));
 
@@ -40,6 +44,7 @@ beforeEach(() => {
   setCmdPanelOpen(false);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  args.termRef.current = { getSelection, hasSelection, clearSelection, options: {}, buffer: { active: { type: "normal", viewportY: 20 } }, scrollToLine: vi.fn() } as unknown as Terminal;
   hasSelection.mockReturnValue(true);
   clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -96,4 +101,38 @@ it("Windows 输入法的 Ctrl+C 保持系统默认动作，其他组合键继续
   expect(terminalKeydown).not.toHaveBeenCalled();
   const other = keydown({ key: "Process", code: "KeyV", isComposing: true });
   expect(terminalKeydown).toHaveBeenCalledExactlyOnceWith(other);
+});
+
+it("沿用 Shift/Alt+Enter 换行，无需勾选且重挂后仍可用", () => {
+  expect(keydown({ key: "Enter", ctrlKey: false, shiftKey: true }).defaultPrevented).toBe(true);
+  expect(sendInput).toHaveBeenLastCalledWith("shortcuts", "\n");
+  keydown({ key: "Enter", ctrlKey: false, altKey: true });
+  expect(sendInput).toHaveBeenLastCalledWith("shortcuts", "\x1b\r");
+  act(() => root.unmount());
+  root = createRoot(host);
+  act(() => root.render(<Harness/>));
+  sendInput.mockClear();
+  keydown({ key: "Enter", ctrlKey: false, shiftKey: true });
+  expect(sendInput).toHaveBeenLastCalledWith("shortcuts", "\n");
+  sendInput.mockClear();
+  args.termRef.current.options.disableStdin = true;
+  keydown({ key: "Enter", ctrlKey: false, shiftKey: true });
+  expect(sendInput).not.toHaveBeenCalled();
+});
+
+it.each(["normal", "alternate"])("%s 下旧清空快捷键不泄漏为 Ctrl+U，也不发送批量删除", type => {
+  Object.assign(args.termRef.current.buffer.active, { type });
+  expect(keydown({ key: "U", shiftKey: true }).defaultPrevented).toBe(true);
+  expect(terminalKeydown).not.toHaveBeenCalled(); expect(sendInput).not.toHaveBeenCalled();
+  expect(toast).toHaveBeenCalledWith(expect.stringContaining("清空能力"), "info");
+});
+
+it("命令导航只在普通屏且存在有效命令标记时拦截", () => {
+  expect(keydown({ key: "ArrowUp", shiftKey: true }).defaultPrevented).toBe(false);
+  Object.assign(args.termRef.current, { registerMarker: () => ({ line: 4, onDispose: () => ({ dispose() {} }) }) });
+  navCmdStart(args.termRef.current);
+  expect(keydown({ key: "ArrowUp", shiftKey: true }).defaultPrevented).toBe(true);
+  expect(args.termRef.current.scrollToLine).toHaveBeenCalledWith(4);
+  Object.assign(args.termRef.current.buffer.active, { type: "alternate" });
+  expect(keydown({ key: "ArrowUp", shiftKey: true }).defaultPrevented).toBe(false);
 });

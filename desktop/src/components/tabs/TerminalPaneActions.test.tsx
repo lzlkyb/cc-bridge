@@ -10,7 +10,7 @@ vi.mock("../../hooks/usePrefersReducedMotion", () => ({ usePrefersReducedMotion:
 let root: Root, container: HTMLDivElement;
 const noop = () => {};
 const actions = { onSearch: vi.fn(), onCopy: vi.fn(), onPaste: vi.fn(), onDisconnect: vi.fn() };
-const props: SshTerminalToolbarProps = { pane: true, conn: { name: "server-a", host: "192.0.2.10" } as SshConnection, closed: false, focused: false, inputErr: null, selectMode: false, shiftActive: false, dragSelecting: false, fullscreen: false, imgBusy: false, ...actions, onCopyScreen: noop, onPasteImage: noop, onRepaint: noop, onToggleSelectMode: noop, onClear: noop, onClearInput: noop, onToggleFullscreen: noop, onExport: noop };
+const props: SshTerminalToolbarProps = { pane: true, conn: { name: "server-a", host: "192.0.2.10" } as SshConnection, closed: false, focused: false, inputErr: null, selectMode: false, shiftActive: false, dragSelecting: false, fullscreen: false, imgBusy: false, ...actions, onCopyScreen: noop, onPasteImage: noop, onRepaint: noop, onToggleSelectMode: noop, onClear: noop, onToggleFullscreen: noop, onExport: noop };
 async function render(closed = false) { await act(async () => root.render(<SshTerminalToolbar {...props} closed={closed}/>)); }
 async function menu() { await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="更多"]')!.click()); }
 function item(label: string) { return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(e => e.textContent?.startsWith(label))!; }
@@ -28,4 +28,15 @@ it("断开态仍能复制历史，禁止粘贴和重复断开", async () => {
   await render(true); await menu();
   expect(item("复制选中").disabled).toBe(false); expect(item("粘贴").disabled).toBe(true); expect(item("断开此会话").disabled).toBe(true);
   await act(async () => item("粘贴").click()); expect(actions.onPaste).not.toHaveBeenCalled();
+});
+
+it("菜单不展示不可用清空项，快捷键面板无需勾选换行兼容", async () => {
+  await render(); await menu();
+  expect(item("清空程序输入")).toBeUndefined();
+  expect(item("清空输入")).toBeUndefined();
+  expect(item("清空本地显示")).toBeTruthy();
+  await act(async () => item("快捷键").click());
+  expect(document.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(document.body.textContent).toContain("Shift+Enter");
+  expect(document.body.textContent).not.toContain("启用 Claude");
 });

@@ -237,6 +237,53 @@ describe("标签未读（agentUnread）：区分「变了」和「你还没看�
 });
 
 describe("关标签：延迟断开 + 撤销（A+D）", () => {
+  it("8 秒窗口到期释放断开标签的画布引用，不发起连接或多余断开", async () => {
+    vi.useFakeTimers();
+    try {
+      await connect(); const id = api.sessions[0].sessionId;
+      await act(async () => api.markClosed(id, "网络断开"));
+      await act(async () => api.closeTab(id));
+      expect(api.retainedSessions).toHaveLength(1);
+      h.invoke.mockClear();
+      await act(async () => vi.advanceTimersByTime(7999));
+      expect(api.retainedSessions).toHaveLength(1);
+      await act(async () => vi.advanceTimersByTime(1));
+      expect(api.retainedSessions).toHaveLength(0);
+      expect(h.invoke).not.toHaveBeenCalled();
+      await act(async () => h.toast.mock.calls[h.toast.mock.calls.length - 1][2].onClick());
+      expect(api.sessions).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("撤销期间远端断开，恢复后保持真实断开状态；删除连接后旧撤销入口失效", async () => {
+    await connect(); const id = api.sessions[0].sessionId;
+    await act(async () => api.closeTab(id));
+    const restore = h.toast.mock.calls[h.toast.mock.calls.length - 1][2].onClick;
+    await act(async () => api.markClosed(id, "远端结束"));
+    expect(api.retainedSessions[0].closedReason).toBe("远端结束");
+    await act(async () => restore());
+    expect(api.sessions[0].closedReason).toBe("远端结束");
+    await act(async () => api.closeTab(id));
+    const staleRestore = h.toast.mock.calls[h.toast.mock.calls.length - 1][2].onClick;
+    await act(async () => api.dropConnection(conn.id));
+    expect(api.retainedSessions).toHaveLength(0);
+    await act(async () => staleRestore());
+    expect(api.sessions).toHaveLength(0);
+  });
+
+  it("连续关闭两个断开标签，各自独立撤回且不重复创建标签", async () => {
+    await connect(); await connect({ newTab: true });
+    const [first, second] = api.sessions;
+    await act(async () => { api.markClosed(first.sessionId, "断开"); api.markClosed(second.sessionId, "断开"); });
+    await act(async () => api.closeTab(first.sessionId));
+    const firstUndo = h.toast.mock.calls[h.toast.mock.calls.length - 1][2].onClick;
+    await act(async () => api.closeTab(second.sessionId));
+    const secondUndo = h.toast.mock.calls[h.toast.mock.calls.length - 1][2].onClick;
+    expect(api.retainedSessions).toHaveLength(2);
+    await act(async () => { secondUndo(); firstUndo(); firstUndo(); });
+    expect(api.sessions.map(s => s.tabId)).toEqual([first.tabId, second.tabId]);
+    expect(api.retainedSessions).toHaveLength(0);
+  });
   it("🔴 关掉活着的标签不立刻断开：窗口期内连接还在，撤销才能把 shell 原样拿回来", async () => {
     await connect();
     const id = api.sessions[0].sessionId;
@@ -253,13 +300,21 @@ describe("关标签：延迟断开 + 撤销（A+D）", () => {
     expect(api.activeId).toBe(id);
   });
 
-  it("关掉已断开的标签不给撤销：后端早没连接了，要它回来是「重连」不是「撤回」", async () => {
+  it("断开标签进入撤销窗口，恢复标签与缓冲引用且不重连", async () => {
     await connect();
     const id = api.sessions[0].sessionId;
     await act(async () => api.markClosed(id, "网络断开"));
     h.toast.mockClear();
     await act(async () => api.closeTab(id));
     expect(api.sessions).toHaveLength(0);
-    expect(h.toast).not.toHaveBeenCalled();
+    expect(api.retainedSessions[0].sessionId).toBe(id);
+    expect(api.retainedSessions[0].closedReason).toBe("网络断开");
+    const action = h.toast.mock.calls[h.toast.mock.calls.length - 1][2] as { onClick: () => void };
+    h.invoke.mockClear();
+    await act(async () => action.onClick());
+    expect(api.retainedSessions).toHaveLength(0);
+    expect(api.sessions[0].sessionId).toBe(id);
+    expect(api.sessions[0].closedReason).toBe("网络断开");
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 });

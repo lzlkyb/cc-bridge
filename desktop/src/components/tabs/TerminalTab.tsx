@@ -244,6 +244,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
           <RestoreBanner sessions={sessions} onReconnect={reconnectSession} />
           <TerminalClipboardFiles.Provider value={up.pasteFiles}><TerminalPanes
             sessions={sessions}
+            retainedSessions={ssh.retainedSessions}
             activeId={activeId}
             split={splitCtl.split}
             toolbarHost={workspace.toolbarHost}

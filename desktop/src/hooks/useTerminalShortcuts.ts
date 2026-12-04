@@ -1,8 +1,7 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { sendTerminalUserInput } from "../lib/terminalUserInput";
-import { clearTerminalInput } from "../lib/terminalClearInput";
-import { navJump } from "../lib/terminalCommandNav";
+import { navJump, navBlockCount } from "../lib/terminalCommandNav";
 import { decideCtrlC } from "../lib/terminalCtrlC";
 import { copyTerminalSelection } from "../lib/terminalSelection";
 import { isImeComposing } from "../lib/utils";
@@ -38,7 +37,7 @@ export function useTerminalShortcuts({
 
   useEffect(() => {
     const send = (data: string) => {
-      if (closedRef.current) return;
+      if (closedRef.current || termRef.current?.options.disableStdin) return;
       void sendTerminalUserInput(sessionId, data).catch(() => toast("输入失败，请检查终端连接", "error"));
     };
     const onKey = (e: KeyboardEvent) => {
@@ -84,20 +83,18 @@ export function useTerminalShortcuts({
       }
       // 命令导航：Ctrl+Shift+↑/↓ 跳到上一条/下一条命令的提示符行。
       if (e.ctrlKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        const term = termRef.current;
+        if (!term || term.buffer.active.type !== "normal" || navBlockCount(term) === 0) return;
         e.preventDefault();
         e.stopPropagation();
-        const term = termRef.current;
-        if (!term) return;
         const dir = e.key === "ArrowUp" ? -1 : 1;
         if (!navJump(term, dir)) {
           toast(dir === -1 ? "没有更早的命令了" : "已经是最新的命令了", "info");
         }
         return;
       }
-      // Shift+Enter → LF / Alt+Enter → ESC+CR：多行换行。Claude Code 把 LF 当换行、
-      // \r 当提交（shell readline 对 LF 同样 accept-line，与 Ctrl+J 等价，零副作用）。
-      // 🔴 必须绕开 useTerminalPaste——preparePaste 会把 \n 规范成 \r，语义就错了。
-      if (e.key === "Enter" && !e.ctrlKey) {
+      // 沿用已有换行键位，不要求为每个终端额外启用兼容。
+      if (e.key === "Enter" && !ctrl) {
         const seq = e.shiftKey && !e.altKey ? "\n" : e.altKey && !e.shiftKey ? "\x1b\r" : null;
         if (seq !== null) {
           e.preventDefault();
@@ -124,17 +121,11 @@ export function useTerminalShortcuts({
           return;
         }
       }
-      // Ctrl+Shift+U：清空已经敲进去的输入。终端里没有"输入框"，只能按屏幕反推该发
-      // 多少个 Backspace（见 lib/terminalClearInput.ts）。远端的 Ctrl+U 是 readline 的
-      // kill-line，只删光标所在行；这个组合键连多行粘贴一起清。
+      // 阻止旧快捷键退化成远端 Ctrl+U；没有可靠能力时不发送任何推断删除。
       if (e.ctrlKey && e.shiftKey && (e.key === "u" || e.key === "U")) {
         e.preventDefault();
         e.stopPropagation();
-        const term = termRef.current;
-        if (!term) return;
-        const r = clearTerminalInput(term, send);
-        if (r.blocked) toast("当前是选择状态或连接已断开，先点一下终端", "info");
-        else if (r.count === 0) toast("没有可清空的输入", "info");
+        if (!e.repeat) toast("当前程序未提供可确认的清空能力，请使用程序自身的编辑操作", "info");
         return;
       }
     };

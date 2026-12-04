@@ -9,7 +9,9 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const mock = path.join(root, "src/design-preview/terminal-split-mock.ts");
 const options = { configFile: false, root, plugins: [react(), tailwindcss(), {
   name: "local-terminal-preview", enforce: "pre",
-  resolveId(source) { if (source.endsWith("/lib/tauri")) return mock; },
+  resolveId(source, importer) {
+    if (source.endsWith("/lib/tauri") || source === "./tauri" && importer?.replaceAll("\\", "/").includes("/src/lib/")) return mock;
+  },
 }] };
 if (process.argv.includes("--serve")) {
   const server = await createServer({ ...options, server: { host: "127.0.0.1", port: 1431, strictPort: true } });
