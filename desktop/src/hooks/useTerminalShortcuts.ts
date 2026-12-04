@@ -7,6 +7,7 @@ import { decideCtrlC } from "../lib/terminalCtrlC";
 import { copyTerminalSelection } from "../lib/terminalSelection";
 import { isImeComposing } from "../lib/utils";
 import { toast } from "../components/ui/toast";
+import { isCmdPanelOpen, setCmdPanelOpen } from "../lib/terminalPanelStore";
 
 interface Args {
   sessionId: string;
@@ -47,6 +48,12 @@ export function useTerminalShortcuts({
       const copyKey = ctrl && !e.shiftKey && !e.altKey
         && (e.key === "c" || e.key === "C" || composing && e.code === "KeyC");
       if (composing && !copyKey) return;
+      if (ctrl && e.shiftKey && !e.altKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) setCmdPanelOpen(!isCmdPanelOpen());
+        return;
+      }
       // Ctrl+C：**有 live 选区 = 复制**（复制完清选区），没选区才放行成 SIGINT。
       // 为什么必须在这里拦：`terminalKeymap` 只抢带 shift 的组合，不带 shift 的 Ctrl+C
       // 原样放行给 xterm ⇒ 发 \x03。而在 TUI（Claude Code）里选定文字后按 Ctrl+C 想

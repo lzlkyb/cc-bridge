@@ -16,7 +16,7 @@ import { useWheelGuide } from "../../hooks/useWheelGuide";
 import { registerPathLinkProvider } from "../../lib/terminalPathLink";
 import { registerTerminal } from "../../lib/terminalRegistry";
 import { useTerminalExport } from "./useTerminalExport";
-import { SshCommandBlocksPanel } from "./SshCommandBlocksPanel";
+import { SshSessionHistoryPanel } from "./SshSessionHistoryPanel";
 import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import { useTerminalTabMeta, type TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
 import { useSshClipboardPaste } from "./useSshClipboardPaste";
@@ -259,8 +259,8 @@ export function SshTerminal({
       >
         <div ref={containerRef} className="h-full w-full" />
         <SshTerminalFind search={search} />
-        {cmdOpen && toolbarActive && (
-          <SshCommandBlocksPanel termRef={termRef} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />
+        {cmdOpen && toolbarActive && visible && (
+          <SshSessionHistoryPanel key={sessionId} termRef={termRef} connectionId={conn.id} cwd={status.cwd} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />
         )}
         {/* 不占布局，避免远端 TUI 重排。 */}
         {wheel.guide === "open" && !closed && (

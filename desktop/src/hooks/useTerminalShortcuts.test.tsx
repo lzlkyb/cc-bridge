@@ -5,6 +5,7 @@ import type { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useTerminalShortcuts } from "./useTerminalShortcuts";
 import { toast } from "../components/ui/toast";
+import { isCmdPanelOpen, setCmdPanelOpen } from "../lib/terminalPanelStore";
 
 vi.mock("../components/ui/toast", () => ({ toast: vi.fn() }));
 
@@ -36,6 +37,7 @@ function keydown(init: KeyboardEventInit) {
 }
 
 beforeEach(() => {
+  setCmdPanelOpen(false);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
   hasSelection.mockReturnValue(true);
@@ -46,6 +48,17 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   act(() => root.render(<Harness/>));
+});
+
+it("Ctrl Shift H 打开记录，按住不重复切换且不向远端泄漏", () => {
+  const event = keydown({ key: "H", shiftKey: true });
+  expect(event.defaultPrevented).toBe(true);
+  expect(isCmdPanelOpen()).toBe(true);
+  keydown({ key: "H", shiftKey: true, repeat: true });
+  expect(isCmdPanelOpen()).toBe(true);
+  expect(terminalKeydown).not.toHaveBeenCalled();
+  keydown({ key: "H", shiftKey: true });
+  expect(isCmdPanelOpen()).toBe(false);
 });
 
 afterEach(() => {

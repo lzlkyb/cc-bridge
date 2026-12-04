@@ -29,6 +29,7 @@
 pub mod index;
 pub mod local;
 pub mod parse;
+pub mod terminal;
 
 use std::path::PathBuf;
 

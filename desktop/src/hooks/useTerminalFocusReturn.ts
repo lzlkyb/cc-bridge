@@ -40,13 +40,14 @@ export function useTerminalFocusReturn(
     // pointerdown 在浏览器把焦点移给按钮**之前**，所以此刻读到的 focusedRef 是「点击前」的真相。
     const onDown = (e: PointerEvent) => {
       const target = e.target as Element | null;
-      armed = focusedRef.current && inHosts(target) && !isTypingTarget(target);
+      armed = focusedRef.current && inHosts(target) && !isTypingTarget(target) && !target?.closest("[data-terminal-history]");
     };
     // 冒泡到 window 时 React 的 onClick 已经跑完（React 18 把监听挂在根容器上）。
     const onClick = () => {
       if (!armed) return;
       armed = false;
       if (isTypingTarget(document.activeElement)) return; // 动作自己拿走了焦点
+      if (document.activeElement?.closest("[data-terminal-history]")) return; // 记录面板需要保留键盘导航
       termRef.current?.focus();
     };
     window.addEventListener("pointerdown", onDown, true);

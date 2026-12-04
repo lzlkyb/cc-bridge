@@ -67,6 +67,8 @@ export function attachTerminalKeymap(
     // 里（它是布局级动作，不归单个终端）；这里只负责不发往远端——不拦的话 xterm 会把它
     // 映射成 \x07（BEL），按一下快捷键远端「嘟」一声，还会点亮标签的未读铃点。
     if (ctrl && e.shiftKey && (e.key === "g" || e.key === "G")) return false;
+    // 会话记录由 window capture 切换，不能泄漏成远端 Backspace。
+    if (ctrl && e.shiftKey && !e.altKey && e.key.toLowerCase() === "h") return false;
     // 🔴 侧栏折叠是 Ctrl+Shift+B，**不是 Ctrl+B**。
     // Ctrl+B 是 tmux 的默认前缀键，也是 readline 的 backward-char（光标左移），
     // 与上面不抢 Ctrl+F 是同一个理由——它们互为镜像。抢了之后更难受的是：

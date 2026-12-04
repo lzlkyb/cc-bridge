@@ -47,6 +47,17 @@ afterEach(() => {
 });
 
 describe("useTerminalFocusReturn", () => {
+  it("记录面板内选择、复制和展开后保留面板焦点", () => {
+    focusedRef.current = true;
+    const panel = document.createElement("div");
+    panel.setAttribute("data-terminal-history", "");
+    panel.innerHTML = '<button>展开回复</button>';
+    chrome.append(panel);
+    clickOn(panel.querySelector("button")!);
+    expect(term.focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(panel.querySelector("button"));
+  });
+
   it("🔴 终端持有焦点时点工具栏按钮 → 动作后焦点回到终端", () => {
     focusedRef.current = true; // 点击前终端是聚焦的
     clickOn(chrome.querySelector("#copy")!);

@@ -165,10 +165,9 @@ export function SshTerminalToolbar({
         <ButtonIcon title="搜索（Ctrl+Shift+F）" onClick={onSearch}>
           <Icon name="search" size={14} />
         </ButtonIcon>
-        {/* 命令历史（OSC 133 命令块）。⚠️ 只有普通 shell 会话有记录，全屏 TUI 里为空——
-            面板空态里写了这条限制。 */}
+        {/* 会话记录包含只读对话转录与普通 Shell 命令。 */}
         <ButtonIcon
-          title="命令历史（普通 shell 会话）"
+          title="会话记录（Ctrl+Shift+H）"
           highlight={cmdOpen}
           onClick={() => setCmdPanelOpen(!cmdOpen)}
         >
@@ -182,6 +181,7 @@ export function SshTerminalToolbar({
           <Icon name={fullscreen ? "collapse" : "expand"} size={14} />
         </ButtonIcon>
         <TerminalAppearanceMenu /></>}
+        {onSearchAll && <button type="button" className="terminal-history-entry" aria-pressed={cmdOpen} title="会话记录（Ctrl+Shift+H）" onClick={() => setCmdPanelOpen(!cmdOpen)}><Icon name="history" size={14} /><span>记录</span></button>}
         <MoreMenu
           onCopyRaw={onCopyRaw}
           appearance={!!onSearchAll}
@@ -192,7 +192,7 @@ export function SshTerminalToolbar({
             <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={closed} onClick={() => { close(); onPaste(); }}/>
             <MenuItem label="粘贴剪贴板图片" icon="image" disabled={closed || imgBusy} onClick={() => { close(); onPasteImage(); }}/>
             <div className="my-1 border-t border-border" role="separator"/>
-            <MenuItem label="命令历史" icon="history" active={cmdOpen} onClick={() => { close(); setCmdPanelOpen(!cmdOpen); }}/>
+            <MenuItem label="会话记录" icon="history" active={cmdOpen} onClick={() => { close(); setCmdPanelOpen(!cmdOpen); }}/>
             <MenuItem label="全屏" icon="expand" hint="F11" onClick={() => { close(); onToggleFullscreen(); }}/>
             {onOpenPersistent && <MenuItem label="打开可续接的 tmux 终端…" icon="terminal" onClick={() => { close(); onOpenPersistent(); }}/>}
           </>)}

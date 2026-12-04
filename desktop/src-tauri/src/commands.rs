@@ -78,6 +78,7 @@ mod status;
 mod storage_cmds;
 mod system;
 mod terminal_clipboard;
+mod terminal_history_cmds;
 /// 界面侧异常上报（前端 `onerror` / ErrorBoundary → 主程序日志）。
 mod ui_diag_cmds;
 pub(crate) mod update;
@@ -114,6 +115,7 @@ pub use ssh_group_cmds::*;
 pub use ssh_import::*;
 pub use ssh_output_cmds::*;
 pub use ssh_probe::*;
+pub use terminal_history_cmds::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；
 // 调用方（ssh_file_cmds / ssh_cmds）用 `super::ssh_russh_file::xxx` 访问。
 pub use ssh_russh_cmds::*;

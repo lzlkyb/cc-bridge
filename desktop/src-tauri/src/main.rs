@@ -1269,6 +1269,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cc_polish,
             commands::cc_history_list,
             commands::cc_history_open,
+            commands::terminal_history_list,
+            commands::terminal_history_read,
             // 会话用量账（对话侧真实 token / 成本，按 session id）。
             commands::cc_session_usage,
             // 批 4-1：一条会话的上下文构成（工具结果按工具名分解 + 越线告警）。

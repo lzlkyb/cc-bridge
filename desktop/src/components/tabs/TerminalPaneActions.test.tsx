@@ -20,7 +20,7 @@ afterEach(async () => { await act(async () => root.unmount()); container.remove(
 it("每格就地查找，更多菜单保留复制、图片、历史和明确的断开入口", async () => {
   await render(); await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="查找此窗格"]')!.click()); expect(actions.onSearch).toHaveBeenCalledOnce();
   await menu(); expect(document.querySelector('[role="menu"]')?.parentElement).toBe(document.body);
-  expect(item("粘贴剪贴板图片")).toBeTruthy(); expect(item("命令历史")).toBeTruthy(); expect(item("导出终端内容")).toBeTruthy();
+  expect(item("粘贴剪贴板图片")).toBeTruthy(); expect(item("会话记录")).toBeTruthy(); expect(item("导出终端内容")).toBeTruthy();
   await act(async () => item("复制选中").click()); expect(actions.onCopy).toHaveBeenCalledOnce();
   await menu(); await act(async () => item("断开此会话").click()); expect(actions.onDisconnect).toHaveBeenCalledOnce();
 });

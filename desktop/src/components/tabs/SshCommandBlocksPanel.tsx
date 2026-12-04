@@ -13,6 +13,7 @@ import { bufferToText, saveTerminalLog, exportFileName } from "../../lib/termina
 import { exportedToast } from "../../lib/exportFile";
 
 interface Props {
+  embedded?: boolean;
   /** 活动会话的终端。面板跟着**活动标签**走（切换标签即换数据）。 */
   termRef: MutableRefObject<Terminal | null>;
   /** 连接名，导出文件名用。 */
@@ -72,7 +73,7 @@ function visibleBlockIndex(term: Terminal): number {
  * 里没有 shell 提示符**，因此没有 A/D 事件、面板永远是空的——空态必须说清楚，
  * 否则用户会以为功能坏了。
  */
-export function SshCommandBlocksPanel({ termRef, name, closed, onClose }: Props) {
+export function SshCommandBlocksPanel({ termRef, name, closed, onClose, embedded = false }: Props) {
   const [rows, setRows] = useState<Row[]>(() => snapshot(termRef.current));
   // 上次快照时的块数：用它当「有没有新命令」的哨兵，避免每 700ms 都重建一次数组。
   const countRef = useRef(rows.length);
@@ -149,8 +150,8 @@ export function SshCommandBlocksPanel({ termRef, name, closed, onClose }: Props)
     // 5 足够盖住它。
     // 🔴 right 留 14px 而不是贴边：TUI 虚拟滚动条是 z-15、占右缘 2~12px（terminalScroll.ts），
     // 贴边就会被它盖住一条并吃掉那 10px 的点击（2026-11-26 交互审计 P2）。让开它，两者都能用。
-    <div className="animate-scale-in absolute inset-y-0 right-[14px] z-[5] flex w-[308px] flex-col border-l border-border bg-card shadow-lg">
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
+    <div className={embedded ? "sh-commands flex min-h-0 flex-1 flex-col" : "animate-scale-in absolute inset-y-0 right-[14px] z-[5] flex w-[308px] flex-col border-l border-border bg-card shadow-lg"}>
+      <div hidden={embedded} className={embedded ? "hidden" : "flex shrink-0 items-center gap-2 border-b border-border px-3 py-2"}>
         <Icon name="history" size={14} className="text-muted-foreground" />
         <span className="text-sm font-medium">命令历史</span>
         <span className="rounded bg-muted px-1.5 py-px font-mono text-[10.5px] text-muted-foreground">
