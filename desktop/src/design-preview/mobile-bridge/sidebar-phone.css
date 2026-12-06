@@ -1,0 +1,39 @@
+/* The proposed sidebar tool reuses app-side-item; the production navigation stays untouched. */
+.mb-computer{position:relative}
+.mb-sidebar-entry[aria-expanded=true]{background:hsl(var(--accent));color:hsl(var(--accent-foreground))}
+.mb-sidebar-indicator{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;margin-left:auto;font-size:10px;font-weight:600;color:hsl(var(--muted-foreground));font-variant-numeric:tabular-nums}
+.mb-sidebar-indicator.is-good{color:var(--mb-good);background:hsl(var(--success-ink)/.1);border-radius:4px}
+.mb-sidebar-indicator.is-warn{color:var(--mb-warn)}
+.mb-sidebar-indicator .mb-dot{width:5px;height:5px}
+.app-side[data-collapsed] .mb-sidebar-indicator{position:absolute;top:1px;right:1px;min-width:12px;height:12px;font-size:9px}
+.mb-quick-panel{position:absolute;z-index:20;overflow-y:auto;overscroll-behavior:contain;border-radius:var(--r-card,14px);padding:20px 20px 0;background:var(--glass-floating,hsl(var(--card)));backdrop-filter:blur(32px);box-shadow:var(--sh-pop,0 12px 36px -12px rgb(25 40 65/.28));animation:mb-quick-in 160ms cubic-bezier(.16,1,.3,1);scrollbar-width:thin;scrollbar-color:hsl(var(--muted-foreground)/.3) transparent}
+.mb-sidebar-entry:focus-visible,.mb-quick-panel :focus-visible{outline:2px solid hsl(var(--ring));outline-offset:3px}
+.mb-quick-panel :is(button,summary){cursor:pointer}
+.mb-quick-panel input{caret-color:hsl(var(--primary))}
+.mb-quick-panel ::selection{background:hsl(var(--primary)/.22);color:hsl(var(--foreground))}
+.mb-quick-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.mb-quick-head h2{font-size:16px;font-weight:650;line-height:1.5;margin:0 0 6px}
+.mb-quick-head .mb-status{font-size:11px}
+.mb-quick-head>.ui-button{margin:-6px -7px 0 0;flex-shrink:0}
+.mb-quick-intro{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.7;margin:20px 0 15px;text-align:center}
+.mb-quick-qr{width:192px;margin:0 auto}
+.mb-quick-qr .mb-qr{width:192px;height:192px}
+.mb-quick-qr .mb-qr-meta{min-height:36px}
+.mb-quick-scan{margin-top:16px}
+.mb-quick-scope{display:flex;align-items:flex-start;gap:6px;margin:14px 0 0;font-size:11px;line-height:1.6;color:hsl(var(--muted-foreground))}
+.mb-quick-scope>svg{flex-shrink:0;margin-top:2px}
+.mb-quick-scope.is-warn{color:var(--mb-warn)}
+.mb-quick-manage{display:flex;align-items:center;gap:8px;width:calc(100% + 40px);margin:0 -20px;padding:15px 20px;border-top:1px solid var(--mb-line);font-size:12px;color:hsl(var(--muted-foreground));text-align:left}
+.mb-quick-manage:hover{color:hsl(var(--foreground));background:hsl(var(--secondary)/.6)}
+.mb-quick-manage>svg:last-child{margin-left:auto}
+.mb-quick-setup{padding-top:22px}
+.mb-quick-setup h3,.mb-quick-error h3{font-size:15px;font-weight:600;line-height:1.6;margin:0 0 7px}
+.mb-quick-setup>p{font-size:12px;line-height:1.8;color:hsl(var(--muted-foreground));margin:0 0 18px}
+.mb-quick-setup .mb-field input{height:38px}
+.mb-quick-setup #quick-email-help{font-size:11px;margin:7px 0 17px}
+.mb-quick-setup .mb-quick-disclosure{text-align:center;font-size:10px;margin:10px 0 18px}
+.mb-quick-error{display:flex;flex-direction:column;align-items:center;text-align:center;padding:28px 0 24px;gap:12px;color:var(--mb-warn)}
+.mb-quick-error h3{color:hsl(var(--foreground));margin:0}
+.mb-quick-error p{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.8;margin:0 0 4px}
+@keyframes mb-quick-in{from{opacity:.7;translate:-6px 0}to{opacity:1;translate:0 0}}
+@media(prefers-reduced-motion:reduce){.mb-quick-panel{animation:none}}
