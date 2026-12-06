@@ -33,7 +33,8 @@ tauri-plugin-dialog = "2"
 # HTTP server (MCP protocol handled via axum directly)
 axum = "0.8"
 tower = { version = "0.5", features = ["limit"] }  # E-P0-4: ConcurrencyLimitLayer
-tower-http = { version = "0.6", features = ["limit", "compression-gzip"] }
+# timeout：手机入口的请求超时层（转录要经 SFTP 读远端文件，首次还要付一次 SSH 握手）。
+tower-http = { version = "0.6", features = ["limit", "compression-gzip", "timeout"] }
 
 # P1 HTTPS 远程连接：TLS serve + 自签证书生成 + 指纹 + 本机 IP 探测
 axum-server = { version = "0.8", features = ["tls-rustls"] }
@@ -107,6 +108,14 @@ encoding_rs = "0.8"
 
 # Network interface enumeration (multi-homed: VPN + LAN)
 if-addrs = "0.13"
+
+# 手机扫码连桥的外网入口（方案 §十七）：Cloudflare Quick Tunnel 的纯 Rust 客户端，
+# 直接讲 QUIC + Cap'n Proto RPC，不带 cloudflared 子进程。
+# 库源码复制在 vendor/cloudflare-quick-tunnel/（crates.io 0.3.1 + 四处补丁，逐条记在
+# vendor/CC-BRIDGE-PATCHES.md）。其中 reqwest / rustls-native-certs 已对齐到工程里
+# 已有的版本，不会链第二份；真正新增的只有 quinn / capnp / hickory-resolver 这一串。
+# 体积影响在第 5 批打安装包时核对（规则8）。
+cloudflare-quick-tunnel = { path = "vendor/cloudflare-quick-tunnel" }
 
 # Concurrency
 dashmap = "6"

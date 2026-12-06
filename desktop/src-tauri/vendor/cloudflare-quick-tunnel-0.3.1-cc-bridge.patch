@@ -1,0 +1,200 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-24 09:21:28.000000000 +0800
++++ b/Cargo.toml	2026-12-05 19:14:16.744408700 +0800
+@@ -89,12 +89,16 @@
+ ]
+ default-features = false
+ 
++# CC Bridge patch 4: aligned with the host app, which already links
++# reqwest 0.13 with its `rustls` feature (aws-lc-rs + platform
++# verifier). The upstream 0.12 would link a second copy of the whole
++# reqwest crate for the sake of one POST.
+ [dependencies.reqwest]
+-version = "0.12"
++version = "0.13"
+ features = [
+     "json",
+     "charset",
+-    "rustls-tls",
++    "rustls",
+ ]
+ default-features = false
+ 
+@@ -108,8 +112,11 @@
+ ]
+ default-features = false
+ 
++# CC Bridge patch 4: 0.8 is the version the host app already links
++# (through rustls-platform-verifier); 0.7 would pull in a second
++# rustls-webpki. The call site moved to the 0.8 result API.
+ [dependencies.rustls-native-certs]
+-version = "0.7"
++version = "0.8"
+ 
+ [dependencies.rustls-pemfile]
+ version = "2"
+diff -ruN a/src/manager.rs b/src/manager.rs
+--- a/src/manager.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/manager.rs	2026-12-05 19:14:16.721850600 +0800
+@@ -89,6 +89,16 @@
+         }
+     }
+ 
++    /// CC Bridge patch 3: how many HA reactors are still running.
++    ///
++    /// A reactor returns for good once its reconnect budget
++    /// (`MAX_RECONNECT_ATTEMPTS`) is spent. Nothing else on the handle
++    /// records that, so a host that only looks at `url` would keep
++    /// advertising a hostname the edge no longer routes.
++    pub fn live_connections(&self) -> usize {
++        self.reactors.iter().filter(|r| !r.is_finished()).count()
++    }
++
+     /// Signal every HA reactor to drain + unregister + close, then
+     /// await them all.
+     pub async fn shutdown_with(mut self, _grace: Duration) -> Result<(), TunnelError> {
+@@ -476,4 +486,32 @@
+         assert_eq!(backoff(6), Duration::from_secs(30));
+         assert_eq!(backoff(20), Duration::from_secs(30));
+     }
++
++    #[tokio::test]
++    async fn live_connections_counts_only_running_reactors() {
++        let make = |reactors| QuickTunnelHandle {
++            url: "https://abc.trycloudflare.com".into(),
++            tunnel_id: Uuid::nil(),
++            account_tag: "tag".into(),
++            location: "test".into(),
++            shutdown: Arc::new(tokio::sync::Notify::new()),
++            reactors,
++            metrics_view: SupervisorMetrics::default(),
++            reconnects: Arc::new(std::sync::atomic::AtomicU64::new(0)),
++        };
++        let quick = tokio::spawn(async {});
++        // 第二条一直挂着，直到句柄 Drop 时发出的停止信号叫醒它。
++        let waiter = Arc::new(tokio::sync::Notify::new());
++        let wake = waiter.clone();
++        let stuck = tokio::spawn(async move {
++            wake.notified().await;
++        });
++        let handle = make(vec![quick, stuck]);
++        assert_eq!(handle.live_connections(), 2, "刚起跑时两条都算活着");
++        tokio::task::yield_now().await;
++        assert_eq!(handle.live_connections(), 1, "跑完的那条不再算");
++        drop(handle);
++        // 收尾：叫醒挂住的那条，免得测试运行时里留下永远不结束的任务。
++        waiter.notify_waiters();
++    }
+ }
+diff -ruN a/src/proxy.rs b/src/proxy.rs
+--- a/src/proxy.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/proxy.rs	2026-12-05 19:14:16.705846700 +0800
+@@ -178,7 +178,7 @@
+ 
+ async fn proxy_http<R, W>(
+     local_port: u16,
+-    request: ConnectRequest,
++    mut request: ConnectRequest,
+     from_edge: R,
+     mut to_edge: W,
+     counters: StreamCounters,
+@@ -188,6 +188,25 @@
+     R: futures::io::AsyncRead + Unpin,
+     W: futures::io::AsyncWrite + Unpin,
+ {
++    // Spike patch 1: the edge strips hop-by-hop headers before opening the
++    // stream and cloudflared re-adds them for WebSocket flows. Without this the
++    // origin sees `Connection: keep-alive` and refuses the upgrade.
++    if request.conn_type == ConnectionType::Websocket {
++        request.metadata.retain(|(k, _)| {
++            !k.eq_ignore_ascii_case(&format!("{HTTP_HEADER_KEY}:Connection"))
++                && !k.eq_ignore_ascii_case(&format!("{HTTP_HEADER_KEY}:Upgrade"))
++        });
++        request
++            .metadata
++            .push((format!("{HTTP_HEADER_KEY}:Connection"), "Upgrade".into()));
++        request
++            .metadata
++            .push((format!("{HTTP_HEADER_KEY}:Upgrade"), "websocket".into()));
++    }
++    // Spike patch 2: remember HEAD so the pooled path doesn't wait for a body.
++    let is_head = request
++        .meta(HTTP_METHOD_KEY)
++        .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
+     let req_shape = analyse_request(&request);
+ 
+     // Acquire socket (pool hit or fresh connect).
+@@ -215,7 +234,8 @@
+     if req_shape.poolable() {
+         // ── Pooled framed path ──
+         run_pooled(
+-            req_shape, from_edge, to_edge, tcp_read, tcp_write, counters, &pool, local_port,
++            req_shape, is_head, from_edge, to_edge, tcp_read, tcp_write, counters, &pool,
++            local_port,
+         )
+         .await
+     } else {
+@@ -227,6 +247,7 @@
+ #[allow(clippy::too_many_arguments)]
+ async fn run_pooled<R, W>(
+     req_shape: RequestShape,
++    is_head: bool,
+     mut from_edge: R,
+     mut to_edge: W,
+     mut tcp_read: tokio::net::tcp::OwnedReadHalf,
+@@ -266,6 +287,19 @@
+     let meta_refs: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+     stream::write_connect_response(&mut to_edge, "", &meta_refs).await?;
+ 
++    // Spike patch 2: a HEAD response carries headers but never a body, so
++    // waiting for Content-Length bytes would hang until the stream times out.
++    if is_head {
++        to_edge
++            .close()
++            .await
++            .map_err(|e| TunnelError::Internal(format!("close to_edge: {e}")))?;
++        if let Err(e) = tcp_read.reunite(tcp_write) {
++            warn!(error = %e, "tcp halves did not reunite; dropping socket");
++        }
++        return Ok(());
++    }
++
+     // 4. Flush any header-over-read bytes (start of body) first.
+     if !leftover.is_empty() {
+         to_edge
+diff -ruN a/src/quic_dial.rs b/src/quic_dial.rs
+--- a/src/quic_dial.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/quic_dial.rs	2026-12-05 19:14:16.715852500 +0800
+@@ -18,7 +18,6 @@
+ use std::time::Duration;
+ 
+ use quinn::{ClientConfig, Endpoint, TransportConfig};
+-use rustls::pki_types::CertificateDer;
+ use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
+ use tokio::time::timeout;
+ use tracing::{debug, info, warn};
+@@ -123,14 +122,16 @@
+ fn build_client_config() -> Result<ClientConfig, TunnelError> {
+     let mut roots = RootCertStore::empty();
+ 
+-    match rustls_native_certs::load_native_certs() {
+-        Ok(certs) => {
+-            for c in certs {
+-                let der = CertificateDer::from(c.to_vec());
+-                let _ = roots.add(der);
+-            }
+-        }
+-        Err(e) => warn!(error = %e, "failed to load native CA roots; relying on embedded CF roots"),
++    // CC Bridge patch 4: rustls-native-certs 0.8 hands back whatever it
++    // could load together with per-store errors, instead of failing
++    // wholesale. A partial store is still worth having: the embedded CF
++    // roots below are what the edge chain actually needs.
++    let native = rustls_native_certs::load_native_certs();
++    for e in &native.errors {
++        warn!(error = %e, "failed to load part of the native CA roots; relying on embedded CF roots");
++    }
++    for c in native.certs {
++        let _ = roots.add(c);
+     }
+     let native_count = roots.len();
+ 
