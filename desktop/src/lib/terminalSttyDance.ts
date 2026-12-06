@@ -172,8 +172,16 @@ export const DANCE = {
    * t0：**最早**可以发合并探针的时刻。
    * 🔴 它只是下限，不是「到点就发」——真要发还得过 `runProbeGate`：
    * 屏幕上有输出、没有停在密码/改密提示上、并且已经静默一轮（见 2026-11-09 修）。
+   *
+   * 🔴 900 → 250（2026-12-05）：**这个值是「抢在用户敲 claude 之前」的胜负手**。
+   * 用户连上服务器后常直接敲 `claude`，而 Claude Code 一进 alternate screen，
+   * `tuiOnScreen()` 就为真、注入被永久放弃（`claimInjection` 只记账一次）⇒
+   * 这个会话再也不发 OSC 7 ⇒ 手机端 cwd 恒为 null、读不到会话记录。
+   * 提前到 250 后最早注入时刻从 ~1200ms 降到 ~550ms（+ 一轮 POLL 确认屏幕稳定），
+   * 仍能抢在人的反应时间（最少 1.5s）之前。**安全性不变**：屏幕空、
+   * 停在密码/改密提示、屏幕还在变，这四种情况照样会拦住，只是「第一轮检查」更早。
    */
-  PROBE_DELAY: 900,
+  PROBE_DELAY: 250,
   /** 探针回执 → 钩子。 */
   HOOK_DELAY: 60,
   /** 钩子 → kick 空回车（逼 shell 重绘一次提示符，触发 133;A）。 */
@@ -641,10 +649,21 @@ export function attachEchoStrip(
 /* ============================== 注入前置条件 ============================== */
 
 /**
- * 注入的前提是「往一个停在提示符上的干净 shell 里打字」。屏幕已经是备用屏（全屏 TUI，
- * 如 Claude Code）时**绝不能注入**：那串字节会被 TUI 的输入行吃进去、原样显示出来
+ * 注入的前提是「往一个停在提示符上的干净 shell 里打字」。屏幕能被认出来是全屏 TUI
+ * （备用屏）时**绝不能注入**：那串字节会被 TUI 的输入行吃进去、原样显示出来
  * （2026-10-16 用户报障：「终端会在输入栏自己输入 `printf '\033]1337;…' "$0" stty -echo`」）。
- * 触发它的都不是新会话，而是注入 effect 重跑——那时 shell 里可能正跑着 TUI。
+ *
+ * 🔴 **这条判据只覆盖「切备用屏」的 TUI（vim、less、man、部分版本的全屏 claude）。**
+ * 2026-12-06 实测：本机 Claude Code（2.1.331 系）走 inline 渲染器，四轮对话全是
+ * `type=normal`，所以这里恒为 false。**它挡不住这类 TUI，不要再以为它挡住了。**
+ *
+ * 真正拦住「打进 TUI」的是另外两道，都在调用侧：
+ * 1. `claimInjection`——同一会话只注入一次，effect 重跑（HMR / 重挂 / 会话恢复）不会再打；
+ * 2. `typedRef`——用户敲过任何一个键就永久放弃，而「连上就敲 claude」正是最常见的情形。
+ *
+ * 剩下没被覆盖的只有「用户没敲键、远端自己起了 inline TUI」（`.bashrc` 里 exec claude、
+ * attach 到已经跑着 claude 的 tmux）。那种情况要在注入前拿到「有程序在跑」的证据，
+ * 而现有事实只有 OSC 7501——它本身由注入产生，先有鸡后有蛋，补不了这个缺口。
  */
 export function tuiOnScreen(term: Terminal | null): boolean {
   return term?.buffer?.active?.type === "alternate";

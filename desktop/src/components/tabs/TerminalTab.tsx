@@ -74,7 +74,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   // 各会话的远端 cwd（OSC 7 探测，见 hooks/useTerminalOsc.ts）。拖拽上传拿它当目标目录，
   // 省掉「每次拖文件都问传到哪」——那正是文件面板侧早就免掉的一步。
   // 表本体与清理在 useTerminalCwds（会话移除 / 重连换 sessionId 后同步删旧 key）。
-  const { onCwd, activeCwd, cwdBySession } = useTerminalCwds(sessions, activeId);
+  const { onCwd, activeCwd, cwdBySession } = useTerminalCwds(sessions, activeId, ssh.metaBySession);
   const files = useTerminalFileWorkspace(fileConn, activeConn?.id === fileConn?.id ? activeCwd : null, sessions, activeId, id => (workspace.setFocusedTabId(null), ssh.setActiveId(id)));
   const up = useTerminalUpload(activeConn, activeCwd);
   const drop = useFileDrop({

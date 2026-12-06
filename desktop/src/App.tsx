@@ -58,8 +58,10 @@ import { OnboardingGuide, isOnboardingDone } from "./components/modals/Onboardin
 import { CommandPalette } from "./components/modals/CommandPalette";
 import { ShortcutSheet } from "./components/modals/ShortcutSheet";
 import { UpgradeWelcomeBar } from "./components/update/UpgradeWelcomeBar";
+import { MobileBridge } from "./components/mobile-bridge/MobileBridge";
 import "./terminal-workspace.css";
 import "./connection-access.css";
+import "./mobile-bridge.css";
 
 function AppContent() {
   // 窗口收进托盘/最小化时给 <html> 打 data-app-hidden，暂停循环动效。
@@ -473,6 +475,7 @@ function AppContent() {
           unreadCount={unreadCount}
           status={status}
           collapsed={sideCollapsed}
+          footerTool={<MobileBridge collapsed={sideCollapsed} />}
           onTerminalSidebarReady={setTerminalSidebarHost}
           settingsSections={settingsSections}
           settingsActiveId={settingsActiveId}

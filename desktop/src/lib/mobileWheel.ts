@@ -1,0 +1,60 @@
+import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
+
+/**
+ * 手机要「上翻 / 下翻」画面：桌面端这一侧的契约。
+ *
+ * 与 Rust 侧 `mobile::EVENT_WHEEL` / `http_write::session_wheel` 一一对应。流程是：
+ * 手机 `POST /api/sessions/:id/wheel` → Rust 校验权限与频率、发下面这个事件 → 这里
+ * 把「手机的会话 id」翻成「SSH 会话 id」，再交给 `terminalScroll.ts::scrollRemoteLines`
+ * 在桌面的 xterm 上合成滚轮。
+ *
+ * # 为什么只有这一层做映射，判定全在下游
+ *
+ * - **不判 agent 状态**（与输入相反）：滚轮不改远端输入框里的内容，它只动视图。用户
+ *   正在看历史的时候程序恰恰可能在跑工具，这时拦住「翻页」等于把功能关掉一半。
+ * - **不判能不能滚**：`buffer.type` 与 `mouseTrackingMode` 只有拿到 `Terminal` 才知道，
+ *   `resolveWheel` 是纯函数、手里没有终端实例。判定统一放在 `scrollRemoteLines`，
+ *   那里 `owner !== "forward"` 就直接丢弃——对 Claude Code（普通屏、不发鼠标追踪）
+ *   这就是「什么都不发生」，不会有滚轮序列跑进它的输入框。
+ * - **不回复、不报错**：滚轮可丢可合并。手机连点十次只该看到画面动，不该看到十句
+ *   「这个终端不支持」。
+ */
+
+/** Rust 发来「手机要翻页」的事件名（`mobile::EVENT_WHEEL`）。 */
+export const MOBILE_WHEEL_EVENT = "mobile:wheel-request";
+
+/** 一次请求最多合并几格。与 `session_wheel` 的 `clamp(1, 8)` 必须一致。 */
+export const MAX_WHEEL_STEPS = 8;
+
+/** 事件载荷（`http_write.rs::session_wheel` 里的 `emit_wheel`）。 */
+export interface MobileWheelRequest {
+  /** 手机会话 id = 标签的 `tabId`，**不是** SSH 的 `sessionId`。 */
+  sessionId: string;
+  label: string;
+  /** `-1` = 上翻（看更早的内容），`1` = 下翻。 */
+  direction: number;
+  steps: number;
+}
+
+/** 核对结论：能滚就带「往哪个 SSH 会话、滚几格」，不能滚就什么都不做。 */
+export type WheelResolution =
+  | { ok: true; sshSessionId: string; direction: -1 | 1; steps: number }
+  | { ok: false };
+
+/**
+ * 把手机的请求翻成「往哪个终端发几格滚轮」。
+ *
+ * 方向与格数都再校验一遍：Rust 已经查过，但这一层不能假设上游一定对——一个越界的
+ * `steps` 会变成「一步跨过整段历史」，在 TUI 里和按了 Home / End 没区别。
+ */
+export function resolveWheel(
+  request: Pick<MobileWheelRequest, "sessionId" | "direction" | "steps">,
+  sessions: readonly SshSessionRef[]
+): WheelResolution {
+  if (request.direction !== -1 && request.direction !== 1) return { ok: false };
+  const session = sessions.find((item) => item.tabId === request.sessionId);
+  if (!session || session.closedReason) return { ok: false };
+  const raw = Number(request.steps);
+  const steps = Math.min(Math.max(Number.isFinite(raw) ? Math.round(raw) : 1, 1), MAX_WHEEL_STEPS);
+  return { ok: true, sshSessionId: session.sessionId, direction: request.direction, steps };
+}

@@ -1,0 +1,1577 @@
+// @vitest-environment node
+import { existsSync, readFileSync } from "node:fs";
+import { JSDOM, VirtualConsole } from "jsdom";
+import { afterEach, expect, it, vi } from "vitest";
+
+/*
+ * 手机页（app.js）是不走构建、没有类型的普通脚本，tsc 帮不上忙。
+ * 这里把它真正跑起来：按 Rust 侧 `web::page()` 的拼法把四个源文件拼成页面，
+ * 放进一个独立的 jsdom 窗口（有自己的地址栏、存储、定时器），fetch 换成假的，
+ * 然后像用户一样点按钮、看页面文字。页面脚本的任何一处异常都会让界面停在半路，
+ * 所以每条用例最后都断言「没有脚本报错」。
+ */
+
+const DESKTOP = existsSync(new URL("../package.json", import.meta.url))
+  ? new URL("../", import.meta.url)
+  : new URL("../../", import.meta.url);
+const read = (rel: string) => readFileSync(new URL(rel, DESKTOP), "utf8");
+const CORE = read("src-tauri/mobile/web/core.js");
+const APP = read("src-tauri/mobile/web/app.js");
+/** 页面骨架：与 Rust 侧一致，`index.html` 的占位符换成样式与两段脚本。 */
+const PAGE = read("src-tauri/mobile/web/index.html")
+  .replace("/*__CCB_CSS__*/", read("src-tauri/mobile/web/app.css"))
+  .replace("/*__CCB_CORE__*/", CORE)
+  .replace("/*__CCB_APP__*/", APP)
+  .replace(/__CCB_ICON__/g, 'data:image/png;base64,' + readFileSync(new URL('public/icon.png', DESKTOP), 'base64'));
+const BODY = /<body>([\s\S]*?)<script>/.exec(PAGE)?.[1] ?? "";
+
+const TOKEN = "mb_" + "a".repeat(64);
+const KEY = "ccBridge.mobileToken";
+const LAN = "http://192.168.31.20:7825/";
+/** 外网入口的源：手机经隧道配对后，页面开在这儿。 */
+const TUNNEL = "https://abc-123.trycloudflare.com/";
+const TICKET = "ho_" + "t".repeat(27);
+const errors: string[] = [];
+const virtualConsole = new VirtualConsole();
+virtualConsole.on("jsdomError", (error: Error) => errors.push(String(error.stack || error.message)));
+virtualConsole.on("error", (...args: unknown[]) => errors.push(args.map(String).join(" ")));
+/** jsdom 不实现页面跳转，会把它当「未实现」报出来——正好拿来确认页面确实导航了。 */
+const navigated = () => errors.some((line) => line.includes("navigation"));
+/** 排除掉上面那条「跳转未实现」之后的报错：页面脚本自己的异常一条都不该有。 */
+const scriptErrors = () => errors.filter((line) => !line.includes("navigation"));
+
+interface Call {
+  path: string;
+  method: string;
+  auth?: string;
+  body?: unknown;
+}
+
+interface Bridge {
+  calls: Call[];
+  stateStatus: number;
+  offline: boolean;
+  permission: "approve" | "read";
+  /**
+   * `/api/pair/info` 报出来的主机名。电脑只对**拿着当前那张码**的人报它，
+   * 所以码不对或过期时是空串——`""` 用来模拟那种回包。
+   */
+  pairInfoName?: string;
+  /** 这枚令牌是为哪个入口发的。 */
+  entry: "tunnel" | "lan";
+  /** 电脑报出来的局域网地址；`null` = 电脑没开直连。 */
+  lanUrls: string[] | null;
+  /** 申请交接票的结果：200，或 409（电脑没开直连）。 */
+  handoffStatus: number;
+  /** 凭票领令牌的结果：200，或 410（票过期）。 */
+  redeemStatus: number;
+  /** `/api/state` 报出来的会话（电脑上开着的终端）。 */
+  sessions: Session[];
+  /** 会话记录接口的回答：按会话 id 与手机手里那份的版本号给。 */
+  transcript: (id: string, known?: string) => { status: number; body: unknown };
+  /** 审批接口的回答。 */
+  approval: { status: number; body: unknown };
+  /** 画面接口的回答：按会话 id 与手机手里那份的 `seq` 给。 */
+  terminal: (id: string, since?: string) => { status: number; body: unknown };
+  /** 发消息接口的回答。 */
+  input: { status: number; body: unknown };
+  /** 翻页接口的回答。 */
+  wheel: { status: number; body: unknown };
+  /** 历史接口的回答：按会话 id 与 `before`（手机手里那一屏的编号）给。 */
+  history: (id: string, before?: string) => { status: number; body: unknown };
+}
+
+interface Session {
+  id: string;
+  label: string;
+  server: string;
+  cwd: string | null;
+  connected: boolean;
+  agent: {
+    state: string;
+    kind: string | null;
+    app: string | null;
+    title: string | null;
+    msg: string | null;
+    progress: number | null;
+    approvalId?: string;
+  } | null;
+}
+
+const REV = "6ba7b810-9dad-11d1-80b4-00c04fd430c8:300:1000";
+const SESSIONS: Session[] = [
+  {
+    id: "t1",
+    label: "编译 NC 补丁",
+    server: "公司开发服务器",
+    cwd: "/workspace/nc",
+    connected: true,
+    agent: { state: "blocked", kind: "permission", app: "claude-code", title: null, msg: "查看本次变更的文件摘要", progress: null, approvalId: "approval-A" }
+  },
+  {
+    id: "t2",
+    label: "检查服务日志",
+    server: "预发布环境",
+    cwd: "/srv/app",
+    connected: true,
+    agent: { state: "working", kind: null, app: "claude-code", title: null, msg: null, progress: 40 }
+  }
+];
+const FIRST_TURN = {
+  prompt: "帮我核对这次补丁的改动，确认没有漏掉 SQL。",
+  reply: "已读取本次改动。我会先查看文件摘要，再逐项核对补丁与 SQL 清单。",
+  at: new Date(Date.now() - 60_000).toISOString(),
+  images: 0,
+  clipped: false
+};
+const SECOND_TURN = {
+  prompt: "顺便看一下迁移脚本。",
+  reply: "",
+  at: new Date(Date.now() - 30_000).toISOString(),
+  images: 2,
+  clipped: false
+};
+const ready = (rev: string, turns: unknown[], truncated = false) => ({
+  status: 200,
+  body: { status: "ready", rev, truncated, turns }
+});
+
+/**
+ * 一帧终端画面（与电脑端 `lib/terminalFrame.ts` 的 `FrameUpdate` 同构，Rust 侧原样透传）。
+ * 第一行普通文本；第二行开头是一个反色 span（Claude Code 的输入框/选中行就用它），
+ * 用来确认页面真的处理了反色，而不是只把字画出来。
+ */
+const SCREEN = {
+  seq: 7,
+  full: true,
+  cols: 40,
+  rows: 2,
+  changed: [0, 1],
+  lines: {
+    0: [[0, "$ claude", -1, -1, 0]],
+    1: [
+      [0, "> ", "#ff5555", -1, 16],
+      [2, "正在读取文件", "#ff5555", -1, 0]
+    ]
+  },
+  defaultFg: "#c0caf5",
+  defaultBg: "#1a1b26",
+  cursor: { x: 2, y: 1, visible: true }
+};
+
+const reply = (status: number, body: unknown) => ({
+  ok: status < 400,
+  status,
+  text: async () => JSON.stringify(body)
+});
+
+const open: JSDOM[] = [];
+afterEach(() => {
+  for (const dom of open.splice(0)) dom.window.close();
+  vi.restoreAllMocks();
+});
+
+/** 打开手机页。每个用例一个全新的窗口：地址栏、存储、定时器互不干扰。 */
+function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | "bar"; setup?: (bridge: Bridge) => void } = {}): {
+  dom: JSDOM;
+  bridge: Bridge;
+} {
+  errors.length = 0;
+  const dom = new JSDOM(PAGE, {
+    url: options.url ?? LAN,
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+    virtualConsole
+  });
+  open.push(dom);
+  const bridge: Bridge = {
+    calls: [],
+    stateStatus: 200,
+    offline: false,
+    permission: "approve",
+    entry: "lan",
+    lanUrls: [LAN.slice(0, -1)],
+    handoffStatus: 200,
+    redeemStatus: 200,
+    sessions: [],
+    transcript: () => ready(REV, [FIRST_TURN]),
+    approval: { status: 200, body: { status: "submitted" } },
+    terminal: () => ({ status: 200, body: SCREEN }),
+    input: { status: 200, body: { status: "sent" } },
+    wheel: { status: 200, body: { status: "forwarded" } },
+    // 默认没有历史：既覆盖「刚进会话还没攒」的真实状态，也让不关心历史的用例不受影响。
+    history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } })
+  };
+  // 页面脚本一执行就会发第一个请求：场景要先于它配好。
+  options.setup?.(bridge);
+  const win = dom.window;
+  win.fetch = vi.fn(async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+    bridge.calls.push({
+      path,
+      method: init?.method ?? "GET",
+      auth: init?.headers?.Authorization,
+      body: init?.body ? JSON.parse(init.body) : undefined
+    });
+    if (bridge.offline) throw new TypeError("Failed to fetch");
+    const device = { id: "d1", name: "iPhone · Safari", permission: bridge.permission, tail: "A7F2", expiresAtMs: 1 };
+    // 路由只看路径；查询串（配对码、`known`、`since`）由各分支自己解析。
+    const [, route = path] = /^([^?]*)/.exec(path) ?? [];
+    switch (route) {
+      case "/api/pair/info":
+        return reply(200, {
+          computerName: bridge.pairInfoName ?? "DESKTOP-7F3K2",
+          defaultPermission: bridge.permission
+        });
+      case "/api/pair":
+        return reply(200, { token: TOKEN, computerName: "DESKTOP-7F3K2", entry: bridge.entry, device });
+      case "/api/state":
+        return bridge.stateStatus === 200
+          ? reply(200, {
+              computerName: "DESKTOP-7F3K2",
+              device,
+              entry: bridge.entry,
+              // 只有经外网入口连着时，电脑才需要报局域网地址。
+              lan: bridge.entry === "tunnel" ? bridge.lanUrls : null,
+              sessions: bridge.sessions
+            })
+          : reply(bridge.stateStatus, { error: "unauthorized", message: "连接已失效，请重新扫码配对" });
+      case "/api/device/logout":
+        return reply(200, { ok: true });
+      case "/api/handoff":
+        return bridge.handoffStatus === 200
+          ? reply(200, { ticket: TICKET, lanUrl: bridge.lanUrls?.[0], expiresAtMs: Date.now() + 60_000 })
+          : reply(bridge.handoffStatus, {
+              error: bridge.handoffStatus === 401 ? "unauthorized" : "lan-offline",
+              message: "电脑没有开启「允许同一网络直连」，无法切换"
+            });
+      case "/api/lan-handoff":
+        return bridge.redeemStatus === 200
+          ? reply(200, { token: TOKEN, computerName: "DESKTOP-7F3K2", entry: "lan", device })
+          : reply(bridge.redeemStatus, { error: "handoff-expired", message: "交接票已过期" });
+      default: {
+        const approval = /^\/api\/sessions\/([^/?]+)\/approval$/.exec(path);
+        if (approval) return reply(bridge.approval.status, bridge.approval.body);
+        const terminal = /^\/api\/sessions\/([^/?]+)\/terminal(?:\?since=(\d+))?$/.exec(path);
+        if (terminal) {
+          const answer = bridge.terminal(decodeURIComponent(terminal[1]), terminal[2]);
+          return reply(answer.status, answer.body);
+        }
+        const input = /^\/api\/sessions\/([^/?]+)\/input$/.exec(path);
+        if (input) return reply(bridge.input.status, bridge.input.body);
+        const wheel = /^\/api\/sessions\/([^/?]+)\/wheel$/.exec(path);
+        if (wheel) return reply(bridge.wheel.status, bridge.wheel.body);
+        const history = /^\/api\/sessions\/([^/?]+)\/history(?:\?before=(.*))?$/.exec(path);
+        if (history) {
+          const answer = bridge.history(decodeURIComponent(history[1]), history[2]);
+          return reply(answer.status, answer.body);
+        }
+        const match = /^\/api\/sessions\/([^/?]+)\/transcript(?:\?known=(.*))?$/.exec(path);
+        if (!match) return reply(404, { error: "not-found", message: "not found" });
+        const answer = bridge.transcript(
+          decodeURIComponent(match[1]),
+          match[2] === undefined ? undefined : decodeURIComponent(match[2])
+        );
+        return reply(answer.status, answer.body);
+      }
+    }
+  });
+  // 状态轮询 5 秒一轮：缩短成 20 毫秒，好用例能在几十毫秒内看到好几轮。
+  const realSetTimeout = win.setTimeout.bind(win);
+  win.setTimeout = (fn: () => void, ms?: number, ...rest: unknown[]) => realSetTimeout(fn, ms === 5000 ? 20 : (ms ?? 0), ...rest);
+  // jsdom 没有布局，scrollTo 是「未实现」：页面换页时会调它回到顶部，这里给个空实现。
+  win.scrollTo = () => {};
+  if (options.token) win.localStorage.setItem(KEY, options.token);
+  if (options.panMode) win.localStorage.setItem("ccBridge.mobilePanMode", options.panMode);
+  win.eval(CORE);
+  win.eval(APP);
+  return { dom, bridge };
+}
+
+const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+const transcriptCalls = (bridge: Bridge) => bridge.calls.filter((call) => call.path.includes("/transcript"));
+/** 点会话列表里的某一行（按它的名字找）。 */
+async function openSession(dom: JSDOM, label: string) {
+  const row = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>("button.session")).find(
+    (candidate) => candidate.querySelector("b")?.textContent === label
+  );
+  if (!row) throw new Error(`找不到会话「${label}」`);
+  row.click();
+  await wait();
+}
+const text = (dom: JSDOM) => dom.window.document.getElementById("app")?.textContent ?? "";
+const buttons = (dom: JSDOM) => Array.from(dom.window.document.querySelectorAll("button"));
+async function clickLabel(dom: JSDOM, label: string) {
+  const button = buttons(dom).find(candidate => candidate.getAttribute('aria-label') === label);
+  if (!button) throw new Error('找不到入口：' + label);
+  button.click();
+  await wait();
+}
+async function click(dom: JSDOM, label: string) {
+  const button = buttons(dom).find((candidate) => candidate.textContent === label);
+  if (!button) throw new Error(`找不到按钮「${label}」，页面上有：${buttons(dom).map((b) => b.textContent).join(" / ")}`);
+  button.click();
+  await wait();
+}
+
+it("拼出来的页面与 Rust 侧一致：样式和两段脚本都内联，没有残留占位符", () => {
+  expect(PAGE).not.toContain("/*__CCB_");
+  expect(PAGE.match(/<script>/g)).toHaveLength(2);
+  expect(BODY).toContain('id="app"');
+});
+
+it('单屏升级：顶栏使用原品牌图标，正式页面没有 B 占位或演示数据', async () => {
+  const { dom } = openPhone({ token: TOKEN });
+  await wait();
+  const logo = dom.window.document.querySelector<HTMLImageElement>('.brand');
+  expect(logo?.alt).toBe('CC Bridge');
+  expect(text(dom)).not.toContain('示例数据');
+  expect(dom.window.document.querySelector('.mark')).toBeNull();
+  expect(dom.window.document.querySelector('.session-list')).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('搜索与筛选在轮询更新时保留输入节点、焦点和目录查询', async () => {
+  const { dom, bridge } = openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
+  await wait();
+  const input = dom.window.document.querySelector<HTMLInputElement>('[aria-label="搜索手机会话"]');
+  expect(input).not.toBeNull();
+  input!.focus(); input!.value='/srv/app';
+  input!.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  expect(dom.window.document.querySelectorAll('button.session')).toHaveLength(1);
+  bridge.sessions = [...SESSIONS,{...SESSIONS[1],id:'t3',label:'另一个日志会话'}];
+  await wait(100);
+  expect(dom.window.document.querySelector('[aria-label="搜索手机会话"]')).toBe(input);
+  expect(dom.window.document.activeElement).toBe(input);
+  expect(input!.value).toBe('/srv/app');
+  expect(dom.window.document.querySelectorAll('button.session')).toHaveLength(2);
+  input!.value='';input!.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  await clickLabel(dom,'筛选待审批会话');
+  expect(dom.window.document.querySelectorAll('button.session')).toHaveLength(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('审批是独立视图，离线时无法提交，恢复后仍停在审批视图', async () => {
+  const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
+  await wait();await openSession(dom,'编译 NC 补丁');
+  expect(dom.window.document.querySelector('.message-list')).not.toBeNull();
+  expect(dom.window.document.querySelector('.approval')).toBeNull();
+  await clickLabel(dom,'查看待审批操作');
+  expect(dom.window.document.querySelector('.approval')).not.toBeNull();
+  bridge.offline=true;await wait(100);
+  expect(buttons(dom).find(b=>b.textContent==='允许一次')?.disabled).toBe(true);
+  expect(buttons(dom).find(b=>b.textContent==='拒绝')?.disabled).toBe(true);
+  expect(bridge.calls.filter(c=>c.path.endsWith('/approval'))).toHaveLength(0);
+  bridge.offline=false;await wait(100);
+  expect(dom.window.document.querySelector('.approval')).not.toBeNull();
+  expect(buttons(dom).find(b=>b.textContent==='允许一次')?.disabled).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('退出需要确认；取消不请求接口并把焦点还给退出按钮', async () => {
+  const {dom,bridge}=openPhone({token:TOKEN});await wait();
+  await clickLabel(dom,'查看当前连接');await click(dom,'退出此设备');
+  expect(dom.window.document.querySelector('[role="alertdialog"]')).not.toBeNull();
+  expect(bridge.calls.some(c=>c.path==='/api/device/logout')).toBe(false);
+  await click(dom,'保留连接');
+  expect(dom.window.document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(dom.window.document.activeElement?.textContent).toContain('退出此设备');
+  await click(dom,'退出此设备');await click(dom,'确认退出');
+  expect(bridge.calls.filter(c=>c.path==='/api/device/logout')).toHaveLength(1);
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("扫码进入：核对电脑与权限 → 确认连接 → 进入会话页，地址栏里的配对码被抹掉", async () => {
+  const { dom, bridge } = openPhone({ url: `${LAN}pair/#code=the-code` });
+  await wait();
+  expect(text(dom)).toContain("连接到这台电脑");
+  expect(text(dom)).toContain("DESKTOP-7F3K2");
+  expect(text(dom)).toContain("允许或拒绝单次审批");
+
+  await click(dom, "确认连接");
+  const pair = bridge.calls.find((call) => call.path === "/api/pair");
+  expect(pair).toMatchObject({ method: "POST", body: { code: "the-code" } });
+  // 配对请求不带令牌：那时还没有令牌，身份全在码里。
+  expect(pair?.auth).toBeUndefined();
+  expect(text(dom)).toContain("会话");
+  expect(text(dom)).toContain("暂无会话");
+  expect(dom.window.localStorage.getItem(KEY)).toBe(TOKEN);
+  expect(dom.window.location.hash).toBe("");
+  // 之后的状态请求带着令牌。
+  expect(bridge.calls.filter((call) => call.path === "/api/state").every((call) => call.auth === `Bearer ${TOKEN}`)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+it("只读权限的配对页如实说「不允许提交审批」", async () => {
+  const { dom } = openPhone({ url: `${LAN}pair/#code=c`, setup: (bridge) => { bridge.permission = "read"; } });
+  await wait();
+  expect(text(dom)).toContain("不允许提交审批");
+  expect(errors).toEqual([]);
+});
+
+it("没有配对码也没有令牌：请用户从电脑扫码，一个请求都不发", async () => {
+  const { dom, bridge } = openPhone();
+  await wait();
+  expect(text(dom)).toContain("请从电脑扫码打开");
+  expect(bridge.calls).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+it("已配对的手机直接打开就是会话页；进「当前连接」再返回，轮询不会把页面顶回去", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN });
+  await wait();
+  expect(text(dom)).toContain("会话");
+  await clickLabel(dom, "查看当前连接");
+  expect(text(dom)).toContain("当前连接");
+  expect(text(dom)).toContain("iPhone · Safari");
+  // 在这一页停一会儿：状态轮询跑了好几轮，页面应当原地不动。
+  await wait(150);
+  expect(text(dom)).toContain("当前连接");
+  expect(bridge.calls.filter((call) => call.path === "/api/state").length).toBeGreaterThan(2);
+  await clickLabel(dom, "返回会话列表");
+  expect(text(dom)).toContain("会话");
+  expect(errors).toEqual([]);
+});
+
+it("退出：带上令牌请求注销，清掉本机令牌，停在「已退出此设备」", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN });
+  await wait();
+  await clickLabel(dom, "查看当前连接");
+  await click(dom, "退出此设备");
+  await click(dom, "确认退出");
+  const logout = bridge.calls.find((call) => call.path === "/api/device/logout");
+  expect(logout).toMatchObject({ method: "POST", auth: `Bearer ${TOKEN}` });
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  expect(text(dom)).toContain("已退出此设备");
+  expect(errors).toEqual([]);
+});
+
+it("联系不上电脑：说明情况并给出重试；恢复后重试能进会话页", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.offline = true; } });
+  await wait();
+  expect(text(dom)).toContain("联系不上电脑");
+  bridge.offline = false;
+  await click(dom, "重试");
+  expect(text(dom)).toContain("会话");
+  expect(errors).toEqual([]);
+});
+
+it("打开时令牌已失效（被撤销或过期）：清掉令牌、说明是设备被断开，不再反复请求", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.stateStatus = 401; } });
+  await wait();
+  expect(text(dom)).toContain("此设备已断开");
+  expect(text(dom)).toContain("已在电脑端被撤销");
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  const seen = bridge.calls.length;
+  await wait(120);
+  expect(bridge.calls.length).toBe(seen);
+  expect(errors).toEqual([]);
+});
+
+it("页面开着的时候被撤销：下一轮状态就说明断开，并停止轮询", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN });
+  await wait();
+  expect(text(dom)).toContain("会话");
+  bridge.stateStatus = 401;
+  await wait(150);
+  expect(text(dom)).toContain("此设备已断开");
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  const seen = bridge.calls.length;
+  await wait(120);
+  expect(bridge.calls.length).toBe(seen);
+  expect(errors).toEqual([]);
+});
+
+it("令牌失效但地址栏里带着新码：直接接着配对，不用先看到断开页", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, url: `${LAN}pair/#code=fresh`, setup: (b) => { b.stateStatus = 401; } });
+  await wait();
+  expect(text(dom)).toContain("连接到这台电脑");
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  expect(bridge.calls.some((call) => call.path.startsWith("/api/pair/info"))).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+it("配对页问「这是哪台电脑」时把码带上：电脑只对拿着当前码的人报主机名", async () => {
+  const { dom, bridge } = openPhone({ url: `${LAN}pair/#code=fresh` });
+  await wait();
+  expect(text(dom)).toContain("DESKTOP-7F3K2");
+  const asked = bridge.calls.find((call) => call.path.startsWith("/api/pair/info"));
+  expect(asked?.path).toBe("/api/pair/info?code=fresh");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("码不对或已过期（电脑回空主机名）：确认页不出现空白，写「这台电脑」", async () => {
+  const { dom } = openPhone({
+    url: `${LAN}pair/#code=stale`,
+    setup: (bridge) => {
+      bridge.pairInfoName = "";
+    }
+  });
+  await wait();
+  const name = dom.window.document.querySelector(".computer b");
+  expect(name?.textContent).toBe("这台电脑");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("已经配对过的手机又扫了一次：令牌有效就直接进会话页，并抹掉地址栏里的码", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, url: `${LAN}pair/#code=another` });
+  await wait();
+  expect(text(dom)).toContain("会话");
+  expect(dom.window.location.hash).toBe("");
+  expect(bridge.calls.some((call) => call.path === "/api/pair")).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+// ── 外网入口 → 局域网直连的切换（方案 §十四）──────────────────────
+
+it("经外网入口连着、电脑开了直连：给出「切换到直连」；点切换就申请交接票并跳去局域网地址", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+    }
+  });
+  await wait();
+  await clickLabel(dom,"查看当前连接");
+  expect(text(dom)).toContain("手机与电脑需在同一 Wi-Fi");
+  expect(text(dom)).toContain("已连接");
+  expect(dom.window.document.querySelector('.connection-label')?.textContent).toBe("已连接");
+  expect(navigated()).toBe(false);
+
+  await click(dom, "切换为同一网络直连");
+  const handoff = bridge.calls.find((call) => call.path === "/api/handoff");
+  expect(handoff).toMatchObject({ method: "POST", auth: `Bearer ${TOKEN}` });
+  // 跳去哪个地址由 core.js 的 handoffUrl 拼（那边单测）；这里只确认页面确实导航了。
+  expect(navigated()).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("电脑没开直连、或手机本来就在直连上：不画切换卡片", async () => {
+  const off = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+      b.lanUrls = null;
+    }
+  });
+  await wait();
+  await clickLabel(off.dom,"查看当前连接");
+  expect(text(off.dom)).toContain("外网连接");
+  expect(text(off.dom)).not.toContain("切换为同一网络直连");
+  expect(off.bridge.calls.some((call) => call.path === "/api/handoff")).toBe(false);
+
+  const lan = openPhone({ token: TOKEN });
+  await wait();
+  await clickLabel(lan.dom, "查看当前连接");
+  expect(text(lan.dom)).not.toContain("切换为同一网络直连");
+  expect(text(lan.dom)).toContain("直连");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("电脑中途关掉直连：下一轮状态之后卡片消失", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+    }
+  });
+  await wait();
+  await clickLabel(dom,"查看当前连接");
+  expect(text(dom)).toContain("切换为同一网络直连");
+  bridge.lanUrls = null;
+  await wait(150);
+  expect(text(dom)).not.toContain("切换为同一网络直连");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("带着交接票打开局域网地址：凭票领令牌，直接进会话页，地址栏里的票被抹掉", async () => {
+  const { dom, bridge } = openPhone({ url: `${LAN}pair/#handoff=${TICKET}` });
+  await wait();
+  const redeem = bridge.calls.find((call) => call.path === "/api/lan-handoff");
+  expect(redeem).toMatchObject({ method: "POST", body: { ticket: TICKET } });
+  // 票本身就是凭证：这个请求不带令牌。
+  expect(redeem?.auth).toBeUndefined();
+  expect(text(dom)).toContain("会话");
+  expect(text(dom)).toContain("直连");
+  expect(dom.window.localStorage.getItem(KEY)).toBe(TOKEN);
+  expect(dom.window.location.hash).toBe("");
+  await clickLabel(dom, "查看当前连接");
+  expect(text(dom)).toContain("同一网络直连");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("交接票过期：说清楚原因，不提供「重试」（再交同一张票没有意义）；网络抖动才给重试", async () => {
+  const expired = openPhone({ url: `${LAN}pair/#handoff=${TICKET}`, setup: (b) => { b.redeemStatus = 410; } });
+  await wait();
+  expect(text(expired.dom)).toContain("无法切换到直连");
+  expect(text(expired.dom)).toContain("已过期");
+  expect(buttons(expired.dom).map((button) => button.textContent)).not.toContain("重试");
+  expect(expired.dom.window.localStorage.getItem(KEY)).toBeNull();
+  expect(expired.bridge.calls.filter((call) => call.path === "/api/lan-handoff")).toHaveLength(1);
+
+  const flaky = openPhone({ url: `${LAN}pair/#handoff=${TICKET}`, setup: (b) => { b.offline = true; } });
+  await wait();
+  expect(text(flaky.dom)).toContain("无法切换到直连");
+  flaky.bridge.offline = false;
+  await click(flaky.dom, "重试");
+  expect(text(flaky.dom)).toContain("会话");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("切换没成功：原因写在卡片下面，按钮恢复、还能再试", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+      b.handoffStatus = 409;
+    }
+  });
+  await wait();
+  await clickLabel(dom,"查看当前连接");
+  await click(dom, "切换为同一网络直连");
+  expect(text(dom)).toContain("没有开启「允许同一网络直连」");
+  expect(navigated()).toBe(false);
+  expect(buttons(dom).map((button) => button.textContent)).toContain("重试直连");
+
+  bridge.handoffStatus = 200;
+  await click(dom, "重试直连");
+  expect(navigated()).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("点切换时外网那侧的令牌已失效：显示「此设备已断开」，不跳转", async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+      b.handoffStatus = 401;
+    }
+  });
+  await wait();
+  await clickLabel(dom,"查看当前连接");
+  await click(dom, "切换为同一网络直连");
+  expect(text(dom)).toContain("此设备已断开");
+  expect(dom.window.localStorage.getItem(KEY)).toBeNull();
+  expect(navigated()).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+// ── 会话列表与会话页（只读的会话记录）──────────────────────────────
+
+it("会话列表：电脑上开着的每个终端一行——名字、服务器与目录、它此刻的状态", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = [
+        ...SESSIONS,
+        { id: "t3", label: "断了的标签", server: "跳板机", cwd: null, connected: false, agent: null },
+        { id: "t4", label: "普通 shell", server: "本机", cwd: "/home/dev", connected: true, agent: null }
+      ];
+    }
+  });
+  await wait();
+  const page = text(dom);
+  expect(page).toContain("4 个");
+  expect(page).toContain("编译 NC 补丁");
+  expect(page).toContain("公司开发服务器");
+  expect(page).toContain("/workspace/nc");
+  expect(page).toContain("等你确认权限");
+  expect(page).toContain("检查服务日志");
+  expect(page).toContain("处理中 40%");
+  expect(page).toContain("连接已断开");
+  expect(page).toContain("Claude Code 未上报状态");
+  expect(page).not.toContain("暂无会话");
+  // 列表页只问状态，不读任何记录。
+  expect(bridge.calls.some((call) => call.path === "/api/state")).toBe(true);
+  expect(transcriptCalls(bridge)).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("点开一个会话：带着令牌读记录，画出目录、发言、回复与状态卡；之后每轮带着版本号来问", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.transcript = (_id, known) =>
+        known === REV ? { status: 200, body: { status: "unchanged" } } : ready(REV, [FIRST_TURN]);
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+
+  const first = transcriptCalls(bridge)[0];
+  expect(first).toMatchObject({ method: "GET", auth: `Bearer ${TOKEN}` });
+  expect(first.path).toBe("/api/sessions/t1/transcript");
+  const page = text(dom);
+  expect(page).toContain("/workspace/nc");
+  expect(page).toContain(FIRST_TURN.prompt);
+  expect(page).toContain(FIRST_TURN.reply);
+  expect(buttons(dom).find(button => button.getAttribute('aria-label') === '查看待审批操作')?.textContent).toContain("待审批 1");
+  await clickLabel(dom,"查看待审批操作");
+  expect(text(dom)).toContain("查看本次变更的文件摘要");
+  await clickLabel(dom,"查看会话记录");
+  // 权限确认现在由审批卡承接（不再只是一句「请到电脑前确认」）。
+  expect(dom.window.document.querySelector('[aria-label="查看待审批操作"]')).not.toBeNull();
+  expect(page).toContain("提问于 ");
+  expect(page).not.toContain("正在读取会话记录");
+
+  await wait(120);
+  const calls = transcriptCalls(bridge);
+  expect(calls[calls.length - 1]?.path).toBe(`/api/sessions/t1/transcript?known=${encodeURIComponent(REV)}`);
+  // 没变就不重画：用户选中的文字、滚动位置都还在。
+  const bubble = dom.window.document.querySelector(".bubble");
+  await wait(120);
+  expect(dom.window.document.querySelector(".bubble")).toBe(bubble);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("记录长了就往后接：新的一轮接在后面，看过的不挪位；最后一轮的回复边做边长就跟着更新", async () => {
+  let rev = REV;
+  let answer = ready(REV, [FIRST_TURN]);
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.transcript = (_id, known) =>
+        known === rev ? { status: 200, body: { status: "unchanged" } } : answer;
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  expect(text(dom)).toContain(FIRST_TURN.reply);
+
+  // 远端多了一轮：这一轮还没有文字回复、带着两张图片。
+  rev = "6ba7b810-9dad-11d1-80b4-00c04fd430c8:900:4000";
+  answer = ready(rev, [FIRST_TURN, SECOND_TURN]);
+  await wait(120);
+  let page = text(dom);
+  expect(page.indexOf(FIRST_TURN.prompt)).toBeLessThan(page.indexOf(SECOND_TURN.prompt));
+  expect(page).toContain("2 张图片");
+  expect(page).toContain("这一轮还没有文字回复");
+  const calls = transcriptCalls(bridge);
+  expect(calls[calls.length - 1]?.path).toBe(`/api/sessions/t1/transcript?known=${encodeURIComponent(rev)}`);
+
+  // 最后一轮的回复长出来了：换掉那一轮，前面的原样。
+  rev = "6ba7b810-9dad-11d1-80b4-00c04fd430c8:1500:4000";
+  answer = ready(rev, [FIRST_TURN, { ...SECOND_TURN, reply: "迁移脚本没有问题。", clipped: true }], true);
+  await wait(120);
+  page = text(dom);
+  expect(page).toContain("迁移脚本没有问题。");
+  expect(page).not.toContain("这一轮还没有文字回复");
+  expect(page).toContain("内容较长");
+  expect(page).toContain("仅显示最近记录");
+  expect(page.split(FIRST_TURN.prompt)).toHaveLength(2);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("远端换了新会话（比如在终端里 /clear 过）：不接着旧的，整份换成新的", async () => {
+  let rev = REV;
+  let answer = ready(REV, [FIRST_TURN]);
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.transcript = (_id, known) =>
+        known === rev ? { status: 200, body: { status: "unchanged" } } : answer;
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  expect(text(dom)).toContain(FIRST_TURN.prompt);
+
+  rev = "11111111-2222-3333-4444-555555555555:120:9000";
+  answer = ready(rev, [SECOND_TURN]);
+  await wait(120);
+  expect(text(dom)).not.toContain(FIRST_TURN.prompt);
+  expect(text(dom)).toContain(SECOND_TURN.prompt);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("读不到记录时各说各的：还不知道目录、目录下没有记录、记录目录不让读、服务器连不上", async () => {
+  const noCwd = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = [{ id: "t9", label: "新开的终端", server: "开发机", cwd: null, connected: true, agent: null }];
+      b.transcript = () => ({ status: 200, body: { status: "unavailable", reason: "no-cwd" } });
+    }
+  });
+  await wait();
+  await openSession(noCwd.dom, "新开的终端");
+  expect(text(noCwd.dom)).toContain("还不知道这个终端的工作目录");
+  expect(text(noCwd.dom)).not.toContain("正在读取会话记录");
+
+  const notFound = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = [{ id: "t8", label: "普通 shell", server: "开发机", cwd: "/home/dev", connected: true, agent: null }];
+      b.transcript = () => ({ status: 200, body: { status: "unavailable", reason: "not-found" } });
+    }
+  });
+  await wait();
+  await openSession(notFound.dom, "普通 shell");
+  expect(text(notFound.dom)).toContain("这个目录下还没有 Claude Code 的会话记录");
+  // 没有状态可转述时不出状态卡。
+  expect(notFound.dom.window.document.querySelector(".status")).toBeNull();
+
+  // 这台机器上 Claude Code 以另一个账号运行、projects 700：重试不会好，不能承诺自动重试。
+  const denied = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = [{ id: "t7", label: "服务账号终端", server: "开发机", cwd: null, connected: true, agent: null }];
+      b.transcript = () => ({ status: 200, body: { status: "unavailable", reason: "denied" } });
+    }
+  });
+  await wait();
+  await openSession(denied.dom, "服务账号终端");
+  const deniedPage = text(denied.dom);
+  expect(deniedPage).toContain("不允许读取");
+  expect(deniedPage).not.toContain("稍后会自动重试");
+
+  const unreachable = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.transcript = () => ({
+        status: 502,
+        body: { error: "remote-unavailable", message: "暂时读不到这台服务器上的会话记录" }
+      });
+    }
+  });
+  await wait();
+  await openSession(unreachable.dom, "编译 NC 补丁");
+  const page = text(unreachable.dom);
+  expect(page).toContain("暂时读不到这台服务器上的会话记录");
+  // 🔴 SFTP 错误原文不再回手机（可能含远端路径与用户名），页面上不该出现它。
+  expect(page).not.toContain("未找到 SSH 连接");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("返回列表后不再读记录；终端在电脑上被关掉后，会话页自己回到列表", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  expect(transcriptCalls(bridge).length).toBeGreaterThan(0);
+  await clickLabel(dom, "返回会话列表");
+  expect(text(dom)).toContain("会话");
+  const seen = transcriptCalls(bridge).length;
+  await wait(120);
+  expect(transcriptCalls(bridge).length).toBe(seen);
+
+  await openSession(dom, "编译 NC 补丁");
+  expect(text(dom)).toContain(FIRST_TURN.prompt);
+  bridge.sessions = [SESSIONS[1]];
+  bridge.transcript = () => ({ status: 404, body: { error: "session-not-found", message: "这个会话已经不在了" } });
+  await wait(150);
+  const page = text(dom);
+  expect(page).toContain("会话");
+  expect(page).not.toContain(FIRST_TURN.prompt);
+  expect(page).toContain("检查服务日志");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("会话在等权限确认：显示要确认的事与两个按钮，点「允许一次」提交 allow", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await clickLabel(dom,"查看待审批操作");
+
+  expect(text(dom)).toContain("操作确认");
+  expect(text(dom)).toContain(SESSIONS[0].agent!.msg!);
+  // 只是打开页面不该提交任何东西。
+  expect(bridge.calls.filter((call) => call.path.includes("/approval"))).toHaveLength(0);
+
+  await click(dom, "允许一次");
+  const sent = bridge.calls.filter((call) => call.path === "/api/sessions/t1/approval");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({
+    method: "POST",
+    auth: `Bearer ${TOKEN}`,
+    body: { action: "allow", approvalId: "approval-A" }
+  });
+  expect(text(dom)).toContain("已允许本次操作");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("点「拒绝」提交 deny", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await clickLabel(dom,"查看待审批操作");
+  await click(dom, "拒绝");
+
+  const sent = bridge.calls.filter((call) => call.path === "/api/sessions/t1/approval");
+  expect(sent[0]).toMatchObject({ body: { action: "deny", approvalId: "approval-A" } });
+  expect(text(dom)).toContain("已拒绝本次操作");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("只读权限：两个按钮都不可用，并说明要在电脑上处理", async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (bridge) => {
+      bridge.permission = "read";
+      bridge.sessions = SESSIONS;
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await clickLabel(dom,"查看待审批操作");
+
+  expect(text(dom)).toContain("只读设备，请在电脑上审批");
+  const allow = buttons(dom).find((button) => button.textContent === "允许一次") as
+    | HTMLButtonElement
+    | undefined;
+  const deny = buttons(dom).find((button) => button.textContent === "拒绝") as
+    | HTMLButtonElement
+    | undefined;
+  expect(allow?.disabled).toBe(true);
+  expect(deny?.disabled).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("提交时电脑说「已经结束了」：把电脑给的原因显示在审批卡上", async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (bridge) => {
+      bridge.sessions = SESSIONS;
+      bridge.approval = {
+        status: 409,
+        body: { error: "not-waiting", message: "这个终端已经断开，请在电脑上确认" }
+      };
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await clickLabel(dom,"查看待审批操作");
+  await click(dom, "允许一次");
+
+  expect(text(dom)).toContain("这个终端已经断开，请在电脑上确认");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('审批结果保留原操作，电脑恢复工作后出现的新请求可以继续审批', async () => {
+  const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
+  await wait();await openSession(dom,'编译 NC 补丁');await clickLabel(dom,'查看待审批操作');
+  await click(dom,'允许一次');
+  bridge.sessions=SESSIONS.map(session=>session.id==='t1' ? {...session,agent:{...session.agent!,state:'working',kind:null,msg:null}} : session);
+  await wait(100);
+  expect(text(dom)).toContain('已允许本次操作');
+  expect(dom.window.document.querySelector('.operation pre')?.textContent).toBe(SESSIONS[0].agent!.msg);
+  bridge.sessions=SESSIONS.map(session=>session.id==='t1' ? {...session,agent:{...session.agent!,msg:'请确认另一项真实操作',approvalId:'approval-B'}} : session);
+  await wait(100);
+  expect(text(dom)).not.toContain('已允许本次操作');
+  expect(dom.window.document.querySelector('.operation pre')?.textContent).toBe('请确认另一项真实操作');
+  await click(dom,'拒绝');
+  expect(bridge.calls.filter(call=>call.path.endsWith('/approval')).map(call=>call.body)).toEqual([
+    {action:'allow',approvalId:'approval-A'},
+    {action:'deny',approvalId:'approval-B'}
+  ]);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('停留在审批页时权限被改成只读，下一轮立即禁用提交', async () => {
+  const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
+  await wait();await openSession(dom,'编译 NC 补丁');await clickLabel(dom,'查看待审批操作');
+  bridge.permission='read';await wait(100);
+  expect(buttons(dom).find(button=>button.textContent==='允许一次')?.disabled).toBe(true);
+  expect(buttons(dom).find(button=>button.textContent==='拒绝')?.disabled).toBe(true);
+  expect(text(dom)).toContain('只读设备，请在电脑上审批');
+  expect(bridge.calls.filter(call=>call.path.endsWith('/approval'))).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 页面里的纯逻辑（`core.js` 挂在 `window.CCB`，这里只取画面要用到的那几个）。 */
+interface TerminalView {
+  seq: number;
+  cols: number;
+  rows: number;
+  lines: Record<number, unknown[]>;
+  defaultFg: string;
+  defaultBg: string;
+  cursor: { x: number; y: number; visible: boolean };
+  error: string;
+}
+interface MobileCore {
+  emptyTerminal(): TerminalView;
+  applyFrame(view: TerminalView, frame: unknown): boolean;
+  lineText(spans: unknown[]): string;
+  normalizePanMode(value: string | null): "swipe" | "bar";
+  swipeIntent(down: boolean, atTop: boolean, atBottom: boolean, canScroll: boolean): -1 | 0 | 1;
+}
+const coreOf = (dom: JSDOM) => (dom.window as unknown as { CCB: MobileCore }).CCB;
+
+it('画面：按 spans 画出终端一屏，反色与光标都落在正确的位置', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (bridge) => { bridge.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, '编译 NC 补丁');
+  await click(dom, '画面');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame');
+  expect(frame).not.toBeNull();
+  // 底色跟电脑端的终端主题走：主题是浅色的人不该看到一块黑底。
+  expect(frame!.style.backgroundColor).toBe('rgb(26, 27, 38)');
+  const lines = frame!.querySelectorAll('.term-line');
+  expect(lines).toHaveLength(2);
+  expect(lines[0].textContent).toBe('$ claude');
+  // 反色 span 要把前景背景真的换过来，否则看着只是「换了字色」。
+  const inverted = lines[1].querySelector<HTMLElement>('span');
+  expect(inverted!.style.color).toBe('rgb(26, 27, 38)');
+  expect(inverted!.style.backgroundColor).toBe('rgb(255, 85, 85)');
+  // 光标画在它所在那一行，按列定位（等宽字体下一格就是一个 ch）。
+  expect(lines[0].querySelector('.term-caret')).toBeNull();
+  const caret = lines[1].querySelector<HTMLElement>('.term-caret');
+  expect(caret).not.toBeNull();
+  expect(caret!.style.left).toBe('2ch');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('画面还没推上来时只说正在获取，不当成故障', async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (bridge) => {
+      bridge.sessions = SESSIONS;
+      bridge.terminal = () => ({ status: 404, body: { error: 'screen-unavailable', message: '还没画面' } });
+    }
+  });
+  await wait();
+  await openSession(dom, '编译 NC 补丁');
+  await click(dom, '画面');
+  expect(text(dom)).toContain('正在获取画面…');
+  // 刚打开标签时电脑端还没推第一帧：这不是错误，不该弹红字。
+  expect(dom.window.document.querySelector('.msg.bad')).toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('applyFrame：unchanged 一个字段都不动，整屏替换会清掉旧行', () => {
+  const { dom } = openPhone({ token: TOKEN });
+  const core = coreOf(dom);
+  const view = core.emptyTerminal();
+  expect(core.applyFrame(view, SCREEN)).toBe(true);
+  expect(view.rows).toBe(2);
+  expect(core.lineText(view.lines[1])).toBe('> 正在读取文件');
+
+  // 服务端回 unchanged 时页面不该重画：30 行 DOM 重建不该在静止时发生。
+  expect(core.applyFrame(view, { seq: 7, unchanged: true })).toBe(false);
+  expect(core.applyFrame(view, undefined)).toBe(false);
+
+  // 尺寸变小：整屏替换后旧的第二行必须消失，否则缩窄后还挂着一条长行。
+  expect(core.applyFrame(view, {
+    seq: 8, full: true, cols: 30, rows: 1, changed: [0],
+    lines: { 0: [['y']] }, defaultFg: '#fff', defaultBg: '#000',
+    cursor: { x: 0, y: 0, visible: true }
+  })).toBe(true);
+  expect(view.rows).toBe(1);
+  expect(view.lines[1]).toBeUndefined();
+});
+
+it('画面：轮询只在「画面」这一页上跑', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, '编译 NC 补丁');
+  // 默认落在「记录」，不该有任何画面请求。
+  expect(bridge.calls.filter((call) => call.path.includes('/terminal'))).toHaveLength(0);
+  await click(dom, '画面');
+  expect(bridge.calls.filter((call) => call.path.includes('/terminal'))).toHaveLength(1);
+  // 切回「记录」后请求不再增加（定时器已停）。
+  await click(dom, '记录');
+  const before = bridge.calls.filter((call) => call.path.includes('/terminal')).length;
+  await wait(120);
+  expect(bridge.calls.filter((call) => call.path.includes('/terminal')).length).toBe(before);
+  expect(scriptErrors()).toEqual([]);
+});
+
+/* ── 底部输入条（批 B：手机往终端发一句话）──────────────────────── */
+
+/** 空闲的会话：输入条该能按。 */
+const IDLE_SESSIONS: Session[] = [
+  {
+    id: "t3",
+    label: "重构导出模块",
+    server: "公司开发服务器",
+    cwd: "/workspace/nc",
+    connected: true,
+    agent: { state: "idle", kind: null, app: "claude-code", title: null, msg: null, progress: null }
+  }
+];
+/** 从没上报过 OSC 7501 的会话（Claude Code 不一定实现）。 */
+const SILENT_SESSIONS: Session[] = [{ ...IDLE_SESSIONS[0], label: "静默终端", agent: null }];
+
+/** 输入条在 `#app` 之外（页面每 2 秒重画都不会碰它），所以要单独取。 */
+const composeOf = (dom: JSDOM) => {
+  const node = dom.window.document.getElementById("compose");
+  if (!node) throw new Error("页面上没有 #compose");
+  return node;
+};
+const composeField = (dom: JSDOM) => composeOf(dom).querySelector<HTMLInputElement>("input")!;
+const composeSend = (dom: JSDOM) => composeOf(dom).querySelector<HTMLButtonElement>("button")!;
+/** 在输入框里打字。 */
+async function type(dom: JSDOM, value: string) {
+  const field = composeField(dom);
+  field.value = value;
+  field.dispatchEvent(new dom.window.Event("input"));
+  await wait();
+}
+
+it("空闲时能发一句话：整句提交、拿到回话后清空，并立刻拉一帧", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = IDLE_SESSIONS; } });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  expect(composeOf(dom).hidden).toBe(false);
+  expect(composeField(dom).disabled).toBe(false);
+
+  // 切到「画面」再发：那一页才会在发送后立刻补一帧（记录页不需要画面）。
+  await click(dom, "画面");
+  await type(dom, "看下 lint 报错");
+  const frames = bridge.calls.filter((call) => call.path.includes("/terminal")).length;
+  composeSend(dom).click();
+  await wait();
+
+  const call = bridge.calls.find((entry) => entry.path.endsWith("/input"));
+  expect(call?.method).toBe("POST");
+  // 整句一次性提交：中间不做逐字符写入（那会让半句话卡在 TUI 输入框里）。
+  expect(call?.body).toMatchObject({ text: "看下 lint 报错" });
+  const operationId = (call?.body as { operationId?: unknown } | undefined)?.operationId;
+  expect(typeof operationId).toBe("string");
+  expect((operationId as string).length).toBeGreaterThanOrEqual(16);
+  expect(composeOf(dom).textContent).toContain("已发送");
+  expect(composeField(dom).value).toBe("");
+  // 发送成功后不等 2 秒那一拍，立刻要一帧，用户才能看到它出现。
+  expect(bridge.calls.filter((entry) => entry.path.includes("/terminal")).length).toBeGreaterThan(frames);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("正在干活或卡在确认时输入条置灰，点了也不会发请求", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  // t2 = working
+  await openSession(dom, "检查服务日志");
+  expect(composeField(dom).disabled).toBe(true);
+  expect(composeOf(dom).textContent).toContain("还在干活");
+  composeSend(dom).click();
+  await wait();
+  expect(bridge.calls.filter((entry) => entry.path.endsWith("/input"))).toHaveLength(0);
+
+  // t1 = blocked:permission
+  await clickLabel(dom, "返回会话列表");
+  await openSession(dom, "编译 NC 补丁");
+  expect(composeField(dom).disabled).toBe(true);
+  expect(composeOf(dom).textContent).toContain("确认权限");
+  expect(scriptErrors()).toEqual([]);
+});
+
+/**
+ * 没有状态上报时**不置灰**，只提示。
+ *
+ * 这条一度写成置灰。真机上想清楚后改了：Claude Code 不一定上报 OSC 7501，
+ * 一律禁止等于这个功能在这类机器上不存在；而「整句 + 回车」一次性写入
+ * 本身已经消掉了「半句话被回车送出去」那个真风险。
+ */
+it("没有状态上报时仍能发，但先说清「发送后自己去电脑上确认」", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SILENT_SESSIONS; } });
+  await wait();
+  await openSession(dom, "静默终端");
+  expect(composeField(dom).disabled).toBe(false);
+  expect(composeOf(dom).textContent).toContain("没有上报状态");
+  await type(dom, "在吗");
+  composeSend(dom).click();
+  await wait();
+  expect(bridge.calls.some((entry) => entry.path.endsWith("/input"))).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("明确没执行时可以换号重试；改字后也生成新操作号", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = IDLE_SESSIONS;
+      b.input = { status: 503, body: { error: "desktop-unavailable", message: "电脑端没有响应" } };
+    }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await type(dom, "确认一下导出");
+  composeSend(dom).click();
+  await wait();
+  const first = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
+  expect(first).toHaveLength(1);
+  const firstId = (first[0].body as { operationId?: string }).operationId;
+  expect(firstId).toBeTruthy();
+
+  // desktop-unavailable 是后端明确取消：原样重试要换个号，不能拿回旧号那条拒绝回执。
+  composeSend(dom).click();
+  await wait();
+  const again = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
+  expect(again).toHaveLength(2);
+  expect((again[1].body as { operationId?: string }).operationId).not.toBe(firstId);
+
+  // 改过正文更是新一次操作。
+  const secondId = (again[1].body as { operationId?: string }).operationId;
+  await type(dom, "确认一下导出脚本");
+  composeSend(dom).click();
+  await wait();
+  const edited = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
+  expect(edited).toHaveLength(3);
+  expect((edited[2].body as { operationId?: string }).operationId).not.toBe(secondId);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("写入结果未知时重试必须沿用操作号，避免重复执行", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = IDLE_SESSIONS;
+      b.input = {
+        status: 409,
+        body: { error: "execution-unknown", message: "电脑已开始写入，请先查看电脑终端" }
+      };
+    }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await type(dom, "跑一下检查");
+  composeSend(dom).click();
+  await wait();
+  const first = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
+  const firstId = (first[0].body as { operationId?: string }).operationId;
+
+  composeSend(dom).click();
+  await wait();
+  const again = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
+  expect(again).toHaveLength(2);
+  expect((again[1].body as { operationId?: string }).operationId).toBe(firstId);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("发不出去时把电脑端给的原因原样显示，并保留用户打的那句话", async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = IDLE_SESSIONS;
+      // 手机这边的快照说空闲，电脑端的实时状态说还在跑——这一层只有电脑端知道。
+      b.input = { status: 409, body: { error: "not-now", message: "它还在干活，等它回到输入框再发" } };
+    }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await type(dom, "顺便跑一下测试");
+  composeSend(dom).click();
+  await wait();
+  expect(composeOf(dom).textContent).toContain("它还在干活");
+  // 不能把用户打的字吞掉：他要改一下再发，重打一遍很烦。
+  expect(composeField(dom).value).toBe("顺便跑一下测试");
+  expect(composeOf(dom).querySelector(".compose-hint.bad")).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("只读设备：输入条置灰并说明只有查看权限", async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = IDLE_SESSIONS;
+      b.permission = "read";
+    }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  expect(composeField(dom).disabled).toBe(true);
+  expect(composeOf(dom).textContent).toContain("查看权限");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("离开会话页就把输入条收起来；换会话时清掉没发出去的字", async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = IDLE_SESSIONS; } });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await type(dom, "打了一半");
+  await clickLabel(dom, "返回会话列表");
+  expect(composeOf(dom).hidden).toBe(true);
+  expect(dom.window.document.body.classList.contains("has-compose")).toBe(false);
+  await openSession(dom, "重构导出模块");
+  // 那一半字属于上一段对话，不该跟着进新会话。
+  expect(composeField(dom).value).toBe("");
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** `swipeIntent` 的四种组合：本地还能滚就让本地滚，到边才转给远端。 */
+it("竖滑判定：本地能滚时先滚本地，到边才转成远端滚轮", () => {
+  const { dom } = openPhone({ token: TOKEN });
+  const core = coreOf(dom);
+  // 手指下滑 = 看更早的内容 = 滚轮向上（-1）。
+  expect(core.swipeIntent(true, false, false, false)).toBe(-1);
+  expect(core.swipeIntent(false, false, false, false)).toBe(1);
+  // 本地可滚、且没到边：这一下留给本地。
+  expect(core.swipeIntent(true, false, false, true)).toBe(0);
+  expect(core.swipeIntent(false, false, false, true)).toBe(0);
+  // 已经在顶部还继续下滑 / 已经在底部还继续上滑：交给远端。
+  expect(core.swipeIntent(true, true, false, true)).toBe(-1);
+  expect(core.swipeIntent(false, false, true, true)).toBe(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("翻页偏好：认不得的值一律回落到手势", () => {
+  const { dom } = openPhone({ token: TOKEN });
+  const core = coreOf(dom);
+  expect(core.normalizePanMode("bar")).toBe("bar");
+  expect(core.normalizePanMode("swipe")).toBe("swipe");
+  expect(core.normalizePanMode(null)).toBe("swipe");
+  expect(core.normalizePanMode("")).toBe("swipe");
+  expect(core.normalizePanMode("toolbar")).toBe("swipe");
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 点设置页里的翻页选项（按钮里是 `b` + `small`，不是纯文字）。返回那个按钮供断言。 */
+async function clickPanChoice(dom: JSDOM, title: string) {
+  const button = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>(".pan-choices > button")).find(
+    (candidate) => candidate.querySelector("b")?.textContent === title
+  );
+  if (!button) throw new Error(`找不到翻页选项「${title}」`);
+  button.click();
+  await wait();
+  return button;
+}
+
+it("默认手势；在「当前连接」里切成工具条后，画面下方出现按钮条且记在本机", async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  // 默认是手势：没有按钮条，说明文字讲的是滑动。
+  expect(dom.window.document.querySelector(".term-bar")).toBeNull();
+  expect(text(dom)).toContain("上下滑动翻远端画面");
+
+  await clickLabel(dom, "返回会话列表");
+  await clickLabel(dom, "查看当前连接");
+  expect(text(dom)).toContain("画面翻页");
+  await clickPanChoice(dom, "工具条");
+  expect(dom.window.localStorage.getItem("ccBridge.mobilePanMode")).toBe("bar");
+  // 选中的那一项要立刻变成按下态：设置页的指纹里必须带上 panMode，否则
+  // 轮询重画时会拿旧指纹判「没变」，按钮停在未选中。切换会重画整页，
+  // 所以要按新 DOM 重新查一次，不能拿切换前那个按钮断言。
+  const pressed = Array.from(dom.window.document.querySelectorAll(".pan-choices > button")).find(
+    (candidate) => candidate.querySelector("b")?.textContent === "工具条"
+  );
+  expect(pressed?.getAttribute("aria-pressed")).toBe("true");
+
+  // 回到画面页：这次该有按钮条。会话页的 `show()` 用指纹判「内容变没变」，
+  // 翻页方式必须进指纹，否则这里会停在切设置之前的那一屏。
+  await clickLabel(dom, "返回会话列表");
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  expect(dom.window.document.querySelector(".term-bar")).not.toBeNull();
+  expect(text(dom)).toContain("会同时移动电脑上的画面");
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 构造一个带单指坐标的触摸事件：jsdom 没有 Touch 构造器，自己挂 `touches`。 */
+function touchEvent(dom: JSDOM, type: string, x: number, y: number): Event {
+  const event = new dom.window.Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "touches", { value: [{ clientX: x, clientY: y }] });
+  return event;
+}
+
+const wheelCalls = (bridge: Bridge) =>
+  bridge.calls.filter((call) => call.path.endsWith("/wheel")).map((call) => call.body);
+const lastWheel = (bridge: Bridge) => wheelCalls(bridge).slice(-1)[0] as { direction: number; steps: number } | undefined;
+
+it("工具条：点上翻/下翻各发一次滚轮，方向与格数都对", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, panMode: "bar", setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  await click(dom, "↑ 上翻");
+  await wait(200);
+  expect(lastWheel(bridge)).toMatchObject({ direction: -1 });
+  await click(dom, "↓ 下翻");
+  await wait(200);
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
+  // 合并后的格数只能在 1..8 之间（与 Rust 的 `clamp(1, 8)` 一致）。
+  for (const body of wheelCalls(bridge)) {
+    const steps = (body as { steps: number }).steps;
+    expect(steps).toBeGreaterThanOrEqual(1);
+    expect(steps).toBeLessThanOrEqual(8);
+  }
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("手势：手指下滑发上翻，上滑发下翻；横滑不拦", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  const frame = dom.window.document.querySelector(".terminal-frame")!;
+
+  // 下滑：第一次移动只判方向，第二次才够一格（阈值 10px、格距 28px）。
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 380));
+  await wait(200);
+  expect(lastWheel(bridge)).toMatchObject({ direction: -1 });
+
+  // 上滑：方向反过来。
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 380));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 300));
+  await wait(200);
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
+
+  // 横滑（想看长行右边）一条滚轮都不该发。
+  const before = wheelCalls(bridge).length;
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 160, 310));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 220, 312));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 220, 312));
+  await wait(200);
+  expect(wheelCalls(bridge).length).toBe(before);
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 一屏历史：`n` 号，两行内容，行文本带 `tag` 便于断言翻到的是哪一屏。 */
+function historySnap(n: number, tag: string) {
+  return {
+    n,
+    cols: 10,
+    rows: 2,
+    lines: { "0": [[0, tag + "0", -1, -1, 0]], "1": [[0, tag + "1", -1, -1, 0]] },
+    defaultFg: "#ffffff",
+    defaultBg: "#000000"
+  };
+}
+
+const historyCalls = (bridge: Bridge) =>
+  bridge.calls.filter((call) => call.path.includes("/history")).map((call) => call.path);
+
+/** 最后一次历史请求的路径。`Array.prototype.at` 不在本仓的 target lib 里。 */
+const lastHistory = (bridge: Bridge) => {
+  const calls = historyCalls(bridge);
+  return calls[calls.length - 1] ?? "";
+};
+
+/** 翻开历史：画面页 → 「看历史」。 */
+async function openHistoryView(dom: JSDOM) {
+  await click(dom, "看历史");
+  await wait();
+}
+
+it("历史：先给最新一屏，「更早」带上一屏的编号，「更晚」走手里缓存不再请求", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      // 3 号是最新，2 号更早。`more` 跟着给：问最新时说「还有更旧的」。
+      b.history = (_id, before) => {
+        if (!before) return { status: 200, body: { snaps: [historySnap(3, "c")], more: true } };
+        if (before === "3") return { status: 200, body: { snaps: [historySnap(2, "b")], more: true } };
+        return { status: 200, body: { snaps: [], more: false } };
+      };
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  await openHistoryView(dom);
+
+  // 进入历史：拿到最新一屏（3 号）。
+  expect(lastHistory(bridge)).not.toContain("before=");
+  expect(text(dom)).toContain("c0");
+
+  await click(dom, "↑ 更早");
+  await wait();
+  // 第二次请求必须带 `before=3`（手里那一屏的编号），否则会一直拿到最新屏。
+  expect(lastHistory(bridge)).toContain("before=3");
+  expect(text(dom)).toContain("b0");
+
+  // 「更晚」回到 3 号：走缓存，一个请求都不发。
+  const sent = historyCalls(bridge).length;
+  await click(dom, "↓ 更晚");
+  await wait();
+  expect(historyCalls(bridge).length).toBe(sent);
+  expect(text(dom)).toContain("c0");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("历史：翻到最旧之后「更早」置灰，不再发请求", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.history = (_id, before) =>
+        before
+          ? { status: 200, body: { snaps: [], more: false } }
+          : { status: 200, body: { snaps: [historySnap(1, "only")], more: false } };
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  await openHistoryView(dom);
+
+  const older = buttons(dom).find((button) => button.getAttribute("aria-label") === "更早的一屏");
+  expect(older?.disabled).toBe(true);
+  // 「更晚」也没有可回的了（还没往上翻过）。
+  const newer = buttons(dom).find((button) => button.getAttribute("aria-label") === "更晚的一屏");
+  expect(newer?.disabled).toBe(true);
+  const sent = historyCalls(bridge).length;
+  await click(dom, "↑ 更早");
+  await wait();
+  expect(historyCalls(bridge).length).toBe(sent);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("历史：一屏都没有时说清楚「还没有」，不当成错误", async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  await openHistoryView(dom);
+
+  expect(text(dom)).toContain("还没有可回翻的历史");
+  // 404 是「还没攒够」，不该显示成红色错误（那会让人以为功能坏了）。
+  expect(dom.window.document.querySelector(".msg.bad")).toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("历史页：上下滑是翻屏，绝不发给远端滚轮", async () => {
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    setup: (b) => {
+      b.sessions = SESSIONS;
+      b.history = (_id, before) =>
+        before
+          ? { status: 200, body: { snaps: [historySnap(1, "older")], more: false } }
+          : { status: 200, body: { snaps: [historySnap(2, "newer")], more: true } };
+    }
+  });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  await openHistoryView(dom);
+  const before = wheelCalls(bridge).length;
+
+  const frame = dom.window.document.querySelector(".terminal-frame")!;
+  // 手指下滑（看更早的内容）：翻一屏历史，但不往远端发滚轮。
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 380));
+  await wait(200);
+
+  expect(wheelCalls(bridge).length).toBe(before);
+  expect(lastHistory(bridge)).toContain("before=2");
+  expect(scriptErrors()).toEqual([]);
+});

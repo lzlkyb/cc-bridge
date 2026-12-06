@@ -1,0 +1,180 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { QrPairBlock } from "./QrPairBlock";
+import type { MobileQrInfo, MobileStatus, MobileTunnelStatus } from "../../lib/mobileBridge";
+
+const h = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("../../lib/tauri", () => ({ invoke: h.invoke, listen: vi.fn() }));
+
+const LAN_A = "http://192.168.31.20:7825";
+const LAN_B = "http://10.0.7.191:7825";
+const ready: MobileStatus = {
+  enabled: true,
+  running: true,
+  lan: { port: 7825, urls: [LAN_A], firewall: "allowed" },
+  tunnel: null,
+  qr: null,
+  devices: [],
+  defaultPermission: "approve",
+  lanEnabled: true,
+  lastError: null,
+};
+const tunnelOn = (host: string): MobileTunnelStatus => ({
+  state: "ready",
+  host,
+  readyAtMs: 1,
+  retryAtMs: null,
+  attempt: 0,
+  lastError: null,
+});
+let root: Root;
+let host: HTMLDivElement;
+/** 服务端出码记录：每次调用的参数。 */
+let issued: Array<{ force: boolean; lanUrl: string | undefined }>;
+let failNext: boolean;
+
+function serveQr(args: { force: boolean; lanUrl?: string }): MobileQrInfo {
+  issued.push({ force: args.force, lanUrl: args.lanUrl });
+  if (failNext) {
+    failNext = false;
+    throw new Error("手机连接没有开启");
+  }
+  return {
+    url: `${args.lanUrl ?? LAN_A}/pair/#code=c${issued.length}`,
+    kind: "lan",
+    expiresAtMs: Date.now() + 60_000,
+  };
+}
+const render = (status: MobileStatus) =>
+  act(async () => {
+    root.render(<QrPairBlock status={status} />);
+  });
+const flush = () =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+const advance = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+const text = () => host.textContent ?? "";
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers();
+  issued = [];
+  failNext = false;
+  h.invoke.mockReset();
+  h.invoke.mockImplementation(async (cmd: string, args: { force: boolean; lanUrl?: string }) => {
+    if (cmd === "mobile_pair_code") return serveQr(args);
+    throw new Error(`测试没有准备这个命令：${cmd}`);
+  });
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it("打开即出一张码，倒计时按服务端给的有效期走，到点自动换新", async () => {
+  await render(ready);
+  await flush();
+  expect(issued).toEqual([{ force: false, lanUrl: undefined }]);
+  expect(host.querySelector("svg.mb-qr-svg path")?.getAttribute("d")).toContain("M4 4h7v1h-7z");
+  expect(text()).toContain("60 秒后过期");
+
+  await advance(10_000);
+  expect(text()).toContain("50 秒后过期");
+  expect(issued).toHaveLength(1);
+
+  // 60 秒一到自己换一张，不用人点刷新。
+  await advance(50_000);
+  expect(issued).toHaveLength(2);
+  expect(issued[1]).toEqual({ force: true, lanUrl: undefined });
+  expect(text()).toContain("60 秒后过期");
+});
+
+it("有新设备配对成功时立刻换码——那张码已经用掉了", async () => {
+  await render(ready);
+  await flush();
+  expect(issued).toHaveLength(1);
+  await render({ ...ready, devices: [{ id: "d1", name: "iPhone · Safari", permission: "approve", createdAtMs: 1, lastSeenMs: null, lastEntry: "lan", needsRescan: false, connected: false }] });
+  await flush();
+  expect(issued).toHaveLength(2);
+  expect(issued[1].force).toBe(true);
+  // 设备减少（撤销）不算新配对，不换码。
+  await render(ready);
+  await flush();
+  expect(issued).toHaveLength(2);
+});
+
+it("多网卡时可以选地址，新码编码的是选中的那个；只会传列表里的地址", async () => {
+  await render({ ...ready, lan: { ...ready.lan!, urls: [LAN_A, LAN_B] } });
+  await flush();
+  const select = host.querySelector<HTMLSelectElement>("select.mb-qr-address, label.mb-qr-address select");
+  expect(select).not.toBeNull();
+  expect(Array.from(select!.options).map((option) => option.textContent)).toEqual(["192.168.31.20:7825", "10.0.7.191:7825"]);
+  await act(async () => {
+    select!.value = LAN_B;
+    select!.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await flush();
+  expect(issued[issued.length - 1]).toEqual({ force: true, lanUrl: LAN_B });
+  // 之后到点自动换新，仍然用选中的地址。
+  await advance(60_000);
+  expect(issued[issued.length - 1]).toEqual({ force: true, lanUrl: LAN_B });
+});
+
+it("只有一个地址时不出现地址选择", async () => {
+  await render(ready);
+  await flush();
+  expect(host.querySelector(".mb-qr-address")).toBeNull();
+});
+
+it("外网入口建好、换域名、断掉：每次都立刻换码（码里写着地址），多网卡的地址选择随入口切换", async () => {
+  const multi = { ...ready, lan: { ...ready.lan!, urls: [LAN_A, LAN_B] } };
+  await render(multi);
+  await flush();
+  expect(issued).toHaveLength(1);
+  expect(host.querySelector(".mb-qr-address")).not.toBeNull();
+
+  // 隧道建好：二维码改编码外网地址，不再是「在几个局域网地址里挑一个」。
+  await render({ ...multi, tunnel: tunnelOn("abc-123.trycloudflare.com") });
+  await flush();
+  expect(issued).toHaveLength(2);
+  expect(issued[1].force).toBe(true);
+  expect(host.querySelector(".mb-qr-address")).toBeNull();
+
+  // 隧道重建换了域名：又是一次换码。
+  await render({ ...multi, tunnel: tunnelOn("def-456.trycloudflare.com") });
+  await flush();
+  expect(issued).toHaveLength(3);
+
+  // 隧道断了、退回局域网：再换一次，地址选择回来。
+  await render(multi);
+  await flush();
+  expect(issued).toHaveLength(4);
+  expect(host.querySelector(".mb-qr-address")).not.toBeNull();
+});
+
+it("出码失败时说明原因并可重试；重试成功后恢复倒计时", async () => {
+  failNext = true;
+  await render(ready);
+  await flush();
+  expect(text()).toContain("二维码没有更新");
+  expect(text()).toContain("手机连接没有开启");
+  const retry = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "重试");
+  expect(retry).toBeTruthy();
+  await act(async () => {
+    retry!.click();
+  });
+  await flush();
+  expect(issued).toHaveLength(2);
+  expect(text()).toContain("秒后过期");
+});

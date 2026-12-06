@@ -7,6 +7,7 @@ import {
   createEchoStripper,
   credentialWaiting,
   danceNext,
+  DANCE,
   ECHO_OFF_CMD,
   ECHO_ON_CMD,
   ECHO_ON_CLEAN_CMD,
@@ -627,6 +628,18 @@ function gateHarness(term: () => Terminal | null, block: "typed" | "tui" | null 
     },
   };
 }
+
+describe("注入窗口必须抢在用户敲 claude 之前", () => {
+  it("最早可注入时刻小于 600ms", () => {
+    // 🔴 2026-12-05 实测：连上服务器后直接敲 `claude`，Claude Code 会切到 alternate
+    // screen，`tuiOnScreen()` 为真 ⇒ abortDance ⇒ `claimInjection` 已记账 ⇒ 这个会话
+    // **再也不会注入钩子、再也不会发 OSC 7** ⇒ 手机端 cwd 恒为 null、读不到会话记录。
+    // 原来 PROBE_DELAY=900，最早注入要 900+300=1200ms，输给用户的反应时间。
+    // 这条断言守的是「抢在人之前」这个前提，不是某个精确数值：调大到超过 600 就会复发。
+    const earliest = DANCE.PROBE_DELAY + PROBE_GATE_POLL;
+    expect(earliest).toBeLessThanOrEqual(600);
+  });
+});
 
 describe("runProbeGate —— 改密场景的护栏", () => {
   it("停在「当前密码」上：一直不注入，预算用尽才放弃", () => {

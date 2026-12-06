@@ -23,10 +23,11 @@ import { invoke, listen } from "../../lib/tauri";
 import { toast } from "../ui/toast";
 import { healMouseTracking } from "../../lib/terminalMouse";
 import { setInputHoldBase } from "../../lib/terminalInputHold";
-import { createOscQueryResponder, paletteColors } from "../../lib/terminalOscQuery";
+import { paletteColors } from "../../lib/terminalOscQuery";
 import { watchResolutionChanges } from "../../lib/terminalDpr";
 import { attachTerminalKeymap, type TerminalKeyActions } from "./terminalKeymap";
 import { listenTerminalOutput } from "../../lib/terminalOutput";
+import { createTerminalOutputPipe } from "../../lib/terminalOutputPipe";
 import {
   terminalTheme,
   terminalThemeOptions,
@@ -302,13 +303,8 @@ export function useSshTerminalSession({
     // 连上后立即把真实尺寸告诉后端，避免初始 80x24 与面板不符。
     void invoke("ssh_resize", { sessionId, rows: term.rows, cols: term.cols }).catch(() => {});
 
-    // OSC 10/11 颜色查询应答（lib/terminalOscQuery.ts）：xterm.js 不实现 OSC 11 应答，
-    // Claude Code 的 theme:auto 探不到背景色就恒用 dark——亮色主题下用户消息黑块的根因。
-    // 查询在数据入站路径上被拦下并按**当前**主题回写（modeRef/presetRef 热切换后自动跟随）。
-    const oscQuery = createOscQueryResponder({
-      colors: () => paletteColors(terminalTheme(modeRef.current, presetRef.current)),
-      reply: (data) => void invoke("ssh_input", { sessionId, data }).catch(() => {}),
-    });
+    // 输出管道：颜色查询应答 + 擦除前截流（两件事都在「下游看到之前」，见 lib/terminalOutputPipe.ts）。
+    const pipe = createTerminalOutputPipe(sessionId, term, () => paletteColors(terminalTheme(modeRef.current, presetRef.current)));
 
     const offData = term.onData((data) => {
       void sendTerminalUserInput(sessionId, data)
@@ -344,10 +340,11 @@ export function useSshTerminalSession({
     // 理由见 `lib/terminalEvents.ts`。sessionId 的判相当于空跑，但留着不亏。
     track(
       listenTerminalOutput(sessionId, (data, parsed) => {
-        // 先过颜色查询拦截（剥离查询并回写应答），剩余数据才进 xterm。
+        // 先过颜色查询拦截（剥离查询并回写应答），再过擦除前截流：含 `CSI 3J` 的那批
+        // 要先把屏抢下来才放它擦。两者的顺序不能反（见 lib/terminalOutputPipe.ts）。
         // （鼠标报告的旁路不在这里做：选择手势靠 terminalInputHold 的输入闸，
         //  它是同步入口闸，与输出流时序无关，不受 TUI 每帧重绘影响。）
-        term.write(oscQuery.feed(data), parsed);
+        pipe.feed(data, parsed);
       }, () => cancelled),
     );
     // 🔴 断开/失败的原因不能只 `term.write` 完事——xterm 的 write 是攒到 rAF 才刷的，
@@ -374,6 +371,7 @@ export function useSshTerminalSession({
 
     return () => {
       cancelled = true;
+      pipe.dispose();
       offData.dispose();
       offResize.dispose();
       unlistens.forEach((u) => u());

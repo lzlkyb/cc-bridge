@@ -3,6 +3,7 @@ import type { Terminal } from "@xterm/xterm";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "../lib/tauri";
 import { parseOsc52 } from "../lib/terminalClipboard";
+import { observeMobileStatus, forgetMobileStatus } from "../lib/mobileExecutionState";
 import {
   PROGRAM_STATUS_OSC,
   PROGRAM_STATUS_PROBE_REPLY,
@@ -110,7 +111,13 @@ export function useTerminalProtocol({
     lastPayloadRef.current = null;
     statusRef.current = null;
     setStatus(null);
+    observeMobileStatus(sessionId, null);
+    return () => forgetMobileStatus(sessionId);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (closed) observeMobileStatus(sessionId, null);
+  }, [closed, sessionId]);
 
   useEffect(() => {
     let raf = 0;
@@ -133,7 +140,8 @@ export function useTerminalProtocol({
           send(PROGRAM_STATUS_PROBE_REPLY);
           return true;
         }
-        const p = parseProgramStatus(data);
+        const parsed = parseProgramStatus(data);
+        const p = parsed && observeMobileStatus(sessionIdRef.current, parsed);
         if (p !== null) {
           if (lastPayloadRef.current === data) return true; // 原样重复：不重渲染也不重复通知
           lastPayloadRef.current = data;

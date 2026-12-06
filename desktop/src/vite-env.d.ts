@@ -6,6 +6,6 @@
    `import "*.css?raw"` 也替换成空模块（实测 length 为 0），绕不过去。
    所以只补测试真正用到的那两个函数，且只接受 URL 入参。 */
 declare module "node:fs" {
-  export function readFileSync(path: URL, encoding: "utf8"): string;
+  export function readFileSync(path: URL, encoding: "utf8" | "base64"): string;
   export function existsSync(path: URL): boolean;
 }

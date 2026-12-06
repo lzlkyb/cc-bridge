@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, memo } from "react";
+import { useLayoutEffect, useState, memo, type ReactNode } from "react";
 import type { StaticStatus } from "../../lib/types";
 import type { SettingsSection } from "../../lib/settingsSections";
 import { Icon, type IconName } from "../ui/icon";
@@ -68,6 +68,7 @@ function SideNavImpl({
   onSelectSection,
   onBackFromSettings,
   onTerminalSidebarReady,
+  footerTool,
 }: {
   activeTab: string;
   onNavigate: (tab: string, anchor?: string) => void;
@@ -86,6 +87,8 @@ function SideNavImpl({
   /** 返回工作区：App 决定回到离开设置前的工作区 tab。 */
   onBackFromSettings?: () => void;
   onTerminalSidebarReady?: (node: HTMLDivElement | null) => void;
+  /** 底部工具槽（手机连接入口）：渲染在设置行上方，工作区与设置目录两种模式都在；折叠态只剩图标。 */
+  footerTool?: ReactNode;
 }) {
   const access = useCurrentConnection(status);
   const statusTone = access?.tone === "error" ? "bad" : access?.tone === "warn" ? "warn" : access?.tone === "stopped" ? "idle" : "ok";
@@ -182,6 +185,7 @@ function SideNavImpl({
       {/* Keep the portal host mounted when changing pages so the SSH list retains its search state. */}
       <div ref={onTerminalSidebarReady} className="app-terminal-connections" hidden={activeTab !== "terminal"}/>
       <div className="app-side-foot">
+        {footerTool}
         {/* 更新槽位（方案 A 2026-10-16 二次改造）：设置行右端一个**定宽格子**，
             七种状态在同一个格子里原地变形 ⇒ foot 高度恒定、导航区零位移。
             （改前：只要 updateStatus !== "idle" 就插入一整行徽章，把 foot 从

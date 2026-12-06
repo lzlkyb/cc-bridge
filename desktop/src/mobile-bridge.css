@@ -1,0 +1,245 @@
+/* ═══════════════════════════════════════════════════════════════
+   手机连接：侧栏底部工具、快捷浮层（320px）、管理抽屉（右侧一整列）。
+   设计稿：src/design-preview/mobile-bridge/
+
+   类名一律 mb- 前缀。浮层与抽屉挂在 body 下——侧栏是 overflow:hidden，
+   留在它里面的 absolute 会被裁掉——所以用到的局部变量定义在它们自己身上，
+   不依赖任何祖先。
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ── 侧栏入口 ───────────────────────────────────────────── */
+.mb-sidebar-entry[aria-expanded="true"] { background: hsl(var(--accent)); color: hsl(var(--accent-foreground)); }
+.mb-sidebar-entry:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
+.mb-sidebar-indicator {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; margin-left: auto;
+  font-size: 10px; font-weight: 600; color: hsl(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+}
+.mb-sidebar-indicator.is-good { color: hsl(var(--success-ink)); background: hsl(var(--success-ink) / .1); border-radius: 4px; }
+.mb-sidebar-indicator.is-warn { color: hsl(var(--warning-ink)); }
+.mb-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: currentColor; flex-shrink: 0; }
+.mb-sidebar-indicator .mb-dot { width: 5px; height: 5px; }
+/* 折叠态按钮只剩图标：角标挪到右上角，盖在图标外面。 */
+.app-side[data-collapsed] .mb-sidebar-indicator { position: absolute; top: 1px; right: 1px; min-width: 12px; height: 12px; font-size: 9px; }
+
+/* ── 浮层与抽屉共用的底子 ─────────────────────────────────── */
+.mb-quick-panel, .mb-drawer {
+  --mb-line: var(--glass-chrome-edge, hsl(var(--border)));
+  --mb-inset: var(--glass-inset, hsl(var(--muted)));
+  --mb-good: hsl(var(--success-ink));
+  --mb-warn: hsl(var(--warning-ink));
+  --mb-bad: hsl(var(--destructive-ink));
+  color: hsl(var(--foreground));
+}
+.mb-quick-panel :focus-visible, .mb-drawer :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
+.mb-quick-panel :is(button, summary, select), .mb-drawer :is(button, summary, select) { cursor: pointer; }
+.mb-quick-panel ::selection, .mb-drawer ::selection { background: hsl(var(--primary) / .22); color: hsl(var(--foreground)); }
+
+.mb-caption { font-size: 11px; line-height: 1.6; color: hsl(var(--muted-foreground)); }
+.mb-muted { color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.7; }
+.mb-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.mb-status.is-good { color: var(--mb-good); }
+.mb-status.is-warn { color: var(--mb-warn); }
+.mb-status.is-bad, .mb-danger-text { color: var(--mb-bad); }
+.mb-text-warn { color: var(--mb-warn); }
+.mb-full { width: 100%; }
+.mb-inline-link { border: 0; background: none; padding: 0 2px; font: inherit; color: hsl(var(--primary)); text-decoration: underline; text-underline-offset: 3px; }
+.mb-inline-link:hover { color: hsl(var(--primary) / .8); }
+
+/* ── 快捷浮层 ───────────────────────────────────────────── */
+.mb-quick-panel {
+  position: fixed; z-index: 100;
+  overflow-y: auto; overscroll-behavior: contain;
+  border-radius: var(--r-card, 14px); padding: 20px 20px 0;
+  background: var(--glass-floating, hsl(var(--card)));
+  backdrop-filter: blur(32px);
+  box-shadow: var(--sh-pop, 0 12px 36px -12px rgb(25 40 65 / .28));
+  animation: mb-quick-in 160ms cubic-bezier(.16, 1, .3, 1);
+  scrollbar-width: thin; scrollbar-color: hsl(var(--muted-foreground) / .3) transparent;
+}
+.mb-quick-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.mb-quick-head h2 { font-size: 16px; font-weight: 650; line-height: 1.5; margin: 0 0 6px; }
+.mb-quick-head .mb-status { font-size: 11px; }
+.mb-quick-head > .ui-button { margin: -6px -7px 0 0; flex-shrink: 0; }
+.mb-quick-intro { font-size: 12px; color: hsl(var(--muted-foreground)); line-height: 1.7; margin: 20px 0 15px; text-align: center; }
+.mb-quick-qr { width: 192px; margin: 0 auto; }
+.mb-quick-qr .mb-qr { width: 192px; height: 192px; }
+.mb-quick-qr .mb-qr-meta { min-height: 36px; }
+.mb-quick-scope { display: flex; align-items: flex-start; gap: 6px; margin: 14px 0 0; font-size: 11px; line-height: 1.6; color: hsl(var(--muted-foreground)); }
+.mb-quick-scope > svg { flex-shrink: 0; margin-top: 2px; }
+.mb-quick-scope.is-warn { color: var(--mb-warn); }
+.mb-quick-manage {
+  display: flex; align-items: center; gap: 8px;
+  width: calc(100% + 40px); margin: 20px -20px 0; padding: 15px 20px;
+  border: 0; border-top: 1px solid var(--mb-line);
+  font: inherit; font-size: 12px; color: hsl(var(--muted-foreground)); text-align: left;
+}
+.mb-quick-manage:hover { color: hsl(var(--foreground)); background: hsl(var(--secondary) / .6); }
+.mb-quick-manage > svg:last-child { margin-left: auto; }
+.mb-quick-setup { padding-top: 22px; }
+.mb-quick-setup h3 { font-size: 15px; font-weight: 600; line-height: 1.6; margin: 0 0 7px; }
+.mb-quick-setup > p { font-size: 12px; line-height: 1.8; color: hsl(var(--muted-foreground)); margin: 0 0 18px; }
+/* 状态块在浮层里更紧凑：浮层本身只有 320px 宽，默认的内边距会把二维码入口挤到滚动区里。 */
+.mb-quick-state { padding: 22px 0 24px; }
+.mb-quick-state > svg { color: var(--mb-warn); }
+.mb-quick-state h3 { margin-top: 2px; }
+
+/* ── 状态块 / 空状态 / 行内确认（两处共用）────────────────── */
+.mb-state-block, .mb-empty { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 35px 15px; text-align: center; color: hsl(var(--muted-foreground)); }
+.mb-state-block h3 { font-size: 17px; font-weight: 600; color: hsl(var(--foreground)); margin: 2px 0; }
+.mb-state-block p { font-size: 12px; line-height: 1.9; margin: 0 0 10px; overflow-wrap: anywhere; }
+.mb-empty { gap: 10px; }
+.mb-empty b { font-size: 13px; color: hsl(var(--foreground)); font-weight: 600; }
+.mb-empty p { font-size: 12px; line-height: 1.8; max-width: 300px; margin: 0 0 5px; }
+.mb-error { font-size: 12px; color: var(--mb-bad); line-height: 1.65; margin: 8px 0 13px; overflow-wrap: anywhere; }
+.mb-inline-confirm { padding: 12px 0; border-bottom: 1px solid var(--mb-line); }
+.mb-inline-confirm > b { font-size: 12px; font-weight: 500; line-height: 1.7; }
+.mb-inline-confirm > div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* ── 二维码 ─────────────────────────────────────────────── */
+.mb-qr { position: relative; padding: 10px; width: 198px; height: 198px; border-radius: 12px; background: #fff; box-shadow: 0 1px 8px rgb(24 40 65 / .09); }
+.mb-qr-svg { display: block; width: 100%; height: 100%; }
+.mb-qr.is-expired > .mb-qr-svg { filter: blur(4px); opacity: .17; }
+.mb-qr-expired { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #334155; }
+.mb-qr-expired b { font-size: 13px; }
+.mb-qr-error { margin: 0 6px; font-size: 11px; line-height: 1.5; text-align: center; overflow-wrap: anywhere; }
+.mb-qr-meta { display: flex; align-items: center; justify-content: space-between; min-height: 35px; font-size: 11px; color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
+.mb-qr-meta .ui-button { padding-inline: 5px; }
+.mb-qr-column > small { font-size: 10px; display: block; text-align: center; color: hsl(var(--muted-foreground)); }
+.mb-qr-address { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.mb-qr-address select {
+  font-size: 11px; border: 1px solid var(--mb-line); background: var(--mb-inset); border-radius: 7px;
+  min-height: 28px; padding: 0 6px; color: hsl(var(--foreground)); max-width: 150px;
+}
+
+/* ── 管理抽屉 ───────────────────────────────────────────── */
+.mb-drawer {
+  position: fixed; top: 52px; right: 0; bottom: 0; max-width: 600px;
+  display: flex; flex-direction: column; z-index: 90;
+  border-left: 1px solid var(--mb-line);
+  background: var(--glass-floating, hsl(var(--card)));
+  backdrop-filter: none;
+  box-shadow: -12px 0 36px -20px rgb(31 45 77 / .28);
+  animation: mb-slide-in 180ms cubic-bezier(.16, 1, .3, 1);
+  container: phone-drawer / inline-size;
+}
+/* 玻璃风格的浮层底色自带 5% 透明度，而抽屉特意不做背景模糊：它后面常是终端画面，
+   透出来的亮字会干扰阅读。垫一层实色，只保留玻璃的色调。用伪元素而不是改 background：
+   appearance.css 里给 .modal-surface 上玻璃底色的那条选择器优先级更高，改不过它。 */
+.mb-drawer::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: linear-gradient(var(--glass-floating, hsl(var(--card))), var(--glass-floating, hsl(var(--card)))), hsl(var(--card));
+}
+.mb-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 20px 20px 16px; }
+.mb-heading { display: flex; align-items: center; gap: 11px; }
+.mb-heading h2 { margin: 0; font-size: 17px; font-weight: 650; line-height: 1.4; }
+.mb-heading p { margin: 4px 0 0; font-size: 12px; color: hsl(var(--muted-foreground)); line-height: 1.5; }
+.mb-tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--mb-line); padding: 0 22px; }
+.mb-tabs button { position: relative; padding: 11px 0 12px; font: inherit; font-size: 12px; color: hsl(var(--muted-foreground)); white-space: nowrap; background: none; border: 0; }
+.mb-tabs button[aria-selected="true"] { color: hsl(var(--primary)); font-weight: 600; }
+.mb-tabs button[aria-selected="true"]::after { position: absolute; content: ""; height: 2px; left: 0; right: 0; bottom: -1px; border-radius: 2px; background: hsl(var(--primary)); }
+.mb-tabs button:hover { color: hsl(var(--primary)); }
+.mb-drawer-scroll { flex: 1; overflow: auto; padding: 18px 22px 24px; min-height: 0; }
+.mb-link-summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 24px; }
+.mb-drawer-foot { border-top: 1px solid var(--mb-line); padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 61px; }
+.mb-drawer-foot > .mb-caption { display: flex; align-items: center; gap: 6px; }
+.mb-stop-confirm { display: flex; gap: 8px; align-items: center; width: 100%; flex-wrap: wrap; }
+.mb-stop-confirm > span { font-size: 12px; margin-right: auto; }
+
+/* ── 扫码连接页 ─────────────────────────────────────────── */
+.mb-setup { text-align: center; padding: 20px 24px 10px; max-width: 430px; margin: auto; }
+.mb-feature-icon { display: grid; place-items: center; width: 68px; height: 68px; border-radius: 16px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); margin: 0 auto 22px; }
+.mb-setup h3 { font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0 0 10px; }
+.mb-setup > p { font-size: 12px; line-height: 1.9; color: hsl(var(--muted-foreground)); margin: 0 0 25px; }
+.mb-pair-grid { display: grid; grid-template-columns: 198px minmax(0, 1fr); gap: 26px; align-items: start; }
+.mb-pair-steps { padding-top: 4px; }
+.mb-pair-steps h3 { font-size: 15px; font-weight: 600; margin: 0 0 5px; }
+.mb-pair-steps > p { margin: 0 0 18px; }
+.mb-pair-steps ol { margin: 0; padding-left: 21px; display: flex; flex-direction: column; gap: 15px; list-style: decimal; }
+.mb-pair-steps li { padding-left: 3px; font-size: 12px; color: hsl(var(--primary)); font-variant-numeric: tabular-nums; }
+.mb-pair-steps li b { display: block; color: hsl(var(--foreground)); font-size: 12px; font-weight: 600; }
+.mb-pair-steps li span { display: block; color: hsl(var(--muted-foreground)); font-size: 11px; margin-top: 3px; overflow-wrap: anywhere; line-height: 1.5; }
+.mb-settings-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 18px 0; }
+.mb-settings-row label, .mb-settings-row .mb-row-label { font-weight: 600; font-size: 12px; }
+.mb-settings-row p { font-size: 11px; color: hsl(var(--muted-foreground)); margin: 4px 0 0; }
+.mb-settings-row select {
+  font-size: 12px; border: 1px solid var(--mb-line); background: var(--mb-inset); border-radius: 8px;
+  min-height: 34px; padding: 0 9px; color: hsl(var(--foreground)); max-width: 175px;
+}
+.mb-security-note { display: flex; align-items: flex-start; gap: 8px; font-size: 11px; line-height: 1.7; color: hsl(var(--muted-foreground)); padding: 12px 0; border-block: 1px solid var(--mb-line); }
+.mb-security-note svg { flex-shrink: 0; margin-top: 1px; }
+.mb-address-list { display: flex; flex-direction: column; gap: 5px; margin-top: 14px; }
+.mb-address { display: flex; align-items: center; gap: 7px; font-size: 12px; color: hsl(var(--muted-foreground)); min-width: 0; }
+.mb-address-list .mb-address { margin-top: 7px; }
+.mb-address-list .mb-address:first-child { margin-top: 0; }
+.mb-address > span:first-of-type { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mb-address > .mb-caption { margin-left: auto; white-space: nowrap; }
+.mb-address-help { margin-top: 5px; }
+
+/* ── 已配对设备页 ───────────────────────────────────────── */
+.mb-section-heading { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 16px; }
+.mb-section-heading:first-child { margin-top: 10px; }
+.mb-section-heading h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.mb-device-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 18px 0; border-block: 1px solid var(--mb-line); }
+.mb-device-row:first-of-type { border-top: 0; }
+.mb-device-icon { display: grid; place-items: center; flex-shrink: 0; width: 43px; height: 49px; border-radius: 10px; background: var(--mb-inset); color: hsl(var(--primary)); }
+.mb-device-main { flex: 1 1 140px; min-width: 0; }
+.mb-device-main b { font-size: 13px; }
+.mb-device-main p { font-size: 11px; color: hsl(var(--muted-foreground)); margin: 5px 0 0; }
+.mb-device-main p.is-warn { color: var(--mb-warn); }
+.mb-live { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; font-size: 10px; font-weight: 500; color: var(--mb-good); }
+.mb-live .mb-dot { width: 5px; height: 5px; }
+.mb-device-permission {
+  font-size: 11px; border: 1px solid var(--mb-line); background: var(--mb-inset); border-radius: 7px;
+  min-height: 28px; padding: 0 6px; color: hsl(var(--foreground)); max-width: 132px; margin-left: auto;
+}
+.mb-device-row > .ui-button { flex-shrink: 0; }
+.mb-device-help { margin-top: 14px; }
+
+/* ── 连接诊断页 ─────────────────────────────────────────── */
+.mb-diagnostic-intro { margin-bottom: 4px; }
+.mb-diagnostics { margin: 0 0 22px; }
+.mb-diagnostics > div { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--mb-line); font-size: 12px; }
+.mb-diagnostics dt { color: hsl(var(--muted-foreground)); flex-shrink: 0; }
+.mb-diagnostics dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.mb-diagnostic-action { margin-left: 10px; vertical-align: middle; }
+/* 诊断行值下面的一行小字：外网入口起不来时的原因。 */
+.mb-diagnostic-note { display: block; margin-top: 3px; }
+.mb-diagnostic-detail { margin-top: 24px; border-top: 1px solid var(--mb-line); }
+.mb-diagnostic-detail summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 13px 0; color: hsl(var(--muted-foreground)); }
+.mb-diagnostic-detail summary::-webkit-details-marker { display: none; }
+.mb-diagnostic-detail[open] summary svg { transform: rotate(180deg); }
+.mb-diagnostic-detail p { font-size: 12px; line-height: 1.8; color: hsl(var(--muted-foreground)); margin: 0 0 10px; }
+
+/* ── 动效 ───────────────────────────────────────────────── */
+@keyframes mb-quick-in { from { opacity: .7; translate: -6px 0; } to { opacity: 1; translate: 0 0; } }
+@keyframes mb-slide-in { from { opacity: .7; translate: 14px 0; } to { opacity: 1; translate: 0 0; } }
+
+/* ── 窄抽屉：窗口很小、或侧栏展开时挤掉一半宽度 ──────────── */
+@container phone-drawer (max-width: 480px) {
+  .mb-pair-grid { grid-template-columns: 160px minmax(0, 1fr); gap: 16px; }
+  .mb-qr { width: 160px; height: 160px; }
+  .mb-pair-steps h3 { font-size: 14px; }
+  .mb-pair-steps ol { gap: 10px; }
+  .mb-pair-steps > p { margin-bottom: 12px; }
+  .mb-caption { font-size: 10px; }
+  .mb-drawer-head { padding-inline: 16px; }
+  .mb-heading p { font-size: 11px; }
+  .mb-drawer-scroll { padding-inline: 16px; }
+  .mb-drawer-foot { padding-inline: 14px; gap: 6px; }
+  .mb-settings-row { align-items: flex-start; flex-direction: column; }
+  .mb-settings-row select { width: 100%; max-width: none; }
+}
+@container phone-drawer (max-width: 350px) {
+  .mb-pair-grid { grid-template-columns: 1fr; }
+  .mb-qr-column { width: 198px; margin: auto; }
+  .mb-qr { width: 198px; height: 198px; }
+  .mb-pair-steps ol { display: none; }
+  .mb-link-summary { flex-wrap: wrap; }
+  .mb-drawer-foot { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mb-quick-panel, .mb-drawer { animation: none; }
+}

@@ -70,6 +70,57 @@ export function isTuiScrollbarTarget(target: EventTarget | null): boolean {
   return target instanceof Element && !!target.closest(`[${SCROLLBAR_ATTR}]`);
 }
 
+/**
+ * 每个终端最后一次真实指针位置（屏幕坐标）。
+ *
+ * 桌面按钮和手机滚轮都要用它：Claude Code 按坐标做命中测试，取不到真实指针就只能
+ * 退回屏幕中心，而屏幕中心常常正对着对话框——那样「滚动」就变成了「移动选项」。
+ * 放在模块级是为了让手机那条路径（没有指针事件的上下文）也能读到同一份位置。
+ */
+const LAST_POINTER = new WeakMap<Terminal, { x: number; y: number }>();
+
+/** 这个终端此刻该由谁接滚轮。与 `attachTerminalScrollControls` 的徽章判定同一口径。 */
+function ownerOf(term: Terminal): WheelOwner {
+  const mode = term.modes?.mouseTrackingMode;
+  return wheelOwner(
+    term.buffer.active.type,
+    mode === undefined ? undefined : mode !== "none" && mode !== "x10",
+    term.options.scrollback
+  );
+}
+
+/**
+ * 往远端应用发滚轮：合成 `WheelEvent` 打到 xterm 的屏幕元素上，由 xterm 编码成 SGR 交给 PTY。
+ *
+ * 返回是否真的发出去了。**只有 `owner === "forward"`（备用屏 + 鼠标追踪）才发**：
+ * - 普通屏（`local`）的滚轮只翻本地 scrollback，对远端没有任何作用；
+ * - 有鼠标追踪的普通屏（`forwardMain`）会把滚轮喂给应用，落点同样是「按坐标命中」，
+ *   风险与收益不成正比，所以不发。
+ *
+ * 这条函数同时服务桌面右下角那组按钮和手机端（`useMobileWheel`），所以不能依赖
+ * 某个组件的作用域状态——owner 与指针都在这里现取。
+ */
+export function scrollRemoteLines(term: Terminal, direction: -1 | 1, steps = 1): boolean {
+  const element = term.element;
+  if (!element) return false;
+  if (ownerOf(term) !== "forward") return false;
+  if (isSelectHold(term)) return false;
+  const screen = element.querySelector(".xterm-screen");
+  if (!screen) return false;
+  const target = wheelPoint(screen.getBoundingClientRect(), LAST_POINTER.get(term) ?? null);
+  const count = Math.min(Math.max(Math.round(steps) || 1, 1), 8);
+  for (let i = 0; i < count; i++) {
+    const event = new WheelEvent("wheel", {
+      deltaMode: 1, deltaY: direction, clientX: target.x, clientY: target.y,
+      bubbles: true, cancelable: true,
+    });
+    markSynthWheel(event);
+    element.dispatchEvent(event);
+  }
+  term.focus();
+  return true;
+}
+
 interface ScrollControlsOptions {
   onOwnerChange?: (owner: WheelOwner) => void;
   speed?: () => number;
@@ -94,28 +145,14 @@ export function attachTerminalScrollControls(term: Terminal, container: HTMLElem
     controls.append(el);
     return el;
   };
-  let pointer: { x: number; y: number } | null = null;
   let owner: WheelOwner | undefined;
   const rememberTarget = (event: MouseEvent) => {
     if (!event.buttons && event.target instanceof Element && event.target.closest(".xterm-screen")) {
-      pointer = { x: event.clientX, y: event.clientY };
+      LAST_POINTER.set(term, { x: event.clientX, y: event.clientY });
     }
   };
   const scrollRemote = (direction: -1 | 1) => {
-    if (owner !== "forward" || isSelectHold(term)) return;
-    const screen = element.querySelector(".xterm-screen");
-    if (!screen) return;
-    const target = wheelPoint(screen.getBoundingClientRect(), pointer);
-    const steps = opts.speed?.() ?? 1;
-    for (let i = 0; i < steps; i++) {
-      const event = new WheelEvent("wheel", {
-        deltaMode: 1, deltaY: direction, clientX: target.x, clientY: target.y,
-        bubbles: true, cancelable: true,
-      });
-      markSynthWheel(event);
-      element.dispatchEvent(event);
-    }
-    term.focus();
+    scrollRemoteLines(term, direction, opts.speed?.() ?? 1);
   };
   const up = button("上翻", "向上滚动远端应用", () => scrollRemote(-1));
   const down = button("下翻", "向下滚动远端应用", () => scrollRemote(1));
@@ -124,11 +161,11 @@ export function attachTerminalScrollControls(term: Terminal, container: HTMLElem
 
   const refresh = () => {
     const active = term.buffer.active;
-    const mode = term.modes?.mouseTrackingMode;
     // X10 只报告按下，不报告滚轮；不能仅凭 CSS 类判为程序接收滚轮。
-    const next = wheelOwner(active.type, mode === undefined ? undefined : mode !== "none" && mode !== "x10", term.options.scrollback);
+    // 判定口径与 `scrollRemoteLines` 共用 `ownerOf`：两处各写一遍迟早会漂移。
+    const next = ownerOf(term);
     if (next !== owner) {
-      pointer = null;
+      LAST_POINTER.delete(term);
       owner = next;
       opts.onOwnerChange?.(next);
     }

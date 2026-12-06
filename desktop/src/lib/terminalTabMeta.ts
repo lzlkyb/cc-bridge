@@ -77,6 +77,7 @@ export function mergeTabMeta(cur: TermTabMeta, p: Partial<TermTabMeta>): TermTab
     next.agent === cur.agent ||
     (next.agent != null &&
       cur.agent != null &&
+      next.agent.approvalId === cur.agent.approvalId &&
       next.agent.state === cur.agent.state &&
       next.agent.kind === cur.agent.kind &&
       next.agent.title === cur.agent.title &&

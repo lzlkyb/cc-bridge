@@ -37,6 +37,8 @@ export const SHELL_APP = "shell";
 export type BlockedKind = "permission" | "question" | "auth";
 
 export interface ProgramStatus {
+  /** 本机观察到的审批实例，由 OSC 接收点赋值，不从远端 payload 信任传入。 */
+  approvalId?: string;
   state: ProgramState;
   /** 仅在 state=blocked 时有值。 */
   kind: BlockedKind | null;

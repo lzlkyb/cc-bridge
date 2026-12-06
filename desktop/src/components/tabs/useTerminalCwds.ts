@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
+import type { TermTabMeta } from "../../lib/terminalTabMeta";
+import { useMobileApproval } from "../../hooks/useMobileApproval";
+import { useMobileBridgeSessions } from "../../hooks/useMobileBridgeSessions";
+import { useMobileInput } from "../../hooks/useMobileInput";
+import { useMobileTerminalFrame } from "../../hooks/useMobileTerminalFrame";
+import { useMobileWheel } from "../../hooks/useMobileWheel";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 
 /**
@@ -8,8 +14,16 @@ import type { SshSessionRef } from "./TerminalConnectionItem";
  * 从 TerminalTab 内联状态抽出（规则 7）：抽出时补上**对账清理**——会话移除
  * （关标签 / 删连接）与重连换新 sessionId 后同步删掉旧 key。只增不减的旧版
  * 在长开的工作区里会攒下几百条永远用不到的死映射。
+ *
+ * 第三个参数是标签的 OSC 7501 状态。手机连接的会话上报（`useMobileBridgeSessions`）
+ * 要的正好是这里凑齐的三样：标签列表、cwd、程序状态，所以从这里挂上去——
+ * `TerminalTab` 与 `useSshSessions` 都已在体量门槛上，加不了行。
  */
-export function useTerminalCwds(sessions: SshSessionRef[], activeId: string | null) {
+export function useTerminalCwds(
+  sessions: SshSessionRef[],
+  activeId: string | null,
+  metaBySession: Readonly<Record<string, TermTabMeta>>
+) {
   const [cwdBySession, setCwdBySession] = useState<Record<string, string | null>>({});
 
   const onCwd = useCallback((sessionId: string, cwd: string | null) => {
@@ -27,5 +41,14 @@ export function useTerminalCwds(sessions: SshSessionRef[], activeId: string | nu
   }, [sessions]);
 
   const activeCwd = activeId ? (cwdBySession[activeId] ?? null) : null;
+  useMobileBridgeSessions(sessions, metaBySession, cwdBySession);
+  // 手机审批的执行器：收到事件后用上面的实时状态核对，再交 mobile_execute 唯一执行点写键。
+  useMobileApproval(sessions, metaBySession);
+  // 手机发来的那句话：同一套核对，同样交 mobile_execute —— 但写的是用户正文。
+  useMobileInput(sessions, metaBySession);
+  // 手机滑出来的滚轮：不写 PTY，在桌面的 xterm 上合成 WheelEvent（能不能滚由下游判）。
+  useMobileWheel(sessions);
+  // 手机端「屏幕镜像」的采样器：把每个终端的当前一屏折成帧推给 Rust 的帧缓存。
+  useMobileTerminalFrame(sessions);
   return { onCwd, activeCwd, cwdBySession };
 }
