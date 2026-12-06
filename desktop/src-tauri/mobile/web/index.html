@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>CC Bridge</title>
+<link rel="icon" type="image/png" href="__CCB_ICON__">
+<link rel="apple-touch-icon" href="__CCB_ICON__">
+<style>/*__CCB_CSS__*/</style>
+</head>
+<body>
+<div id="app" class="app"><div class="screen"><p class="muted">正在加载…</p></div></div>
+<!-- 底部输入条独立于 #app：画面每 2 秒重画一次，把它放进 root 会连输入框一起重建，
+     用户正在打的字和光标位置都会丢。 -->
+<div id="compose" class="compose" hidden></div>
+<script>/*__CCB_CORE__*/</script>
+<script>/*__CCB_APP__*/</script>
+</body>
+</html>

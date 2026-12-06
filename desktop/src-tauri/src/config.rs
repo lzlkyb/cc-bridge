@@ -315,6 +315,18 @@ pub struct BridgeConfig {
     /// `AskUserQuestion` 永不自动放行：答案只能用户给，规则写得再宽也不问。
     pub cc_auto_approve_rules: Vec<String>,
 
+    // ── 手机连接（手机扫码连桥）────────────────────────────────────────
+    /// 手机连接总开关：开启后起「手机专用入口」，下次启动自动恢复。默认关。
+    ///
+    /// 🔴 只经专用 IPC 命令修改（`mobile_enable` / `mobile_disable`），不进 `ConfigPatch`；
+    /// 导入配置时保留本机现值（理由见 `import_config_inner`）。
+    pub mobile_enabled: bool,
+    /// 允许同一网络直连：多监听一个局域网入口。默认开——同一 Wi-Fi 下不必绕公网。
+    pub mobile_lan_enabled: bool,
+    /// 新配对设备的默认权限：`approve`（查看记录 + 审批）或 `read`（仅查看记录）。
+    /// 只影响之后配对的设备，已有设备的权限不跟着变。
+    pub mobile_default_permission: String,
+
     // ── 模型中转（§4.6 / §4.9.1）────────────────────────────────────────
     /// 中转总开关。**一个键管两件事**：是否监听 + 主界面「中转」页是否注册。
     ///
@@ -418,6 +430,9 @@ impl Default for BridgeConfig {
             multi_device_mode: false,
             cc_notify_turn_end: false,
             cc_auto_approve_rules: vec![],
+            mobile_enabled: false,
+            mobile_lan_enabled: true,
+            mobile_default_permission: "approve".into(),
             // 默认关闭：默认关闭＝功能不可发现，所以设置里那行开关的描述必须
             // 写清「开启后左侧出现中转页」（§4.9.4）。
             relay_enabled: false,
@@ -570,6 +585,20 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
             "cc_notify_turn_end" => config.cc_notify_turn_end = parse_or_warn(key, value, false),
             "cc_auto_approve_rules" => {
                 config.cc_auto_approve_rules = parse_or_warn(key, value, vec![])
+            }
+            "mobile_enabled" => config.mobile_enabled = parse_or_warn(key, value, false),
+            "mobile_lan_enabled" => config.mobile_lan_enabled = parse_or_warn(key, value, true),
+            "mobile_default_permission" => {
+                // 只接受 `approve` / `read` 两个取值，其余回落 `approve`：
+                // 空串或拼错的值虽然会被 `default_permission()` 再兜一层，但配置本身
+                // 不该停在非法态（设置页会把它原样显示出来）。
+                let parsed = parse_or_warn::<String>(key, value, String::new());
+                config.mobile_default_permission =
+                    if crate::mobile::store::permission_valid(&parsed) {
+                        parsed
+                    } else {
+                        crate::mobile::store::PERMISSION_APPROVE.to_string()
+                    };
             }
             "relay_enabled" => config.relay_enabled = parse_or_warn(key, value, false),
             "relay_listen_mode" => {
@@ -1046,6 +1075,21 @@ pub fn save_full_config(conn: &Connection, config: &BridgeConfig) -> Result<(), 
         conn,
         "cc_auto_approve_rules",
         &to_value(&config.cc_auto_approve_rules).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "mobile_enabled",
+        &to_value(config.mobile_enabled).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "mobile_lan_enabled",
+        &to_value(config.mobile_lan_enabled).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "mobile_default_permission",
+        &to_value(&config.mobile_default_permission).unwrap(),
     )?;
     // 🔴 这两个键曾漏写（审查 B7）：`import_config_inner` 是「先落库再整体替换内存」，
     // 漏写即造成内存领先于 DB——导入后界面按新配置跑、重启又变回旧值；`has_onboarded`

@@ -1,0 +1,1950 @@
+//! 手机入口的 HTTP 层：路由、守卫、鉴权、配对。
+//!
+//! 与 `mcp/http.rs` 完全分开：那个端口挂着 `/mcp` 与 `/transfer`，是给远端 AI 用的；
+//! 这里只有手机需要的几样，`/mcp*`、`/transfer` 在这个入口上不存在（方案 §16.2）。
+//!
+//! 响应一律带 `Content-Length`：不加压缩层、不返回流式。隧道库对分块 / 流式响应会挂死
+//!（实测，见方案 §17.4），审批提醒因此走短轮询。
+
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{ConnectInfo, Path, Query, Request, State},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+
+use super::frame::ReadResult as FrameRead;
+use super::guard::{self, Entry, GuardInput, GuardPolicy};
+use super::handoff::{self, HandoffError};
+use super::history::Page as HistoryPage;
+use super::http_write::{session_approval, session_input, session_wheel};
+use super::pair::PairError;
+use super::store::{self, Authed};
+use super::{runtime, token, web};
+use crate::state::AppState;
+
+/// 回环入口的首选端口：隧道指向它。
+pub const LOOPBACK_PORT: u16 = 7824;
+/// 局域网入口的首选端口。
+pub const LAN_PORT: u16 = 7825;
+/// 首选端口被占时向后顺延的次数。
+const PORT_ATTEMPTS: u16 = 8;
+
+const BODY_LIMIT: usize = 64 * 1024;
+const CONCURRENCY: usize = 64;
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// 每个来源每秒的 `/health` 次数。
+const HEALTH_PER_SEC: usize = 10;
+/// 每个来源每分钟的配对相关请求数（查信息 + 提交配对共用一个桶）。
+const PAIR_PER_MIN: usize = 20;
+/// 每个来源每分钟带令牌的请求数；手机 5 秒一轮状态，余量给页面切换。
+const API_PER_MIN: usize = 120;
+/// 每个来源每分钟的鉴权尝试数——在查库**之前**限，别让人拿乱造的令牌刷数据库。
+const AUTH_PER_MIN: usize = 240;
+/// 每台设备每分钟能往终端里发几句话。人打字一条条发，30 已经是「不太可能是手打」的量；
+/// 拿到令牌的脚本也不该能连续灌命令（这条比审批更该收着——它直接往远端打字节）。
+pub(super) const INPUT_PER_MIN: usize = 30;
+/// 每台设备每分钟能发多少次滚轮。一次上滑就是十几格，且手机会把连续格数合并成一个请求，
+/// 所以正常使用远低于这个数；它只用来挡住「拿着令牌无限刷」这一种情况。
+///
+/// 滚轮不写字节，但它能改远端应用的状态（vim 里滚、对话框里移选项），所以仍要收着。
+pub(super) const WHEEL_PER_MIN: usize = 300;
+/// 令牌长度上限（`mb_` + 64 位十六进制，留点余量）。超长直接拒，不进哈希。
+const MAX_TOKEN_LEN: usize = 128;
+
+/// 守卫放行后关于这次请求的事实，后面的处理器与鉴权都用它。
+#[derive(Debug, Clone, Copy)]
+pub struct ReqCtx {
+    pub ip: IpAddr,
+    pub entry: Entry,
+}
+
+/// 一个已经在跑的监听。
+pub struct Listener {
+    pub port: u16,
+    pub task: tauri::async_runtime::JoinHandle<()>,
+}
+
+fn text_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn pair_key(ip: IpAddr) -> String {
+    format!("pair:{ip}")
+}
+
+fn api_key(ip: IpAddr) -> String {
+    format!("api:{ip}")
+}
+
+fn entry_name(entry: Entry) -> &'static str {
+    match entry {
+        Entry::Lan => store::ENTRY_LAN,
+        Entry::Loopback => store::ENTRY_TUNNEL,
+    }
+}
+
+pub(super) fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "message": message })),
+    )
+        .into_response()
+}
+
+pub(super) fn too_many() -> Response {
+    json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate-limited",
+        "请求过于频繁，请稍后再试",
+    )
+}
+
+fn internal(context: &str, err: String) -> Response {
+    log::error!("[mobile] {context}：{err}");
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "电脑端出了点问题，请稍后重试",
+    )
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+async fn default_permission(state: &AppState) -> String {
+    let raw = state.config.read().await.mobile_default_permission.clone();
+    if store::permission_valid(&raw) {
+        raw
+    } else {
+        store::PERMISSION_APPROVE.to_string()
+    }
+}
+
+fn device_info(authed: &Authed, token_hash: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": authed.device_id,
+        "name": authed.name,
+        "permission": authed.permission,
+        "tail": token::tail(token_hash),
+        "expiresAtMs": authed.last_seen_ms + store::SESSION_TTL_MS,
+    })
+}
+
+/// 配对、撤销、审批这类手机相关动作写进桥的审计（方案 §十六）。受审计总开关管；
+/// 令牌与配对码**不进**参数，只记设备名、尾号与来源。
+pub(crate) async fn audit(
+    state: &AppState,
+    tool: &str,
+    params: serde_json::Value,
+    success: bool,
+    error: Option<String>,
+    ip: Option<IpAddr>,
+) {
+    if !state.config.read().await.audit_enabled {
+        return;
+    }
+    let entry = crate::audit::new_entry(
+        tool,
+        &params.to_string(),
+        success,
+        error,
+        ip.map(|i| i.to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    if let Err(e) = crate::audit::write_audit_log(&state.data_dir, &entry) {
+        log::warn!("[mobile] 写审计失败（{tool}）：{e}");
+    }
+}
+
+// ── 守卫 ──────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct Gate {
+    state: std::sync::Arc<AppState>,
+    entry: Entry,
+    port: u16,
+}
+
+async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Response {
+    let headers = req.headers().clone();
+    let lan_ips = gate.state.cached_lan_ips();
+    let tunnel_host = gate.state.mobile.tunnel_host();
+    let policy = GuardPolicy {
+        port: gate.port,
+        lan_ips: &lan_ips,
+        tunnel_host: tunnel_host.as_deref(),
+        // 当前 LAN 监听没有 TLS；即使有人用旧版本或手工方式起了监听，也在守卫这里挡住。
+        lan_tls: false,
+    };
+    let input = GuardInput {
+        entry: gate.entry,
+        method: req.method().clone(),
+        host: text_header(&headers, "host"),
+        origin: text_header(&headers, "origin"),
+        fetch_site: text_header(&headers, "sec-fetch-site"),
+        fetch_mode: text_header(&headers, "sec-fetch-mode"),
+        fetch_dest: text_header(&headers, "sec-fetch-dest"),
+        upgrade: headers.contains_key(header::UPGRADE),
+        forwarded_proto: text_header(&headers, "x-forwarded-proto"),
+    };
+    let rejected = guard::check(&input, &policy).err();
+    if let Some(reject) = rejected {
+        log::debug!("[mobile] {:?} 入口拒绝：{:?}", gate.entry, reject);
+        return json_error(
+            reject.status(),
+            reject.code(),
+            if reject == guard::Rejection::TlsRequired {
+                "局域网直连尚未启用 TLS，已拒绝配对及访问；请使用 HTTPS 外网入口"
+            } else {
+                "访问方式不受支持，请用手机相机扫码打开"
+            },
+        );
+    }
+    // 没拿到对端地址（不该发生）时记成 0.0.0.0：所有「未知来源」共用一个限流桶。
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let ip = guard::client_ip(gate.entry, peer, text_header(&headers, "cf-connecting-ip"));
+    if !gate.state.mobile.ban().check(ip) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "banned",
+            "失败次数过多，已暂时拒绝连接",
+        );
+    }
+    req.extensions_mut().insert(ReqCtx {
+        ip,
+        entry: gate.entry,
+    });
+
+    let mut res = next.run(req).await;
+    let out = res.headers_mut();
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
+
+// ── 鉴权 ──────────────────────────────────────────────────
+
+/// 已通过设备令牌鉴权的调用者。
+pub struct DeviceAuth {
+    pub authed: Authed,
+    pub token_hash: String,
+    pub ip: IpAddr,
+}
+
+impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        state: &std::sync::Arc<AppState>,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let state = state.clone();
+        async move {
+            let unauthorized = || {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "连接已失效，请重新扫码配对",
+                )
+            };
+            let Some(ctx) = parts.extensions.get::<ReqCtx>().copied() else {
+                return Err(unauthorized());
+            };
+            let Some(presented) = bearer(&parts.headers) else {
+                return Err(json_error(StatusCode::UNAUTHORIZED, "no-token", "尚未配对"));
+            };
+            if presented.len() > MAX_TOKEN_LEN {
+                return Err(unauthorized());
+            }
+            let limiter = state.mobile.limiter();
+            if !limiter.allow(
+                &format!("auth:{}", ctx.ip),
+                AUTH_PER_MIN,
+                Duration::from_secs(60),
+            ) {
+                return Err(too_many());
+            }
+            let token_hash = token::hash(presented);
+            let now = store::now_ms();
+            let found = {
+                let conn = state.db.lock().await;
+                store::authenticate(&conn, &token_hash, now)
+                    .map_err(|e| internal("查询手机令牌失败", e))?
+            };
+            let Some(authed) = found else {
+                state.mobile.ban().record_failure(ctx.ip);
+                return Err(unauthorized());
+            };
+            // 旧 LAN 明文令牌不得转用 HTTPS 入口；必须重新安全配对。
+            if authed.entry != entry_name(ctx.entry) {
+                return Err(unauthorized());
+            }
+            // 令牌有效：记一笔「这台设备此刻在」。桌面端的「N 台手机已连接」读的是它。
+            state.mobile.note_seen(&authed.device_id, Instant::now());
+            if !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60)) {
+                return Err(too_many());
+            }
+            {
+                let conn = state.db.lock().await;
+                if let Err(e) = store::touch(&conn, &token_hash, authed.last_seen_ms, now) {
+                    log::warn!("[mobile] 续期失败：{e}");
+                }
+            }
+            Ok(DeviceAuth {
+                authed,
+                token_hash,
+                ip: ctx.ip,
+            })
+        }
+    }
+}
+
+// ── 处理器 ────────────────────────────────────────────────
+
+async fn health(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+) -> Response {
+    if !state.mobile.limiter().allow(
+        &format!("health:{}", ctx.ip),
+        HEALTH_PER_SEC,
+        Duration::from_secs(1),
+    ) {
+        return too_many();
+    }
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "cc-bridge-mobile",
+        "entry": ctx.entry.as_str(),
+    }))
+    .into_response()
+}
+
+async fn page() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, web::CSP),
+        ],
+        web::page(),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct PairInfoQuery {
+    /// 二维码链接里带的配对码。手机在配对前先问一次「这是哪台电脑」。
+    code: Option<String>,
+}
+
+async fn pair_info(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+    query: Result<Query<PairInfoQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if !state
+        .mobile
+        .limiter()
+        .allow(&pair_key(ctx.ip), PAIR_PER_MIN, Duration::from_secs(60))
+    {
+        return too_many();
+    }
+    let permission = default_permission(&state).await;
+    // 🔴 这个接口在鉴权之前（手机还没有令牌），所以**主机名只给手里拿着当前那张码的人**。
+    // 否则任何拿到入口地址的人——隧道域名会进证书透明度日志、也会被随机扫描——都能问出
+    // 这台机器叫什么（主机名常带用户名或公司名）。码不对就返回空串，手机页显示「这台电脑」。
+    let code = query.ok().and_then(|Query(q)| q.code).unwrap_or_default();
+    let known = state
+        .mobile
+        .pairing()
+        .matches(&code, store::now_ms().max(0) as u64);
+    Json(serde_json::json!({
+        "computerName": if known { crate::config::device_hostname() } else { String::new() },
+        "defaultPermission": permission,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    code: String,
+}
+
+async fn pair(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+    headers: HeaderMap,
+    body: Result<Json<PairBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !state
+        .mobile
+        .limiter()
+        .allow(&pair_key(ctx.ip), PAIR_PER_MIN, Duration::from_secs(60))
+    {
+        return too_many();
+    }
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid", "请求格式不正确");
+    };
+    if body.code.is_empty() || body.code.len() > 128 {
+        return json_error(StatusCode::BAD_REQUEST, "invalid", "配对码无效或已被使用");
+    }
+    let now = store::now_ms();
+    match state
+        .mobile
+        .pairing()
+        .consume(&body.code, now.max(0) as u64)
+    {
+        Ok(()) => {}
+        Err(PairError::Expired) => {
+            // 🔴 过期不记失败次数：码本来就只有 60 秒，手机解锁 + 隧道首开经常就要十几秒，
+            // 手慢一点很正常。记进去会让用户在完全没猜错的情况下被自己的 IP 封 15 分钟
+            // （走隧道时封的是手机公网出口），而手机只显示「失败次数过多」，刷新二维码也没用。
+            // 能持续猜错的只有 `Invalid`，那才是需要计数的那一种。
+            return json_error(
+                StatusCode::GONE,
+                "expired",
+                "二维码已过期，请在电脑上刷新后重新扫码",
+            );
+        }
+        Err(PairError::Invalid) => {
+            state.mobile.ban().record_failure(ctx.ip);
+            return json_error(StatusCode::BAD_REQUEST, "invalid", "配对码无效或已被使用");
+        }
+    }
+
+    // 码已消费。从这里开始出错就该让用户重扫，而不是再试同一个码——所以失败一律 500 并留日志。
+    let permission = default_permission(&state).await;
+    let name = store::device_name(text_header(&headers, "user-agent").unwrap_or(""));
+    let entry = entry_name(ctx.entry);
+    let authed = Authed {
+        device_id: uuid::Uuid::new_v4().simple().to_string(),
+        name,
+        permission,
+        entry: entry.to_string(),
+        last_seen_ms: now,
+    };
+    {
+        let conn = state.db.lock().await;
+        if let Err(e) = store::create_device(
+            &conn,
+            &authed.device_id,
+            &authed.name,
+            &authed.permission,
+            now,
+        ) {
+            return internal("写入手机设备失败", e);
+        }
+    }
+    let (token, token_hash) = match mint_token(&state, &authed.device_id, entry, now).await {
+        Ok(minted) => minted,
+        Err(e) => {
+            // 设备行留着就是一条永远没有令牌的孤儿记录，当场收回。
+            let conn = state.db.lock().await;
+            let _ = store::revoke_device(&conn, &authed.device_id);
+            return internal("写入手机令牌失败", e);
+        }
+    };
+    state.mobile.ban().record_success(ctx.ip);
+    audit(
+        &state,
+        "mobile_pair",
+        serde_json::json!({
+            "device": authed.name,
+            "tail": token::tail(&token_hash),
+            "entry": entry,
+            "permission": authed.permission,
+        }),
+        true,
+        None,
+        Some(ctx.ip),
+    )
+    .await;
+    log::info!("[mobile] 设备已配对：{}（{entry}）", authed.name);
+    super::notify_changed();
+    token_response(authed, token, &token_hash)
+}
+
+/// 给一台设备新发一枚令牌并落盘，返回（明文令牌，只发给手机这一次；它的哈希，留在库里）。
+/// 配对与局域网交接都从这里出：令牌的形态与写法只此一处。
+/// 调用方手里的码 / 票已经用掉了，所以失败由调用方回 500——再试同一个也没有意义。
+async fn mint_token(
+    state: &AppState,
+    device_id: &str,
+    entry: &str,
+    now: i64,
+) -> Result<(String, String), String> {
+    let token = token::new_token();
+    let token_hash = token::hash(&token);
+    let conn = state.db.lock().await;
+    store::create_token(&conn, &token_hash, device_id, entry, now)?;
+    Ok((token, token_hash))
+}
+
+/// 配对成功与交接成功共用的回包。`entry` 告诉手机这枚令牌是为哪个入口发的——
+/// 浏览器存储按源隔离，手机页在两个源上各有一枚；画「已连接 · 直连」与「切换到直连」要看它。
+fn token_response(authed: Authed, token: String, token_hash: &str) -> Response {
+    Json(serde_json::json!({
+        "token": token,
+        "computerName": crate::config::device_hostname(),
+        "entry": authed.entry,
+        "device": device_info(&authed, token_hash),
+    }))
+    .into_response()
+}
+
+async fn app_state(State(state): State<std::sync::Arc<AppState>>, device: DeviceAuth) -> Response {
+    // 局域网入口开着时，告诉外网页面它能切到哪（「切换到直连」）。
+    let lan = state
+        .mobile
+        .lan_port()
+        .await
+        .map(|port| runtime::lan_urls(&state.cached_lan_ips(), port));
+    Json(serde_json::json!({
+        "computerName": crate::config::device_hostname(),
+        "device": device_info(&device.authed, &device.token_hash),
+        "entry": device.authed.entry,
+        "lan": lan,
+        "sessions": state.mobile.sessions().views(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct Known {
+    #[serde(default)]
+    known: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Since {
+    /// 手机手里那一帧的 `seq`。第一次拉不传。
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+/// 手机看某个会话的**当前一屏**（方案 §三「乙 屏幕镜像」）。
+///
+/// 帧由桌面前端每 500 毫秒推到这里的内存缓存（`mobile_terminal_frames_report`），
+/// 这个接口只负责按 `since` 决定发多少：一样就一个字节不发，落后一帧发增量，落后更多发整屏。
+/// 一台手机盯着看时 2 秒一轮询，静止时每轮只有 `{"seq":N,"unchanged":true}`。
+async fn session_terminal(
+    State(state): State<std::sync::Arc<AppState>>,
+    _device: DeviceAuth,
+    Path(id): Path<String>,
+    query: Result<Query<Since>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let since = query.ok().and_then(|Query(query)| query.since);
+    match state.mobile.frames().read(&id, since) {
+        FrameRead::NotFound => json_error(
+            StatusCode::NOT_FOUND,
+            "screen-unavailable",
+            "这个会话还没有画面：可能刚打开，或已经关掉了",
+        ),
+        // 零字节不行——手机上那层 fetch 要解析 JSON。给一个和「有内容」同构的短回包。
+        FrameRead::Unchanged { seq } => {
+            Json(serde_json::json!({ "seq": seq, "unchanged": true })).into_response()
+        }
+        FrameRead::Frame { body, .. } => Json(body).into_response(),
+    }
+}
+
+/// 手机打开一个会话：读这个终端里的会话记录。`known` 是手机手里那份的 `rev`（上次给的），
+#[derive(Deserialize)]
+struct Before {
+    /// 手机手里那一屏的编号。不传 = 要最新一屏。
+    #[serde(default)]
+    before: Option<u64>,
+}
+
+/// 手机往上翻：给 `before` 之前的一屏（不传 `before` 就取最新一屏）。
+///
+/// 一屏一屏给的理由：每屏约 10 KB（30 行 × run-length spans），预取三屏就是 30 KB，
+/// 而隧道 RTT 0.5–1.2 秒本来就慢，预取只会让第一屏更晚到、总流量更大。
+async fn session_history(
+    State(state): State<std::sync::Arc<AppState>>,
+    _device: DeviceAuth,
+    Path(id): Path<String>,
+    query: Result<Query<Before>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let before = query.ok().and_then(|Query(query)| query.before);
+    match state.mobile.history().read(&id, before) {
+        // 404 = 「这个会话还没有历史」，手机端据此安静地回一句「还没有可回翻的内容」，
+        // 不当错误报——刚进会话、或视频还没重绘过时本来就没有。
+        HistoryPage::NotFound => json_error(
+            StatusCode::NOT_FOUND,
+            "history-unavailable",
+            "这个会话还没有可回翻的历史：可能刚打开，或已经关掉了",
+        ),
+        HistoryPage::Screens { body } => Json(body).into_response(),
+    }
+}
+
+/// 手机打开一个会话：读这个终端里的会话记录。`known` 是手机手里那份的 `rev`（上次给的），
+/// 远端文件没变就只回一句「未修改」——手机每几秒问一次，不该每次都重传一遍。
+async fn session_transcript(
+    State(state): State<std::sync::Arc<AppState>>,
+    _device: DeviceAuth,
+    Path(id): Path<String>,
+    query: Result<Query<Known>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Some(session) = state.mobile.sessions().get(&id) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "session-not-found",
+            "这个会话已经不在了，请回到列表重新进入",
+        );
+    };
+    let known = query
+        .ok()
+        .and_then(|Query(query)| query.known)
+        .filter(|known| !known.is_empty());
+    match state
+        .mobile
+        .sessions()
+        .transcript(&state, &session, known.as_deref())
+        .await
+    {
+        Ok(reply) => {
+            trace_transcript(&state, &session, &reply);
+            Json(reply).into_response()
+        }
+        Err(e) => {
+            // 连不上远端、没存凭据、走跳板机……
+            // 🔴 原文只进自己的日志：`e` 里可能有远端绝对路径、登录用户名、SFTP 状态码，
+            // 手机页拿它也没用（那边只有一句人话的展示位）。
+            log::info!("[mobile] 读不到「{}」的会话记录：{e}", session.label);
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "remote-unavailable",
+                "暂时读不到这台服务器上的会话记录",
+            )
+        }
+    }
+}
+
+/// 手机每 5 秒问一次会话记录，`unchanged` 是常态所以不记；「读不出记录」只在**结论变化**时记，
+/// 「记录就绪」每收到一个新版本记一条。
+/// 「手机上没同步过来」目前只能靠这几行定位（`logging.rs` 已把 `mobile` 的 info 放进 app.log）：
+/// 到底是**没有工作目录**（远端 shell 不发 OSC 7）、**目录里没有记录**，还是根本没走到这。
+///
+/// 🔴 不能拿「手机有没有带 `known`」当「是不是首次」：读不到记录时它手里永远没有 `rev`，
+/// 于是每次轮询都不带 `known`——按首次判断，这台机器（home 下没有 `.claude/projects`）
+/// 每 5 秒就会记一条。12-06 实测 199 秒里 28 条，2 MB 的滚动日志会被它刷穿。
+fn trace_transcript(
+    state: &AppState,
+    session: &super::sessions::SessionReport,
+    reply: &super::sessions::TranscriptReply,
+) {
+    use super::sessions::{TranscriptReply, Unavailable};
+    let sessions = state.mobile.sessions();
+    match reply {
+        TranscriptReply::Unchanged => {}
+        TranscriptReply::Unavailable { reason } => {
+            if sessions.note_unavailable(&session.id, *reason) {
+                log::info!(
+                    "[mobile] 会话「{}」读不出记录：{}（cwd={:?}）",
+                    session.label,
+                    match reason {
+                        Unavailable::NoCwd => "还不知道工作目录（远端没有上报 OSC 7）",
+                        Unavailable::NotFound => "这个目录下没有 Claude Code 的会话记录",
+                        Unavailable::Denied => {
+                            "记录目录不允许当前账号读取（Claude Code 以另一个账号运行）"
+                        }
+                    },
+                    session.cwd
+                );
+            }
+        }
+        TranscriptReply::Ready(transcript) => {
+            sessions.note_available(&session.id);
+            log::info!(
+                "[mobile] 会话「{}」记录就绪：{} 轮（cwd={:?} / rev={}）",
+                session.label,
+                transcript.turns.len(),
+                session.cwd,
+                transcript.rev
+            );
+        }
+    }
+}
+
+/// 外网页面上点「切换到直连」：给这台设备发一张 60 秒单次的交接票，并告诉手机跳到哪。
+/// 只在外网（回环）入口上有意义——已经在局域网上的手机不需要切换。
+async fn handoff_issue(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+    device: DeviceAuth,
+) -> Response {
+    if ctx.entry != Entry::Loopback {
+        return json_error(StatusCode::NOT_FOUND, "not-found", "not found");
+    }
+    let Some(port) = state.mobile.lan_port().await else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "lan-offline",
+            "电脑没有开启「允许同一网络直连」，无法切换",
+        );
+    };
+    let urls = runtime::lan_urls(&state.cached_lan_ips(), port);
+    let Some(lan_url) = urls.into_iter().next() else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "no-lan-address",
+            "没有找到电脑的局域网地址，无法切换",
+        );
+    };
+    let now = store::now_ms();
+    let ticket = state
+        .mobile
+        .handoffs()
+        .issue(&device.authed.device_id, now.max(0) as u64);
+    Json(serde_json::json!({
+        "ticket": ticket,
+        "lanUrl": lan_url,
+        "expiresAtMs": now + handoff::TICKET_TTL_MS as i64,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct HandoffBody {
+    ticket: String,
+}
+
+/// 局域网入口凭交接票给同一台设备发第二个令牌。免登录——票本身就是凭证，
+/// 所以它和配对码一样限流、失败计入封禁。
+async fn handoff_redeem(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+    body: Result<Json<HandoffBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if ctx.entry != Entry::Lan {
+        return json_error(StatusCode::NOT_FOUND, "not-found", "not found");
+    }
+    if !state
+        .mobile
+        .limiter()
+        .allow(&pair_key(ctx.ip), PAIR_PER_MIN, Duration::from_secs(60))
+    {
+        return too_many();
+    }
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid", "请求格式不正确");
+    };
+    let invalid = |message: &str| json_error(StatusCode::BAD_REQUEST, "handoff-invalid", message);
+    if body.ticket.is_empty() || body.ticket.len() > 128 {
+        state.mobile.ban().record_failure(ctx.ip);
+        return invalid("交接票无效，请回到刚才的页面重新切换");
+    }
+    let now = store::now_ms();
+    let device_id = match state
+        .mobile
+        .handoffs()
+        .redeem(&body.ticket, now.max(0) as u64)
+    {
+        Ok(device_id) => device_id,
+        Err(HandoffError::Expired) => {
+            state.mobile.ban().record_failure(ctx.ip);
+            return json_error(
+                StatusCode::GONE,
+                "handoff-expired",
+                "交接票已过期，请回到刚才的页面重新切换",
+            );
+        }
+        Err(HandoffError::Invalid) => {
+            state.mobile.ban().record_failure(ctx.ip);
+            return invalid("交接票无效，请回到刚才的页面重新切换");
+        }
+    };
+    let entry = store::ENTRY_LAN;
+    let brief = {
+        let conn = state.db.lock().await;
+        match store::device_brief(&conn, &device_id) {
+            Ok(brief) => brief,
+            Err(e) => return internal("查询手机设备失败", e),
+        }
+    };
+    // 出票之后这台设备在电脑上被撤销了：票跟着作废，不发令牌。
+    let Some(brief) = brief else {
+        log::info!("[mobile] 交接票对应的设备已被撤销，拒绝发令牌");
+        return invalid("这台设备已在电脑端被撤销，请重新扫码配对");
+    };
+    let (token, token_hash) = match mint_token(&state, &device_id, entry, now).await {
+        Ok(minted) => minted,
+        Err(e) => return internal("写入手机令牌失败", e),
+    };
+    audit(
+        &state,
+        "mobile_handoff",
+        serde_json::json!({
+            "device": brief.name,
+            "tail": token::tail(&token_hash),
+            "from": store::ENTRY_TUNNEL,
+            "to": entry,
+        }),
+        true,
+        None,
+        Some(ctx.ip),
+    )
+    .await;
+    log::info!("[mobile] 设备已切换到局域网直连：{}", brief.name);
+    super::notify_changed();
+    token_response(
+        Authed {
+            device_id,
+            name: brief.name,
+            permission: brief.permission,
+            entry: entry.to_string(),
+            last_seen_ms: now,
+        },
+        token,
+        &token_hash,
+    )
+}
+
+async fn logout(State(state): State<std::sync::Arc<AppState>>, device: DeviceAuth) -> Response {
+    {
+        let conn = state.db.lock().await;
+        if let Err(e) = store::revoke_token(&conn, &device.token_hash) {
+            return internal("注销手机令牌失败", e);
+        }
+    }
+    audit(
+        &state,
+        "mobile_logout",
+        serde_json::json!({ "device": device.authed.name, "tail": token::tail(&device.token_hash) }),
+        true,
+        None,
+        Some(device.ip),
+    )
+    .await;
+    log::info!("[mobile] 设备已退出：{}", device.authed.name);
+    super::notify_changed();
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "not-found", "not found")
+}
+
+pub fn build_router(state: std::sync::Arc<AppState>, entry: Entry, port: u16) -> Router {
+    let gate = Gate {
+        state: state.clone(),
+        entry,
+        port,
+    };
+    Router::new()
+        .route("/health", get(health))
+        .route("/", get(page))
+        .route("/pair", get(page))
+        // 二维码里写的是 `<入口>/pair/#code=…`，浏览器请求的路径**带尾斜杠**。
+        // axum 的路径匹配是精确的：只注册 `/pair` 会让扫码直接落到 fallback 的 404 JSON
+        // （手机屏上只有一行 `{"error":"not-found","message":"not found"}`）。
+        // 两种形式都要收，且都必须是页面而不是重定向——重定向会丢掉片段里的码。
+        .route("/pair/", get(page))
+        .route("/index.html", get(page))
+        .route("/api/pair/info", get(pair_info))
+        .route("/api/pair", post(pair))
+        .route("/api/state", get(app_state))
+        .route("/api/sessions/{id}/transcript", get(session_transcript))
+        .route("/api/sessions/{id}/approval", post(session_approval))
+        // 当前一屏。桌面前端推帧走 IPC（它在进程内，没必要自己再发 HTTP），这里只给手机拉。
+        .route("/api/sessions/{id}/terminal", get(session_terminal))
+        // 往上的历史屏：同样由桌面前端在 `CSI 3J` 擦掉之前抢下、经 IPC 推上来。
+        .route("/api/sessions/{id}/history", get(session_history))
+        // 往终端里发一句话。同样绕桌面端一圈：状态判定只有前端手里的实时值可信。
+        .route("/api/sessions/{id}/input", post(session_input))
+        // 滚轮：手机把「上翻 / 下翻」的意图交给桌面，由桌面按自己的 xterm 状态决定发不发。
+        .route("/api/sessions/{id}/wheel", post(session_wheel))
+        .route("/api/handoff", post(handoff_issue))
+        .route("/api/lan-handoff", post(handoff_redeem))
+        .route("/api/device/logout", post(logout))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(gate, gate_mw))
+        // 超时回 503：处理器迟迟不返回（转录在等远端 SFTP）时手机页据此提示「电脑处理超时」。
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            TIMEOUT,
+        ))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(CONCURRENCY))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(BODY_LIMIT))
+        .with_state(state)
+}
+
+/// 起一个监听：先 bind（成败当场知道），再把 serve 循环放到后台。
+///
+/// `preferred` 起的端口被占就向后试，最多 [`PORT_ATTEMPTS`] 个；传 `0` 由系统随便挑一个
+///（测试用）。`Err` 时什么都没起。
+pub async fn listen(
+    state: std::sync::Arc<AppState>,
+    entry: Entry,
+    preferred: u16,
+) -> Result<Listener, String> {
+    let host = match entry {
+        Entry::Loopback => "127.0.0.1",
+        Entry::Lan => "0.0.0.0",
+    };
+    let mut last_err = String::new();
+    for offset in 0..PORT_ATTEMPTS {
+        match tokio::net::TcpListener::bind((host, preferred + offset)).await {
+            Ok(listener) => {
+                let port = listener
+                    .local_addr()
+                    .map_err(|e| format!("读取监听地址失败：{e}"))?
+                    .port();
+                let app = build_router(state.clone(), entry, port)
+                    .into_make_service_with_connect_info::<SocketAddr>();
+                let task = tauri::async_runtime::spawn(async move {
+                    if let Err(e) = axum::serve(listener, app).await {
+                        // 被 abort 是正常停止；其它错误意味着这个入口已经不在了，要让人看见。
+                        log::error!("[mobile] {:?} 入口监听异常退出（端口 {port}）：{e}", entry);
+                        state
+                            .mobile
+                            .note_listener_stopped(port, format!("手机入口（{port}）已停止：{e}"))
+                            .await;
+                    }
+                });
+                log::info!("[mobile] {:?} 入口监听 {host}:{port}", entry);
+                return Ok(Listener { port, task });
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!(
+        "{host} 上从 {preferred} 起 {PORT_ATTEMPTS} 个端口都无法监听：{last_err}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(header: Option<&str>) -> IpAddr {
+        guard::client_ip(Entry::Loopback, "127.0.0.1".parse().unwrap(), header)
+    }
+
+    #[test]
+    fn cf_connecting_ip_is_only_read_on_the_loopback_entry() {
+        assert_eq!(
+            ip(Some("2409:8a00::1")).to_string(),
+            "2409:8a00::1",
+            "隧道来源的真实 IP 取自 CF-Connecting-IP"
+        );
+        assert_eq!(ip(None).to_string(), "127.0.0.1", "没有头就用对端地址");
+        assert_eq!(
+            guard::client_ip(
+                Entry::Lan,
+                "192.168.31.50".parse().unwrap(),
+                Some("1.1.1.1")
+            )
+            .to_string(),
+            "192.168.31.50",
+            "局域网入口无视 CF-Connecting-IP"
+        );
+    }
+
+    #[test]
+    fn bearer_header_is_parsed_strictly() {
+        let headers = |value: &str| {
+            let mut map = HeaderMap::new();
+            map.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            map
+        };
+        assert_eq!(
+            bearer(&headers("Bearer mb_abc")).map(str::to_string),
+            Some("mb_abc".into())
+        );
+        assert_eq!(
+            bearer(&headers("bearer   mb_abc ")).map(str::to_string),
+            Some("mb_abc".into())
+        );
+        assert_eq!(bearer(&headers("Bearer ")), None, "空令牌不算带令牌");
+        assert_eq!(bearer(&headers("Basic dXNlcjpwYXNz")), None);
+        assert_eq!(bearer(&headers("mb_abc")), None);
+        assert_eq!(bearer(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn limits_are_ordered_so_cheaper_checks_come_first() {
+        // 每分钟的总量不会超过鉴权尝试的上限：否则限流表里「已鉴权」的桶永远用不满。
+        // 几个都是常量，编译期就定死：改了其中一个而破坏这条关系，测试目标直接编不过。
+        const {
+            assert!(API_PER_MIN <= AUTH_PER_MIN);
+        }
+        const {
+            assert!(PAIR_PER_MIN <= AUTH_PER_MIN);
+        }
+        const {
+            assert!(BODY_LIMIT >= 16 * 1024);
+        }
+        assert_eq!(
+            super::super::runtime::ban_policy(),
+            (5, 15),
+            "封禁阈值 / 窗口（分钟）"
+        );
+    }
+}
+
+/// 真起监听、真发请求（随机端口）。守卫与鉴权的规则在 `guard.rs` 里是纯函数测的；
+/// 这里守的是「接到线上之后顺序没错」：先守卫再鉴权、拒绝时的状态码、
+/// 配对码真的只能用一次、撤销立刻生效。
+#[cfg(test)]
+mod wire_tests {
+    use super::super::approval;
+    use super::*;
+    use crate::config::BridgeConfig;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use super::super::pair::QrKind;
+    use super::super::sessions::{AgentReport, SessionReport};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Server {
+        state: Arc<AppState>,
+        base: String,
+        _listener: Listener,
+    }
+
+    async fn serve(entry: Entry) -> Server {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-mem db");
+        store::ensure_table(&conn).expect("mobile tables");
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("cc-bridge-mobile-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root");
+        let config = BridgeConfig {
+            audit_enabled: false,
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(conn, config, root));
+        // 固定一份局域网地址：二维码与地址列表只做字符串拼装，不该依赖测试机有没有网卡。
+        *state.lan_ips.lock().unwrap() = vec!["192.0.2.10".to_string()];
+        let listener = listen(state.clone(), entry, 0).await.expect("listen");
+        Server {
+            base: format!("http://127.0.0.1:{}", listener.port),
+            state,
+            _listener: listener,
+        }
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().build().expect("client")
+    }
+
+    fn code_of(url: &str) -> &str {
+        url.rsplit("#code=").next().unwrap()
+    }
+
+    /// 配对一台设备，返回（令牌，设备 ID）。
+    ///
+    /// 直接向配对状态机要码，不走 `issue_code`：那条路要先看运行时名下有没有入口，
+    /// 而这里的监听是测试单独起的，不在它的名单里。
+    async fn paired(server: &Server) -> (String, String) {
+        let now = store::now_ms();
+        let qr = server
+            .state
+            .mobile
+            .pairing()
+            .issue(&server.base, QrKind::Lan, now.max(0) as u64);
+        let res = client()
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": code_of(&qr.url) }))
+            .header("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Version/17.5 Mobile/15E148 Safari/604.1")
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        (
+            body["token"].as_str().expect("token").to_string(),
+            body["device"]["id"]
+                .as_str()
+                .expect("device id")
+                .to_string(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn public_paths_work_and_mcp_paths_do_not_exist() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+
+        let health = client
+            .get(format!("{}/health", server.base))
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(health.headers()["cache-control"], "no-store");
+        assert_eq!(health.headers()["x-content-type-options"], "nosniff");
+        let body: serde_json::Value = health.json().await.expect("json");
+        assert_eq!(body["service"], "cc-bridge-mobile");
+        assert_eq!(body["entry"], "local");
+
+        let page = client
+            .get(format!("{}/pair", server.base))
+            .send()
+            .await
+            .expect("page");
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()["cache-control"], "no-store");
+        assert!(page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+        let html = page.text().await.expect("html");
+        assert!(
+            html.contains("window.CCB") && html.contains("<style>"),
+            "页面必须是内联好的整站"
+        );
+
+        // 方案 §16.2 第 2 条：这个入口上不得存在给远端 AI 用的路径。
+        for path in ["/mcp", "/mcp/sse", "/transfer", "/api/nope", "/api"] {
+            let res = client
+                .get(format!("{}{path}", server.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path} 必须是 404");
+        }
+    }
+
+    /// 滚轮接口必须真的注册上，而且没令牌一律 401。
+    ///
+    /// 这条守的不是限流也不是权限——是「路由有没有接上」。漏注册时 axum 回的是 404，
+    /// 手机端把它读成 `not-found`：「电脑端不支持这个操作，请把 CC Bridge 更新到最新版」。
+    /// 一个后端遗漏被伪装成版本问题，排查成本很高；所以这里只断言「不是 404」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wheel_endpoint_is_registered_and_requires_a_token() {
+        let server = serve(Entry::Loopback).await;
+        let res = client()
+            .post(format!("{}/api/sessions/t1/wheel", server.base))
+            .json(&serde_json::json!({ "direction": -1, "steps": 1 }))
+            .send()
+            .await
+            .expect("wheel");
+        assert_ne!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "滚轮路由必须注册，否则手机端会读成「版本不支持」"
+        );
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "没令牌不许翻页");
+    }
+
+    /// 二维码写的是 `<入口>/pair/#code=…`，浏览器请求的路径带尾斜杠。
+    /// axum 的路径匹配是精确的，只注册 `/pair` 会让扫码落到 fallback，
+    /// 手机上就只剩一行 `{"error":"not-found","message":"not found"}`。
+    /// 这条守的是「扫码能打开页面」本身，别把 `/pair/` 那条路由当成冗余删掉。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_target_pair_slash_serves_the_page() {
+        let server = serve(Entry::Loopback).await;
+        for path in ["/pair", "/pair/"] {
+            let res = client()
+                .get(format!("{}{path}", server.base))
+                .send()
+                .await
+                .expect("page");
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let html = res.text().await.expect("html");
+            assert!(
+                html.contains("window.CCB"),
+                "{path} 必须是手机页，不能是 404 JSON"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreign_host_and_cross_site_requests_are_rejected() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+
+        // DNS rebinding：Host 不是这个入口自己的地址。
+        let res = client
+            .get(format!("{}/health", server.base))
+            .header("host", "evil.com")
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // 别的网页借浏览器打这个入口。
+        let res = client
+            .post(format!("{}/api/pair", server.base))
+            .header("origin", "https://evil.com")
+            .json(&serde_json::json!({ "code": "x" }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "cross-site");
+
+        // 带跨站标记的取数请求同样不放；整页跳转打开本页则放行。
+        let res = client
+            .get(format!("{}/api/pair/info", server.base))
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-mode", "cors")
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = client
+            .get(format!("{}/pair", server.base))
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .await
+            .expect("navigate");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 首期没有 WebSocket：带 Upgrade 的一律拒。
+        let res = client
+            .get(format!("{}/pair", server.base))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .send()
+            .await
+            .expect("upgrade");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairing_code_is_single_use_and_token_scopes_one_device() {
+        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let now = store::now_ms();
+        let qr = server
+            .state
+            .mobile
+            .pairing()
+            .issue(&server.base, QrKind::Lan, now.max(0) as u64);
+        let code = code_of(&qr.url).to_string();
+
+        // 鉴权之前的「这是哪台电脑」：只对拿着**当前那张码**的人报主机名。
+        // 否则拿到入口地址（隧道域名会进证书透明度日志）就能问出这台机器叫什么。
+        let info = client
+            .get(format!("{}/api/pair/info", server.base))
+            .send()
+            .await
+            .expect("pair info");
+        assert_eq!(info.status(), StatusCode::OK);
+        let info: serde_json::Value = info.json().await.expect("json");
+        assert_eq!(info["computerName"], "", "没带码不该报主机名：{info}");
+
+        let info = client
+            .get(format!("{}/api/pair/info?code={code}", server.base))
+            .send()
+            .await
+            .expect("pair info with code");
+        let info: serde_json::Value = info.json().await.expect("json");
+        assert!(
+            info["computerName"].as_str().is_some_and(|n| !n.is_empty()),
+            "带对码要报主机名（空说明这条用例失去意义）：{info}"
+        );
+        // 看一眼不能作废桌面正在显示的那张二维码——紧接着的配对必须仍然成功。
+
+        let res = client
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": code }))
+            .header("user-agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::OK, "第一次配对必须成功");
+        let body: serde_json::Value = res.json().await.expect("json");
+        let token = body["token"].as_str().expect("token");
+        assert!(
+            token.starts_with("mb_") && token.len() == 67,
+            "令牌形态：{token}"
+        );
+        assert_eq!(body["device"]["name"], "Android · Chrome");
+        assert_eq!(body["device"]["permission"], "approve");
+        assert_eq!(body["device"]["tail"].as_str().unwrap().len(), 4);
+
+        // 同一张码第二台设备再来：失败，且库里仍然只有一台设备。
+        let again = client
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .expect("pair again");
+        assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            again.json::<serde_json::Value>().await.expect("json")["error"],
+            "invalid"
+        );
+        {
+            let conn = server.state.db.lock().await;
+            assert_eq!(
+                store::list_devices(&conn, store::now_ms(), None)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        // 没带令牌 / 令牌是编的：都 401，响应体不泄露任何东西。
+        for auth in [None, Some("Bearer mb_0000")] {
+            let mut req = client.get(format!("{}/api/state", server.base));
+            if let Some(value) = auth {
+                req = req.header("authorization", value);
+            }
+            let res = req.send().await.expect("state");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let res = client
+            .get(format!("{}/api/state", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("state");
+        assert_eq!(res.status(), StatusCode::OK);
+        let state: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(state["device"]["name"], "Android · Chrome");
+        assert!(state["sessions"].as_array().unwrap().is_empty());
+        let body_text = serde_json::to_string(&state).unwrap();
+        assert!(!body_text.contains(token), "任何响应都不得回显令牌");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_code_is_reported_as_gone() {
+        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        let server = serve(Entry::Loopback).await;
+        // 把出码时刻拨到 1970 年：相对真实时钟早已过期，但没有任何人读过它（读了会被顺手清掉），
+        // 所以这次请求走的是 consume 里的过期分支，而不是「没有码」。
+        let qr =
+            server
+                .state
+                .mobile
+                .pairing()
+                .issue(&server.base, super::super::pair::QrKind::Lan, 0);
+        let res = client()
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": code_of(&qr.url) }))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::GONE);
+        assert_eq!(
+            res.json::<serde_json::Value>().await.expect("json")["error"],
+            "expired"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_and_logout_take_effect_on_the_next_request() {
+        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+
+        let (token, device_id) = paired(&server).await;
+        {
+            let conn = server.state.db.lock().await;
+            assert!(store::revoke_device(&conn, &device_id).unwrap());
+        }
+        let res = client
+            .get(format!("{}/api/state", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("state");
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "撤销后下一次请求就该被拒"
+        );
+
+        let (token, _) = paired(&server).await;
+        let res = client
+            .post(format!("{}/api/device/logout", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("logout");
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = client
+            .get(format!("{}/api/state", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("state");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "退出后令牌立刻失效");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_bad_codes_ban_the_source() {
+        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let (threshold, _) = super::super::runtime::ban_policy();
+        for i in 0..threshold {
+            let res = client
+                .post(format!("{}/api/pair", server.base))
+                .json(&serde_json::json!({ "code": format!("wrong-{i}") }))
+                .send()
+                .await
+                .expect("pair");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        let res = client
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": "wrong-again" }))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            res.json::<serde_json::Value>().await.expect("json")["error"],
+            "banned"
+        );
+        // 连健康检查也不再回话：封禁在守卫之后、任何处理器之前。
+        let res = client
+            .get(format!("{}/health", server.base))
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_lan_listener_refuses_every_request_until_tls_exists() {
+        // 生产已经不启动 LAN 监听；这里手动起一个，确认即使旧配置或手工调用开了监听，
+        // 守卫仍在配对、鉴权、写入之前挡掉所有请求，不会泄漏令牌或进入执行链。
+        let server = serve(Entry::Lan).await;
+        let client = client();
+        for path in ["/health", "/pair", "/api/state"] {
+            let res = client
+                .get(format!("{}{path}", server.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+            let body: serde_json::Value = res.json().await.expect("json");
+            assert_eq!(body["error"], "tls-required", "{path}");
+        }
+        let pair = client
+            .post(format!("{}/api/pair", server.base))
+            .json(&serde_json::json!({ "code": "anything" }))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(pair.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = pair.json().await.expect("json");
+        assert_eq!(body["error"], "tls-required");
+    }
+
+    // ── 带外网入口（假引擎；两个入口都是运行时自己起的，与生产同一条路）──────
+
+    use super::super::engine::test_support::Scripted;
+    use super::super::runtime::MobileRuntime;
+
+    struct Running {
+        state: Arc<AppState>,
+        /// 回环入口的直连地址；带上 `Host: <外网域名>` 就是 Cloudflare 边缘送来的样子。
+        tunnel_base: String,
+        /// 局域网入口的直连地址；没开局域网时为 `None`。
+        lan_base: Option<String>,
+        host: String,
+    }
+
+    async fn serve_with_tunnel(
+        tag: &str,
+        engine: Arc<Scripted>,
+        lan_enabled: bool,
+        host: &str,
+    ) -> Running {
+        let state =
+            super::super::testing::state_with(tag, Arc::new(MobileRuntime::with_engine(engine)));
+        // 固定一份局域网地址：交接要告诉手机跳到哪，不该依赖测试机的网卡。
+        *state.lan_ips.lock().unwrap() = vec!["192.0.2.10".to_string()];
+        state
+            .mobile
+            .start_on(&state, lan_enabled, 0, 0)
+            .await
+            .expect("start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.mobile.tunnel_host().is_none() {
+            assert!(Instant::now() < deadline, "外网入口没有及时建好");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let loopback_port = state.mobile.loopback_port().await.expect("回环入口");
+        let lan_base = state
+            .mobile
+            .lan_port()
+            .await
+            .map(|port| format!("http://127.0.0.1:{port}"));
+        Running {
+            state,
+            tunnel_base: format!("http://127.0.0.1:{loopback_port}"),
+            lan_base,
+            host: host.to_string(),
+        }
+    }
+
+    /// 以 Cloudflare 边缘的口吻打回环入口：`Host` 是外网域名，真实来源在 `CF-Connecting-IP`。
+    fn via_tunnel(
+        client: reqwest::Client,
+        running: &Running,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        client
+            .request(
+                reqwest::Method::POST,
+                format!("{}{path}", running.tunnel_base),
+            )
+            .header("host", &running.host)
+            .header("cf-connecting-ip", "203.0.113.7")
+    }
+
+    async fn wait_tunnel_down(state: &Arc<AppState>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.mobile.tunnel_host().is_some() {
+            assert!(Instant::now() < deadline, "死掉的隧道没有被及时撤下");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tunnel_hostname_passes_the_guard_only_while_the_tunnel_is_up() {
+        let tunnel = Scripted::tunnel("abc-123.trycloudflare.com");
+        let running = serve_with_tunnel(
+            "tunnel-host",
+            Scripted::new(vec![Scripted::ok(&tunnel)]),
+            false,
+            "abc-123.trycloudflare.com",
+        )
+        .await;
+        let client = client();
+        let get = |host: String| {
+            client
+                .get(format!("{}/health", running.tunnel_base))
+                .header("host", host)
+        };
+
+        // 隧道把请求送到回环入口，Host 是外网域名：放行。
+        let res = get("abc-123.trycloudflare.com".into())
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        // 边缘有时会把端口一并写上。
+        let res = get("abc-123.trycloudflare.com:443".into())
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        // 别的外网域名、或者拿回环写法配隧道端口，都不是这个入口的名字。
+        for host in [
+            "other.trycloudflare.com",
+            "abc-123.trycloudflare.com:8443",
+            "127.0.0.1:443",
+        ] {
+            let res = get(host.into()).send().await.expect("get");
+            assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST, "{host}");
+        }
+        // 本机自己照旧走得通。
+        let res = client
+            .get(format!("{}/health", running.tunnel_base))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 库的重连预算用完、隧道死掉：同一个域名立刻进不来，不给 DNS rebinding 留窗口。
+        tunnel
+            .alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        wait_tunnel_down(&running.state).await;
+        let res = get("abc-123.trycloudflare.com".into())
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        running.state.mobile.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lan_handoff_stays_unavailable_while_plaintext_direct_connection_is_paused() {
+        let running = serve_with_tunnel(
+            "handoff",
+            Scripted::new(vec![Scripted::up("abc-123.trycloudflare.com")]),
+            true,
+            "abc-123.trycloudflare.com",
+        )
+        .await;
+        let client = client();
+        // 开关即使是开的，TLS 没实现就不监听、不发证、不切换到明文地址。
+        assert!(running.lan_base.is_none(), "不能起明文 LAN 监听");
+        let snapshot = running.state.mobile.snapshot(&running.state).await;
+        assert!(snapshot.lan.is_none(), "手机页不该看见直连地址");
+        assert!(
+            snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("TLS")),
+            "要在界面上说清为什么直连不可用"
+        );
+
+        let now = store::now_ms();
+        let qr = running.state.mobile.pairing().issue(
+            &running.tunnel_base,
+            QrKind::Tunnel,
+            now.max(0) as u64,
+        );
+        let res = via_tunnel(client.clone(), &running, "/api/pair")
+            .header("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Version/17.5 Mobile/15E148 Safari/604.1")
+            .json(&serde_json::json!({ "code": code_of(&qr.url) }))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let tunnel_token = body["token"].as_str().expect("token").to_string();
+
+        let state: serde_json::Value = client
+            .get(format!("{}/api/state", running.tunnel_base))
+            .header("host", &running.host)
+            .header("authorization", format!("Bearer {tunnel_token}"))
+            .send()
+            .await
+            .expect("state")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(state["entry"], "tunnel");
+        assert!(state["lan"].is_null(), "手机页不该画切换卡片");
+
+        let res = via_tunnel(client.clone(), &running, "/api/handoff")
+            .header("authorization", format!("Bearer {tunnel_token}"))
+            .send()
+            .await
+            .expect("handoff");
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "lan-offline");
+
+        running.state.mobile.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_is_refused_while_the_lan_entrance_is_off() {
+        let running = serve_with_tunnel(
+            "handoff-lan-off",
+            Scripted::new(vec![Scripted::up("abc-123.trycloudflare.com")]),
+            false,
+            "abc-123.trycloudflare.com",
+        )
+        .await;
+        let client = client();
+        assert!(running.lan_base.is_none());
+
+        let now = store::now_ms();
+        let qr = running.state.mobile.pairing().issue(
+            &running.tunnel_base,
+            QrKind::Tunnel,
+            now.max(0) as u64,
+        );
+        let res = via_tunnel(client.clone(), &running, "/api/pair")
+            .json(&serde_json::json!({ "code": code_of(&qr.url) }))
+            .send()
+            .await
+            .expect("pair");
+        let token = res.json::<serde_json::Value>().await.expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_string();
+
+        let state: serde_json::Value = client
+            .get(format!("{}/api/state", running.tunnel_base))
+            .header("host", &running.host)
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("state")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            state["lan"].is_null(),
+            "没有可切换的地址，手机页就不该画那张卡片"
+        );
+
+        let res = via_tunnel(client.clone(), &running, "/api/handoff")
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("handoff");
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            res.json::<serde_json::Value>().await.expect("json")["error"],
+            "lan-offline"
+        );
+
+        running.state.mobile.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_phone_lists_reported_sessions_and_is_told_why_a_transcript_is_missing() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let (token, _) = paired(&server).await;
+        // 往下走到「按连接 ID 找配置」那一步，错误信息才是它的；默认配置里 SSH 是关的。
+        server.state.config.write().await.ssh_enabled = true;
+        let get = |path: &str| {
+            client
+                .get(format!("{}{path}", server.base))
+                .header("authorization", format!("Bearer {token}"))
+                .send()
+        };
+
+        // 没配对的不给看：会话清单与记录都要令牌。
+        for path in ["/api/state", "/api/sessions/t1/transcript"] {
+            let res = client
+                .get(format!("{}{path}", server.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        server.state.mobile.sessions().replace(vec![
+            SessionReport {
+                agent: Some(AgentReport {
+                    state: "blocked".into(),
+                    kind: Some("permission".into()),
+                    app: Some("claude-code".into()),
+                    title: None,
+                    msg: Some("查看本次变更的文件摘要".into()),
+                    progress: None,
+                    approval_id: None,
+                }),
+                ..report("t1", "no-such-connection")
+            },
+            SessionReport {
+                cwd: None,
+                connected: false,
+                agent: None,
+                ..report("t2", "no-such-connection")
+            },
+        ]);
+        let res = get("/api/state").await.expect("state");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let sessions = body["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["label"], "标签 t1");
+        assert_eq!(sessions[0]["agent"]["kind"], "permission");
+        assert_eq!(sessions[1]["connected"], false);
+        assert!(
+            sessions[0].get("connectionId").is_none(),
+            "连接 ID 是电脑内部的事：{sessions:?}"
+        );
+
+        // 工作目录未知（远端 shell 不发 OSC 7）：不再直接回「读不到」，而是退成
+        // 「这台机器上最近修改的那份」——所以这里会真的去连远端；连接是假的，连不上就是 502。
+        // 兜底定位本身在 `mobile::sessions` 的 `unknown_cwd_falls_back_...` 里测。
+        let res = get("/api/sessions/t2/transcript")
+            .await
+            .expect("transcript");
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        let body = res.json::<serde_json::Value>().await.expect("json");
+        assert_eq!(body["error"], "remote-unavailable");
+
+        // 连不上远端：502，只带一句给人看的话。
+        // 🔴 具体原因（SftpError 原文）留在电脑日志里：它可能含远端绝对路径与用户名。
+        let res = get("/api/sessions/t1/transcript?known=stale")
+            .await
+            .expect("transcript");
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "remote-unavailable");
+        assert_eq!(body["message"], "暂时读不到这台服务器上的会话记录");
+        assert!(body.get("detail").is_none(), "不回原文：{body}");
+
+        // 不在清单里的、以及清单已清空之后的：404，手机据此回到列表。
+        for id in ["nope", "t1"] {
+            if id == "t1" {
+                server.state.mobile.sessions().clear();
+            }
+            let res = get(&format!("/api/sessions/{id}/transcript"))
+                .await
+                .expect("transcript");
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{id}");
+            let body: serde_json::Value = res.json().await.expect("json");
+            assert_eq!(body["error"], "session-not-found");
+        }
+    }
+
+    fn report(id: &str, connection: &str) -> SessionReport {
+        SessionReport {
+            id: id.into(),
+            connection_id: connection.into(),
+            ssh_session_id: format!("ssh-{id}"),
+            label: format!("标签 {id}"),
+            server: "公司开发服务器".into(),
+            cwd: Some("/workspace/nc".into()),
+            connected: true,
+            agent: None,
+        }
+    }
+
+    /// 一个「Claude Code 正在等权限确认」的会话。
+    fn permission_report(id: &str) -> SessionReport {
+        SessionReport {
+            agent: Some(AgentReport {
+                state: "blocked".into(),
+                kind: Some("permission".into()),
+                app: Some("claude-code".into()),
+                title: None,
+                msg: Some("approve bash: echo ok".into()),
+                progress: None,
+                approval_id: Some("approval-A".into()),
+            }),
+            ..report(id, "c1")
+        }
+    }
+
+    /// 提一次审批。`id` / `action` 用 `String`：闭包借不了引用（返回类型带生命周期）。
+    async fn post_approval(
+        server: &Server,
+        token: &str,
+        id: String,
+        action: String,
+    ) -> reqwest::Response {
+        client()
+            .post(format!("{}/api/sessions/{id}/approval", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "action": action, "approvalId": "approval-A" }))
+            .send()
+            .await
+            .expect("approval")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_turns_away_read_only_devices_and_sessions_not_waiting() {
+        let server = serve(Entry::Loopback).await;
+        let (token, device) = paired(&server).await;
+        let post = |id: &str, action: &str| {
+            post_approval(&server, &token, id.to_string(), action.to_string())
+        };
+
+        // 会话不在清单里。
+        let res = post("ghost", "allow").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "session-not-found");
+
+        // 在清单里但没在等确认。
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        let res = post("t1", "allow").await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "not-waiting");
+
+        // 只在等「回答问题 / 重新登录」：手机不能代按。
+        server.state.mobile.sessions().replace(vec![SessionReport {
+            agent: Some(AgentReport {
+                state: "blocked".into(),
+                kind: Some("question".into()),
+                app: Some("claude-code".into()),
+                title: None,
+                msg: None,
+                progress: None,
+                approval_id: None,
+            }),
+            ..report("t1", "c1")
+        }]);
+        assert_eq!(post("t1", "allow").await.status(), StatusCode::CONFLICT);
+
+        // 设备在电脑上被降为只读：即使提示真在等也不许提交。
+        {
+            let conn = server.state.db.lock().await;
+            store::set_permission(&conn, &device, store::PERMISSION_READ).expect("降权");
+        }
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![permission_report("t1")]);
+        let res = post("t1", "allow").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "read-only");
+
+        // 这几条都不该留下登记。
+        assert_eq!(server.state.mobile.approvals().pending(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_reports_desktop_timeout_instead_of_hanging() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![permission_report("t1")]);
+
+        let started = std::time::Instant::now();
+        let res = client()
+            .post(format!("{}/api/sessions/t1/approval", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "action": "allow", "approvalId": "approval-A" }))
+            .send()
+            .await
+            .expect("approval");
+
+        // 没有桌面端回话（测试里没人回），手机收到的必须是「电脑端没有响应」而不是挂死或 500。
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "desktop-unavailable");
+        assert!(started.elapsed() >= approval::ACK_TIMEOUT);
+        // 登记必须清掉：手机重试时不能再被「还在处理」挡住。
+        assert_eq!(server.state.mobile.approvals().pending(), 0);
+    }
+}

@@ -917,6 +917,18 @@ pub(crate) async fn import_config_inner(
         incoming.external_mcp_servers = cur.external_mcp_servers.clone();
     }
 
+    // 🔴 手机连接的开关同样**不受导入影响**。它是「这台电脑现在开没开一个手机能连的
+    // 入口」，不是偏好：导入一份 `mobile_enabled: true` 就凭空对局域网（接入隧道后是
+    // 对公网）开一个入口，而用户以为自己只是恢复了白名单和连接列表。
+    // 偏好项（局域网直连、新设备默认权限）照常随配置走；权限值不合法时保留本机现值。
+    {
+        let cur = state.config.read().await;
+        incoming.mobile_enabled = cur.mobile_enabled;
+        if !crate::mobile::store::permission_valid(&incoming.mobile_default_permission) {
+            incoming.mobile_default_permission = cur.mobile_default_permission.clone();
+        }
+    }
+
     // 🔴 导入前快照旧配置，用于下面「拆 helper / 断路器」的差集判定（审查 B6）。
     // 不拆的后果很实在：导入一份改过 host 的配置后，常驻 SFTP helper 仍连着**旧主机**，
     // 文件面板的删除操作打在旧机器上；导入一份 `ssh_enabled: false` 也不会触发断路器
@@ -968,6 +980,8 @@ pub(crate) async fn import_config_inner(
         .await;
     }
     super::relay_tunnel_cmds::sync_relay_tunnels(state).await;
+    // 手机入口同理：导入可能改了「允许同一网络直连」，入口开着就按新值重起。
+    super::mobile_cmds::sync_after_import(state).await;
 
     Ok(ConfigSaveResult {
         ok: true,

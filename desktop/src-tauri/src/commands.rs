@@ -40,6 +40,9 @@ mod forward_context_cmds;
 mod forward_takeover;
 /// 外挂 MCP 桥（名字带 `_cmds`：`crate::mcp::bridge` 下已有同名概念）。
 mod mcp_bridge_cmds;
+/// 手机连接（名字带 `_cmds`：`crate::mobile` 下已有同名模块）。
+mod mobile_cmds;
+mod mobile_execute_cmd;
 /// 模型中转（P0 探测：保住 release 里的流式转发代码路径，见 `docs/模型中转内置方案`）。
 mod relay_cmds;
 mod relay_deploy_cmds;
@@ -81,7 +84,8 @@ mod status;
 mod storage_cmds;
 mod system;
 mod terminal_clipboard;
-mod terminal_history_cmds;
+/// 转录抽屉的命令，以及手机入口复用的远端读取函数（`crate::mobile::sessions`）。
+pub(crate) mod terminal_history_cmds;
 /// 界面侧异常上报（前端 `onerror` / ErrorBoundary → 主程序日志）。
 mod ui_diag_cmds;
 pub(crate) mod update;
@@ -103,6 +107,8 @@ pub use config_cmds::*;
 pub use firewall_cmds::*;
 pub use forward_context_cmds::*;
 pub use mcp_bridge_cmds::*;
+pub use mobile_cmds::*;
+pub use mobile_execute_cmd::*;
 pub use relay_cmds::*;
 pub use relay_deploy_cmds::*;
 pub use relay_tunnel_cmds::*;

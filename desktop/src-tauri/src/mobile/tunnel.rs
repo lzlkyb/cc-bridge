@@ -1,0 +1,754 @@
+//! 隧道监督：把「起一条隧道」变成本机常驻的一个外网入口。
+//!
+//! 库自己会扛短暂掉线（同一条隧道内重连，地址不变）。这里管的是库管不了的两件事：
+//! 库的重连预算用完、整条隧道死掉——那时要另起一条，外网地址随之改变；
+//! 以及起不来的时候按 5 秒 / 15 秒 / 45 秒 / 2 分钟 / 5 分钟（封顶）退避，而不是空转着敲接口。
+//!
+//! 决策（[`TunnelPlan`]）不含定时器与网络，时钟由调用方传入，可以完整单测；
+//! 任务循环（[`supervise`]）只把定时器接到它上面，让出点全是 `select!`，停止信号永远排在前面。
+
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+use super::engine::{Engine, Tunnel};
+use super::http::audit;
+use super::runtime::unix_ms;
+use crate::state::AppState;
+
+/// 失败后的等待档位（毫秒）：5 秒、15 秒、45 秒、2 分钟，之后封顶 5 分钟。
+pub const BACKOFF_MS: [u64; 5] = [5_000, 15_000, 45_000, 120_000, 300_000];
+/// 一条隧道活满这么久才算「站稳」。站稳之后断掉，重试从第一档重新数——
+/// 否则隔夜的隧道死一次，就要先等 5 分钟才肯试。
+pub const STABLE_MS: u64 = 60_000;
+/// 每隔这么久看一眼手里的隧道还活着吗。
+const TICK: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelState {
+    /// 正在申请地址、握手。
+    Connecting,
+    /// 外网地址可用。
+    Ready,
+    /// 起不来或断了，等下一轮重试。
+    Retry,
+}
+
+/// 桌面端与守卫读的那一份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStatus {
+    pub state: TunnelState,
+    /// 外网主机名；只有 `Ready` 时有。
+    pub host: Option<String>,
+    /// 这条隧道是什么时候建立起来的（毫秒）；只有 `Ready` 时有。设备列表据此判断谁要重扫。
+    pub ready_at_ms: Option<i64>,
+    /// 下一轮重试的时刻（毫秒）；只有 `Retry` 时有。
+    pub retry_at_ms: Option<u64>,
+    /// 已经连续失败几次。
+    pub attempt: u32,
+    /// 最近一次失败的原因。
+    pub last_error: Option<String>,
+}
+
+/// 监督任务写、请求线程与桌面快照读的那一格。`None` = 没有在监督（手机连接没开）。
+#[derive(Debug, Default)]
+pub struct TunnelCell(StdMutex<Option<TunnelStatus>>);
+
+impl TunnelCell {
+    pub fn get(&self) -> Option<TunnelStatus> {
+        self.lock().clone()
+    }
+
+    /// 换一份；返回是否真的变了（没变就别惊动桌面端）。
+    fn set(&self, status: Option<TunnelStatus>) -> bool {
+        let mut slot = self.lock();
+        if *slot == status {
+            return false;
+        }
+        *slot = status;
+        true
+    }
+
+    /// 立刻撤下状态。停止路径上不等监督任务自己收尾：撤了之后不能再有人拿着旧地址去连。
+    pub(super) fn reset(&self) {
+        publish(self, None);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<TunnelStatus>> {
+        // 锁里只有一次 Option 比较，毒化也只能是别处 panic 的余波；数据本身仍然完整。
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn publish(cell: &TunnelCell, status: Option<TunnelStatus>) {
+    if cell.set(status) {
+        super::notify_changed();
+    }
+}
+
+/// 退避参数。生产用 [`PRODUCTION`]；单测传一份缩到毫秒级的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    /// 每一档等多久；用完最后一档就一直停在它上面。
+    pub steps_ms: &'static [u64],
+    /// 活满多久算站稳（毫秒）。
+    pub stable_ms: u64,
+}
+
+pub const PRODUCTION: Backoff = Backoff {
+    steps_ms: &BACKOFF_MS,
+    stable_ms: STABLE_MS,
+};
+
+/// 监督的决策部分：下一次失败该往上数一档，还是从头数。
+#[derive(Debug, PartialEq, Eq)]
+pub struct TunnelPlan {
+    backoff: Backoff,
+    /// 连续失败次数，决定下一档。
+    failures: u32,
+    /// 手里这条隧道是什么时候起来的；`None` = 手里没有隧道。
+    ready_at_ms: Option<u64>,
+}
+
+impl TunnelPlan {
+    pub fn new(backoff: Backoff) -> Self {
+        assert!(
+            !backoff.steps_ms.is_empty(),
+            "退避档位至少要有一档，否则失败之后不知道等多久"
+        );
+        Self {
+            backoff,
+            failures: 0,
+            ready_at_ms: None,
+        }
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// 起来了。失败次数先不清零：清不清，要看它这次活没活稳（见 [`Self::on_lost`]）。
+    pub fn on_ready(&mut self, now_ms: u64) {
+        self.ready_at_ms = Some(now_ms);
+    }
+
+    /// 起不来。返回要等多久（毫秒）。
+    pub fn on_failed(&mut self) -> u64 {
+        self.ready_at_ms = None;
+        self.failures = self.failures.saturating_add(1);
+        self.delay_ms()
+    }
+
+    /// 手里那条隧道死了。站稳过的从头数，没站稳的接着往上数。
+    pub fn on_lost(&mut self, now_ms: u64) -> u64 {
+        let stood_stable = self
+            .ready_at_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) >= self.backoff.stable_ms);
+        if stood_stable {
+            self.failures = 0;
+        }
+        self.on_failed()
+    }
+
+    fn delay_ms(&self) -> u64 {
+        let last = self.backoff.steps_ms.len() - 1;
+        self.backoff.steps_ms[(self.failures.saturating_sub(1) as usize).min(last)]
+    }
+}
+
+/// 监督任务跑多勤、退避多陡。生产用默认值；单测把它压到毫秒级。
+#[derive(Debug, Clone, Copy)]
+struct Cadence {
+    backoff: Backoff,
+    tick: Duration,
+}
+
+const PRODUCTION_CADENCE: Cadence = Cadence {
+    backoff: PRODUCTION,
+    tick: TICK,
+};
+
+enum Phase {
+    /// 一次建立尝试在跑。另起一个任务，停止时才能当场掐掉一次卡住的握手。
+    Starting(tokio::task::JoinHandle<Result<Arc<dyn Tunnel>, String>>),
+    Running(Arc<dyn Tunnel>),
+    /// 等到这个时刻再试。
+    Waiting(Instant),
+}
+
+/// 在跑的监督任务。放开它**不会**停隧道——要停就调 [`TunnelTask::stop`]。
+pub(super) struct TunnelTask {
+    stop: watch::Sender<bool>,
+    _handle: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl TunnelTask {
+    /// 发停止信号。不等任务收尾：退出路径上不能被一次网络握手拖住，任务自己会把状态清掉。
+    pub fn stop(self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// 起监督任务。`cell` 同时交给运行时：守卫与快照读它，任务写它。
+pub(super) fn spawn(
+    state: Arc<AppState>,
+    engine: Arc<dyn Engine>,
+    local_port: u16,
+    cell: Arc<TunnelCell>,
+) -> TunnelTask {
+    let (stop, rx) = watch::channel(false);
+    let handle = tauri::async_runtime::spawn(async move {
+        supervise(state, engine, local_port, cell, rx, PRODUCTION_CADENCE).await;
+    });
+    TunnelTask {
+        stop,
+        _handle: handle,
+    }
+}
+
+struct Ctx {
+    state: Arc<AppState>,
+    cell: Arc<TunnelCell>,
+    engine: Arc<dyn Engine>,
+    local_port: u16,
+    cadence: Cadence,
+    plan: TunnelPlan,
+}
+
+async fn supervise(
+    state: Arc<AppState>,
+    engine: Arc<dyn Engine>,
+    local_port: u16,
+    cell: Arc<TunnelCell>,
+    mut stop: watch::Receiver<bool>,
+    cadence: Cadence,
+) {
+    let mut ctx = Ctx {
+        state,
+        cell,
+        engine,
+        local_port,
+        cadence,
+        plan: TunnelPlan::new(cadence.backoff),
+    };
+    // 任务还没轮到跑就被叫停（开了又立刻关）：一次建立都不发起。
+    if *stop.borrow() {
+        publish(&ctx.cell, None);
+        return;
+    }
+    publish(&ctx.cell, Some(connecting(0, None)));
+    let mut phase = Phase::Starting(start_attempt(&ctx.engine, local_port));
+    loop {
+        // 信号可能是在两个分支之间到的：每一轮开头先看一眼。
+        if *stop.borrow() {
+            break;
+        }
+        // `step` 接管手里的 phase：返回 `Stop` 时它已在函数末尾放开——放开句柄就是停隧道，
+        // 库的 Drop 会通知它名下的连接收尾。
+        match step(&mut ctx, &mut stop, phase).await {
+            Step::Continue(next) => phase = next,
+            Step::Stop => break,
+        }
+    }
+    log::info!("[mobile] 外网入口已停止");
+    publish(&ctx.cell, None);
+}
+
+enum Step {
+    Continue(Phase),
+    Stop,
+}
+
+async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> Step {
+    match phase {
+        Phase::Starting(mut attempt) => {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {
+                    attempt.abort();
+                    Step::Stop
+                }
+                result = &mut attempt => Step::Continue(finish_attempt(ctx, result).await),
+            }
+        }
+        Phase::Running(tunnel) => {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Step::Stop,
+                _ = tokio::time::sleep(ctx.cadence.tick) => {}
+            }
+            if tunnel.is_alive() {
+                return Step::Continue(Phase::Running(tunnel));
+            }
+            let now = unix_ms();
+            log::warn!("[mobile] 外网入口已断开：{}", tunnel.host());
+            audit(
+                &ctx.state,
+                "mobile_tunnel_lost",
+                serde_json::json!({ "host": tunnel.host() }),
+                true,
+                None,
+                None,
+            )
+            .await;
+            drop(tunnel);
+            let delay = ctx.plan.on_lost(now);
+            Step::Continue(Phase::Waiting(schedule(
+                ctx,
+                now,
+                delay,
+                "外网入口已断开，正在重连".into(),
+            )))
+        }
+        Phase::Waiting(until) => {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Step::Stop,
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
+            let last_error = ctx.cell.get().and_then(|status| status.last_error);
+            publish(&ctx.cell, Some(connecting(ctx.plan.failures(), last_error)));
+            Step::Continue(Phase::Starting(start_attempt(&ctx.engine, ctx.local_port)))
+        }
+    }
+}
+
+fn start_attempt(
+    engine: &Arc<dyn Engine>,
+    local_port: u16,
+) -> tokio::task::JoinHandle<Result<Arc<dyn Tunnel>, String>> {
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move { engine.start(local_port).await })
+}
+
+async fn finish_attempt(
+    ctx: &mut Ctx,
+    result: Result<Result<Arc<dyn Tunnel>, String>, tokio::task::JoinError>,
+) -> Phase {
+    let now = unix_ms();
+    match result {
+        Ok(Ok(tunnel)) => {
+            ctx.plan.on_ready(now);
+            let status = TunnelStatus {
+                state: TunnelState::Ready,
+                host: Some(tunnel.host().to_string()),
+                ready_at_ms: Some(now as i64),
+                retry_at_ms: None,
+                attempt: 0,
+                last_error: None,
+            };
+            log::info!("[mobile] 外网入口已建立：{}", tunnel.host());
+            audit(
+                &ctx.state,
+                "mobile_tunnel_ready",
+                serde_json::json!({ "host": tunnel.host() }),
+                true,
+                None,
+                None,
+            )
+            .await;
+            publish(&ctx.cell, Some(status));
+            Phase::Running(tunnel)
+        }
+        Ok(Err(message)) => {
+            log::warn!("[mobile] 外网入口没有建立：{message}");
+            let delay = ctx.plan.on_failed();
+            Phase::Waiting(schedule(ctx, now, delay, message))
+        }
+        // 只有建立尝试被 abort 时才会走到这里，而 abort 只发生在停止路径上——留着它是因为
+        // 漏掉这一支会让循环在运行时取消之后变成「永远在连接」。
+        Err(e) => {
+            let message = format!("建立外网入口的任务异常退出：{e}");
+            log::error!("[mobile] {message}");
+            let delay = ctx.plan.on_failed();
+            Phase::Waiting(schedule(ctx, now, delay, message))
+        }
+    }
+}
+
+/// 记一次失败并排出下一轮重试，返回要等到哪个时刻。
+fn schedule(ctx: &mut Ctx, now_ms: u64, delay_ms: u64, message: String) -> Instant {
+    log::warn!(
+        "[mobile] {} 毫秒后第 {} 次重试建立外网入口",
+        delay_ms,
+        ctx.plan.failures()
+    );
+    let status = TunnelStatus {
+        state: TunnelState::Retry,
+        host: None,
+        ready_at_ms: None,
+        retry_at_ms: Some(now_ms + delay_ms),
+        attempt: ctx.plan.failures(),
+        last_error: Some(message),
+    };
+    publish(&ctx.cell, Some(status));
+    Instant::now() + Duration::from_millis(delay_ms)
+}
+
+fn connecting(attempt: u32, last_error: Option<String>) -> TunnelStatus {
+    TunnelStatus {
+        state: TunnelState::Connecting,
+        host: None,
+        ready_at_ms: None,
+        retry_at_ms: None,
+        attempt,
+        last_error,
+    }
+}
+
+/// 真起一条隧道、从外网地址访问本机的手机入口。要联网，默认不跑：
+/// `CCBRIDGE_LIVE_TUNNEL=1 cargo test --lib mobile::tunnel::live_tests -- --ignored --nocapture`
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// 隧道建好最多要这么久（库的发现超时是 30 秒，两批 HA 连接再加握手）。
+    const BRING_UP: Duration = Duration::from_secs(90);
+    /// 注册成功之后，边缘还要几秒才肯按新域名转发（实测第一次访问曾被直接断开握手）。
+    const EDGE_WARMUP: Duration = Duration::from_secs(45);
+    /// 与 Cloudflare 边缘之间的那一跳要过公网；手机入口自己的超时层是 20 秒，客户端放宽一些。
+    const REQUEST: Duration = Duration::from_secs(30);
+
+    /// 公网域名能不能打到本机的手机入口：按系统代理设置（reqwest 的默认行为）与直连各试一遍，
+    /// 每条路都等到边缘把新域名接好为止。返回第一条走得通的那条路的客户端。
+    ///
+    /// 这条用例是人工跑的，哪条路不通、为什么不通本身就是要看的输出，所以两边的结果都打印出来。
+    async fn reach(host: &str) -> reqwest::Client {
+        let url = format!("https://{host}/health");
+        let builder = |proxy: bool| {
+            let builder = reqwest::Client::builder().timeout(REQUEST);
+            if proxy {
+                builder
+            } else {
+                builder.no_proxy()
+            }
+        };
+        for proxy in [true, false] {
+            let client = builder(proxy).build().expect("client");
+            let deadline = Instant::now() + EDGE_WARMUP;
+            let outcome = loop {
+                let attempt = match client.get(&url).send().await {
+                    Ok(res) if res.status().as_u16() == 200 => break Ok(()),
+                    Ok(res) => format!("HTTP {}", res.status().as_u16()),
+                    Err(e) => e.to_string(),
+                };
+                // 连接被断、或边缘说它还没接好这个域名（5xx）：都可能是新域名还没生效，等一下再试。
+                if Instant::now() >= deadline {
+                    break Err(attempt);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            let path = if proxy {
+                "按系统代理设置"
+            } else {
+                "直连"
+            };
+            match outcome {
+                Ok(()) => {
+                    eprintln!("[live] {path}访问 {url}：HTTP 200");
+                    return client;
+                }
+                Err(text) => eprintln!("[live] {path}访问 {url}：{text}"),
+            }
+        }
+        panic!("公网域名两条路都不通，原因见上面的输出");
+    }
+
+    async fn wait_until_ready(state: &Arc<AppState>) -> String {
+        let deadline = Instant::now() + BRING_UP;
+        loop {
+            let status = state.mobile.snapshot(state).await.tunnel;
+            if let Some(TunnelStatus {
+                state: TunnelState::Ready,
+                host: Some(host),
+                ..
+            }) = status
+            {
+                return host;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "外网入口没有在 {BRING_UP:?} 内建好：{status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn real_tunnel_serves_the_mobile_entry_on_its_public_hostname() {
+        if std::env::var_os("CCBRIDGE_LIVE_TUNNEL").is_none() {
+            eprintln!("skip: set CCBRIDGE_LIVE_TUNNEL=1 to run");
+            return;
+        }
+        let state = super::super::testing::state("live");
+        // 隧道要跑在 `AppState` 自己的那份运行时里：接口 handler 是从它那里问「当前隧道域名」的。
+        state.mobile.start(&state, false).await.expect("start");
+
+        let host = wait_until_ready(&state).await;
+        assert!(host.ends_with(".trycloudflare.com"), "主机名形态：{host}");
+
+        let client = reach(&host).await;
+        let health = client
+            .get(format!("https://{host}/health"))
+            .send()
+            .await
+            .expect("health over the public hostname");
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            health
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "响应头原样穿过隧道"
+        );
+        let body: serde_json::Value = health.json().await.expect("json");
+        assert_eq!(body["service"], "cc-bridge-mobile");
+        assert_eq!(body["entry"], "local", "隧道指向的是回环入口");
+
+        let page = client
+            .get(format!("https://{host}/pair"))
+            .send()
+            .await
+            .expect("page over the public hostname");
+        assert_eq!(page.status(), reqwest::StatusCode::OK);
+        let csp = page
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let html = page.text().await.expect("html");
+        assert!(
+            html.contains("window.CCB"),
+            "页面必须是内联好的整站（{} 字节，CSP：{csp}）",
+            html.len()
+        );
+        assert!(
+            csp.contains("frame-ancestors 'none'"),
+            "CSP 头要原样穿过隧道：{csp}"
+        );
+
+        // 方案 §16.2 第 2 条：给远端 AI 用的路径在外网入口上同样不存在。
+        for path in ["/mcp", "/mcp/sse", "/transfer"] {
+            let res = client
+                .get(format!("https://{host}{path}"))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "{path} 必须是 404"
+            );
+        }
+
+        state.mobile.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::engine::test_support::Scripted;
+    use super::super::testing::state;
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn small() -> Backoff {
+        Backoff {
+            steps_ms: &[10, 20, 30],
+            stable_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn production_curve_is_five_seconds_to_five_minutes() {
+        assert_eq!(BACKOFF_MS, [5_000, 15_000, 45_000, 120_000, 300_000]);
+        let mut plan = TunnelPlan::new(PRODUCTION);
+        assert_eq!(
+            [
+                plan.on_failed(),
+                plan.on_failed(),
+                plan.on_failed(),
+                plan.on_failed(),
+                plan.on_failed()
+            ],
+            BACKOFF_MS
+        );
+        assert_eq!(plan.on_failed(), 300_000, "封顶 5 分钟，不再往上");
+        assert_eq!(plan.on_failed(), 300_000);
+        assert_eq!(
+            plan.failures(),
+            7,
+            "次数照实累计，界面据此显示「第 N 次重试」"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_that_stood_stable_resets_the_curve() {
+        let mut plan = TunnelPlan::new(PRODUCTION);
+        assert_eq!(plan.on_failed(), 5_000);
+        assert_eq!(plan.on_failed(), 15_000);
+        plan.on_ready(1_000_000);
+        assert_eq!(
+            plan.on_lost(1_000_000 + STABLE_MS),
+            5_000,
+            "站稳过的隧道死了，从第一档重来"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_that_keeps_dying_early_keeps_climbing() {
+        let mut plan = TunnelPlan::new(small());
+        assert_eq!(plan.on_failed(), 10, "第一次失败等 10 毫秒");
+        plan.on_ready(100_000);
+        assert_eq!(
+            plan.on_lost(100_000 + 999),
+            20,
+            "没站稳（差 1 毫秒）就死：接着上一档数"
+        );
+        plan.on_ready(200_000);
+        assert_eq!(plan.on_lost(200_000 + 1_000), 10, "这次站稳了：从头数");
+        // 起来了又「起不来」也算没站稳。
+        plan.on_ready(300_000);
+        assert_eq!(plan.on_failed(), 20);
+    }
+
+    #[test]
+    fn tunnel_state_is_lower_case_on_the_wire() {
+        assert_eq!(
+            serde_json::to_string(&TunnelState::Ready).unwrap(),
+            "\"ready\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TunnelState::Connecting).unwrap(),
+            "\"connecting\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TunnelState::Retry).unwrap(),
+            "\"retry\""
+        );
+    }
+
+    // ── 任务循环（假引擎 + 毫秒级节奏）────────────────────────────
+
+    fn cadence() -> Cadence {
+        Cadence {
+            backoff: small(),
+            tick: Duration::from_millis(5),
+        }
+    }
+
+    async fn wait_for(cell: &TunnelCell, met: impl Fn(&TunnelStatus) -> bool) -> TunnelStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = cell.get() {
+                if met(&status) {
+                    return status;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等不到预期的隧道状态，现在是 {:?}",
+                cell.get()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_retries_on_the_curve_then_publishes_the_new_host() {
+        let cell = Arc::new(TunnelCell::default());
+        let tunnel = Scripted::tunnel("abc-123.trycloudflare.com");
+        let engine = Scripted::new(vec![
+            Scripted::down("被限流"),
+            Scripted::down("还是被限流"),
+            Scripted::ok(&tunnel),
+        ]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("curve"),
+            engine.clone(),
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+
+        let first = wait_for(&cell, |s| s.state == TunnelState::Retry && s.attempt == 1).await;
+        assert_eq!(first.last_error.as_deref(), Some("被限流"));
+        assert!(first.retry_at_ms.is_some() && first.host.is_none());
+        let second = wait_for(&cell, |s| s.state == TunnelState::Retry && s.attempt == 2).await;
+        assert_eq!(second.last_error.as_deref(), Some("还是被限流"));
+
+        let ready = wait_for(&cell, |s| s.state == TunnelState::Ready).await;
+        assert_eq!(ready.host.as_deref(), Some("abc-123.trycloudflare.com"));
+        assert!(ready.ready_at_ms.is_some(), "设备列表靠它判断谁要重扫");
+        assert_eq!(ready.last_error, None, "连上之后不再挂着旧错误");
+        assert!(cell.get().is_some());
+
+        // 库的重连预算用完：隧道死了。它没站稳，所以接着上一档数。
+        tunnel.alive.store(false, Ordering::SeqCst);
+        let lost = wait_for(&cell, |s| s.state == TunnelState::Retry && s.host.is_none()).await;
+        assert_eq!(lost.attempt, 3);
+        assert_eq!(engine.starts(), 3, "死掉之后还没到下一轮重试的时刻");
+
+        stop.send(true).expect("signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("监督任务要及时退出")
+            .expect("join");
+        assert_eq!(cell.get(), None, "停止之后不再对外报告任何外网地址");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_interrupts_an_attempt_that_never_comes_back() {
+        let cell = Arc::new(TunnelCell::default());
+        let engine = Scripted::new(vec![None]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("stop-mid-attempt"),
+            engine,
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+        wait_for(&cell, |s| s.state == TunnelState::Connecting).await;
+
+        stop.send(true).expect("signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("停止不必等那次卡住的握手")
+            .expect("join");
+        assert_eq!(cell.get(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_signalled_before_the_task_runs_never_touches_the_engine() {
+        let cell = Arc::new(TunnelCell::default());
+        let engine = Scripted::new(Vec::new());
+        let (stop, rx) = watch::channel(false);
+        stop.send(true).expect("signal");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                state("stop-early"),
+                engine.clone(),
+                7824,
+                cell.clone(),
+                rx,
+                cadence(),
+            ),
+        )
+        .await
+        .expect("prompt exit");
+        assert_eq!(engine.starts(), 0);
+        assert_eq!(cell.get(), None);
+    }
+}

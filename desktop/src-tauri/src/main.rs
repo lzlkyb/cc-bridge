@@ -557,6 +557,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 中转开关要在 config 被 move 进 AppState 之前取出来（下面冷启动用）。
             let bridge_config_relay_enabled = bridge_config.relay_enabled;
+            let bridge_config_mobile_enabled = bridge_config.mobile_enabled;
             let app_state = Arc::new(state::AppState::new(db_conn, bridge_config, data_dir));
             app.manage(app_state.clone());
 
@@ -589,6 +590,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // （`set_audit_stream`，日志页挂载时开）决定，默认是**关**。原因见
             // `audit::schedule_notify` 的注释（多 agent 时 emit 会打满 UI/JS 线程）。
             crate::audit::set_emit_handle(Some(app.handle().clone()));
+            // 手机连接的事件句柄（入口起停、设备配对 / 撤销 → 侧栏入口刷新）。
+            // 只发低频事件，不按请求发射。
+            mobile::set_emit_handle(Some(app.handle().clone()));
 
             // 桌面快捷方式改名迁移（仅 Windows）：安装器钩子只在安装/更新时执行，
             // 首次交互安装时 finish 页勾选创建的图标、以及还没升级的存量用户要在这里兜底。
@@ -630,6 +634,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
+            // 手机连接冷启动：上次退出时开关是开的就恢复入口。理由同中转那段——
+            // bind 与端口顺延不在 setup 主线程上等；失败记进快照的 lastError 供界面显示。
+            if bridge_config_mobile_enabled {
+                let mobile_state = app_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let lan_enabled = mobile_state.config.read().await.mobile_lan_enabled;
+                    if let Err(e) = mobile_state.mobile.start(&mobile_state, lan_enabled).await {
+                        log::warn!("手机连接冷启动失败：{e}");
+                    }
+                });
+            }
+
             // 防火墙能力探测（PowerShell NetSecurity / netsh 是否可用）不在 setup 里做同步调用。
             //
             // 🔴 为什么（2026-11-10）：原实现是 `probe_available()` 直接写在这里，位置在
@@ -658,6 +674,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // D 方案：russh 长连接的兜底回收（主要释放是显式 drop）。
                             // 本就在 async 块里，直接 await，不必再套一层 spawn。
                             commands::gc_russh_sessions(&gc_state).await;
+                            // 手机已配对设备：全部令牌都过了 7 天的随手清掉，列表才不会越攒越长。
+                            // try_lock：这一刻有人正好在读写设备表就跳过，下一轮再来。
+                            if let Ok(conn) = gc_state.db.try_lock() {
+                                if let Err(e) = crate::mobile::store::purge_expired(
+                                    &conn,
+                                    crate::mobile::store::now_ms(),
+                                ) {
+                                    log::warn!("清理过期手机设备失败：{e}");
+                                }
+                            }
                         }
                     })
                 });
@@ -1104,6 +1130,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::regenerate_token,
             commands::get_audit_log,
             commands::set_audit_stream,
+            // 手机扫码连桥：入口开关、二维码、已配对设备、局域网端口的防火墙。
+            commands::mobile_status,
+            commands::mobile_sessions_report,
+            commands::mobile_enable,
+            commands::mobile_disable,
+            commands::mobile_pair_code,
+            commands::mobile_set_lan_enabled,
+            commands::mobile_set_default_permission,
+            commands::mobile_device_revoke,
+            commands::mobile_device_set_permission,
+            commands::mobile_firewall_check,
+            commands::mobile_open_firewall,
+            commands::mobile_execute,
+            commands::mobile_approval_result,
+            commands::mobile_input_result,
+            commands::mobile_terminal_frames_report,
+            commands::mobile_terminal_history_report,
             commands::get_audit_export,
             commands::get_token_usage,
             commands::get_tls_status,
@@ -1308,6 +1351,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for session in state.ssh_sessions.iter() {
                     session.output.detach(None);
                 }
+                // 报会话清单的就是这个前端：它没了，清单不能再留着给手机看。
+                state.mobile.sessions().clear();
             }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 // 一律只隐藏：销毁的代价（重载前端 + 终端断流）远大于那 80MB。
@@ -1400,6 +1445,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // 已认证的 session（用户以为关了，其实没关）。
                 st.kill_all_ssh_russh();
                 st.kill_all_ssh_tunnels();
+                // 手机入口同理：用户退了应用，手机那边就不该还连得上。
+                st.mobile.stop_best_effort();
                 // CC 对话轮次同理：`Run` 没有 `Drop` 杀，claude 还会再拉 Bash 子进程。
                 // 宽限期给短一点 —— 用户已经关窗，多等只会拖慢退出。
                 //

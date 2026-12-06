@@ -14,7 +14,7 @@ pub const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 pub const PREFIX_BYTES: u64 = 64 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HistoryFile {
     pub session_id: String,
     pub path: String,
@@ -256,7 +256,12 @@ pub fn parse(file: &HistoryFile, bytes: &[u8]) -> HistoryRead {
 
 /// Start one byte before the tail so a cut exactly at a line boundary is kept.
 pub fn tail_start(size: u64) -> u64 {
-    size.saturating_sub(MAX_READ_BYTES).saturating_sub(1)
+    tail_start_within(size, MAX_READ_BYTES)
+}
+
+/// [`tail_start`] with a smaller tail budget (the phone entry reads less per poll).
+pub fn tail_start_within(size: u64, limit: u64) -> u64 {
+    size.saturating_sub(limit).saturating_sub(1)
 }
 
 pub fn prefix_cwd(bytes: &[u8]) -> Option<String> {

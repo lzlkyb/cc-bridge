@@ -24,6 +24,8 @@ pub mod journal;
 /// 主程序日志落盘（release 下没有控制台，日志必须自己写文件）。
 pub mod logging;
 pub mod mcp;
+/// 手机扫码连桥：手机专用入口、配对码、设备令牌、隧道引擎。
+pub mod mobile;
 pub mod network;
 /// macOS GUI 启动时的 `PATH` 补全（launchd 给的 PATH 里没有 Homebrew / nvm 目录）。
 pub mod path_env;

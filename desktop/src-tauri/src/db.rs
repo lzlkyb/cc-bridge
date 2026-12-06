@@ -62,6 +62,9 @@ pub fn init_database(data_dir: &Path) -> Result<Connection, String> {
     // 历史对话索引（CLI 自己那些 jsonl 的缓存）。表归 `cc_history::index` 管。
     crate::cc_history::index::ensure_table(&conn)?;
 
+    // 手机连接的已配对设备与令牌（只存哈希）。表归 `mobile::store` 管。
+    crate::mobile::store::ensure_table(&conn)?;
+
     // Migrate from config.json if it exists and the config table is empty
     let config_json_path = data_dir.join("config.json");
     if config_json_path.exists() {

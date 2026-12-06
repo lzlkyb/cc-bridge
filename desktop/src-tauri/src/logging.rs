@@ -60,7 +60,13 @@ const DEFAULT_FILTER: &str = concat!(
     "error,mcp::probe=info,cc_bridge_desktop::logging=info,",
     "cc_bridge_desktop::commands::update_safety=info,",
     "cc_bridge_desktop::window_guard=info,",
-    "cc_bridge_desktop::path_env=info"
+    "cc_bridge_desktop::path_env=info,",
+    // 手机连接：设备配对、读不到会话记录的原因、入口起停。日志里有会话标签名与
+    // 远端错误原文，但**没有**配对码、令牌与正文，落盘是安全的。没有这一行，
+    // 「手机上没同步过来」只能靠猜（12-05 实测踩到）。
+    // 注意两条都要：上报命令在 `commands::mobile_cmds`，不在 `mobile` 前缀下。
+    "cc_bridge_desktop::mobile=info,",
+    "cc_bridge_desktop::commands::mobile_cmds=info"
 );
 
 /// 本次进程实际写入的目录，供 [`confirm_dir`] 与测试读取。
@@ -419,6 +425,20 @@ mod tests {
         assert!(
             logger.matches(&record("cc_bridge_desktop::path_env", log::Level::Info)),
             "PATH 补全那条 info 必须真的能写进 app.log"
+        );
+        // 手机连接：会话上报与转录失败原因。这两条 target 前缀不同
+        //（`mobile::http` 在模块里、上报命令在 `commands::mobile_cmds`），
+        // 少配一条就会「日志写了但没落盘」。
+        assert!(
+            logger.matches(&record("cc_bridge_desktop::mobile::http", log::Level::Info)),
+            "手机入口的转录诊断必须能写进 app.log"
+        );
+        assert!(
+            logger.matches(&record(
+                "cc_bridge_desktop::commands::mobile_cmds",
+                log::Level::Info
+            )),
+            "手机会话上报的条数必须能写进 app.log"
         );
         // 基线不放松：别的模块 info 仍然被挡，error 仍然放行。
         assert!(!logger.matches(&record(

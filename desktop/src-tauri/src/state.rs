@@ -326,6 +326,10 @@ pub struct AppState {
     /// 仅 0.0.0.0 绑定时生效；阈值/窗口经 update_policy 随配置热更新。
     pub ban: crate::security::ban::BanRegistry,
 
+    /// 手机连接的运行时（入口监听、配对码、状态快照）。与 MCP / 中转的监听互不相干：
+    /// 这个入口只挂手机要的东西，隧道也只指向它。
+    pub mobile: Arc<crate::mobile::MobileRuntime>,
+
     /// 白名单根目录 canonicalize 缓存（白名单校验性能优化）。
     /// 由 new() 启动时初始化一次 + 配置变更（save_config/import_config）时刷新；
     /// 工具层白名单校验直接读此缓存，避免每个工具调用都对所有 root 各做一次 stat 级 canonicalize。
@@ -410,16 +414,8 @@ pub fn relay_host_for(mode: &str, lan_ip: Option<&str>) -> String {
 /// 排除虚拟网卡段（VirtualBox host-only `192.168.56.*`、Docker `172.17.*`、
 /// link-local `169.254.*`）——这些地址本机看着正常，远端永远连不上，
 /// 而报错只会是「连接超时」，没人会想到是选错了网卡（已知坑：多网卡 IP 选错）。
-fn pick_lan_ip(ips: &[String]) -> Option<String> {
-    let usable: Vec<&String> = ips
-        .iter()
-        .filter(|ip| {
-            !(ip.starts_with("192.168.56.")
-                || ip.starts_with("172.17.")
-                || ip.starts_with("169.254.")
-                || ip.starts_with("127."))
-        })
-        .collect();
+pub(crate) fn pick_lan_ip(ips: &[String]) -> Option<String> {
+    let usable: Vec<&String> = ips.iter().filter(|ip| !is_virtual_adapter_ip(ip)).collect();
     usable
         .iter()
         .find(|ip| ip.starts_with("192.168.") || ip.starts_with("10."))
@@ -427,8 +423,35 @@ fn pick_lan_ip(ips: &[String]) -> Option<String> {
         .map(|ip| (*ip).clone())
 }
 
+/// 这个地址是不是「手机连不上」的虚拟网卡 / 回环 / 链路本地地址。
+///
+/// `pick_lan_ip` 与手机连接的直连地址列表共用：两处给出去的地址必须是同一批，
+/// 否则连接页能连上、手机页给的是另一个。
+pub(crate) fn is_virtual_adapter_ip(ip: &str) -> bool {
+    ip.starts_with("192.168.56.")
+        || ip.starts_with("172.17.")
+        || ip.starts_with("169.254.")
+        || ip.starts_with("127.")
+}
+
 impl AppState {
     pub fn new(db: Connection, config: BridgeConfig, data_dir: PathBuf) -> Self {
+        Self::with_mobile_runtime(
+            db,
+            config,
+            data_dir,
+            Arc::new(crate::mobile::MobileRuntime::new()),
+        )
+    }
+
+    /// 换一份手机连接的运行时来建状态。只有单测用得上：塞一个不出网的假隧道引擎，
+    /// 好把入口起停、守卫、交接整条路按生产的走法跑一遍。
+    pub(crate) fn with_mobile_runtime(
+        db: Connection,
+        config: BridgeConfig,
+        data_dir: PathBuf,
+        mobile: Arc<crate::mobile::MobileRuntime>,
+    ) -> Self {
         // 白名单根目录缓存初始化：在 config 被移入 RwLock 前取一次 canonicalize。
         let canonicalized_roots = crate::security::path::canonicalize_roots(&config.allowed_roots);
         let ban = crate::security::ban::BanRegistry::new(
@@ -487,6 +510,7 @@ impl AppState {
             mcp_bridge: crate::mcp::bridge::McpBridge::new(),
             cc: crate::cc_session::CcSessions::new(),
             ban,
+            mobile,
             firewall_cache: StdMutex::new(FirewallCache {
                 enabled: None,
                 port_open: None,
