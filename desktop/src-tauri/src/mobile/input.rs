@@ -79,6 +79,63 @@ pub fn keystrokes(text: &str) -> String {
 /// 手机输入用的那张「登记 → 等桌面端回话」表。与审批各持一张（见 `approval::Waits`）。
 pub type Inputs = Waits;
 
+/// 手机能按的键：符号名 → 固定字节。
+///
+/// # 为什么键不能混进正文通道
+///
+/// [`clean`] 拒绝一切控制字符，这是「手机上发不出一句话之外的东西」的证明。放开它去收
+/// `\x1b` 就等于把 Esc / 方向键 / Ctrl-C 全放进正文里，那条不变量立刻失效。
+///
+/// 所以键走**另一条通道**：手机只能传**符号名**，字节由这张表在 Rust 里决定。前端无论
+/// 怎么改都构造不出表外的字节——键通道能写进 PTY 的字节集合，就是这个函数的返回值集合。
+///
+/// # 为什么是这些协议序列
+///
+/// 方向键与 Shift+Tab 一律用 **CSI**（`\x1b[A` 等）。SS3（`\x1bOA`）只在 application
+/// cursor mode 下被部分老程序接受；ink（Claude Code 的 TUI）、readline/bracketed paste
+/// 全都认 CSI。`\x1b[Z` 是 Shift+Tab 的固定序列（CSI Z，往后的 `A`/`B` 是方向，`Z` 没有被
+/// 占用作方向，就是反向 Tab）。
+///
+/// 回车用 `\r` 而不是 `\r\n`，理由同 [`SUBMIT`]。
+pub fn key_bytes(key: &str) -> Option<&'static str> {
+    let bytes = match key {
+        "esc" => "\x1b",
+        "tab" => "\t",
+        "shift-tab" => "\x1b[Z",
+        "enter" => SUBMIT,
+        "ctrl-c" => "\x03",
+        "up" => "\x1b[A",
+        "down" => "\x1b[B",
+        "right" => "\x1b[C",
+        "left" => "\x1b[D",
+        // 多选提问里的选项编号。单个数字在 TUI 里就是普通字符，不带任何修饰——
+        // 它在纯 shell 里也只是「打了个 1」，不会做错事。
+        "1" => "1",
+        "2" => "2",
+        "3" => "3",
+        "4" => "4",
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+/// 键通道的字节集合（给单测与文档用，顺序即白名单）。
+pub const KEY_NAMES: [&str; 13] = [
+    "esc",
+    "tab",
+    "shift-tab",
+    "enter",
+    "ctrl-c",
+    "up",
+    "down",
+    "left",
+    "right",
+    "1",
+    "2",
+    "3",
+    "4",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +196,71 @@ mod tests {
         assert_eq!(TextError::Empty.code(), "empty-input");
         assert_eq!(TextError::Control.code(), "control-chars");
         assert_eq!(TextError::TooLong.code(), "input-too-long");
+    }
+
+    /// 键通道的字节快照。改任何一个都会让手机上的某个键变成另一个动作，
+    /// 而那种错误在界面上完全看不出来（按了 Esc 却打出 `[A`），所以逐字节钉死。
+    #[test]
+    fn key_bytes_are_the_verified_ones() {
+        assert_eq!(key_bytes("esc"), Some("\x1b"));
+        assert_eq!(key_bytes("tab"), Some("\t"));
+        assert_eq!(key_bytes("shift-tab"), Some("\x1b[Z"));
+        assert_eq!(key_bytes("enter"), Some("\r"));
+        assert_eq!(key_bytes("ctrl-c"), Some("\x03"));
+        assert_eq!(key_bytes("up"), Some("\x1b[A"));
+        assert_eq!(key_bytes("down"), Some("\x1b[B"));
+        assert_eq!(key_bytes("right"), Some("\x1b[C"));
+        assert_eq!(key_bytes("left"), Some("\x1b[D"));
+        for n in ["1", "2", "3", "4"] {
+            assert_eq!(key_bytes(n), Some(n), "数字键就是它自己");
+        }
+    }
+
+    /// 表外的名字一律拒绝。手机端传什么都行，能变成字节的只有 [`KEY_NAMES`]。
+    #[test]
+    fn unknown_keys_are_refused() {
+        for raw in [
+            "",
+            "ESC",
+            "Esc",
+            "shift_tab",
+            "ctrl+z",
+            "f1",
+            "home",
+            "\x1b",
+            "aa",
+        ] {
+            assert_eq!(key_bytes(raw), None, "{raw:?}");
+        }
+    }
+
+    /// 白名单常量与实际映射一一对应：漏写一个名字会让它悄悄从文档里消失。
+    #[test]
+    fn key_names_cover_exactly_the_whitelist() {
+        for name in KEY_NAMES {
+            assert!(
+                key_bytes(name).is_some(),
+                "{name} 在 KEY_NAMES 里却映射不出来"
+            );
+        }
+        assert_eq!(KEY_NAMES.len(), 13);
+    }
+
+    /// 🔴 红线守卫：键通道写的那几个字节，正文通道一个都不许收。
+    /// 这条断言红了，说明「手机上发不出一句话之外的东西」这个证明已经不成立。
+    ///
+    /// 断言写成 `is_err` 而不是 `Err(Control)`：`\t` 与 `\r` 先被 `trim` 成空串，
+    /// 报的是 `Empty`。两种拒法都对——这里要守的是「收不下」，不是「报哪个错」。
+    #[test]
+    fn text_channel_still_refuses_every_key_byte() {
+        for name in KEY_NAMES {
+            let bytes = key_bytes(name).expect("白名单里的名字都有字节");
+            if bytes.chars().any(char::is_control) {
+                assert!(
+                    clean(bytes).is_err(),
+                    "{name} 的字节能通过正文通道，两条通道混在一起了"
+                );
+            }
+        }
     }
 }

@@ -183,11 +183,31 @@
        * `steps` 是合并后的格数（1–8）。电脑端只回「已转交」，**不等它滚完**：
        * 滚轮可丢可合并，等一次隧道往返（0.5–1.2 秒）会把滑动变成一顿一顿的。
        */
-      wheel: function (id, direction, steps) {
+      /**
+       * 滚一格。`since` 是手里那一帧的编号：服务端等这一滚结算成新的一屏再回，
+       * 所以**响应就是画面**，不必再单独拉一次 `/terminal`（那是最贵的一条往返）。
+       * 不带 `since`（没画面时）就只发滚动、拿回最新整屏。
+       */
+      wheel: function (id, direction, steps, since) {
         return call(
           "POST",
           "/api/sessions/" + encodeURIComponent(id) + "/wheel",
-          { direction: direction, steps: steps },
+          { direction: direction, steps: steps, since: since || undefined },
+          true
+        );
+      },
+      /**
+       * 按一个键。`key` 是**符号名**（`esc` / `up` / `shift-tab` …），不是字节——
+       * 字节由电脑端的白名单决定，手机端构造不出表外的东西。
+       *
+       * 与 `input` 的关键差别：**电脑端不判程序状态**。`working` 时按 Esc 就是打断它，
+       * `blocked:question` 时方向键和数字就是答案。所以这个调用没有「先看能不能发」这一层。
+       */
+      key: function (id, key, operationId) {
+        return call(
+          "POST",
+          "/api/sessions/" + encodeURIComponent(id) + "/key",
+          { key: key, operationId: operationId },
           true
         );
       }
@@ -269,6 +289,8 @@
       defaultFg: "",
       defaultBg: "",
       cursor: { x: 0, y: 0, visible: false },
+      /** 待重画的行号；`null` = 整屏（页面靠它决定「换哪几行」而不是全建）。 */
+      dirty: null,
       error: ""
     };
   }
@@ -282,7 +304,9 @@
    * - `lines` 里显式给了空数组的行要写进去——「这行变空了」和「这行没变」是两件事。
    */
   function applyFrame(view, frame) {
-    if (!frame || frame.unchanged) return false;
+    // `rows` 不是数字的响应不是帧：老版本的 `{"status":"forwarded"}`、错误体都长这样。
+    // 拿它当帧会算出「尺寸变了」并把整屏清空——画面直接变白。
+    if (!frame || frame.unchanged || !(frame.rows > 0)) return false;
     var resized = view.rows !== frame.rows || view.cols !== frame.cols;
     if (frame.full || resized) view.lines = {};
     var changed = frame.changed || [];
@@ -291,6 +315,9 @@
       var y = changed[i];
       view.lines[y] = lines[y] || [];
     }
+    // 让画面页只换变了的行。`null` = 整屏（首帧、尺寸变化、或服务端标了 full）——
+    // 那种情况行数也会变，页面本来就该整块重来。
+    view.dirty = frame.full || resized ? null : changed.slice();
     view.seq = frame.seq || 0;
     view.cols = frame.cols || 0;
     view.rows = frame.rows || 0;
@@ -443,10 +470,17 @@
         return "只能发送纯文本：换行、Tab、方向键不能通过手机发送。";
       case "input-too-long":
         return "这句话太长了，请分成几条发送。";
+      case "unknown-key":
+        // 只会在手机页比电脑端新的时候出现：新版手机认得某个键、旧版电脑不认。
+        return "电脑端不认这个按键，请把 CC Bridge 更新到最新版。";
       case "desktop-unavailable":
         return "电脑端没有响应，请到电脑上处理。";
       case "busy":
         return "上一条还在处理，请稍后再试。";
+      case "keys-busy":
+        // 键不串行，只有「几百个键全悬着、电脑端一条都没回」才会走到这里。
+        // 不能复用 busy 那句「上一条还在处理」——键根本没有「上一条」在等。
+        return "按键太多，电脑端还没处理完，请稍后再试。";
       case "no-token":
         return "尚未配对，请先扫码。";
       case "bad-request":
@@ -490,6 +524,48 @@
     return down ? -1 : 1;
   }
 
+  /**
+   * 此刻哪几个键最该按。只用来**高亮**，不是开关——按什么键都能按、都会发，
+   * 电脑端对键的闸门也只看会话在不在（见 `http_write.rs::session_keys`）。
+   *
+   * 这是从「手机在 TUI 里难操作」那条需求里长出来的：面板上十三个键一样重要时，
+   * 用户得先读一遍才知道该按哪个。高亮只是把「此刻的答案」显出来。
+   *
+   * 返回 `{ hot: [...], notice: "..." }`：`hot` 是符号名数组（与 `KEY_NAMES` 同一套），
+   * `notice` 是键区上方那行小字，空串 = 不显示。
+   */
+  function keyHints(agent) {
+    var state = agent && agent.state;
+    if (state === "working") {
+      return {
+        hot: ["esc", "ctrl-c"],
+        tone: "warn",
+        notice: "它正在干活：Esc 打断这一步，Ctrl+C 直接杀掉"
+      };
+    }
+    if (state === "blocked") {
+      if (agent.kind === "question") {
+        return {
+          hot: ["up", "down", "left", "right", "enter", "1", "2", "3", "4"],
+          tone: "ok",
+          notice: "用方向键选，回车确认（或直接按 1–4）"
+        };
+      }
+      if (agent.kind === "permission") {
+        return {
+          hot: ["esc"],
+          tone: "warn",
+          notice: "它在等你确认权限：用上面的审批卡，Esc 可以取消"
+        };
+      }
+      if (agent.kind === "auth") {
+        return { hot: [], tone: "warn", notice: "远端登录已失效，需要到电脑上重新登录" };
+      }
+      return { hot: ["esc"], tone: "warn", notice: "它卡在某一步：Esc 试试返回" };
+    }
+    return { hot: [], tone: "", notice: "" };
+  }
+
   root.CCB = Object.freeze({
     STORAGE_KEY: STORAGE_KEY,
     parseHash: parseHash,
@@ -500,6 +576,7 @@
     sessionState: sessionState,
     inputBlockedReason: inputBlockedReason,
     inputNotice: inputNotice,
+    keyHints: keyHints,
     emptyTerminal: emptyTerminal,
     applyFrame: applyFrame,
     lineText: lineText,

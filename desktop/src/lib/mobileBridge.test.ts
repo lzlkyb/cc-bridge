@@ -443,6 +443,7 @@ describe("手机页纯逻辑 core.js", () => {
         "history-unavailable",
         "internal",
         "invalid",
+        "keys-busy",
         "lan-offline",
         "misdirected",
         "no-lan-address",
@@ -458,6 +459,7 @@ describe("手机页纯逻辑 core.js", () => {
         "session-not-found",
         "tls-required",
         "unauthorized",
+        "unknown-key",
         "upgrade-unsupported"
       ]);
       for (const code of codes) {
@@ -493,6 +495,9 @@ describe("手机页纯逻辑 core.js", () => {
       expect(CCB.errorText({ code: "read-only" })).toContain("电脑上处理");
       expect(CCB.errorText({ code: "desktop-unavailable" })).toContain("电脑");
       expect(CCB.errorText({ code: "busy" })).toContain("稍后再试");
+      // 键与正文不共用登记表：键被拒不能说「上一条还在处理」——它根本没有上一条。
+      expect(CCB.errorText({ code: "keys-busy" })).toContain("按键");
+      expect(CCB.errorText({ code: "keys-busy" })).not.toContain("上一条");
       expect(CCB.errorText({ code: "tls-required" })).toContain("TLS");
       expect(CCB.errorText({ code: "operation-conflict" })).toContain("重复");
       expect(CCB.errorText({ code: "execution-unknown" })).toContain("无法确认");

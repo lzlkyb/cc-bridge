@@ -4,8 +4,8 @@
  * 为什么必须在这一刻抢：Claude Code 是 inline 渲染 + 自发 `CSI 3J`（Erase Saved
  * Lines）。xterm 的 5000 行 scrollback 本来是好的，是它自己每次重绘都删掉已保存的行，
  * 所以「往上滚」滚过去全是空的（`docs/手机端共享服务账号环境最优形态-2026-12-06.md` §八）。
- * 滚轮转发治不了这个（`terminalScroll::scrollRemoteLines` 只对备用屏生效），因为
- * **历史在缓冲区里已经不存在了**，只能在我们经手的字节流里、写入之前截住。
+ * 滚轮转发治不了这个（`terminalScroll::scrollRemoteLines` 只能让程序自己滚，而缓冲里
+ * **已经没有**那些行了），只能在我们经手的字节流里、写入之前截住。
  *
  * 三层结构：
  *

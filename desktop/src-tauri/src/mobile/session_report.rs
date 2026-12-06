@@ -15,6 +15,11 @@ pub struct SessionReport {
     pub ssh_session_id: String,
     pub label: String,
     pub server: String,
+    /// 远端程序经 OSC 0/2 上报的窗口标题。电脑端标签页显示「标签名 ▸ 标题」，
+    /// 手机列表照同一份数据画，否则两端对不上（只有标签名，几个终端长得一样）。
+    /// `#[serde(default)]`：旧版桌面上报没有这个字段，不能因此整条丢掉。
+    #[serde(default)]
+    pub title: Option<String>,
     pub cwd: Option<String>,
     pub connected: bool,
     pub agent: Option<AgentReport>,
@@ -40,6 +45,7 @@ pub struct SessionView {
     pub id: String,
     pub label: String,
     pub server: String,
+    pub title: Option<String>,
     pub cwd: Option<String>,
     pub connected: bool,
     pub agent: Option<AgentReport>,
@@ -77,6 +83,11 @@ impl SessionReport {
             ssh_session_id: clip(&self.ssh_session_id, MAX_ID_CHARS).0,
             label: clip(&self.label, MAX_NAME_CHARS).0,
             server: clip(&self.server, MAX_NAME_CHARS).0,
+            // 空白标题当没有：手机页靠 `title` 的真假决定画不画那一段，别让它画一个空胶囊。
+            title: self
+                .title
+                .map(|v| clip(&v, MAX_NAME_CHARS).0)
+                .filter(|v| !v.is_empty()),
             cwd: self.cwd.map(|v| clip(&v, MAX_CWD_CHARS).0),
             connected: self.connected,
             agent: self.agent.and_then(AgentReport::sanitized),
@@ -88,6 +99,7 @@ impl SessionReport {
             id: self.id.clone(),
             label: self.label.clone(),
             server: self.server.clone(),
+            title: self.title.clone(),
             cwd: self.cwd.clone(),
             connected: self.connected,
             agent: self.agent.clone(),

@@ -90,20 +90,40 @@ function ownerOf(term: Terminal): WheelOwner {
 }
 
 /**
+ * 这一档归属能不能把滚轮送到远端程序。
+ *
+ * `forward`（备用屏 + 鼠标追踪）与 `forwardMain`（普通屏 + 鼠标追踪）都能；
+ * 其余两档不行：
+ * - `local` 只翻本地 scrollback，对远端没有任何作用；
+ * - `arrows` 是 xterm 把滚轮改写成方向键的那一档，发出去等于按方向键（会动光标/选项）。
+ */
+export function acceptsRemoteWheel(owner: WheelOwner): boolean {
+  return owner === "forward" || owner === "forwardMain";
+}
+
+/**
  * 往远端应用发滚轮：合成 `WheelEvent` 打到 xterm 的屏幕元素上，由 xterm 编码成 SGR 交给 PTY。
  *
- * 返回是否真的发出去了。**只有 `owner === "forward"`（备用屏 + 鼠标追踪）才发**：
- * - 普通屏（`local`）的滚轮只翻本地 scrollback，对远端没有任何作用；
- * - 有鼠标追踪的普通屏（`forwardMain`）会把滚轮喂给应用，落点同样是「按坐标命中」，
- *   风险与收益不成正比，所以不发。
+ * 返回是否真的发出去了。放行 `forward` 与 `forwardMain`（判据见 [`acceptsRemoteWheel`]）。
  *
- * 这条函数同时服务桌面右下角那组按钮和手机端（`useMobileWheel`），所以不能依赖
- * 某个组件的作用域状态——owner 与指针都在这里现取。
+ * 🔴 `forwardMain` 是 2026-12-06 才放开的，它正是 **Claude Code 所在的那一档**：
+ * inline 渲染是普通屏，但它开着鼠标追踪，所以桌面滚轮一直能滚（xterm 原生转发）。
+ * 以前排除它的理由是「按坐标命中可能落到对话框选项上」——屏幕中心恰好是权限框常驻的
+ * 位置，滚一格就把选中项挪走了。现在这条风险交给**审批态闸门**处理：手机那条路
+ * （`useMobileWheel`）在该会话 `agent.state === "blocked"` 时根本不发。桌面右下角那组
+ * 按钮不在这一档显示（`up.hidden = owner !== "forward"`），所以它们的口径没变。
+ *
+ * 残余风险照实写在这里：没有指针可用时 [`wheelPoint`] 回退屏幕中心，若程序正在等回答
+ * 却没上报 blocked，坐标仍可能落在选项上。权衡是「宁可在极少数情况下挪一下选中项，
+ * 也不要手机上滑了半天什么都没发生」。
+ *
+ * 这条函数同时服务桌面按钮和手机端，所以不能依赖某个组件的作用域状态——owner 与指针
+ * 都在这里现取。
  */
 export function scrollRemoteLines(term: Terminal, direction: -1 | 1, steps = 1): boolean {
   const element = term.element;
   if (!element) return false;
-  if (ownerOf(term) !== "forward") return false;
+  if (!acceptsRemoteWheel(ownerOf(term))) return false;
   if (isSelectHold(term)) return false;
   const screen = element.querySelector(".xterm-screen");
   if (!screen) return false;

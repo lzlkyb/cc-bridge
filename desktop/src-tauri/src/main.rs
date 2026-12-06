@@ -1145,6 +1145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mobile_execute,
             commands::mobile_approval_result,
             commands::mobile_input_result,
+            commands::mobile_key_result,
             commands::mobile_terminal_frames_report,
             commands::mobile_terminal_history_report,
             commands::get_audit_export,

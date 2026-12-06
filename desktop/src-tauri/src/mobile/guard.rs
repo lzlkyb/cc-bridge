@@ -38,7 +38,8 @@ pub enum Rejection {
     CrossSite,
     /// 带 `Upgrade` 头：首期不提供 WebSocket。
     Upgrade,
-    /// 目前 LAN listener 没有 TLS；拒绝全部业务而非只挡写入、继续明文发令牌。
+    /// 明文 LAN 监听（异常/旧版本/手工起出来的）没有 TLS；拒绝全部业务而非只挡写入、
+    /// 继续明文发令牌。正常路径由 `listen_tls` 起监听，`policy.lan_tls` 为 `true`。
     TlsRequired,
 }
 
@@ -90,15 +91,17 @@ pub struct GuardPolicy<'a, I: AsRef<str>> {
     pub lan_ips: &'a [I],
     /// 当前隧道域名。`None` = 隧道没建立，回环入口只认回环写法。
     pub tunnel_host: Option<&'a str>,
-    /// 局域网入口此刻有没有 TLS。当前实现没有 TLS，生产恒为 `false`；
-    /// 单测显式给 `true`，才能继续测主机名 / Origin / Fetch Metadata 这些前置规则。
+    /// 局域网入口此刻是不是 TLS（`listen_tls` 起的那种）。
+    ///
+    /// 明文监听一律拒绝全部业务：令牌、转录、输入都在正文里，明文等于把终端的控制权
+    /// 交给同一个 Wi-Fi 上的任何人。所以这个开关不是「兼容选项」，而是入口的前置条件。
     pub lan_tls: bool,
 }
 
 /// 放行结论里后面还用得上的两样东西。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
-    /// 手机浏览器眼里这个入口的协议（隧道是 https，局域网是 http）。
+    /// 手机浏览器眼里这个入口的协议（隧道与局域网 TLS 是 https，回环明文是 http）。
     pub scheme: &'static str,
     /// 规整成小写的 `Host`，空串 = 请求没带。
     pub host: String,
@@ -123,7 +126,14 @@ pub fn check<I: AsRef<str>>(
         && input
             .forwarded_proto
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
-    let scheme = if via_tls_proxy { "https" } else { "http" };
+    // 局域网入口自己就带 TLS：手机眼里它是 `https://192.168.x.x:7825`，Origin 也这么写。
+    // 拼错这一处，同源的 POST 会被当成跨站全部拒掉（表现为「页面上点什么都没反应」）。
+    let lan_tls = input.entry == Entry::Lan && policy.lan_tls;
+    let scheme = if via_tls_proxy || lan_tls {
+        "https"
+    } else {
+        "http"
+    };
 
     // 带 Origin 就必须等于自身源。同源的 POST 浏览器也会带 Origin，所以不能一见就拒。
     if let Some(origin) = input.origin {
@@ -326,9 +336,13 @@ mod tests {
         let mut p = input(LAN);
         p.method = Method::POST;
         p.host = Some("192.168.31.20:7825");
-        p.origin = Some("http://192.168.31.20:7825");
-        assert!(check(&p, &lan).is_ok(), "同源 POST 带 Origin 是常态");
         p.origin = Some("https://192.168.31.20:7825");
+        assert!(
+            check(&p, &lan).is_ok(),
+            "局域网入口现在是 TLS：同源 POST 带 https Origin 是常态"
+        );
+        // 明文 Origin 不能算同源——否则有人拿 http 页面就能对这个入口发 POST。
+        p.origin = Some("http://192.168.31.20:7825");
         assert_eq!(check(&p, &lan), Err(Rejection::CrossSite));
         p.origin = Some("null");
         assert_eq!(check(&p, &lan), Err(Rejection::CrossSite));
@@ -352,8 +366,22 @@ mod tests {
         let mut p = input(LAN);
         p.host = Some("192.168.31.20:7825");
         p.forwarded_proto = Some("https");
+        p.origin = Some("https://192.168.31.20:7825");
+        assert!(
+            check(&p, &lan).is_ok(),
+            "局域网入口自己带 TLS，自身源恒为 https；伪造的转发头既升不了级也降不了级"
+        );
+        // 伪造的转发头改不了自身源：说自己是 http 也照样按 https 判（这条是
+        // 「忽略 X-Forwarded-Proto」的真正守卫），说自己是 https 也不会让明文 Origin 通过。
+        p.forwarded_proto = Some("http");
+        assert!(
+            check(&p, &lan).is_ok(),
+            "局域网入口的 scheme 只由自己的 TLS 决定，不看转发头"
+        );
         p.origin = Some("http://192.168.31.20:7825");
-        assert!(check(&p, &lan).is_ok(), "局域网入口的自身源始终是 http");
+        assert_eq!(check(&p, &lan), Err(Rejection::CrossSite));
+        p.forwarded_proto = Some("https");
+        assert_eq!(check(&p, &lan), Err(Rejection::CrossSite));
     }
 
     #[test]

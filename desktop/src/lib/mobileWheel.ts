@@ -1,4 +1,5 @@
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
+import type { TermTabMeta } from "./terminalTabMeta";
 
 /**
  * 手机要「上翻 / 下翻」画面：桌面端这一侧的契约。
@@ -10,12 +11,15 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  *
  * # 为什么只有这一层做映射，判定全在下游
  *
- * - **不判 agent 状态**（与输入相反）：滚轮不改远端输入框里的内容，它只动视图。用户
- *   正在看历史的时候程序恰恰可能在跑工具，这时拦住「翻页」等于把功能关掉一半。
+ * - **只在「等人回答」时拦一下，其余状态一律放行**：滚轮不动远端输入框里的内容，
+ *   只动视图，所以 `working` / `idle` 都不该拦——用户看历史的时候程序恰恰可能在跑工具，
+ *   那时拦住「翻页」等于把功能关掉一半。唯一例外是 `blocked`（权限框 / 提问框在等回答）：
+ *   那一档在 `forwardMain` 里是按坐标命中的，滚一格会把**选中项**挪走（见
+ *   `terminalScroll::scrollRemoteLines` 的头注释），那是误操作，所以不发。
  * - **不判能不能滚**：`buffer.type` 与 `mouseTrackingMode` 只有拿到 `Terminal` 才知道，
- *   `resolveWheel` 是纯函数、手里没有终端实例。判定统一放在 `scrollRemoteLines`，
- *   那里 `owner !== "forward"` 就直接丢弃——对 Claude Code（普通屏、不发鼠标追踪）
- *   这就是「什么都不发生」，不会有滚轮序列跑进它的输入框。
+ *   `resolveWheel` 是纯函数、手里没有终端实例。判定统一放在 `scrollRemoteLines`
+ *   （[`acceptsRemoteWheel`]）——`local` / `arrows` 两档直接丢弃，不会有滚轮序列跑进
+ *   只该翻本地缓冲的终端。
  * - **不回复、不报错**：滚轮可丢可合并。手机连点十次只该看到画面动，不该看到十句
  *   「这个终端不支持」。
  */
@@ -46,14 +50,21 @@ export type WheelResolution =
  *
  * 方向与格数都再校验一遍：Rust 已经查过，但这一层不能假设上游一定对——一个越界的
  * `steps` 会变成「一步跨过整段历史」，在 TUI 里和按了 Home / End 没区别。
+ *
+ * `meta` 是标签的 OSC 7501 状态表（`TermTabMeta`）。缺省视为「没有状态」= 不拦，
+ * 这样不传这张表的调用方（含既有单测）行为不变；生产路径一定传。
  */
 export function resolveWheel(
   request: Pick<MobileWheelRequest, "sessionId" | "direction" | "steps">,
-  sessions: readonly SshSessionRef[]
+  sessions: readonly SshSessionRef[],
+  meta: Readonly<Record<string, TermTabMeta>> = {}
 ): WheelResolution {
   if (request.direction !== -1 && request.direction !== 1) return { ok: false };
   const session = sessions.find((item) => item.tabId === request.sessionId);
   if (!session || session.closedReason) return { ok: false };
+  // 正在等回答（权限框 / 提问框 / 认证框）：不发。理由见文件头最后一条——
+  // 那一档的滚轮是「按坐标命中」的，会把对话框的选中项挪走。
+  if (meta[request.sessionId]?.agent?.state === "blocked") return { ok: false };
   const raw = Number(request.steps);
   const steps = Math.min(Math.max(Number.isFinite(raw) ? Math.round(raw) : 1, 1), MAX_WHEEL_STEPS);
   return { ok: true, sshSessionId: session.sessionId, direction: request.direction, steps };

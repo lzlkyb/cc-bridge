@@ -39,6 +39,8 @@ virtualConsole.on("error", (...args: unknown[]) => errors.push(args.map(String).
 const navigated = () => errors.some((line) => line.includes("navigation"));
 /** 排除掉上面那条「跳转未实现」之后的报错：页面脚本自己的异常一条都不该有。 */
 const scriptErrors = () => errors.filter((line) => !line.includes("navigation"));
+// DIAG
+virtualConsole.on("error", (...args: unknown[]) => console.log("JSERR", args.map(String).join(" ")));
 
 interface Call {
   path: string;
@@ -75,6 +77,8 @@ interface Bridge {
   terminal: (id: string, since?: string) => { status: number; body: unknown };
   /** 发消息接口的回答。 */
   input: { status: number; body: unknown };
+  /** 按键接口的回答。 */
+  key: { status: number; body: unknown };
   /** 翻页接口的回答。 */
   wheel: { status: number; body: unknown };
   /** 历史接口的回答：按会话 id 与 `before`（手机手里那一屏的编号）给。 */
@@ -85,6 +89,8 @@ interface Session {
   id: string;
   label: string;
   server: string;
+  /** 终端进程上报的 OSC 标题（电脑端标签页「▸」后面那段）。`null`/缺省 = 没有。 */
+  title?: string | null;
   cwd: string | null;
   connected: boolean;
   agent: {
@@ -198,6 +204,7 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
     approval: { status: 200, body: { status: "submitted" } },
     terminal: () => ({ status: 200, body: SCREEN }),
     input: { status: 200, body: { status: "sent" } },
+    key: { status: 200, body: { status: "keyed" } },
     wheel: { status: 200, body: { status: "forwarded" } },
     // 默认没有历史：既覆盖「刚进会话还没攒」的真实状态，也让不关心历史的用例不受影响。
     history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } })
@@ -258,6 +265,8 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
         }
         const input = /^\/api\/sessions\/([^/?]+)\/input$/.exec(path);
         if (input) return reply(bridge.input.status, bridge.input.body);
+        const key = /^\/api\/sessions\/([^/?]+)\/key$/.exec(path);
+        if (key) return reply(bridge.key.status, bridge.key.body);
         const wheel = /^\/api\/sessions\/([^/?]+)\/wheel$/.exec(path);
         if (wheel) return reply(bridge.wheel.status, bridge.wheel.body);
         const history = /^\/api\/sessions\/([^/?]+)\/history(?:\?before=(.*))?$/.exec(path);
@@ -347,6 +356,175 @@ it('搜索与筛选在轮询更新时保留输入节点、焦点和目录查询'
   input!.value='';input!.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
   await clickLabel(dom,'筛选待审批会话');
   expect(dom.window.document.querySelectorAll('button.session')).toHaveLength(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('列表把机器名收进胶囊、对话名当主；没有标题时退回标签名', async () => {
+  // 标签名就是连接名（没自定义过）：胶囊写机器名，机器名不再单独占一行。
+  const titled: Session = { ...SESSIONS[0], label: '公司开发服务器', title: '✳ 重构导出模块' };
+  // 自定义过标签名、且没有 OSC 标题：标签名当主标题，不画胶囊，机器名保留在下面一行。
+  const untitled: Session = { ...SESSIONS[1], title: null };
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [titled, untitled]; } });
+  await wait();
+  const rows = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('button.session'));
+  expect(rows).toHaveLength(2);
+  expect(rows[0].querySelector('.session-tag')?.textContent).toBe('公司开发服务器');
+  expect(rows[0].querySelector('b')?.textContent).toBe('✳ 重构导出模块');
+  expect(rows[0].querySelector('small'), '标签名就是机器名，不该再单独占一行').toBeNull();
+  expect(rows[1].querySelector('.session-tag'), '没有标题就不画那个空胶囊').toBeNull();
+  expect(rows[1].querySelector('b')?.textContent).toBe('检查服务日志');
+  expect(rows[1].querySelector('small')?.textContent, '自定义标签时机器名还要留着').toBe('预发布环境');
+
+  // 顶栏只放对话名：那里横向放不下两段，排两段两边都会被截断。
+  await openSession(dom, '✳ 重构导出模块');
+  expect(dom.window.document.querySelector('.who b')?.textContent).toBe('✳ 重构导出模块');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('按对话名能搜到会话', async () => {
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: (b) => { b.sessions = [{ ...SESSIONS[0], title: '✳ 重构导出模块' }, SESSIONS[1]]; }
+  });
+  await wait();
+  const input = dom.window.document.querySelector<HTMLInputElement>('[aria-label="搜索手机会话"]')!;
+  input.value = '重构';
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const rows = dom.window.document.querySelectorAll('button.session');
+  expect(rows).toHaveLength(1);
+  expect(rows[0].textContent).toContain('✳ 重构导出模块');
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 输入条在 `#app` 之外，`text(dom)` 取不到，单独查。 */
+const composeInput = (dom: JSDOM) =>
+  dom.window.document.querySelector<HTMLInputElement>('.compose-input');
+const hintOf = (dom: JSDOM) =>
+  dom.window.document.querySelector('.compose-hint')?.textContent ?? '';
+/** 一个程序空闲、可以正常打字的会话。 */
+const idle: Session = {
+  ...SESSIONS[1],
+  agent: { state: 'idle', kind: null, app: 'claude-code', title: null, msg: null, progress: null }
+};
+/** 一个正在干活（`working`）的会话——正文该被挡住、Esc 该能按。 */
+const working: Session = {
+  ...SESSIONS[1],
+  agent: { state: 'working', kind: null, app: 'claude-code', title: null, msg: null, progress: 40 }
+};
+/** 一个等着回答多选提问的会话。 */
+const asking: Session = {
+  ...SESSIONS[1],
+  agent: { state: 'blocked', kind: 'question', app: 'claude-code', title: null, msg: '要拆分还是新建？', progress: null }
+};
+const keyButton = (dom: JSDOM, key: string) =>
+  dom.window.document.querySelector<HTMLButtonElement>(`[data-key="${key}"]`);
+
+it('点快捷短语只是填进输入框，一句都不发', async () => {
+  // 🔴 这条守的是「整句缓冲、点发送才写」：`/clear` 误触的代价太高，
+  // 而且用户得先看见即将执行的东西。把 onClick 改成直接 sendInput 就会红。
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  const chip = buttons(dom).find((b) => b.getAttribute('aria-label') === '填入「继续」');
+  expect(chip, '胶囊行该有「继续」').toBeDefined();
+  chip!.click();
+  await wait();
+  expect(composeInput(dom)?.value, '填的是正文，不带回车').toBe('继续');
+  expect(
+    bridge.calls.filter((c) => c.path.includes('/input')),
+    '填入不是发送'
+  ).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('按键板展开时胶囊行让位，按 Esc 发出的是符号名而不是字节', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  await clickLabel(dom, '按键板');
+  expect(dom.window.document.querySelector<HTMLElement>('.keypad')?.hidden, '展开后键区要显示').toBe(false);
+  expect(
+    dom.window.document.querySelector<HTMLElement>('.compose-quick')?.hidden,
+    '两行都留着会把画面吃到只剩十几行'
+  ).toBe(true);
+
+  keyButton(dom, 'esc')?.click();
+  await wait();
+  const sent = bridge.calls.filter((c) => c.path.includes('/key'));
+  expect(sent).toHaveLength(1);
+  expect(sent[0].body).toMatchObject({ key: 'esc' });
+  // 🔴 手机端只能传符号名：字节由电脑端的白名单决定，这里是那条不变量的第一道证据。
+  expect(JSON.stringify(sent[0].body)).not.toContain('\\u001b');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('在干活时 Esc 照样能按，而且它就是被高亮的那个', async () => {
+  // 键的闸门只看会话在不在，不看程序状态——`working` 时 Esc 的用途就是打断。
+  // 把 `resolveKey` 的判定抄成 `resolveInput` 那套（working 拒绝）就会红。
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [working]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  expect(composeInput(dom)?.disabled, '正文该被闸门挡住').toBe(true);
+  await clickLabel(dom, '按键板');
+  expect(keyButton(dom, 'esc')?.disabled, '键不受正文闸门影响').toBe(false);
+  expect(keyButton(dom, 'esc')?.classList.contains('hot'), 'working 时 Esc 该高亮').toBe(true);
+  expect(keyButton(dom, 'ctrl-c')?.classList.contains('hot'), 'Ctrl+C 也是打断').toBe(true);
+  expect(keyButton(dom, 'tab')?.classList.contains('hot'), 'Tab 此刻不该抢注意力').toBe(false);
+  expect(hintOf(dom)).toContain('Esc');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('等你回答时，方向键、数字与回车高亮，提示行说明怎么选', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [asking]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  await clickLabel(dom, '按键板');
+  const hot = Array.from(dom.window.document.querySelectorAll<HTMLElement>('.keypad .hot'))
+    .map((node) => node.dataset.key)
+    .sort();
+  expect(hot).toEqual(['1', '2', '3', '4', 'down', 'enter', 'left', 'right', 'up']);
+  expect(keyButton(dom, 'esc')?.classList.contains('hot'), '这时候不该提示 Esc').toBe(false);
+  expect(hintOf(dom)).toContain('方向键');
+  expect(hintOf(dom), '高亮只是提示，不是禁用').not.toContain('不能');
+
+  // 按 2 就是回答这个问题：走键通道，不是正文通道。
+  keyButton(dom, '2')?.click();
+  await wait();
+  const keys = bridge.calls.filter((c) => c.path.includes('/key'));
+  expect(keys).toHaveLength(1);
+  expect(keys[0].body).toMatchObject({ key: '2' });
+  expect(bridge.calls.filter((c) => c.path.includes('/input'))).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('按键被拒时把电脑给的原因写在提示行', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => {
+    b.sessions = [idle];
+    b.key = { status: 409, body: { error: 'not-now', message: '终端已断开' } };
+  } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  await clickLabel(dom, '按键板');
+  keyButton(dom, 'esc')?.click();
+  await wait();
+  expect(bridge.calls.filter((c) => c.path.includes('/key')), '被拒也要真的发出去过').toHaveLength(1);
+  expect(hintOf(dom)).toContain('终端已断开');
+  expect(dom.window.document.querySelector('.compose-hint')?.className).toContain('bad');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('正文被闸门挡住时胶囊跟着置灰；收起键区后胶囊行回来', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [working]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  const chips = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('.chip'));
+  expect(chips).toHaveLength(6);
+  expect(chips.every((chip) => chip.disabled), '发不出去的预填没有意义').toBe(true);
+
+  await clickLabel(dom, '按键板');
+  await clickLabel(dom, '按键板');
+  expect(dom.window.document.querySelector<HTMLElement>('.keypad')?.hidden, '再点一次收起').toBe(true);
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-quick')?.hidden).toBe(false);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -754,7 +932,12 @@ it("记录长了就往后接：新的一轮接在后面，看过的不挪位；�
   expect(page).toContain("2 张图片");
   expect(page).toContain("这一轮还没有文字回复");
   const calls = transcriptCalls(bridge);
-  expect(calls[calls.length - 1]?.path).toBe(`/api/sessions/t1/transcript?known=${encodeURIComponent(rev)}`);
+  // 增量拉取：手里那份（旧的 `rev`）被原样带回去要过一次。这里**不锁「最后一条」**——
+  // 记录的轮询在用例里被压到 20 毫秒一轮，等 120 毫秒会跑好几轮，最后一条是哪一轮
+  // 取决于事件循环怎么排，锁死了就是一条随机红的断言。
+  expect(calls.map((call) => call.path)).toContain(
+    `/api/sessions/t1/transcript?known=${encodeURIComponent(REV)}`
+  );
 
   // 最后一轮的回复长出来了：换掉那一轮，前面的原样。
   rev = "6ba7b810-9dad-11d1-80b4-00c04fd430c8:1500:4000";
@@ -1004,6 +1187,8 @@ interface TerminalView {
   defaultFg: string;
   defaultBg: string;
   cursor: { x: number; y: number; visible: boolean };
+  /** 待重画的行；`null` = 整屏（画面页靠它决定换哪几行）。 */
+  dirty: number[] | null;
   error: string;
 }
 interface MobileCore {
@@ -1063,6 +1248,15 @@ it('applyFrame：unchanged 一个字段都不动，整屏替换会清掉旧行',
   expect(core.applyFrame(view, SCREEN)).toBe(true);
   expect(view.rows).toBe(2);
   expect(core.lineText(view.lines[1])).toBe('> 正在读取文件');
+  // 整屏帧要标成「全部重画」：`null` 是画面页「别按行挑，全建」的信号。
+  expect(view.dirty).toBeNull();
+
+  // 增量帧只标变化的行——画面页靠它决定换哪几行，否则每帧都重建一屏 DOM。
+  expect(core.applyFrame(view, {
+    seq: 8, cols: 40, rows: 2, changed: [1], lines: { 1: [[0, "> 已读取", -1, -1, 0]] },
+    defaultFg: '#fff', defaultBg: '#000', cursor: { x: 0, y: 1, visible: true }
+  })).toBe(true);
+  expect(view.dirty).toEqual([1]);
 
   // 服务端回 unchanged 时页面不该重画：30 行 DOM 重建不该在静止时发生。
   expect(core.applyFrame(view, { seq: 7, unchanged: true })).toBe(false);
@@ -1116,8 +1310,12 @@ const composeOf = (dom: JSDOM) => {
   if (!node) throw new Error("页面上没有 #compose");
   return node;
 };
-const composeField = (dom: JSDOM) => composeOf(dom).querySelector<HTMLInputElement>("input")!;
-const composeSend = (dom: JSDOM) => composeOf(dom).querySelector<HTMLButtonElement>("button")!;
+const composeField = (dom: JSDOM) =>
+  composeOf(dom).querySelector<HTMLInputElement>(".compose-input")!;
+// 按类名取，不按「第一个 button」：`#compose` 里的按钮已经有（并且还会继续有）好几个，
+// 位置一变就会点到旁边那个，而失败信息只会说「没发出请求」，很难看出来是选错了元素。
+const composeSend = (dom: JSDOM) =>
+  composeOf(dom).querySelector<HTMLButtonElement>(".compose-send")!;
 /** 在输入框里打字。 */
 async function type(dom: JSDOM, value: string) {
   const field = composeField(dom);
@@ -1151,6 +1349,41 @@ it("空闲时能发一句话：整句提交、拿到回话后清空，并立刻�
   expect(composeField(dom).value).toBe("");
   // 发送成功后不等 2 秒那一拍，立刻要一帧，用户才能看到它出现。
   expect(bridge.calls.filter((entry) => entry.path.includes("/terminal")).length).toBeGreaterThan(frames);
+  expect(scriptErrors()).toEqual([]);
+});
+
+/**
+ * 帧更新不重建外层 DOM。
+ *
+ * 滑动里记着的是 `.terminal-frame` **这个节点**：`show()` 一 `replaceChildren`，
+ * 手指底下就换成了一个离树的新节点，`scrollTop / scrollHeight` 全读到 0，
+ * 「本地还能不能滚」判错 —— 手感上就是滑到一半忽然卡住。
+ */
+it("🔴 帧更新只换行，画面节点与外层都不重建", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = IDLE_SESSIONS; } });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await click(dom, "画面");
+  const doc = dom.window.document;
+  const frame = doc.querySelector<HTMLElement>(".terminal-frame");
+  const top = doc.querySelector(".top");
+  expect(frame?.querySelectorAll(".term-line")).toHaveLength(2);
+
+  // 电脑端只重绘了一行：下一次拉帧应该只换那一行。
+  bridge.terminal = () => ({
+    status: 200,
+    body: { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, "> 已读取三个文件", -1, -1, 0]] } }
+  });
+  await type(dom, "看下 lint 报错");
+  composeSend(dom).click();
+  await wait(120);
+
+  // 节点身份不变——这是「滑动中 DOM 不能换」最直接的断言。
+  expect(doc.querySelector(".terminal-frame")).toBe(frame);
+  expect(doc.querySelector(".top")).toBe(top);
+  const lines = frame!.querySelectorAll(".term-line");
+  expect(lines).toHaveLength(2);
+  expect(lines[1].textContent).toBe("> 已读取三个文件");
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -1404,6 +1637,102 @@ it("工具条：点上翻/下翻各发一次滚轮，方向与格数都对", asy
     expect(steps).toBeGreaterThanOrEqual(1);
     expect(steps).toBeLessThanOrEqual(8);
   }
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("🔴 滚轮的响应就是画面：请求带 since，回来直接画，不再为这一滚另发一条 /terminal", async () => {
+  // 一滚之后的一屏：只换第 1 行。这才是服务端真实会回的东西（等到有新帧才回）。
+  const after = { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, "> 已滚动三行", -1, -1, 0]] } };
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    panMode: "bar",
+    setup: (b) => { b.sessions = IDLE_SESSIONS; b.wheel = { status: 200, body: after }; }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await click(dom, "画面");
+  await click(dom, "↓ 下翻");
+  await wait(80);
+
+  // 请求体带上手里那一帧的编号：服务端据此只回增量，手机也能把响应直接当帧用。
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1, since: SCREEN.seq });
+  // 那一行已经落到画面上了。
+  const rows = dom.window.document.querySelectorAll(".term-line");
+  expect(rows[1]?.textContent).toContain("已滚动三行");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("🔴 手指一动画面就动：本地预测最多领先 3 行，不等网络", async () => {
+  // 画面本身只有 2 行，所以每行按兜底行高 16px 算——判据是「行数」而不是像素值。
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  const frame = dom.window.document.querySelector<HTMLElement>(".terminal-frame")!;
+  const shift = frame.querySelector<HTMLElement>(".term-shift")!;
+  expect(shift).not.toBeNull();
+  expect(shift.style.transform).toBe("");
+
+  // 第一次移动只判方向（阈值 10px），画面这时候还不该动。
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
+  expect(shift.style.transform).toBe("");
+
+  // 够一格（28px）就立刻平移一行——此时一条请求都还没回来。
+  // 手指是往下走的：自然滚动里内容跟着手指下移（看到更早的内容 = 上翻），
+  // 与 `swipeIntent(down=true) === -1` 同一套约定。
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
+  expect(shift.style.transform).toBe("translateY(16.0px)");
+
+  // 一路滑到底：领先量卡在 LEAD_MAX(3) 行，再多就只在攒格数，画面不再往下顶
+  // （否则边缘会露出一大片还没回来的空白）。
+  for (let y = 420; y <= 700; y += 40) frame.dispatchEvent(touchEvent(dom, "touchmove", 100, y));
+  expect(shift.style.transform).toBe("translateY(48.0px)");
+
+  // 攒下的格数确实发出去了（单在途串行，第一条已经走完回来了）。
+  await wait(80);
+  expect(wheelCalls(bridge).length).toBeGreaterThanOrEqual(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("🔴 结果回来就把预测位移归零；远端把这一滚丢了就缓动收回", async () => {
+  const after = { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, "> 已滚动三行", -1, -1, 0]] } };
+  const { dom } = openPhone({
+    token: TOKEN,
+    panMode: "bar",
+    setup: (b) => { b.sessions = IDLE_SESSIONS; b.wheel = { status: 200, body: after }; }
+  });
+  await wait();
+  await openSession(dom, "重构导出模块");
+  await click(dom, "画面");
+  const frame = dom.window.document.querySelector<HTMLElement>(".terminal-frame")!;
+  const shift = frame.querySelector<HTMLElement>(".term-shift")!;
+
+  // 同步点击：`click()` 自带 60ms 等待，而滚轮现在即发即回，等回来时新帧已经把
+  // 领先位移收掉了。要看「结果回来之前」的那一下，必须在同一个宏任务里断言。
+  const down = buttons(dom).find((b) => b.textContent === "↓ 下翻");
+  down?.click();
+  // 工具条一次翻 3 格 ⇒ 领先量顶到上限 3 行（下翻 = 内容上移，负值）。
+  expect(shift.style.transform).toBe("translateY(-48.0px)");
+  await wait(80);
+  // 新内容已经含了这一滚的结果：位移瞬间归零，视觉上无缝（不是先闪一下再滑回）。
+  expect(shift.style.transform).toBe("");
+
+  // 远端丢弃（普通屏、没开鼠标追踪）：只能把位移收回去，但要有过渡，别弹。
+  const dropped = openPhone({
+    token: TOKEN,
+    panMode: "bar",
+    setup: (b) => { b.sessions = IDLE_SESSIONS; b.wheel = { status: 200, body: { seq: 7, unchanged: true, forwarded: true } }; }
+  });
+  await wait();
+  await openSession(dropped.dom, "重构导出模块");
+  await click(dropped.dom, "画面");
+  const shift2 = dropped.dom.window.document.querySelector<HTMLElement>(".term-shift")!;
+  const down2 = buttons(dropped.dom).find((b) => b.textContent === "↓ 下翻");
+  down2?.click();
+  expect(shift2.style.transform).toBe("translateY(-48.0px)");
+  await wait(80);
+  expect(shift2.style.transform).toBe("");
   expect(scriptErrors()).toEqual([]);
 });
 

@@ -16,8 +16,26 @@
   var composeRoot = document.getElementById("compose");
   /** 状态轮询间隔（毫秒）。与桌面端「状态 5s」的口径一致。 */
   var POLL_MS = 5000;
-  /** 画面的轮询间隔。比页面状态快一倍多：画面是用来「盯着看」的，5 秒一眼太慢。 */
+  /**
+   * 画面的轮询间隔，分四档（见 `terminalPollGap`）。
+   *
+   * 🔴 **这条路的上限是网络，不是定时器。** 实测经 Cloudflare 快隧道，单个请求要
+   * 0.9–3.1 秒（本机回环同一接口 3 毫秒），所以「拉得多快」根本决定不了「看起来多快」；
+   * 拉得太快只会把隧道塞满、让每条请求排队到几秒。现在改成：
+   * 手指刚动过（滚轮响应本身带回一帧，这里只是兜底）→ 350ms；刚变过 → 400ms；
+   * 连续几拍没变化 → 10 秒（没人在看的时候不该一直占着隧道）。
+   */
   var TERMINAL_POLL_MS = 2000;
+  /** 静止够久就退到这一档：隧道上每条请求近一秒，2 秒一拉等于一直把它占满。 */
+  var TERMINAL_IDLE_MS = 10000;
+  /** 连续这么多拍都没变化，就当没人在看画面。 */
+  var QUIET_POLLS = 3;
+  /** 刚发过滚轮：这段时间内按「跟手档」拉帧。 */
+  var POLL_WHEEL_WINDOW_MS = 2500;
+  var POLL_WHEEL_MS = 350;
+  /** 刚收到过变化：还要盯着看，按「盯屏档」。 */
+  var POLL_CHANGE_WINDOW_MS = 2000;
+  var POLL_CHANGE_MS = 400;
   /** 「画面翻页」偏好存在这个浏览器的哪个键里（`swipe` / `bar`，见设置页）。 */
   var PAN_KEY = "ccBridge.mobilePanMode";
   /** 竖滑每移动这么多像素算一格滚轮。太密会把一次轻滑变成十几格。 */
@@ -26,10 +44,15 @@
   var SWIPE_SLOP = 10;
   /** 竖滑要明显压过横滑才归竖：否则想横滑看长行时会被判成翻页。 */
   var SWIPE_RATIO = 1.2;
-  /** 两次滚轮请求至少隔这么久；间隔内的格数合并成一个请求。 */
-  var WHEEL_GAP_MS = 120;
   /** 一个请求最多合并几格，与 Rust `clamp(1, 8)` 一致。 */
   var WHEEL_MAX_STEPS = 8;
+  /**
+   * 本地预测最多领先几行。
+   *
+   * 领先多少就得在边缘露出一片「还没回来的内容」的空白。3 行 ≈ 45px，是能被当成
+   * 「正在加载」的上限；再多就不是丝滑，而是画面破了。
+   */
+  var LEAD_MAX = 3;
 
   var state = {
     token: "",
@@ -54,13 +77,32 @@
     transcript: freshTranscript(),
     /** 会话页手里那份终端画面（`CCB.emptyTerminal()` 同构，由帧增量并起来）。 */
     terminal: C.emptyTerminal(),
-    /** 画面的轮询定时器：只在「屏幕」这一页上跑，2 秒一拍。 */
+    /** 画面的轮询定时器：只在「屏幕」这一页上跑，间隔按下面 `terminalPollGap()` 分三档。 */
     terminalTimer: 0,
+    /** 上一次向外发滚轮的时刻（`Date.now()`）。刚滑过就按「跟手档」拉帧。 */
+    lastWheelAt: 0,
+    /** 上一次画面真的变了（`Date.now()`）。刚变过就按「盯屏档」拉帧。 */
+    lastFrameAt: 0,
+    /** 有一条滚轮请求在途。同一时刻只放一条：并发会把隧道上的每条都拖到两三秒。 */
+    wheelInFlight: false,
+    /** 连续几拍拉到的都是「没变化」。够多就认为没人在看画面，轮询退到最慢那档。 */
+    quietPolls: 0,
+    /** 手指是不是按在画面上。按着的时候，轮询来的帧不拿它归零预测位移。 */
+    touching: false,
     /**
      * 底部输入条的状态。`text` 是唯一真源——DOM 里的 `value` 只是它的投影，
      * 所以任何一次重画之后都能把用户打了一半的字还原回去。
      */
     input: { text: "", sending: false, error: "", sent: "", operationId: "" },
+    /**
+     * 按键板的状态。`open` 是面板展开与否（只影响界面，不影响能不能按）；
+     * `error` 是上一次按键被拒的原因，几秒后自己消失——键是瞬时的，留着一句旧错误
+     * 会让人以为界面卡住了。
+     *
+     * 🔴 这里**没有** `sending`：键按下即发，不等回执也不禁用面板。连按 ↑↑↑ 要跟手，
+     * 锁一个 `sending` 就等于把「连按」废掉（电脑端那边键类也不串行，见 `Execution::serial`）。
+     */
+    keys: { open: false, error: "", errorTimer: 0 },
     timer: 0,
     view: "",
     /** 当前页面最后一次画出来时的内容指纹。 */
@@ -195,7 +237,9 @@
     copy: "M9 9h11v13H7V9zM5 15H2V2h13v3",
     alert: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01",
     arrowDown: "M12 5v14M5 12l7 7 7-7",
-    arrowUp: "M12 19V5M5 12l7-7 7 7"
+    arrowUp: "M12 19V5M5 12l7-7 7 7",
+    // 键区开关。一个键盘轮廓 + 一排键位点：在 32px 里比「⌨」字符更稳定（不挑字体）。
+    keyboard: "M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"
   };
   function icon(name, size) {
     var node = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -210,7 +254,8 @@
   function show(node, view, fingerprint) {
     if (state.view === view && fingerprint && state.painted === fingerprint) return;
     var sameView = state.view === view;
-    // `.terminal-frame` 也在里面：画面每 2 秒重画一次，滚动位置一跳回顶部就没法看了。
+    // `.terminal-frame` 也在里面：外层重建（切页、状态轮询）时它会被搬进新树，
+    // 滚动位置不带过去就会跳回顶部。帧更新本身不走这里（见 `paintTerminal`）。
     var oldList = root.querySelector(".message-list,.session-list,.approval-detail-list,.terminal-frame");
     if (oldList) state.scrollOffsets[oldList.className] = oldList.scrollTop;
     var focused = document.activeElement;
@@ -333,11 +378,26 @@
     }
   }
 
+  /**
+   * 列表第一行：机器名缩成胶囊前缀，对话名当主。
+   *
+   * 对话名来自终端进程自己上报的 OSC 0/2 标题——和电脑端标签页「公司 ▸ ✳ 对话名」
+   * 是同一份数据。没有标题（纯 shell、还没跑 Claude Code）时退回标签名当主标题，
+   * 此时不画胶囊：一个「公司」孤零零挂在前面比没有更让人困惑。
+   */
+  function sessionHeading(session) {
+    if (!session.title) return el("b", { text: session.label });
+    return el("span", { class: "session-head" }, [
+      el("span", { class: "session-tag", text: session.label }), el("b", { text: session.title })
+    ]);
+  }
   function sessionRow(session) {
     var info = C.sessionState(session);
+    // 标签名通常就是机器名（同机多开时才是「公司 2」），再写一遍机器名只剩噪音。
+    var machine = session.server && session.label.indexOf(session.server) !== 0 ? el("small", { text: session.server }) : null;
     return el("button", { type: "button", class: "session", "data-focus": "session:" + session.id, onClick: function () { openSession(session.id); } }, [
       el("span", { class: "session-symbol" }, [icon("terminal", 21)]), el("span", { class: "grow" }, [
-        el("b", { text: session.label }), el("small", { text: session.server }), session.cwd ? el("code", { text: session.cwd }) : null,
+        sessionHeading(session), machine, session.cwd ? el("code", { text: session.cwd }) : null,
         info.text ? el("span", { class: "state " + info.tone, text: info.text }) : null
       ]), icon("chevronRight", 16)
     ]);
@@ -345,7 +405,8 @@
   function visibleSessions() {
     var query = state.search.trim().toLocaleLowerCase();
     return state.sessions.filter(function (session) {
-      var matches = [session.label, session.server, session.cwd || ""].join(" ").toLocaleLowerCase().indexOf(query) >= 0;
+      // 对话名要能搜：用户记得的是「重构导出模块」，不是「公司」。
+      var matches = [session.label, session.title || "", session.server, session.cwd || ""].join(" ").toLocaleLowerCase().indexOf(query) >= 0;
       var pending = awaitingPermission(session);
       return matches && (state.filter === "all" || (state.filter === "pending" ? pending : session.connected && session.agent && session.agent.state === "working"));
     });
@@ -447,7 +508,7 @@
       var banner = root.querySelector(".offline-banner"); banner.hidden = !state.offline;
       updateSessionList(); return;
     }
-    var input = el("input", { type: "search", placeholder: "搜索名称、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
+    var input = el("input", { type: "search", placeholder: "搜索对话名、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
     input.value = state.search;
     var filters = [{ value: "all", label: "全部", aria: "筛选全部会话" }, { value: "pending", label: "待审批", aria: "筛选待审批会话" }, { value: "running", label: "进行中", aria: "筛选进行中会话" }].map(function (item) {
       return el("button", { type: "button", "data-filter": item.value, "data-focus": "filter:" + item.value, "aria-label": item.aria, "aria-pressed": state.filter === item.value ? "true" : "false", onClick: function () { state.filter = item.value; updateSessionList(); } }, [item.label, el("span", { text: "0" })]);
@@ -473,10 +534,15 @@
     state.pane = "record"; state.unread = false;
     state.transcript = freshTranscript();
     state.terminal = C.emptyTerminal();
+    resetWheelState();
     // 审批卡的状态属于上一个会话：换会话时清掉，别把「已允许」带到另一个终端上。
     state.approval = { status: "", action: "", error: "" };
     // 输入条同理：打了一半的字不该跟着换会话，那是发给上一个终端的。
     state.input = { text: "", sending: false, error: "", sent: "", operationId: "" };
+    // 上一次按键的错误与「面板展开与否」也属于上一个会话：错误留着会被误读成
+    // 这个会话的问题；展开状态留着则会让人一进来就少一截画面。
+    clearTimeout(state.keys.errorTimer);
+    state.keys = { open: false, error: "", errorTimer: 0 };
     viewSession();
     // 不等下一轮轮询：一进来就读一次。
     loadTranscript();
@@ -486,12 +552,16 @@
     stopTerminalPoll();
     state.sessionId = "";
     state.terminal = C.emptyTerminal();
+    // 上一个会话留下的「刚滑过 / 刚变过」不带走：否则下一个会话开屏先按跟手档空转几拍。
+    resetWheelState();
     // 历史是这台会话的画面，换了会话不能留着（否则「看历史」会先闪一下上一个会话的屏）。
     state.history.active = false;
     state.history.stack = [];
     state.history.view = C.emptyTerminal();
     state.history.n = 0;
     state.input = { text: "", sending: false, error: "", sent: "", operationId: "" };
+    clearTimeout(state.keys.errorTimer);
+    state.keys = { open: false, error: "", errorTimer: 0 };
     viewApp();
   }
 
@@ -630,35 +700,156 @@
     return node;
   }
 
-  /** 终端画面。等宽字体下一列就是一个 `ch`，所以光标按 `cursor.x` 直接定位。 */
+  /** 一行的 DOM。`y` 决定光标画不画在这一行。 */
+  function termLine(spans, term, y) {
+    var row = el("div", { class: "term-line" }, spans.map(function (span) { return termSpan(span, term); }));
+    if (term.cursor && term.cursor.visible && term.cursor.y === y) {
+      var caret = el("i", { class: "term-caret", "aria-hidden": "true" });
+      caret.style.left = term.cursor.x + "ch";
+      row.appendChild(caret);
+    }
+    return row;
+  }
+
+  /**
+   * 终端画面。等宽字体下一列就是一个 `ch`，所以光标按 `cursor.x` 直接定位。
+   *
+   * 每次**新建**容器，不复用旧节点：外层重建（切页、指纹变化）时，复用的节点会被
+   * `appendChild` 先挪进新树，而 `show()` 若因指纹相同提前返回，新树不会被挂上去——
+   * 节点就跟着悬在半空，页面上什么都不剩。
+   * 节点身份只在**帧更新**里要求不变，而那条路走 `repaintTerminal`，不经过这里。
+   *
+   * 行都挂在里面那层 `.term-shift` 上：预测滚动平移的是它。外层是裁剪盒、也是本地
+   * 滚动的位置（`scrollTop`），平移它会把手指正在滚的那个盒子一起动掉。
+   */
   function terminalFrame(term, label) {
     var frame = el("div", { class: "terminal-frame", tabindex: 0, role: "region", "aria-label": label || "终端当前画面" });
+    // 底色与默认前景跟电脑端的终端主题走：主题是浅色的人不该看到一块黑底。
+    if (term.defaultBg) frame.style.backgroundColor = term.defaultBg;
+    if (term.defaultFg) frame.style.color = term.defaultFg;
     if (!term.rows) {
       frame.appendChild(el("p", { class: "muted", role: "status", text: state.offline ? "离线，画面暂停。" : "正在获取画面…" }));
       return frame;
     }
-    // 底色与默认前景跟电脑端的终端主题走：主题是浅色的人不该看到一块黑底。
-    if (term.defaultBg) frame.style.backgroundColor = term.defaultBg;
-    if (term.defaultFg) frame.style.color = term.defaultFg;
-    for (var y = 0; y < term.rows; y++) {
-      var spans = term.lines[y] || [];
-      var row = el("div", { class: "term-line" }, spans.map(function (span) { return termSpan(span, term); }));
-      if (term.cursor && term.cursor.visible && term.cursor.y === y) {
-        var caret = el("i", { class: "term-caret", "aria-hidden": "true" });
-        caret.style.left = term.cursor.x + "ch";
-        row.appendChild(caret);
-      }
-      frame.appendChild(row);
-    }
+    var shift = el("div", { class: "term-shift" });
+    for (var y = 0; y < term.rows; y++) shift.appendChild(termLine(term.lines[y] || [], term, y));
+    frame.appendChild(shift);
+    // 预测了多少行。跟着节点走而不是放进 `state`：容器一换它就该归零，
+    // 挂在节点上天然满足，也不会出现「新画面顶着旧位移」。
+    frame.__lead = 0;
     return frame;
+  }
+
+  /** 一行的像素高度。平移必须按真实行高算，估错会一行一行地累积成半屏误差。 */
+  function rowHeight(frame) {
+    var row = frame.querySelector(".term-line");
+    var h = row ? row.getBoundingClientRect().height : 0;
+    if (h < 2 && frame.clientHeight && state.terminal.rows) {
+      h = frame.clientHeight / state.terminal.rows;
+    }
+    return h > 2 ? h : 16;
+  }
+
+  /**
+   * 把「预测的位移」画上去。
+   *
+   * - `rows > 0`：内容整体上移（手指上滑 = 往前滚），底部让出 `rows` 行空白——
+   *   那些内容还没从远端回来，这是本地预测必须付的代价。
+   * - `instant`：不带动画。**画好新一屏之后要把位移归零**，那时新内容已经包含了
+   *   这一滚的结果，带过渡就会先闪一下再滑回来。
+   */
+  function shiftBy(frame, rows, instant) {
+    var shift = frame.firstElementChild;
+    if (!shift || shift.className !== "term-shift") return;
+    frame.__lead = rows;
+    shift.style.transition = instant ? "none" : "";
+    shift.style.transform = rows ? "translateY(" + (-rows * rowHeight(frame)).toFixed(1) + "px)" : "";
+    if (instant) {
+      // 读一次布局，逼 `transition:none` 在这一帧就生效，再把过渡还回去。
+      void shift.offsetHeight;
+      shift.style.transition = "";
+    }
+  }
+
+  /**
+   * 新一屏到货 / 这一滚被远端丢弃：把预测的位移收回来。
+   *
+   * `animate` 为真时缓动回去（远端没滚，画面上是真的没动，直接弹回会像闪了一下）；
+   * 为假时瞬间归零（新内容已经含了位移，瞬间归零在视觉上是**无缝**的）。
+   */
+  function settleLead(animate) {
+    var frame = root.querySelector(".terminal-frame");
+    if (!frame || !frame.__lead) return;
+    shiftBy(frame, 0, !animate);
+  }
+
+  /**
+   * 只换变了的行。`term.dirty` 由 `core.js::applyFrame` 写入（`null` = 整屏）。
+   *
+   * 光标那一行要单独照顾：它在 `dirty` 之外也会动（一闪一闪不一定是内容变了），
+   * 所以「该有 caret 却没有」「不该有却有」两种情况都要处理。
+   */
+  function repaintTerminal(frame, term) {
+    var shift = frame.firstElementChild;
+    // 行数对不上（首帧 / 尺寸变化）、或里面那层不是平移层：只能整块换掉
+    // （`terminalFrame` 新建容器，必须把旧的替换掉，否则画好的新节点根本不在页面上）。
+    if (
+      !term.rows ||
+      !shift ||
+      shift.className !== "term-shift" ||
+      shift.childElementCount !== term.rows
+    ) {
+      frame.replaceWith(terminalFrame(term));
+      return;
+    }
+    frame.style.backgroundColor = term.defaultBg || "";
+    frame.style.color = term.defaultFg || "";
+    var dirty = term.dirty;
+    var set = null;
+    if (dirty) {
+      set = {};
+      for (var i = 0; i < dirty.length; i++) set[dirty[i]] = 1;
+    }
+    var keepTop = frame.scrollTop;
+    for (var y = 0; y < term.rows; y++) {
+      var row = shift.children[y];
+      if (!row || row.className !== "term-line") {
+        frame.replaceWith(terminalFrame(term));
+        return;
+      }
+      var wantsCaret = !!(term.cursor && term.cursor.visible && term.cursor.y === y);
+      var caret = row.querySelector(".term-caret");
+      if (!set || set[y]) {
+        row.replaceChildren.apply(row, (term.lines[y] || []).map(function (span) { return termSpan(span, term); }));
+        if (wantsCaret) {
+          var fresh = el("i", { class: "term-caret", "aria-hidden": "true" });
+          fresh.style.left = term.cursor.x + "ch";
+          row.appendChild(fresh);
+        }
+      } else if (wantsCaret && !caret) {
+        var added = el("i", { class: "term-caret", "aria-hidden": "true" });
+        added.style.left = term.cursor.x + "ch";
+        row.appendChild(added);
+      } else if (!wantsCaret && caret) {
+        caret.remove();
+      } else if (wantsCaret) {
+        caret.style.left = term.cursor.x + "ch";
+      }
+    }
+    frame.scrollTop = keepTop;
   }
 
   /** 画面页底部的翻页条（设置里选「工具条」时才有）。 */
   function termBar() {
     return el("div", { class: "term-bar" }, [
-      el("button", { type: "button", "aria-label": "向远端画面上翻", onClick: function () { queueWheel(-1, 3); } }, ["↑ 上翻"]),
-      el("button", { type: "button", "aria-label": "向远端画面下翻", onClick: function () { queueWheel(1, 3); } }, ["↓ 下翻"])
+      el("button", { type: "button", "aria-label": "向远端画面上翻", onClick: function () { nudgeWheel(screenFrame(), -1, 3); } }, ["↑ 上翻"]),
+      el("button", { type: "button", "aria-label": "向远端画面下翻", onClick: function () { nudgeWheel(screenFrame(), 1, 3); } }, ["↓ 下翻"])
     ]);
+  }
+
+  /** 眼下那个画面容器；不在画面页时是 `null`。 */
+  function screenFrame() {
+    return root.querySelector(".terminal-frame");
   }
 
   /**
@@ -845,35 +1036,111 @@
 
   // ── 远端翻页 ─────────────────────────────────────────────
   /**
-   * 滚轮请求的合并队列。手指快滑会连着触发十几格，合并成一个请求既省隧道流量，
-   * 也不会让请求排队比滑动本身还慢。方向一变就先把上一批发出去。
+   * 攒着还没发出去的格数，**带符号**：正 = 下翻，负 = 上翻。
+   *
+   * 用带符号的总数而不是「方向 + 格数」，是因为一次手势里用户会来回改主意：
+   * 攒 5 格往下、再拨 2 格往上，正确的答案是往下 3 格，而不是「按方向拆成两批」。
+   * 合并交给「同一时刻只有一条在途」去做，不需要定时器——定时器等于把每一次上滑
+   * 都凭空往后推 120 毫秒。
    */
-  var pendingWheel = { dir: 0, steps: 0, timer: 0 };
+  var pendingWheel = { steps: 0 };
 
-  function flushWheel() {
-    if (pendingWheel.timer) {
-      clearTimeout(pendingWheel.timer);
-      pendingWheel.timer = 0;
-    }
-    var dir = pendingWheel.dir;
-    var steps = pendingWheel.steps;
-    pendingWheel.dir = 0;
+  /** 攒着的格数上限。再多就是「手指早停了、画面还在追」的拖尾，宁可丢掉也不拖。 */
+  var WHEEL_PENDING_MAX = 24;
+
+  /**
+   * 换会话 / 关会话：滚轮相关的临时状态一律清掉。
+   *
+   * 在途的那条请求不取消（让它自己超时），但它的结果已经不该由这个页面处理了——
+   * `settleWheel` 按会话 id 复核。`wheelInFlight` 必须在这里放掉，否则新会话永远发不出滚轮。
+   */
+  function resetWheelState() {
+    state.lastWheelAt = 0;
+    state.lastFrameAt = 0;
+    state.quietPolls = 0;
+    state.wheelInFlight = false;
+    state.touching = false;
     pendingWheel.steps = 0;
-    var id = state.sessionId;
-    if (!dir || !steps || !id) return;
-    // 失败就算了：滚轮可丢，画面不动比弹一句「翻页失败」更容易理解。
-    api.wheel(id, dir, steps).catch(function () {});
   }
 
-  function queueWheel(dir, steps) {
-    if (pendingWheel.dir && pendingWheel.dir !== dir) flushWheel();
-    pendingWheel.dir = dir;
-    pendingWheel.steps = Math.min(pendingWheel.steps + (steps || 1), WHEEL_MAX_STEPS);
-    if (pendingWheel.steps >= WHEEL_MAX_STEPS) {
-      flushWheel();
-      return;
+  function flushWheel() {
+    // 🔴 同一时刻只放一条。经隧道每条请求 0.9–3.1 秒，并发几条会让**每一条**都排在
+    // 后面：远端收到的滚动成了一串迟到的跳变，手指停下之后画面还在动。
+    if (state.wheelInFlight) return;
+    var total = pendingWheel.steps;
+    if (!total) return;
+    var dir = total > 0 ? 1 : -1;
+    var steps = Math.min(Math.abs(total), WHEEL_MAX_STEPS);
+    pendingWheel.steps = total - dir * steps;
+    var id = state.sessionId;
+    if (!id) return;
+    // 手机端先把「刚滑过」记下来：轮询据此切到「跟手档」。
+    state.lastWheelAt = Date.now();
+    state.wheelInFlight = true;
+    api.wheel(id, dir, steps, state.terminal.seq).then(
+      function (res) { settleWheel(res, id); },
+      // 失败就算了：滚轮可丢，画面不动比弹一句「翻页失败」更容易理解。
+      function () { settleWheel(null, id); }
+    );
+  }
+
+  /**
+   * 一条滚轮请求收尾。
+   *
+   * **它的响应就是这一滚结算后的画面**（服务端等到有新帧才回），所以不必再单独拉一次
+   * `/terminal`——那正好是隧道上最贵的一条往返。`res` 为空 = 请求失败或超时。
+   */
+  function settleWheel(res, id) {
+    // 🔴 隧道往返 0.9–3.1 秒，切会话不会取消在途 wheel（让它自己超时）。
+    // 旧会话的迟到响应必须整个丢掉：它若清掉**新会话**的在途标志，在途期间攒下的
+    // 待发格数就会被 flushWheel 并发发出去，远端收到一串迟到的跳变。
+    if (state.sessionId !== id) return;
+    state.wheelInFlight = false;
+    if (state.token && state.sessionId === id && res) {
+      if (C.applyFrame(state.terminal, res)) {
+        state.terminal.error = "";
+        state.lastFrameAt = Date.now();
+        state.quietPolls = 0;
+        paintTerminal();
+        // 新内容已经含了这一滚的结果：位移瞬间归零，视觉上是无缝的。
+        settleLead(false);
+      } else {
+        // 「没变化」= 远端把这一滚丢了（普通屏、没开鼠标追踪），或者还没画上来。
+        // 缓动收回去：画面上是真的没动，直接弹回会像闪了一下。
+        state.quietPolls++;
+        settleLead(true);
+      }
+    } else {
+      settleLead(true);
     }
-    if (!pendingWheel.timer) pendingWheel.timer = setTimeout(flushWheel, WHEEL_GAP_MS);
+    // 在途期间手指又滑了几格：立刻接着发。
+    if (pendingWheel.steps) flushWheel();
+  }
+
+  /** 手指滑出一格：累进待发格数，没有在途就当场发。 */
+  function queueWheel(dir, steps) {
+    var next = pendingWheel.steps + dir * (steps || 1);
+    pendingWheel.steps = Math.max(-WHEEL_PENDING_MAX, Math.min(WHEEL_PENDING_MAX, next));
+    if (!state.wheelInFlight) flushWheel();
+  }
+
+  /**
+   * 「要翻这么多格」：**先把画面推上去，再排队发请求**。
+   *
+   * 手势和工具条共用这一条——两边的手感不该有差别。领先量卡在 ±`LEAD_MAX`：
+   * 多出来的格数照常攒着、等结果回来接着发，画面不再往上顶（否则边缘会露出一大片
+   * 还没从远端回来的空白）。
+   */
+  function nudgeWheel(frame, dir, steps) {
+    if (frame) {
+      var want = frame.__lead;
+      // 换方向：那不是「接着往前推」，是「回到确认过的那一屏」。
+      if (want && (want > 0) !== (dir > 0)) want = 0;
+      want += dir * Math.min(steps || 1, LEAD_MAX);
+      if (Math.abs(want) > LEAD_MAX) want = dir * LEAD_MAX;
+      if (want !== frame.__lead) shiftBy(frame, want, false);
+    }
+    queueWheel(dir, steps);
   }
 
   /**
@@ -899,6 +1166,7 @@
       if (event.touches.length !== 1) return;
       var frame = frameOf(event.target);
       if (!frame) return;
+      state.touching = true;
       var t = event.touches[0];
       // 历史页：上下滑是「翻一屏」，**不发给远端滚轮**——那里滚的是历史快照，
       // 让远端画面跟着动会让人以为翻错了东西。
@@ -941,7 +1209,10 @@
       var delta = t.clientY - st.lastY;
       if (!delta) return;
       event.preventDefault();
-      var frame = st.frame;
+      // **现取**画面节点：外层重建（切页、状态轮询、审批卡变化）会把它换成新节点，
+      // 手势开始时记住的那个 `st.frame` 就成了一棵离树的旧树——`scrollTop` 与
+      // `scrollHeight` 读到的全是 0，「本地还能不能滚」判错，手感就是滑到一半卡住。
+      var frame = container.querySelector(".terminal-frame") || st.frame;
       var canScroll = frame.scrollHeight > frame.clientHeight + 1;
       var atTop = frame.scrollTop <= 0;
       var atBottom = frame.scrollTop + frame.clientHeight >= frame.scrollHeight - 1;
@@ -953,7 +1224,9 @@
         return;
       }
       while (Math.abs(delta) >= SWIPE_STEP) {
-        queueWheel(intent, 1);
+        // 先把画面推上去，再排队发请求：手指到画面 0 毫秒，网络在后面追。
+        // `intent` 正负就是内容要移动的方向（`1` 下翻 = 内容上移）。
+        nudgeWheel(frame, intent, 1);
         st.lastY += delta > 0 ? SWIPE_STEP : -SWIPE_STEP;
         delta = t.clientY - st.lastY;
       }
@@ -961,6 +1234,7 @@
 
     function onEnd() {
       st = null;
+      state.touching = false;
     }
 
     container.addEventListener("touchstart", onStart, { passive: true });
@@ -977,10 +1251,19 @@
     return api.terminal(id, state.terminal.seq).then(
       function (res) {
         if (!state.token || state.sessionId !== id) return;
-        // 没变化就什么都不做：`paint()` 会重建 30 行 DOM，静止时不该有这笔开销。
-        if (!C.applyFrame(state.terminal, res)) return;
+        // 没变化就什么都不做：静止时不该有这笔开销。连着几拍都没变化，就把轮询
+        // 退到最慢那档（隧道上一条请求近一秒，不能一直把它占满）。
+        if (!C.applyFrame(state.terminal, res)) {
+          if (res && res.unchanged) state.quietPolls++;
+          return;
+        }
         state.terminal.error = "";
-        paint();
+        state.lastFrameAt = Date.now();
+        state.quietPolls = 0;
+        paintTerminal();
+        // 手指还按着（或还有滚轮在途）时不归零：这一帧可能是这一滚之前拍的，
+        // 拿它把预测位移归零，会把手指底下的画面拽回去。
+        if (!state.touching && !state.wheelInFlight) settleLead(false);
       },
       function (err) {
         if (!state.token || state.sessionId !== id) return;
@@ -993,13 +1276,65 @@
     );
   }
 
+  /**
+   * 只重画画面那一块，不动外层（顶栏、tab、按钮）。
+   *
+   * 为什么不能直接 `paint()`：它走 `show()` 的整页 `replaceChildren`，手指底下那个
+   * `.terminal-frame` 会被换成一棵新树里的节点，`scrollTop / scrollHeight / clientHeight`
+   * 在滑动中途被重置 ——「本地还能不能滚」判错，表现出来就是滑到一半忽然卡住。
+   * 这里只按 `dirty` 换行；只有行数变了（首帧 / 尺寸变化）才整块替换。
+   */
+  function paintTerminal() {
+    if (state.view !== "session" || state.pane !== "screen" || state.history.active) return paint();
+    var frame = root.querySelector(".terminal-frame");
+    if (!frame) return paint();
+    repaintTerminal(frame, state.terminal);
+  }
+
+  /** 下一拍隔多久：有滚轮在途就等它、刚滑过快、刚变过中速、久无变化最慢。 */
+  function terminalPollGap() {
+    var now = Date.now();
+    // 有滚轮在途：那条响应本身会带回一帧，这里只留一个兜底间隔，别在一条已经
+    // 要走一秒的隧道上再叠一条。
+    if (state.wheelInFlight) return POLL_WHEEL_MS;
+    if (now - state.lastWheelAt < POLL_WHEEL_WINDOW_MS) return POLL_WHEEL_MS;
+    if (now - state.lastFrameAt < POLL_CHANGE_WINDOW_MS) return POLL_CHANGE_MS;
+    if (state.quietPolls >= QUIET_POLLS) return TERMINAL_IDLE_MS;
+    return TERMINAL_POLL_MS;
+  }
+
+  /**
+   * 一拍：**拉完再排下一拍**（链式，不叠请求）。
+   *
+   * 原来用 `setInterval`：隧道一次往返若超过间隔，请求就一层压一层排队，越滑越慢。
+   */
+  function terminalBeat() {
+    state.terminalTimer = 0;
+    if (!state.token || !state.sessionId || state.view !== "session" || state.pane !== "screen") return;
+    // 页面在后台：不发请求，但**要把链续上**——直接 return 的话切回前台就再也不会轮询了。
+    if (document.visibilityState === "hidden") {
+      scheduleTerminalBeat(TERMINAL_POLL_MS);
+      return;
+    }
+    loadTerminal().then(
+      function () { scheduleTerminalBeat(); },
+      function () { scheduleTerminalBeat(); }
+    );
+  }
+
+  function scheduleTerminalBeat(delay) {
+    if (state.terminalTimer) clearTimeout(state.terminalTimer);
+    state.terminalTimer = setTimeout(terminalBeat, delay === undefined ? terminalPollGap() : delay);
+  }
+
   function startTerminalPoll() {
     stopTerminalPoll();
-    state.terminalTimer = setInterval(loadTerminal, TERMINAL_POLL_MS);
+    // 立刻来一拍：切到画面页时用户就站在那儿等，不该先干等 2 秒。
+    scheduleTerminalBeat(0);
   }
 
   function stopTerminalPoll() {
-    clearInterval(state.terminalTimer);
+    if (state.terminalTimer) clearTimeout(state.terminalTimer);
     state.terminalTimer = 0;
   }
 
@@ -1011,9 +1346,55 @@
   //    「整句 + 一个回车」一次性写入。
   // ② **能不能发由电脑端定**。这里只按手里的会话快照（`session.agent`，300 毫秒去抖）
   //    做乐观置灰；真正的闸门在电脑端，它读 OSC 7501 的实时值，拒绝理由会回给手机。
-  // ③ **这条 DOM 在 `#app` 之外**。画面每 2 秒重画一次（`show()` 会 replaceChildren），
-  //    放进 root 里会把输入框一起重建 —— 用户正在打的字和光标位置都会丢。
+  // ③ **这条 DOM 在 `#app` 之外**。外层任何一次重建（`show()` 会 replaceChildren：
+  //    切页、状态轮询、审批卡变化）都会把它一起带走，用户正在打的字和光标就会丢。
   var compose = null;
+
+  /**
+   * 内置的快捷短语。**只放两条通道里都不会做错事的那几个**：
+   *
+   * - 三句人话（「继续」「重跑一遍」「换个思路」）：在 CC 里是发给模型的一句话，
+   *   在纯 shell 里只是一个不存在的命令，都会得到一句反馈，不会造成副作用。
+   * - 三个斜杠命令：在 CC 里是命令面板项，在纯 shell 里最多是 `command not found`。
+   *
+   * 这里刻意**没有** `ls` / `git status` 这类：在 CC 的输入框里它们是「对模型说的话」，
+   * 在 shell 里才是命令——同一个按钮在两种会话里含义不同，那不是快捷方式，是陷阱。
+   * 自定义短语（各人需求不一）属于下一档，要随配置下发（P2）。
+   */
+  var QUICK_COMMANDS = ["继续", "重跑一遍", "换个思路", "/compact", "/clear", "/model"];
+
+  /** 键区上排四个。`key` 是符号名（与 Rust `KEY_NAMES` 逐字一致），`label` 才是给人看的。 */
+  var KEY_ROW = [
+    { key: "esc", label: "Esc" },
+    { key: "tab", label: "Tab" },
+    { key: "shift-tab", label: "Shift+Tab" },
+    { key: "ctrl-c", label: "Ctrl+C" }
+  ];
+
+  /** 十字方向键。顺序即 DOM 顺序，位置由 `g-*` 的 grid-area 决定（与视觉顺序无关）。 */
+  var KEY_DPAD = [
+    { key: "up", label: "↑", cls: "g-up" },
+    { key: "left", label: "←", cls: "g-left" },
+    { key: "down", label: "↓", cls: "g-down" },
+    { key: "right", label: "→", cls: "g-right" }
+  ];
+
+  var KEY_NUMS = ["1", "2", "3", "4"];
+
+  /** 键区收起时用的空提示：收起时高亮与提示都不需要算（见 `syncCompose`）。 */
+  var NO_HINTS = { hot: [], tone: "", notice: "" };
+
+  /** 一个键按钮。`hot` 只是视觉，不参与「能不能按」——键永远能按，闸门在电脑端。 */
+  function keyButton(key, label, cls) {
+    var node = el("button", {
+      type: "button",
+      class: "key" + (cls ? " " + cls : ""),
+      "data-key": key,
+      "aria-label": "按 " + label,
+      onClick: function () { sendKey(key); }
+    }, [el("span", { text: label })]);
+    return node;
+  }
 
   function buildCompose() {
     var input = el("input", {
@@ -1041,11 +1422,88 @@
       type: "button", class: "compose-send", "aria-label": "发送", onClick: sendInput
     }, [icon("arrowUp", 18)]);
     var hint = el("p", { class: "compose-hint", role: "status" });
-    compose = { input: input, send: send, hint: hint, filled: "" };
+
+    // ① 胶囊行：左端「⌨」固定不动，右边横滑。键区展开时整行让位（它占的高度
+    //    直接从画面里扣，390px 屏上两行都留着会让画面只剩十几行）。
+    var toggle = el("button", {
+      type: "button",
+      class: "keytoggle",
+      "aria-label": "按键板",
+      "aria-pressed": "false",
+      onClick: function () {
+        state.keys.open = !state.keys.open;
+        state.keys.error = "";
+        syncCompose();
+      }
+    }, [icon("keyboard", 16)]);
+    var chips = QUICK_COMMANDS.map(function (text) {
+      return el("button", {
+        type: "button",
+        class: "chip" + (text.charAt(0) === "/" ? " slash" : ""),
+        "aria-label": "填入「" + text + "」",
+        onClick: function () { fillInput(text); }
+      }, [el("span", { text: text })]);
+    });
+    var quick = el("div", { class: "compose-quick" }, [
+      toggle,
+      el("div", { class: "quickscroll" }, chips)
+    ]);
+
+    // ② 键区：上排四个 + 十字方向 + 数字 + 回车。全部按下即发。
+    var nodes = {};
+    KEY_ROW.forEach(function (item) {
+      nodes[item.key] = keyButton(item.key, item.label, "");
+    });
+    KEY_DPAD.forEach(function (item) {
+      nodes[item.key] = keyButton(item.key, item.label, item.cls);
+    });
+    KEY_NUMS.forEach(function (num) {
+      nodes[num] = keyButton(num, num, "");
+    });
+    nodes.enter = el("button", {
+      type: "button", class: "key-enter", "data-key": "enter", "aria-label": "按 回车",
+      onClick: function () { sendKey("enter"); }
+    }, [el("span", { text: "回车" })]);
+    var keypad = el("div", { class: "keypad", hidden: true }, [
+      el("div", { class: "keypad-head" }, [
+        el("b", { text: "按键" }),
+        el("span", { text: "按下即发 · 不等回执" })
+      ]),
+      el("div", { class: "keyrow" }, KEY_ROW.map(function (item) { return nodes[item.key]; })),
+      el("div", { class: "keypad-body" }, [
+        el("div", { class: "dpad" }, KEY_DPAD.map(function (item) { return nodes[item.key]; })),
+        el("div", { class: "numpad" }, KEY_NUMS.map(function (num) { return nodes[num]; })),
+        nodes.enter
+      ])
+    ]);
+
+    compose = {
+      input: input, send: send, hint: hint, filled: "",
+      quick: quick, keypad: keypad, toggle: toggle, nodes: nodes, chips: chips,
+      open: false, hot: "", chipOff: null
+    };
     // 提示放在输入框**上面**：它说的是「为什么现在不能发」，视线本来就在框上；
     // 放下方会贴着 home indicator 那条安全区，键盘弹起时又挤在框和键盘之间。
-    composeRoot.replaceChildren(hint, el("div", { class: "compose-inner" }, [input, send]));
+    composeRoot.replaceChildren(hint, quick, keypad, el("div", { class: "compose-inner" }, [input, send]));
     syncCompose();
+  }
+
+  /**
+   * 点一个快捷短语：**填进输入框并聚焦，不直接发**。
+   *
+   * 沿用「整句缓冲、点发送才写」这条口径（见 `viewSession` 上方 ①）：用户得先看见
+   * 即将执行的东西，`/clear` 这种误触代价也高。填完就能接着改，改完还是自己点发送。
+   */
+  function fillInput(text) {
+    if (!compose) return;
+    state.input.text = text;
+    state.input.operationId = "";
+    state.input.sent = "";
+    state.input.error = "";
+    syncCompose();
+    // 直接写 DOM：`syncCompose` 只在焦点不在框里时回写，而点完胶囊焦点常常还在按钮上。
+    compose.input.value = text;
+    if (!compose.input.disabled) compose.input.focus();
   }
 
   /**
@@ -1074,11 +1532,56 @@
     if (document.activeElement !== compose.input && compose.input.value !== text) {
       compose.input.value = text;
     }
-    var hint = reason
+
+    // 键区展开 / 收起：一次切换只做一次，切完重新量高度（`.screen` 的留白跟着变）。
+    var open = !!state.keys.open;
+    if (compose.open !== open) {
+      compose.open = open;
+      compose.quick.hidden = open;
+      compose.keypad.hidden = !open;
+      compose.toggle.className = "keytoggle" + (open ? " on" : "");
+      compose.toggle.setAttribute("aria-pressed", open ? "true" : "false");
+      measureCompose();
+    }
+
+    // 🔴 高亮只在**面板真的可见**时才算。收起时那十几个节点没人看得见，而
+    // `syncCompose` 每次状态轮询（2 秒一拍）都会跑一次——在那里做 DOM 操作会把
+    // 轮询和手势的时序一起拖慢（画面「跟手档」的 150 毫秒一拍最先受影响）。
+    // 用一次字符串比较挡住重复写入：内容没变就不碰 DOM，与 `compose.filled` 同一思路。
+    var hints = open ? C.keyHints(session.agent) : NO_HINTS;
+    var hot = hints.hot.join("|");
+    if (compose.hot !== hot) {
+      compose.hot = hot;
+      Object.keys(compose.nodes).forEach(function (name) {
+        compose.nodes[name].classList.toggle("hot", hints.hot.indexOf(name) >= 0);
+      });
+    }
+    // 输入框被闸门挡住时（它在干活 / 在等你确认），填进去也发不出，胶囊跟着置灰。
+    var chipOff = !!reason;
+    if (compose.chipOff !== chipOff) {
+      compose.chipOff = chipOff;
+      compose.chips.forEach(function (chip) { chip.disabled = chipOff; });
+    }
+
+    // 提示行的优先级：刚按错 > 键区提示（只在面板展开时）> 为什么不能发 > 上一次的结果。
+    // 键区展开时用户的手指在面板上，那行「Esc 打断」比「它还在干活」有用得多。
+    var hint = state.keys.error
+      || (open ? hints.notice : "")
+      || reason
       || state.input.error
       || state.input.sent
       || (sending ? "正在发送…" : C.inputNotice(session.agent));
-    var tone = state.input.error ? " bad" : reason ? " warn" : state.input.sent ? " ok" : "";
+    var tone = state.keys.error
+      ? " bad"
+      : open && hints.notice
+        ? (hints.tone ? " " + hints.tone : "")
+        : reason
+          ? " warn"
+          : state.input.error
+            ? " bad"
+            : state.input.sent
+              ? " ok"
+              : "";
     var key = hint + "|" + tone;
     if (compose.filled !== key) {
       compose.filled = key;
@@ -1095,6 +1598,37 @@
     var height = Math.round(composeRoot.offsetHeight);
     // 上面再留一点空隙，否则最后一行内容贴着边框。
     if (height > 0) document.documentElement.style.setProperty("--compose-h", height + 20 + "px");
+  }
+
+  /**
+   * 按一个键。**按下即发**：不等回执、不锁面板（连按 ↑↑↑ 要跟手）。
+   *
+   * 每次按下新生成一个操作号：键是「现在按一下」的意图，不做超时重试——重发一次方向键
+   * 在已经写入的情况下会多按一次，那比「没按上」更糟。失败原因显示在提示行，几秒后消失。
+   */
+  function sendKey(name) {
+    var id = state.sessionId;
+    if (!id || !state.token) return;
+    state.keys.error = "";
+    // 刚操作过画面：让轮询切到跟手档，按完马上能看到反馈，而不是等两秒。
+    state.lastWheelAt = Date.now();
+    api.key(id, name, newOperationId()).then(
+      function () {
+        // 键写进去了，画面自己会变。这里不留「已按下」——那会变成一行常驻噪音。
+      },
+      function (err) {
+        if (state.sessionId !== id) return;
+        if (err.status === 401) { disconnected(); return; }
+        state.keys.error = C.errorText(err);
+        syncCompose();
+        // 旧错误不能一直留着：键是瞬时的，留着一句会让人以为界面卡住了。
+        clearTimeout(state.keys.errorTimer);
+        state.keys.errorTimer = setTimeout(function () {
+          state.keys.error = "";
+          syncCompose();
+        }, 3000);
+      }
+    );
   }
 
   /**
@@ -1174,7 +1708,8 @@
             state.history.active = false;
             state.history.stack = [];
           }
-          if (pane === "screen") { startTerminalPoll(); loadTerminal(); } else stopTerminalPoll();
+          // 画面页自己会先拉一拍（见 `startTerminalPoll`），这里不再重复请求。
+          if (pane === "screen") startTerminalPoll(); else stopTerminalPoll();
           viewSession();
           if (pane === "approval") {
             var heading = root.querySelector("#approval-title");
@@ -1206,16 +1741,19 @@
       ]);
       content = el("div", { class: "record-panel" }, [el("div", { class: "message-list", tabindex: 0, role: "region", "aria-label": "会话消息列表" }, rows), state.unread ? el("button", { type: "button", class: "new-messages", "data-focus": "latest", onClick: function () { state.unread = false; viewSession(); var list = root.querySelector(".message-list"); if (list) list.scrollTop = list.scrollHeight; } }, [icon("arrowDown", 15), "有新记录，点击查看"]) : null]);
     }
-    // 指纹里带画面/历史那一页的内容：帧更新一帧就要重画，否则屏幕会停在旧内容上。
-    // 历史浏览时不看 `terminal.seq`——那 2 秒一拍的轮询已经停了，这一页的内容是
-    // 历史屏自己的编号与按钮状态。
+    // 指纹只决定「要不要重建外层」。画面内容**不进指纹**：帧更新走
+    // `paintTerminal() → repaintTerminal()`，只换行不重建dom。
+    // 若把 `terminal.seq` 放进来，5 秒一次的状态轮询会顺手把整页重建一遍，
+    // 手指底下的画面节点就被换掉了——那正是要避免的卡顿。
+    // 历史浏览要带编号与按钮状态：那一页的内容不是从帧增量来的。
     var screenPrint;
     if (state.history.active) {
       screenPrint = ["history", state.history.n, state.history.more, state.history.loading, state.history.error, state.history.empty, state.history.stack.length];
     } else {
-      screenPrint = ["screen", state.terminal.seq, state.terminal.error];
+      screenPrint = ["screen", state.terminal.error];
     }
-    show(screen([top({ back: closeSession, backLabel: "返回会话列表", title: session.label }), el("div", { class: "conversation" }, [offlineBanner(), tabs, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, screenPrint]));
+    // 顶栏只放对话名：那里横向只剩不到 200px，再排两段两边都会被截断。
+    show(screen([top({ back: closeSession, backLabel: "返回会话列表", title: session.title || session.label }), el("div", { class: "conversation" }, [offlineBanner(), tabs, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, screenPrint]));
   }
 
 
@@ -1402,8 +1940,11 @@
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") {
       stopPolling();
+      // 画面的链不在这里停：`terminalBeat` 自己在后台跳过请求、只续拍（停了就再也起不来）。
     } else if (state.token) {
       poll();
+      // 回到前台立刻拉一帧：在后台待了多久不知道，手里这一屏可能已经很旧了。
+      if (state.view === "session" && state.pane === "screen") startTerminalPoll();
     }
   });
 

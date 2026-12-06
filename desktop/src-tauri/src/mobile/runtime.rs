@@ -113,6 +113,10 @@ pub struct MobileRuntime {
     approvals: Approvals,
     /// 手机发过来的那句话，同样等桌面端核对完状态再写进终端。
     inputs: Inputs,
+    /// 手机按下的键。**单独一张表**，不与正文共用 `inputs`：
+    /// 键限流是 [`http::KEY_PER_MIN`]（120/min，正文的 4 倍），共用时连按两分钟就会把
+    /// 256 条的表占满，之后正文一律 `Full`——而正文根本没有「上一条」在等。
+    keys: Inputs,
     /// 桌面前端推上来的终端屏幕帧，手机来拉。只在内存里，会话断开即失效。
     frames: Frames,
     /// 桌面前端在 `CSI 3J` 之前抢下来的历史屏，手机往上翻。同样只在内存里。
@@ -155,6 +159,7 @@ impl MobileRuntime {
             sessions: Sessions::default(),
             approvals: Approvals::new(),
             inputs: Inputs::new(),
+            keys: Inputs::new(),
             frames: Frames::new(),
             history: History::new(),
         }
@@ -181,6 +186,12 @@ impl MobileRuntime {
     /// 手机发的那句话：同一套登记-回话，但走 `EVENT_INPUT` 与 `mobile_input_result`。
     pub fn inputs(&self) -> &Inputs {
         &self.inputs
+    }
+
+    /// 手机按的键：同一套登记-回话，但走 `EVENT_KEY` 与 `mobile_key_result`，**单独一张表**。
+    /// 与 `inputs()` 分开的理由见字段上的注释；两条路都由同一个 `mobile_execute` 写 PTY。
+    pub fn keys(&self) -> &Inputs {
+        &self.keys
     }
 
     /// 终端屏幕帧：`mobile_cmds::mobile_terminal_frames_report` 写，`http` 读给手机。
@@ -295,11 +306,16 @@ impl MobileRuntime {
             inner.tunnel = Some(task);
         }
 
-        let _ = lan_port;
         if lan_enabled {
-            // TLS 尚未实现：不监听 LAN、不发明文二维码/交接票，HTTPS 隧道继续可用。
-            inner.last_error =
-                Some("局域网直连尚未启用 TLS，已暂停直连；请使用 HTTPS 外网入口".into());
+            // 局域网入口是**加速路径**，不是必需品：它起不来只记错，外网入口照常可用。
+            // 反过来，它一旦起来就是走 TLS 的那条（明文监听会被守卫整条挡掉）。
+            match http::listen_tls(state.clone(), Entry::Lan, lan_port).await {
+                Ok(listener) => {
+                    inner.lan_port = Some(listener.port);
+                    inner.listeners.push(listener);
+                }
+                Err(e) => inner.last_error = Some(format!("局域网直连没有启动：{e}")),
+            }
         }
         Ok(())
     }
@@ -335,6 +351,7 @@ impl MobileRuntime {
         self.handoffs.clear();
         self.approvals.cancel_pending();
         self.inputs.cancel_pending();
+        self.keys.cancel_pending();
         self.lock_seen().clear();
     }
 
@@ -454,9 +471,10 @@ impl MobileRuntime {
         match self.tunnel.get().map(|status| status.state) {
             Some(TunnelState::Connecting) => "外网入口正在建立，请稍候再试".to_string(),
             Some(TunnelState::Retry) => {
-                "HTTPS 外网入口暂时连不上，稍后会自动重试；局域网直连因尚无 TLS 暂停".to_string()
+                "HTTPS 外网入口暂时连不上，稍后会自动重试；已配对的手机可以先切到局域网直连"
+                    .to_string()
             }
-            _ => "没有可用的 HTTPS 外网入口；局域网直连因尚无 TLS 暂停".to_string(),
+            _ => "没有可用的 HTTPS 外网入口；已配对的手机可以先切到局域网直连".to_string(),
         }
     }
 }
@@ -483,6 +501,8 @@ pub(super) fn unix_ms() -> u64 {
 
 /// 手机能用的直连地址。多网卡时虚拟网卡（VirtualBox / Docker / Hyper-V）的地址
 /// 手机永远连不上，只列真实网卡，并沿用连接页挑地址的同一套规则排第一。
+///
+/// 一律 **https**：局域网入口是 TLS 的，给 `http://` 的地址手机打开就是「连接被重置」。
 pub(super) fn lan_urls(ips: &[String], port: u16) -> Vec<String> {
     let mut ordered: Vec<String> = crate::state::pick_lan_ip(ips).into_iter().collect();
     let rest: Vec<String> = ips
@@ -493,7 +513,7 @@ pub(super) fn lan_urls(ips: &[String], port: u16) -> Vec<String> {
     ordered.extend(rest);
     ordered
         .into_iter()
-        .map(|ip| format!("http://{ip}:{port}"))
+        .map(|ip| format!("https://{ip}:{port}"))
         .collect()
 }
 
@@ -539,9 +559,9 @@ mod tests {
             .collect();
         assert_eq!(
             lan_urls(&ips, 7825),
-            vec!["http://192.168.31.20:7825", "http://10.0.7.191:7825"],
+            vec!["https://192.168.31.20:7825", "https://10.0.7.191:7825"],
             "排第一的是网卡列表里第一个真实地址（与连接页同一条规则）；\
-             VirtualBox host-only 与 Docker 网段不列"
+             VirtualBox host-only 与 Docker 网段不列；局域网入口是 TLS 的，只能给 https"
         );
         assert!(lan_urls(&[], 7825).is_empty());
     }
@@ -624,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn qr_uses_only_the_public_hostname_until_plain_lan_has_tls() {
+    async fn qr_only_ever_encodes_the_public_hostname() {
         use super::super::engine::test_support::Scripted;
         use super::super::pair::QrKind;
         use super::super::testing::state;
@@ -663,7 +683,8 @@ mod tests {
             qr.url
         );
 
-        // 隧道起不来，即使局域网开关还开着：没有 TLS 就不发明文直连二维码。
+        // 隧道起不来，即使局域网开关还开着：二维码也不编码明文地址。新设备必须先经
+        // 外网入口配一次对，拿到令牌之后才谈得上「切到直连」（现在直连自己也是 TLS）。
         runtime.stop().await;
         assert_eq!(
             runtime.tunnel_host(),
@@ -681,10 +702,11 @@ mod tests {
             "等着重试的隧道不算可用：它可能永远起不来"
         );
         let snapshot = runtime.snapshot(&state).await;
-        assert!(snapshot.lan.is_none(), "局域网入口没有 TLS，不能开启");
+        // 局域网入口现在是 TLS 的：开关为真就真的监听。但二维码仍只编码外网地址——
+        // 新设备必须先经外网入口配一次对，拿到令牌之后才谈得上「切到直连」。
+        assert!(snapshot.lan.is_some(), "开关为真就该起 TLS 局域网入口");
         let err = runtime.issue_code(&state, false, None).await.unwrap_err();
         assert!(err.contains("外网入口暂时连不上"), "{err}");
-        assert!(err.contains("TLS"), "要说清直连为什么不能用：{err}");
 
         let snapshot = runtime.snapshot(&state).await;
         let tunnel = snapshot.tunnel.expect("监督在跑，状态就该报出来");
@@ -699,7 +721,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn toggling_lan_keeps_the_tunnel_and_never_starts_plaintext_listener() {
+    async fn toggling_lan_starts_a_tls_listener_and_keeps_the_tunnel() {
         use super::super::engine::test_support::Scripted;
         use super::super::testing::state;
 
@@ -712,8 +734,8 @@ mod tests {
         })
         .await;
         assert!(
-            runtime.snapshot(&state).await.lan.is_none(),
-            "TLS 未实现，开关为真也不监听明文 LAN"
+            runtime.snapshot(&state).await.lan.is_some(),
+            "开关为真 → 起局域网 TLS 入口"
         );
         let before = runtime.issue_code(&state, false, None).await.unwrap();
 

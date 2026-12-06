@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "../lib/tauri";
+import { reportUiError } from "../lib/uiErrorReport";
 import type { TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
@@ -9,13 +10,25 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  * 标签列表、连接状态、cwd、Claude Code 的 OSC 7501 状态都只在前端里，Rust 没有别的办法知道。
  * 这里是唯一的信息来源，所以只报事实、不出主意：怎么翻译成手机页上的文字是那边的事。
  *
- * 不是轮询。标签状态一变（断线、CC 进入「等你确认」、换了目录）才发，而且等 300 毫秒——
- * 这类变化常常一连串一起来（断网时三个标签同时掉线），等它们落定再发一次就够。
+ * 不是轮询。内容变了才发，最多延迟 [`REPORT_THROTTLE_MS`] 就发一次。
  * 与 Rust 侧 `mobile::sessions::SessionReport` 一一对应（serde camelCase），字段名不要单边改。
+ *
+ * ## 🔴 为什么是节流而不是去抖（2026-12-06 实测）
+ *
+ * 去抖（每次变化都 `clearTimeout` 重排）在这里会**活锁**：
+ * Claude Code 的 OSC 0/2 标题带转圈字符（`✳`/`✻`/`✽` 交替），约 100 ms 换一次，
+ * 而 `sanitizeTitle` 只净化、不归一化转圈字符。于是 `metaBySession` 变成一个
+ * **永不停止的脉冲源**，100 ms 的脉冲让 300 ms 的去抖窗口永远等不到——上报被饿死。
+ *
+ * 症状不是「少发几次」，而是**一份都发不出去**：手机上停在「终端刚挂载、CC 还没输出」
+ * 的那份快照上（`title` / `agent` / `cwd` 全是 null），显示成「Claude Code 未上报状态」；
+ * 电脑上标签徽标却一直是好的（它读的是同一份 `metaBySession`，不需要经过上报）。
+ *
+ * 实测（真 setTimeout，5 秒窗口）：100 ms 脉冲 ≡ 去抖 5 秒发 0 次；同样条件换成节流发 3 次。
  */
 
-/** 上报去抖。 */
-export const REPORT_DEBOUNCE_MS = 300;
+/** 上报节流窗口：内容变化后最多延迟这么久就发一次，发的是当时最新的那份。 */
+export const REPORT_THROTTLE_MS = 300;
 
 export interface MobileSessionAgent {
   state: string;
@@ -35,6 +48,14 @@ export interface MobileSessionReport {
   sshSessionId: string;
   label: string;
   server: string;
+  /**
+   * 远端程序经 OSC 0/2 上报的窗口标题（已净化、≤24 字），`null` = 这个终端没有标题。
+   *
+   * WHY 要报这个：电脑端标签页写的是「标签名 ▸ 标题」，标题才是「这个终端在干什么」
+   * （Claude Code 会把对话名放进去）。只报标签名时，同一台机器开四个终端，手机列表里
+   * 四条记录长得一模一样，只有「公司」两个字。
+   */
+  title: string | null;
   cwd: string | null;
   connected: boolean;
   /** Claude Code 自报的状态；`null` = 这个终端里没有程序在上报。 */
@@ -56,13 +77,15 @@ export function mobileSessionsOf(
     return n === 1 ? base : `${base} ${n}`;
   };
   return sessions.map((session) => {
-    const agent = metaBySession[session.sessionId]?.agent ?? null;
+    const meta = metaBySession[session.sessionId];
+    const agent = meta?.agent ?? null;
     return {
       id: session.tabId,
       connectionId: session.conn.id,
       sshSessionId: session.sessionId,
       label: labelOf(session),
       server: session.conn.name || session.conn.host,
+      title: meta?.title ?? null,
       cwd: cwdBySession[session.sessionId] ?? null,
       connected: !session.closedReason,
       // 只取要用的字段：bellAt、agentUnread 这些是标签栏自己的事。
@@ -86,16 +109,54 @@ export function useMobileBridgeSessions(
 ): void {
   /** 上一次真正发出去的内容。一个字没变就不发——`metaBySession` 每次都是新对象，不能拿引用比。 */
   const sent = useRef("");
+  /**
+   * 最新想发的内容。计时器到点时发的是**它**，而不是「设计时器那一刻」的那份——
+   * 这也是取代去抖后仍然能「变化落定后发的就是最后一份」的原因。
+   */
+  const latest = useRef("");
+  /**
+   * 已排队的计时器。**非 null 期间一律不重置**——这一条就是不被高频变化饿死的关键。
+   * 旧实现在每次依赖变化时都 `clearTimeout` 重排，等于把计时器交给了变化频率。
+   */
+  const timer = useRef<number | null>(null);
+  /** 指向最近一次渲染的函数，计时器回调靠它读到最新的 `latest`（同 `onMetaRef` 的套路）。 */
+  const flush = useRef<() => void>(() => undefined);
+
+  flush.current = () => {
+    timer.current = null;
+    const payload = latest.current;
+    if (payload === sent.current) return;
+    // 先记「已发」再 invoke：IPC 失败时下一次变化照样会重发（见最后一个用例），
+    // 但成功路径不必等 Promise 落地才允许发下一份。
+    sent.current = payload;
+    void invoke("mobile_sessions_report", { sessions: JSON.parse(payload) }).catch((err: unknown) => {
+      // 🔴 以前这里是 `.catch(() => {})`：上报失败完全无声，日志里一个字都没有，
+      // 「手机上看不到状态」就只能靠猜（12-06 排查踩到）。落一条到 ui.log 成本可忽略。
+      reportUiError("mobile-sessions-report", err);
+    });
+    // 发的这一瞬间又攒了新值：再排一轮。保证「最后一次变化最终一定会发到」——
+    // 这是去抖本来的承诺，节流版必须自己补上。
+    if (latest.current !== sent.current) {
+      timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
+    }
+  };
 
   useEffect(() => {
-    const payload = JSON.stringify(mobileSessionsOf(sessions, metaBySession, cwdBySession));
-    if (payload === sent.current) return;
-    const timer = window.setTimeout(() => {
-      sent.current = payload;
-      // 手机连接没开时 Rust 侧只是留着这份快照，什么都不做；发不出去也不打扰任何人——
-      // 下一次状态变化还会再发。
-      void invoke("mobile_sessions_report", { sessions: JSON.parse(payload) }).catch(() => {});
-    }, REPORT_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
+    latest.current = JSON.stringify(mobileSessionsOf(sessions, metaBySession, cwdBySession));
+    if (latest.current === sent.current) return;
+    if (timer.current !== null) return; // 已排队：让那一次去发最新的，别重置
+    timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
+    // ⚠️ 这里**刻意不返回 clearTimeout**：一清就等于退回旧实现，高频变化下永远轮不到它触发。
+    // 组件卸载时的清理在下面单独一个 effect 里（语义和以前一致：还没发的就作废）。
   }, [sessions, metaBySession, cwdBySession]);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) {
+        window.clearTimeout(timer.current);
+        timer.current = null;
+      }
+    },
+    []
+  );
 }

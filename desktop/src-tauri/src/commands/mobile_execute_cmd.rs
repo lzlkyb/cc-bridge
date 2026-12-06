@@ -13,6 +13,10 @@ use crate::state::AppState;
 pub enum MobileExecutionKind {
     Approval,
     Input,
+    /// 手机按的键。它与 `Input` 走同一个 writer、同一段领取逻辑，只是登记在另一张表里
+    /// （`runtime::MobileRuntime::keys`）——键的限流额度是正文的好几倍，共用一张表
+    /// 会让连按两分钟之后正文再也进不来。
+    Key,
 }
 
 impl MobileExecutionKind {
@@ -20,6 +24,7 @@ impl MobileExecutionKind {
         match self {
             Self::Approval => state.mobile.approvals(),
             Self::Input => state.mobile.inputs(),
+            Self::Key => state.mobile.keys(),
         }
     }
 }

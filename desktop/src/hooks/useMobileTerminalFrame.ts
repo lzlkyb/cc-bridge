@@ -1,15 +1,21 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "../lib/tauri";
-import { getTerminal } from "../lib/terminalRegistry";
-import { sampleFrame, type FrameState, type FrameUpdate } from "../lib/terminalFrame";
 import { peekHistory, type ScreenSnap } from "../lib/terminalScreenHistory";
+import {
+  clearFrameSink,
+  reportFrames,
+  retainSessions,
+  sampleSession,
+  type FramePayload,
+} from "../lib/terminalFrameSink";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
 /**
  * 把电脑上每个终端的**当前一屏**定期折成帧，交给 Rust 侧的帧缓存（手机来取）。
  *
  * 方案见 `docs/手机端共享服务账号环境最优形态-2026-12-06.md` §三（乙 屏幕镜像）。
- * 这个 hook 是整条链路里唯一碰 xterm 的地方，而且只读：不写、不改 buffer、不订阅事件。
+ * 采样本身与基线在 `lib/terminalFrameSink.ts`（滚轮补采也要用它，两边必须共用一份基线），
+ * 这个 hook 只负责**节奏**：多久采一次、没人看时降到多慢。
  *
  * 三条设计取舍：
  *
@@ -22,18 +28,13 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  *   不能让一台没开手机的机器每 500ms 折 10 个标签的屏幕。
  */
 
-/** 采样间隔。与手机页 2 秒的轮询错开，一帧之内不会有两次采样。 */
+/**
+ * 采样间隔。这是「静止时」的兜底节奏：用户滚动画面的那一下由
+ * `terminalFrameSink::sampleBurst` 立刻补采，不用等这个拍点。
+ */
 export const FRAME_SAMPLE_MS = 500;
 /** 手机入口没开时的探测间隔（按拍数算，`FRAME_SAMPLE_MS` × 10）。 */
 const IDLE_EVERY = 10;
-/**
- * 同步输出块（`CSI ? 2026 h`）里最多跳过几拍，之后强制采一次。
- *
- * 连续 4 个采样时点都处于块内时，第 5 拍降级采样，避免长期收不到结束标记或
- * 连续命中不同更新块时一直不更新。这里限制的是采样拍数，不承诺后台节流下的墙钟时长；
- * 降级采样仍可能读到中间态，只在持续跳帧与画面可用性之间取舍。
- */
-const MAX_SYNC_SKIPS = 4;
 
 export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
   // 监听只建一次，用 ref 读最新会话列表：sessions 数组每次渲染都是新引用，
@@ -42,10 +43,6 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
   live.current = sessions;
 
   useEffect(() => {
-    /** 每个标签的上一帧基线。标签关掉、重连换 sessionId 时一起清。 */
-    const states = new Map<string, FrameState>();
-    /** 每个标签当前连在同步输出块里第几拍（见 `MAX_SYNC_SKIPS`）。 */
-    const skips = new Map<string, number>();
     /** 上一次上报有没有人要（= 手机入口在跑）。初值 `false`：先按「没人看」探一次。 */
     let sinkActive = false;
     let beat = 0;
@@ -53,7 +50,7 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
 
     /** 只问一句「手机入口开着吗」，不带任何帧内容。 */
     const probe = () => {
-      void invoke<boolean>("mobile_terminal_frames_report", { frames: [] })
+      void reportFrames([])
         .then((on) => {
           sinkActive = on;
         })
@@ -101,50 +98,12 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
       const current = live.current;
       const liveSessionIds = new Set(current.map((s) => s.sessionId));
       // 对账：关掉的标签、重连换掉的 sessionId 不能留着基线（长开的工作区会攒成泄漏）。
-      for (const key of states.keys()) {
-        if (!liveSessionIds.has(key)) states.delete(key);
-      }
-      for (const key of skips.keys()) {
-        if (!liveSessionIds.has(key)) skips.delete(key);
-      }
+      retainSessions(liveSessionIds);
 
-      const frames: Array<{ id: string; update: FrameUpdate }> = [];
+      const frames: FramePayload[] = [];
       for (const session of current) {
-        const term = getTerminal(session.sessionId);
-        if (!term) continue;
-
-        // 🔴 同步输出块里不采样。xterm 6 对 DEC 2026 是**只延后画、不延后解析**
-        // （`refreshRows` / `_renderRows` 被 `synchronizedOutput` 挡住，buffer 照写）：
-        // Claude Code 把「擦屏 + 重画」整段包在 `CSI ? 2026 h … l` 里，块内读
-        // `buffer.active` 拿到的是「已擦干净、还没画上」的中间态。采成帧发给手机就是
-        // 半屏空白，而且 500ms 后自己就恢复 —— 看起来和网络抖动一模一样，很难查。
-        if (term.modes.synchronizedOutputMode) {
-          const skipped = (skips.get(session.sessionId) ?? 0) + 1;
-          if (skipped <= MAX_SYNC_SKIPS) {
-            skips.set(session.sessionId, skipped);
-            continue;
-          }
-        }
-        skips.delete(session.sessionId);
-
-        const buffer = term.buffer.active;
-        const sampled = sampleFrame(
-          {
-            // `getLine` 要的是 buffer 内的绝对行号：普通缓冲区滚动后视口起点不是 0。
-            line: (y) => buffer.getLine(buffer.viewportY + y),
-            cols: term.cols,
-            rows: term.rows,
-            theme: term.options.theme,
-            defaultFg: term.options.theme?.foreground ?? "#ffffff",
-            defaultBg: term.options.theme?.background ?? "#000000",
-            // 光标可见性读不到（`\x1b[?25l` 只在渲染器内部生效），先恒为真。
-            // 手机端按 cursor 的位置画块，隐藏态最多少画一个块，不影响读数。
-            cursor: { x: buffer.cursorX, y: buffer.cursorY, visible: true },
-          },
-          states.get(session.sessionId) ?? null
-        );
-        states.set(session.sessionId, sampled.state);
-        if (sampled.update) frames.push({ id: session.tabId, update: sampled.update });
+        const update = sampleSession(session.sessionId);
+        if (update) frames.push({ id: session.tabId, update });
       }
 
       if (frames.length === 0) {
@@ -153,8 +112,7 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
         if (beat % 20 === 0) probe();
         return;
       }
-      // 手机用 `tabId` 指认会话（`/api/sessions/{id}` 用的是同一个 id），不是 sessionId。
-      void invoke<boolean>("mobile_terminal_frames_report", { frames })
+      void reportFrames(frames)
         .then((on) => {
           sinkActive = on;
         })
@@ -167,8 +125,7 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
     return () => {
       alive = false;
       window.clearInterval(timer);
-      states.clear();
-      skips.clear();
+      clearFrameSink();
     };
   }, []);
 }

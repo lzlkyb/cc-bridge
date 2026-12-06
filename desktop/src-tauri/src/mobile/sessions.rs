@@ -589,6 +589,7 @@ mod tests {
             ssh_session_id: format!("ssh-{id}"),
             label: format!("标签 {id}"),
             server: "公司开发服务器".into(),
+            title: None,
             cwd: Some("/workspace/nc".into()),
             connected: true,
             agent: Some(agent("working")),
@@ -793,6 +794,7 @@ mod tests {
         let parsed: Vec<SessionReport> = serde_json::from_value(serde_json::json!([
             {
                 "id": "t1", "connectionId": "c1", "label": "编译 NC 补丁", "server": "公司开发服务器",
+                "title": "✳ 重构导出模块",
                 "cwd": "/workspace/nc", "connected": false,
                 "agent": { "state": "working", "kind": null, "app": "claude-code", "title": null, "msg": null, "progress": 40 }
             },
@@ -800,12 +802,17 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(parsed[0].cwd.as_deref(), Some("/workspace/nc"));
+        assert_eq!(parsed[0].title.as_deref(), Some("✳ 重构导出模块"));
         assert!(!parsed[0].connected);
         assert_eq!(parsed[0].agent.as_ref().unwrap().progress, Some(40.0));
         assert_eq!(
-            (parsed[1].cwd.clone(), parsed[1].agent.clone()),
-            (None, None),
-            "没带的字段当没有，不是解析失败"
+            (
+                parsed[1].cwd.clone(),
+                parsed[1].agent.clone(),
+                parsed[1].title.clone()
+            ),
+            (None, None, None),
+            "没带的字段当没有，不是解析失败（旧版桌面上报没有 title）"
         );
 
         let sessions = Sessions::default();
@@ -827,6 +834,7 @@ mod tests {
         };
         let mut long = report("long", "c1");
         long.label = "长".repeat(MAX_NAME_CHARS + 50);
+        long.title = Some("标".repeat(MAX_NAME_CHARS + 30));
         long.agent = Some(AgentReport {
             state: "blocked".into(),
             kind: Some("permission".into()),
@@ -855,6 +863,11 @@ mod tests {
         assert_eq!(views.len(), 4, "没有连接的条目丢掉：{names:?}");
         let long = &views[1];
         assert_eq!(long.label.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(
+            long.title.as_ref().unwrap().chars().count(),
+            MAX_NAME_CHARS,
+            "标题和标签名走同一道裁剪"
+        );
         let agent = long.agent.as_ref().unwrap();
         assert_eq!(agent.msg.as_ref().unwrap().chars().count(), MAX_MSG_CHARS);
         assert_eq!(agent.progress, None, "不是有限数的进度当没有");
@@ -865,7 +878,9 @@ mod tests {
     #[test]
     fn the_phone_never_sees_the_connection_behind_a_session() {
         let sessions = Sessions::default();
-        sessions.replace(vec![report("t1", "secret-connection-id")]);
+        let mut titled = report("t1", "secret-connection-id");
+        titled.title = Some("✳ 重构导出模块".into());
+        sessions.replace(vec![titled]);
         let json = serde_json::to_value(sessions.views()).unwrap();
         assert_eq!(
             json,
@@ -873,6 +888,7 @@ mod tests {
                 "id": "t1",
                 "label": "标签 t1",
                 "server": "公司开发服务器",
+                "title": "✳ 重构导出模块",
                 "cwd": "/workspace/nc",
                 "connected": true,
                 "agent": { "state": "working", "kind": null, "app": "claude-code", "title": null, "msg": null, "progress": null }

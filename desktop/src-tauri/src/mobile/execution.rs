@@ -1,6 +1,7 @@
 //! 手机写入的单次执行登记。执行权在拿到 PTY writer 后领取，领取与写入之间没有 await。
 //! HTTP 超时只能取消 Pending；Executing/Unknown 不能谎称「没执行」。
-//! 幂等回执在内存保留 10 分钟（最多 256 条，满了拒绝而非挤掉未决执行）。
+//! 幂等回执在内存保留 10 分钟（最多 256 条；正文与审批满了拒绝而非挤掉未决执行，
+//! 键满了只淘汰自己最早的已完结回执——见 `enqueue`）。
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,6 +20,16 @@ pub struct Execution {
     pub token_hash: String,
     pub data: String,
     pub approval_id: Option<String>,
+    /// 同一个会话里只允许一个未完成的登记的，是不是包括这一条。
+    ///
+    /// - 正文与审批 `true`：排队的那句话还没落地时，第二句进来必须被挡住，
+    ///   否则「先发的后到」会让用户看到顺序相反的两条命令。
+    /// - 按键 `false`：连按 ↑↑↑ 的第二个不该得到 409。键的语义就是「现在按一下」，
+    ///   排队等前一个回执（隧道往返 0.5–1.2 秒）会让选菜单变成一顿一顿的。
+    ///
+    /// 判定上只查「新来的 + 已在场的」两头都为 `true`，所以键不会被键挡、也不会被正文挡，
+    /// 正文之间照样串行。
+    pub serial: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,17 +103,39 @@ impl Waits {
             // 正文仍与旧登记一致才会走到这里，所以换内容重发照样被上面的 Conflict 挡住。
             inner.waits.remove(&existing_id);
         }
-        if inner.waits.values().any(|w| {
-            w.execution.session_id == execution.session_id
-                && !matches!(
-                    w.phase,
-                    Phase::Finished(Outcome::Sent | Outcome::Refused(_))
-                )
-        }) {
+        if execution.serial
+            && inner.waits.values().any(|w| {
+                w.execution.session_id == execution.session_id
+                    && w.execution.serial
+                    && !matches!(
+                        w.phase,
+                        Phase::Finished(Outcome::Sent | Outcome::Refused(_))
+                    )
+            })
+        {
             return Err(RegisterError::Busy);
         }
         if inner.waits.len() >= MAX_ENTRIES {
-            return Err(RegisterError::Full);
+            // 满了先别急着拒：键的回执留着只为「同一个操作号别按两次」，而键按两次的副作用
+            // 就是多按一次（Esc 多打断一次、↑ 多移一格）；正文重复执行的代价则不可接受。
+            // 所以只有键能淘汰**自己**最早的已完结回执腾位置，正文与审批一律拒。
+            //
+            // 这条与「键单独一张表」是一对：单靠淘汰挡不住键把共用表占满（淘汰的仍是键，
+            // 正文照样进不来），单靠分表又会让键自己在 120/min × 600s 下被 `Full` 拒。
+            if !execution.serial {
+                let victim = inner
+                    .waits
+                    .iter()
+                    .filter(|(_, w)| !w.execution.serial && matches!(w.phase, Phase::Finished(_)))
+                    .min_by_key(|(_, w)| w.created)
+                    .map(|(id, _)| id.clone());
+                if let Some(victim) = victim {
+                    inner.waits.remove(&victim);
+                }
+            }
+            if inner.waits.len() >= MAX_ENTRIES {
+                return Err(RegisterError::Full);
+            }
         }
         inner.next_id += 1;
         let id = format!("ap{}", inner.next_id);

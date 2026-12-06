@@ -47,3 +47,43 @@ it("格数夹在 1..8：0 抬到 1，超限压到上限，小数取整，NaN 当
   expect(steps(2.6)).toBe(3);
   expect(steps(NaN)).toBe(1);
 });
+
+/*
+ * 审批态闸门（2026-12-06 放开 forwardMain 之后新加）。
+ *
+ * 背景：Claude Code 是「普通屏 + 鼠标追踪」= forwardMain，滚轮是**按坐标命中**的。
+ * 权限框开着的时候，滚一格会把对话框的选中项挪走（甚至挪到「否」）。所以这一档
+ * 只在没人等回答时才转发。判据用 OSC 7501 报上来的 `agent.state`。
+ */
+const metaWith = (state: "blocked" | "working" | "idle") =>
+  ({ t1: { agent: { state, kind: state === "blocked" ? "permission" : null } } }) as never;
+
+it("🔴 正在等回答（blocked）：不发，哪怕会话在、方向格数都合法", () => {
+  const result = resolveWheel(
+    { sessionId: "t1", direction: -1, steps: 3 },
+    sessions,
+    metaWith("blocked")
+  );
+  expect(result.ok).toBe(false);
+});
+
+it("程序在跑 / 空闲：照常发（看历史时程序往往正在跑工具，不能拦）", () => {
+  for (const state of ["working", "idle"] as const) {
+    expect(
+      resolveWheel({ sessionId: "t1", direction: 1, steps: 2 }, sessions, metaWith(state))
+    ).toMatchObject({ ok: true, sshSessionId: "ssh-1", steps: 2 });
+  }
+});
+
+it("状态表缺这个标签、或整张表没传：不拦（未知不等于正在等回答）", () => {
+  expect(resolveWheel({ sessionId: "t1", direction: -1, steps: 1 }, sessions, {})).toMatchObject({
+    ok: true
+  });
+  expect(resolveWheel({ sessionId: "t1", direction: -1, steps: 1 }, sessions)).toMatchObject({
+    ok: true
+  });
+  // 别的标签在等回答，不影响这一条
+  const meta = { t2: { agent: { state: "blocked" } } } as never;
+  expect(resolveWheel({ sessionId: "t1", direction: -1, steps: 1 }, sessions, meta).ok).toBe(true);
+});
+

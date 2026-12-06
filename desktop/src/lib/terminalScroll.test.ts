@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type { Terminal } from "@xterm/xterm";
-import { wheelOwner, shiftWheelLines, wheelPoint, markSynthWheel, isSynthWheel, attachSelectWheelGuard } from "./terminalScroll";
+import { wheelOwner, shiftWheelLines, wheelPoint, markSynthWheel, isSynthWheel, attachSelectWheelGuard, acceptsRemoteWheel } from "./terminalScroll";
 import { setSelectHold, isSelectHold } from "./terminalInputHold";
 
 describe("wheelOwner（滚轮归属四态，设计稿屏6）", () => {
@@ -244,5 +244,19 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     const { container, detach } = setup();
     detach();
     expect(container.listeners.filter((l) => l.type === "wheel")).toHaveLength(0);
+  });
+});
+
+describe("acceptsRemoteWheel（哪一档能把滚轮送到远端）", () => {
+  it("备用屏 + 鼠标追踪（forward）能", () => {
+    expect(acceptsRemoteWheel("forward")).toBe(true);
+  });
+  it("🔴 普通屏 + 鼠标追踪（forwardMain）也能——Claude Code 就在这一档", () => {
+    expect(acceptsRemoteWheel("forwardMain")).toBe(true);
+  });
+  it("普通屏无跟踪（local）与方向键那一档（arrows）不能", () => {
+    expect(acceptsRemoteWheel("local")).toBe(false);
+    expect(acceptsRemoteWheel("arrows")).toBe(false);
+    expect(acceptsRemoteWheel("unknown")).toBe(false);
   });
 });

@@ -7,19 +7,20 @@ import type { ProgramStatus } from "../lib/terminalProgramStatus";
 import type { TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import {
-  REPORT_DEBOUNCE_MS,
+  REPORT_THROTTLE_MS,
   mobileSessionsOf,
   useMobileBridgeSessions,
   type MobileSessionReport,
 } from "./useMobileBridgeSessions";
 
-const h = vi.hoisted(() => ({ invoke: vi.fn() }));
+const h = vi.hoisted(() => ({ invoke: vi.fn(), uiError: vi.fn() }));
 vi.mock("../lib/tauri", () => ({ invoke: h.invoke }));
+vi.mock("../lib/uiErrorReport", () => ({ reportUiError: h.uiError }));
 
 const conn = (extra: Partial<SshConnection> = {}) =>
   ({ id: "c1", name: "公司开发服务器", host: "10.0.0.8", ...extra }) as SshConnection;
-const meta = (agent: ProgramStatus | null): TermTabMeta =>
-  ({ title: null, progress: null, bellAt: null, agent, agentUnread: false });
+const meta = (agent: ProgramStatus | null, title: string | null = null): TermTabMeta =>
+  ({ title, progress: null, bellAt: null, agent, agentUnread: false });
 const working: ProgramStatus = {
   state: "working",
   kind: null,
@@ -42,7 +43,7 @@ it("只报手机要用的那几项，标签名依次取 自定义名 → 连接�
   const plain = tab({ tabId: "t2", sessionId: "s2" });
   const bare = tab({ tabId: "t3", sessionId: "s3", conn: conn({ name: "", host: "10.0.0.9" }) });
 
-  const out = mobileSessionsOf([named, plain, bare], { s1: meta(working) }, { s1: "/workspace/nc" });
+  const out = mobileSessionsOf([named, plain, bare], { s1: meta(working, "✳ 重构导出模块") }, { s1: "/workspace/nc" });
 
   expect(out).toEqual<MobileSessionReport[]>([
     {
@@ -51,6 +52,7 @@ it("只报手机要用的那几项，标签名依次取 自定义名 → 连接�
       sshSessionId: "s1",
       label: "编译 NC 补丁",
       server: "公司开发服务器",
+      title: "✳ 重构导出模块",
       cwd: "/workspace/nc",
       connected: true,
       agent: { state: "working", kind: null, app: "claude-code", title: null, msg: null, progress: 40 },
@@ -61,6 +63,7 @@ it("只报手机要用的那几项，标签名依次取 自定义名 → 连接�
       sshSessionId: "s2",
       label: "公司开发服务器",
       server: "公司开发服务器",
+      title: null,
       cwd: null,
       connected: true,
       agent: null,
@@ -71,11 +74,24 @@ it("只报手机要用的那几项，标签名依次取 自定义名 → 连接�
       sshSessionId: "s3",
       label: "10.0.0.9",
       server: "10.0.0.9",
+      title: null,
       cwd: null,
       connected: true,
       agent: null,
     },
   ]);
+});
+
+it("对话名跟着标签页的 OSC 标题走：变了就重发，手机端才能和电脑端对上", async () => {
+  await render([[tab()], { s1: meta(working, "✳ 重构导出模块") }, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(1);
+  expect(sent()[0][1]).toEqual({ sessions: [expect.objectContaining({ title: "✳ 重构导出模块" })] });
+
+  await render([[tab()], { s1: meta(working, "✳ 跑测试") }, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(2);
+  expect(sent()[1][1]).toEqual({ sessions: [expect.objectContaining({ title: "✳ 跑测试" })] });
 });
 
 it("断开的标签照报，只是标成未连接；没有上报过状态的终端 agent 为 null", () => {
@@ -118,6 +134,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   h.invoke.mockReset();
   h.invoke.mockResolvedValue(undefined);
+  h.uiError.mockReset();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -129,13 +146,14 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-it("等 300 毫秒发一次；连着来的变化合成最后那一份", async () => {
+it("最多延迟 300 毫秒发一次；窗口内连着来的变化都并进那一次", async () => {
   await render([[tab()], {}, {}]);
-  await advance(REPORT_DEBOUNCE_MS - 1);
+  await advance(REPORT_THROTTLE_MS - 1);
   expect(sent()).toHaveLength(0);
+  // 计时器已在跑：这两次变化不重置它，到期发的是最后那一份。
   await render([[tab({ closedReason: "断网" })], {}, {}]);
   await render([[tab(), tab({ tabId: "t2", sessionId: "s2" })], {}, {}]);
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
   expect(sent()).toHaveLength(1);
   expect(sent()[0][1]).toEqual({
     sessions: [
@@ -145,9 +163,40 @@ it("等 300 毫秒发一次；连着来的变化合成最后那一份", async ()
   });
 });
 
+it("标题按 CC 转圈的节奏高频变，也不会把上报饿死", async () => {
+  // 🔴 回归用例（2026-12-06）：电脑上标签徽标一直是好的，手机永远停在「Claude Code 未上报状态」。
+  // 原因是去抖被 100 毫秒的标题脉冲无限重置，一份都发不出去。
+  // ⚠️ 标题必须每条都不同：固定 3 个转圈字符循环的话，300 毫秒窗口正好回到同一个值，
+  //    「内容没变就不发」会挡住它——那考的是去重，不是饥饿。
+  await render([[tab()], { s1: meta(working, "✳ 重构 0") }, {}]);
+  for (let i = 1; i <= 10; i++) {
+    await render([[tab()], { s1: meta(working, `✳ 重构 ${i}`) }, {}]);
+    await advance(100);
+  }
+  const calls = sent().length;
+  expect(calls, "1 秒内 10 次变化、窗口 300 毫秒：至少该发 3 次").toBeGreaterThanOrEqual(3);
+  expect(calls, "也不能退化成每次变化都发（那就等于放弃限流）").toBeLessThanOrEqual(5);
+});
+
+it("脉冲停下后，最后那一份一定发得出去", async () => {
+  const spin = ["✳", "✻", "✽"];
+  await render([[tab()], { s1: meta(working, spin[0]) }, {}]);
+  await advance(100);
+  await render([[tab()], { s1: meta(working, spin[2]) }, {}]);
+  await advance(100);
+  const before = sent().length;
+  await render([[tab()], { s1: meta(working, "✳ 跑完了") }, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent().length).toBeGreaterThan(before);
+  const last = sent()[sent().length - 1];
+  expect(last?.[1]).toEqual({
+    sessions: [expect.objectContaining({ title: "✳ 跑完了" })],
+  });
+});
+
 it("对象换了引用但内容没变时不发", async () => {
   await render([[tab()], { s1: meta(working) }, { s1: "/srv/app" }]);
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
   expect(sent()).toHaveLength(1);
   await render([[tab()], { s1: meta({ ...working }) }, { s1: "/srv/app" }]);
   await advance(60_000);
@@ -156,9 +205,9 @@ it("对象换了引用但内容没变时不发", async () => {
 
 it("内容变了才再发，发的是变化后的那份", async () => {
   await render([[tab()], { s1: meta(working) }, {}]);
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
   await render([[tab()], { s1: meta({ ...working, state: "blocked", kind: "permission" }) }, {}]);
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
   expect(sent()).toHaveLength(2);
   expect(sent()[1][1]).toEqual({
     sessions: [expect.objectContaining({ agent: expect.objectContaining({ state: "blocked", kind: "permission" }) })],
@@ -168,16 +217,18 @@ it("内容变了才再发，发的是变化后的那份", async () => {
 it("卸载时取消还没发的那一份", async () => {
   await render([[tab()], {}, {}]);
   await act(async () => root.unmount());
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
   expect(sent()).toHaveLength(0);
 });
 
-it("发不出去不出声，下一次变化照发", async () => {
+it("上报被拒时留一条界面异常，不打扰用户；下一次变化照发", async () => {
   h.invoke.mockRejectedValueOnce(new Error("IPC 断了"));
   await render([[tab()], {}, {}]);
-  await advance(REPORT_DEBOUNCE_MS);
+  await advance(REPORT_THROTTLE_MS);
+  expect(h.uiError, "失败必须留痕：不然「手机没状态」只能靠猜").toHaveBeenCalledTimes(1);
+  expect(h.uiError).toHaveBeenCalledWith("mobile-sessions-report", expect.any(Error));
   await render([[tab({ label: "改名了" })], {}, {}]);
-  await advance(REPORT_DEBOUNCE_MS);
-  expect(sent()).toHaveLength(2);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent(), "一次失败不能让后续上报停摆").toHaveLength(2);
   expect(sent()[1][1]).toEqual({ sessions: [expect.objectContaining({ label: "改名了" })] });
 });

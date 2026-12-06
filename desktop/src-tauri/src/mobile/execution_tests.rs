@@ -8,6 +8,18 @@ fn request() -> Execution {
         token_hash: "hash-only".into(),
         data: "echo harmless\r".into(),
         approval_id: None,
+        serial: true,
+    }
+}
+
+/// 键类登记：同一会话里可以并存，不等前一个回执。`data` 就是白名单映射出来的字节。
+fn key_request(key: &str) -> Execution {
+    Execution {
+        data: super::super::input::key_bytes(key)
+            .expect("测试只用白名单里的键")
+            .into(),
+        serial: false,
+        ..request()
     }
 }
 
@@ -131,4 +143,102 @@ fn stop_cancels_pending_but_does_not_claim_to_cancel_executing() {
         ),
         "停止入口造成的取消不能当成可重试的超时"
     );
+}
+
+/// 连按两个键不该得到 `busy`：等前一个回执要一次隧道往返，选菜单会变成一顿一顿的。
+#[test]
+fn keys_of_the_same_session_can_queue_up() {
+    let waits = Waits::new();
+    let (first, _rx1) = waits.enqueue("k1".into(), key_request("up")).unwrap();
+    let (second, _rx2) = waits.enqueue("k2".into(), key_request("up")).unwrap();
+    assert_ne!(first, second, "两个键各自登记，不是回放同一个");
+    assert_eq!(waits.pending(), 2);
+}
+
+/// 但正文仍要串行：键排队不该顺手把「正文只能有一条」放开。
+#[test]
+fn keys_do_not_break_the_serial_rule_between_sentences() {
+    let waits = Waits::new();
+    let (sentence, _rx) = waits.enqueue("s1".into(), request()).unwrap();
+    assert!(
+        matches!(
+            waits.enqueue("s2".into(), request()),
+            Err(RegisterError::Busy)
+        ),
+        "第二句话必须等第一句落地"
+    );
+    // 键可以插进来——它写的是当前画面，不该等一句话的隧道往返。
+    let (key, _rx2) = waits.enqueue("k1".into(), key_request("esc")).unwrap();
+    assert!(waits.execute(&key, |_| Ok(())), "键在正文未完成时也能写");
+    assert_eq!(waits.pending(), 1, "只剩那句正文还没落地");
+    assert!(waits.execute(&sentence, |_| Ok(())), "正文随后照常执行");
+    assert_eq!(waits.pending(), 0);
+}
+
+/// 键把表占满时，只能淘汰**自己**最早的已完结回执腾位置；正文与审批的登记一条都不能少。
+///
+/// 这条守的是「连按方向键两分钟之后，正文还能不能发」。键限流 120/min、回执留 600s，
+/// 不淘汰的话两分钟就把 256 条占满，正文得到 `Full` —— 而它根本没有「上一条」在等。
+#[test]
+fn a_full_table_evicts_only_finished_keys_and_never_a_sentence() {
+    let waits = Waits::new();
+    // 先放一条正文并让它落地（Finished），它绝不能被键挤掉。
+    let (sentence, _rx) = waits.enqueue("s1".into(), request()).unwrap();
+    assert!(waits.execute(&sentence, |_| Ok(())));
+    // 再把表用已完结的键填到满。
+    let mut count = 0;
+    while waits.lock().waits.len() < MAX_ENTRIES {
+        let (id, _rx) = waits
+            .enqueue(format!("k{count}"), key_request("up"))
+            .expect("未满时键必须能登记");
+        assert!(waits.execute(&id, |_| Ok(())));
+        count += 1;
+    }
+    // 满了再来一个键：淘汰最早的已完结键，不能拒。
+    let (extra, _rx) = waits
+        .enqueue("k-extra".into(), key_request("up"))
+        .expect("键满了应当淘汰自己的旧回执，而不是被 Full 拒");
+    assert_eq!(
+        waits.lock().waits.len(),
+        MAX_ENTRIES,
+        "淘汰是换位，表不会越界"
+    );
+    // 正文那条还在：被淘汰的只能是键。
+    assert!(
+        matches!(
+            waits.enqueue("s1".into(), request()),
+            Err(RegisterError::Replay(Outcome::Sent))
+        ),
+        "正文回执必须还在，键不能把它挤掉"
+    );
+    // 最早的键回执确实被回收了：它的操作号重发会重新登记，而不是回放。
+    assert!(waits.enqueue("k0".into(), key_request("up")).is_ok());
+    assert_ne!(extra, "k0", "新登记不能复用被淘汰的键名");
+}
+
+/// 悬着没回话的键**不能**被淘汰：它们对应着「桌面端可能正在写」的操作，丢了就没人回话。
+#[test]
+fn a_full_table_refuses_when_nothing_finished_can_be_evicted() {
+    let waits = Waits::new();
+    while waits.lock().waits.len() < MAX_ENTRIES {
+        let next = waits.lock().waits.len();
+        waits
+            .enqueue(format!("k{next}"), key_request("up"))
+            .expect("未满时键必须能登记");
+    }
+    assert!(
+        matches!(
+            waits.enqueue("k-more".into(), key_request("up")),
+            Err(RegisterError::Full)
+        ),
+        "全是未决登记时不能淘汰，只能拒"
+    );
+    assert!(
+        matches!(
+            waits.enqueue("s1".into(), request()),
+            Err(RegisterError::Full)
+        ),
+        "正文撞上满表同样是 Full，不是 Busy"
+    );
+    assert_eq!(waits.pending(), MAX_ENTRIES, "拒掉的登记不留痕迹");
 }

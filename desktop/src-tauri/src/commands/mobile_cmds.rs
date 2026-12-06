@@ -8,7 +8,7 @@
 //! | `mobile_sessions_report` | 只写内存快照：电脑上开着哪些终端、各自在干什么（手机据此列会话） |
 //! | `mobile_terminal_frames_report` | 只写内存帧缓存：终端当前一屏（手机据此看屏） |
 //! | `mobile_terminal_history_report` | 只写内存历史缓存：`CSI 3J` 之前抢下的那几十屏（手机往上翻） |
-//! | `mobile_approval_result` / `mobile_input_result` | 桌面端回话：按键 / 那句话写进终端了没有 |
+//! | `mobile_approval_result` / `mobile_input_result` / `mobile_key_result` | 桌面端回话：按键 / 那句话 / 那个键写进终端了没有 |
 //! | `mobile_enable` / `mobile_disable` | 总开关：**同时**改配置与监听 |
 //! | `mobile_pair_code` | 出二维码（不动监听；关浮层再开地址不变） |
 //! | `mobile_set_lan_enabled` | 局域网直连开关：改配置并按新值重起入口 |
@@ -176,6 +176,31 @@ pub fn mobile_input_result(
     );
     if !delivered {
         log::info!("[mobile] 输入回话来晚了，登记已不在：{request_id}");
+    }
+    delivered
+}
+
+/// 桌面端把「那个键按下去了没有」回给等着的手机请求（`hooks/useMobileKeys.ts`）。
+///
+/// 与输入**同一套**登记-回话机制，但操作的是另一张表（`runtime::MobileRuntime::keys`）——
+/// 键的限流额度是正文的好几倍，共用一张表会让连按两分钟之后正文再也进不来。
+/// `false` 只表示登记已经不在（手机那头超时或已关闭页面），不是错误。
+#[tauri::command]
+pub fn mobile_key_result(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+    ok: bool,
+    message: Option<String>,
+) -> bool {
+    if ok {
+        return false;
+    }
+    let delivered = state.mobile.keys().refuse(
+        &request_id,
+        message.unwrap_or_else(|| "电脑端没能按下这个键".to_string()),
+    );
+    if !delivered {
+        log::info!("[mobile] 按键回话来晚了，登记已不在：{request_id}");
     }
     delivered
 }

@@ -57,6 +57,17 @@ pub const EVENT_INPUT: &str = "mobile:input-request";
 /// 手机看画面就知道动没动。详见 `http_write.rs::session_wheel` 的头注释。
 pub const EVENT_WHEEL: &str = "mobile:wheel-request";
 
+/// 手机按了一个键，请桌面端写进终端。
+/// 载荷：`{ requestId, sessionId, label, key }`——`key` 是**符号名**（`esc` / `up` / …），
+/// 不是字节；字节由 Rust 的白名单决定，手机端传不进来。
+///
+/// 与 [`EVENT_INPUT`] 分两条事件，是因为桌面端对它们的判定相反：正文要等程序回到输入框
+/// （`working` 拒绝），而 Esc / Ctrl+C / 方向键的**用途就是**在 `working`、`blocked` 时按。
+/// 混成一条会让那套判定要么误拒打断键、要么误放正文。
+///
+/// 桌面端必须用 `mobile_key_result` 回话，超 [`approval::ACK_TIMEOUT`] 按「电脑端没有响应」处理。
+pub const EVENT_KEY: &str = "mobile:key-request";
+
 /// 桌面端事件句柄。启动时由 main.rs 注入，与审计那份（`audit::set_emit_handle`）
 /// 同样的做法与理由：不跟着通知插件那个 feature 门控走；没注入时静默跳过。
 /// 这里的 emit 只发生在配对、撤销、入口起停这类低频时刻，不走按请求发射的路。
@@ -90,6 +101,13 @@ pub(crate) fn emit_input(payload: serde_json::Value) {
 /// 有问题的表现是「手机滚了画面不动」，那件事看画面就够，不需要日志佐证。
 pub(crate) fn emit_wheel(payload: serde_json::Value) {
     emit(EVENT_WHEEL, payload, "手机翻页");
+}
+
+/// 把手机按的那个键推给桌面端。频率与输入同档（一次点击一条），但连按会比打字密一些。
+///
+/// 载荷里只有符号名，不含字节——日志里出现一个 `key: "up"` 不会泄露任何东西。
+pub(crate) fn emit_key(payload: serde_json::Value) {
+    emit(EVENT_KEY, payload, "手机按键");
 }
 
 fn emit(event: &str, payload: serde_json::Value, what: &str) {

@@ -3,6 +3,7 @@ import type { TermTabMeta } from "../../lib/terminalTabMeta";
 import { useMobileApproval } from "../../hooks/useMobileApproval";
 import { useMobileBridgeSessions } from "../../hooks/useMobileBridgeSessions";
 import { useMobileInput } from "../../hooks/useMobileInput";
+import { useMobileKeys } from "../../hooks/useMobileKeys";
 import { useMobileTerminalFrame } from "../../hooks/useMobileTerminalFrame";
 import { useMobileWheel } from "../../hooks/useMobileWheel";
 import type { SshSessionRef } from "./TerminalConnectionItem";
@@ -46,8 +47,11 @@ export function useTerminalCwds(
   useMobileApproval(sessions, metaBySession);
   // 手机发来的那句话：同一套核对，同样交 mobile_execute —— 但写的是用户正文。
   useMobileInput(sessions, metaBySession);
-  // 手机滑出来的滚轮：不写 PTY，在桌面的 xterm 上合成 WheelEvent（能不能滚由下游判）。
-  useMobileWheel(sessions);
+  // 手机按下的键：只核对会话在不在，**不判程序状态**——Esc / Ctrl+C 的意义就是打断。
+  useMobileKeys(sessions);
+  // 手机滑出来的滚轮：不写 PTY，在桌面的 xterm 上合成 WheelEvent（能不能滚由下游判）；
+  // 「等人回答」的标签不转发，所以这里把状态表也传下去。
+  useMobileWheel(sessions, metaBySession);
   // 手机端「屏幕镜像」的采样器：把每个终端的当前一屏折成帧推给 Rust 的帧缓存。
   useMobileTerminalFrame(sessions);
   return { onCwd, activeCwd, cwdBySession };

@@ -23,6 +23,8 @@ function fixtureBoot() {
     token, key, calls:[], offline:false, stateStatus:200, pairStatus:200,
     permission:'approve', entry:'tunnel', computer:'DESKTOP-7F3K2',
     handoffStatus:409, approvalStatus:200, approvalDelay:0, version:1,
+    // 滚轮竞态守卫：wheelHold 时每条 /wheel 都挂起，逐条放行才能构造「在途期间又滑」。
+    wheelHold:false, wheelCalls:[], wheelResolvers:[],
     sessions:[session('t1','编译 NC 补丁','blocked','permission','查看本次变更的文件摘要'),session('t2','检查服务日志','working',null,null)],
     turns:[{prompt:'帮我核对这次补丁的改动，确认没有漏掉 SQL。',reply:'已读取本次改动。我会先查看文件摘要，再逐项核对补丁与 SQL 清单。',at:new Date().toISOString(),images:0,clipped:false}]
   };
@@ -43,6 +45,10 @@ function fixtureBoot() {
   }
   if (scenario === 'many') f.sessions = Array.from({length:25}, (_,i)=>({...f.sessions[i%2],id:'t'+(i+1),label:'开发会话 '+(i+1)}));
   if (scenario === 'messages') f.turns = Array.from({length:18}, (_,i)=>({...f.turns[0],prompt:'第 '+(i+1)+' 轮：'+f.turns[0].prompt,reply:f.turns[0].reply.repeat(3)}));
+  if (scenario === 'wheelrace') {
+    f.wheelHold = true;
+    localStorage.setItem('ccBridge.mobilePanMode','bar');
+  }
   if (['pair','expired'].includes(scenario)) { localStorage.removeItem(key); history.replaceState(null,'',location.pathname+location.search+'#code=fixture-pair-code'); }
   else localStorage.setItem(key, token);
   const realSetTimeout = window.setTimeout.bind(window);
@@ -70,6 +76,11 @@ function fixtureBoot() {
     if (u.pathname.endsWith('/transcript')) return response(200,u.searchParams.get('known') === revision+f.version ? {status:'unchanged'} : {status:'ready',rev:revision+f.version,turns:f.turns,truncated:false});
     // 批 B：当前一屏。fixture 不给画面内容，只回一句「没变化」——输入条要验的不是渲染。
     if (u.pathname.endsWith('/terminal')) return response(200,{seq:1,unchanged:true});
+    if (u.pathname.endsWith('/wheel')) {
+      f.wheelCalls.push({path:u.pathname, method:init.method || 'GET', body});
+      if (f.wheelHold) return new Promise(resolve=>f.wheelResolvers.push(()=>resolve(response(200,{seq:1,unchanged:true}))));
+      return response(200,{seq:1,unchanged:true});
+    }
     if (u.pathname.endsWith('/input')) return response(f.inputStatus || 200, f.inputStatus && f.inputStatus !== 200 ? {error:'not-now',message:'它还在干活，等它回到输入框再发'} : {status:'sent'});
     return response(404,{error:'not-found',message:'Fixture route missing'});
   };
@@ -114,14 +125,15 @@ if (process.argv.includes('--serve')) {
       // `#compose` 是 `position:fixed`、在 `#app` 之外：不把它纳进来，越界与键盘遮挡永远查不出来。
       for (const element of document.querySelectorAll('.top,.top *,.content *,#compose,#compose *,.exit-dialog[open],.exit-dialog[open] *')) {
         if(element.closest('svg') || !element.getClientRects().length)continue;
-        const list=element.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame');
+        // `.quickscroll` 横向滚动、`.device-page` 纵向滚动：容器内部超出可视区由用户滑动查看，不算越界。
+        const list=element.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.quickscroll,.device-page');
         if(list && element !== list)continue;
         const r=element.getBoundingClientRect();
         if(!r.width || !r.height || getComputedStyle(element).visibility === 'hidden')continue;
         const limit=element.closest('.top,.exit-dialog,#compose') ? {top:0,left:0,bottom:innerHeight,right:innerWidth} : bounds;
         if(r.top<limit.top-1 || r.bottom>limit.bottom+1 || r.left<limit.left-1 || r.right>limit.right+1)outside.push({tag:element.tagName,class:typeof element.className==='string'?element.className:'',text:element.textContent.slice(0,40),rect:{top:r.top,bottom:r.bottom,left:r.left,right:r.right},limit:{top:limit.top,bottom:limit.bottom,left:limit.left,right:limit.right}});
       }
-      const scroll=[...document.querySelectorAll('body *')].filter(e=>e.getClientRects().length && !e.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame') && /auto|scroll/.test(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+1).map(e=>e.className);
+      const scroll=[...document.querySelectorAll('body *')].filter(e=>e.getClientRects().length && !e.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.device-page') && /auto|scroll/.test(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+1).map(e=>e.className);
       return {outside,scroll,body:document.documentElement.scrollHeight<=innerHeight+1,width:document.documentElement.scrollWidth<=innerWidth+1,content:content.scrollHeight<=content.clientHeight+1};
     });
     if(result.outside.length || result.scroll.length || !result.body || !result.width || !result.content)fitIssues.push({name,viewport:page.viewportSize(),...result});
@@ -177,10 +189,12 @@ if (process.argv.includes('--serve')) {
     await fit('compose-idle');await capture('phone-compose');
     const composeField = page.locator('#compose input');
     await composeField.fill('看下 lint 报错');
-    await page.locator('#compose button').click();
+    await page.locator('#compose button.compose-send').click();
     await page.waitForFunction(()=>window.ccbFixture.calls.some(call=>call.path.endsWith('/input')));
     // 整句一次性提交：不是逐字符写入。
-    assert.deepEqual(await page.evaluate(()=>window.ccbFixture.calls.filter(call=>call.path.endsWith('/input'))[0].body), {text:'看下 lint 报错'});
+    const sent = await page.evaluate(()=>window.ccbFixture.calls.filter(call=>call.path.endsWith('/input'))[0].body);
+    assert.equal(sent.text, '看下 lint 报错');
+    assert.match(sent.operationId || '', /^[0-9a-f-]{36}$/, '每次提交带一个幂等编号，防重复写入');
     assert.equal(await composeField.inputValue(), '');
     await page.locator('#compose .compose-hint').getByText('已发送').waitFor();
     // 软键盘：视觉视口变矮，输入条要跟着抬起来，不能被盖住、也不能把内容挤出屏幕。
@@ -245,6 +259,23 @@ if (process.argv.includes('--serve')) {
       await fit(scenario);
     }
     checks.push('空会话、设备撤销、无法连接、配对过期状态');
+
+    // 🔴 跨会话迟到滚轮响应守卫。隧道往返 0.9–3.1s，切会话不取消在途 wheel：
+    // 旧响应若回来清掉新会话的 wheelInFlight，在途期间攒下的待发格数会并发第二条，
+    // 远端收到一串迟到的跳变。fixture 把每条 /wheel 挂起，手动只放行第一条。
+    await open('wheelrace');
+    await page.locator('button.session').first().click();
+    await click('查看终端画面'); await click('向远端画面上翻');                  // t1：请求 1 挂起
+    await click('返回会话列表');
+    await page.locator('button.session').nth(1).click();
+    await click('查看终端画面'); await click('向远端画面上翻'); await click('向远端画面上翻'); // t2：请求 2 挂起，第二下排队
+    const midway = await page.evaluate(()=>({calls:window.ccbFixture.wheelCalls.length,held:window.ccbFixture.wheelResolvers.length}));
+    assert.deepEqual(midway,{calls:2,held:2},'两条滚轮请求都应停在在途');
+    await page.evaluate(()=>window.ccbFixture.wheelResolvers[0]());               // 放行 t1 的迟到响应
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(()=>window.ccbFixture.wheelCalls.length),2,'旧会话的迟到响应不得触发新会话排队的滚轮');
+    checks.push('跨会话迟到滚轮响应不清新会话的在途标志，不并发第二条');
+
     assert.deepEqual(errors,[],'browser script errors');assert.deepEqual(requests,[],'unexpected external requests');
     assert.deepEqual(fitIssues,[],'layout bounds or scroll ownership errors');
     console.log(JSON.stringify({passed:true,groups:checks.length,checks,layoutCases,output},null,2));

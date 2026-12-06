@@ -24,7 +24,7 @@ use super::frame::ReadResult as FrameRead;
 use super::guard::{self, Entry, GuardInput, GuardPolicy};
 use super::handoff::{self, HandoffError};
 use super::history::Page as HistoryPage;
-use super::http_write::{session_approval, session_input, session_wheel};
+use super::http_write::{session_approval, session_input, session_keys, session_wheel};
 use super::pair::PairError;
 use super::store::{self, Authed};
 use super::{runtime, token, web};
@@ -56,6 +56,12 @@ pub(super) const INPUT_PER_MIN: usize = 30;
 ///
 /// 滚轮不写字节，但它能改远端应用的状态（vim 里滚、对话框里移选项），所以仍要收着。
 pub(super) const WHEEL_PER_MIN: usize = 300;
+/// 每台设备每分钟能按多少个键。比正文的 30 宽一档：连按 ↑ 选菜单、连按 Tab 补都是
+/// 每秒好几下的动作，用正文那个额度会让「按住不放」直接撞限流。
+///
+/// 这个额度只管「手速上限」，挡的是拿着令牌的脚本，不是人。键不携带正文，
+/// 所以它比 [`INPUT_PER_MIN`] 宽松一档不会放宽任何内容层面的限制。
+pub(super) const KEY_PER_MIN: usize = 120;
 /// 令牌长度上限（`mb_` + 64 位十六进制，留点余量）。超长直接拒，不进哈希。
 const MAX_TOKEN_LEN: usize = 128;
 
@@ -184,6 +190,8 @@ struct Gate {
     state: std::sync::Arc<AppState>,
     entry: Entry,
     port: u16,
+    /// 这个监听是不是 TLS 的。守卫据此把局域网入口的明文请求全部挡掉。
+    tls: bool,
 }
 
 async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Response {
@@ -194,8 +202,9 @@ async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Resp
         port: gate.port,
         lan_ips: &lan_ips,
         tunnel_host: tunnel_host.as_deref(),
-        // 当前 LAN 监听没有 TLS；即使有人用旧版本或手工方式起了监听，也在守卫这里挡住。
-        lan_tls: false,
+        // 这个监听是不是 TLS 由 `listen_tls` 决定，不在这里猜。局域网入口一定是 TLS，
+        // 回环入口永远不是（它只给本机的隧道客户端用）。
+        lan_tls: gate.tls,
     };
     let input = GuardInput {
         entry: gate.entry,
@@ -215,7 +224,7 @@ async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Resp
             reject.status(),
             reject.code(),
             if reject == guard::Rejection::TlsRequired {
-                "局域网直连尚未启用 TLS，已拒绝配对及访问；请使用 HTTPS 外网入口"
+                "这个入口不是加密的，已拒绝访问；请用手机扫码打开加密入口"
             } else {
                 "访问方式不受支持，请用手机相机扫码打开"
             },
@@ -313,7 +322,12 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
             }
             // 令牌有效：记一笔「这台设备此刻在」。桌面端的「N 台手机已连接」读的是它。
             state.mobile.note_seen(&authed.device_id, Instant::now());
-            if !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60)) {
+            // 按键通道不占全局 API 额度：它有自己的桶（`KEY_PER_MIN`，按设备算）。
+            // 再扣一次全局额度等于把键的速率算两遍——连按方向键到 90/min 时全局池就被
+            // 键 + 画面轮询吃满，画面拉取开始 429，正好抵消「按下即发、马上看到反馈」。
+            // 鉴权（`AUTH_PER_MIN`）与键自己的限流都还在，豁免的只是这一份重复计费。
+            let is_key = parts.uri.path().ends_with("/key");
+            if !is_key && !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60)) {
                 return Err(too_many());
             }
             {
@@ -353,14 +367,21 @@ async fn health(
 }
 
 async fn page() -> Response {
-    (
+    let mut res = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CONTENT_SECURITY_POLICY, web::CSP),
         ],
-        web::page(),
+        // debug 构建每次现读磁盘（见 `web::page_live`），所以这个响应不能进缓存：
+        // 否则改完代码刷新手机，拿到的还是浏览器里那份旧的，白白多一次「怎么没变」。
+        web::page_live(),
     )
-        .into_response()
+        .into_response();
+    if cfg!(debug_assertions) {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 #[derive(Deserialize)]
@@ -861,10 +882,24 @@ async fn not_found() -> Response {
 }
 
 pub fn build_router(state: std::sync::Arc<AppState>, entry: Entry, port: u16) -> Router {
+    build_router_tls(state, entry, port, false)
+}
+
+/// 同 [`build_router`]，但显式说明这个监听是不是 TLS 的。
+///
+/// 守卫据此决定要不要放行局域网入口：明文局域网会把令牌和转录一起送给同一个
+/// Wi-Fi 上的所有人，所以「没 TLS」等于这个入口不存在。
+pub fn build_router_tls(
+    state: std::sync::Arc<AppState>,
+    entry: Entry,
+    port: u16,
+    tls: bool,
+) -> Router {
     let gate = Gate {
         state: state.clone(),
         entry,
         port,
+        tls,
     };
     Router::new()
         .route("/health", get(health))
@@ -887,6 +922,9 @@ pub fn build_router(state: std::sync::Arc<AppState>, entry: Entry, port: u16) ->
         .route("/api/sessions/{id}/history", get(session_history))
         // 往终端里发一句话。同样绕桌面端一圈：状态判定只有前端手里的实时值可信。
         .route("/api/sessions/{id}/input", post(session_input))
+        // 按一个键（Esc / 方向 / Tab / Ctrl-C / 回车 / 数字）。与 input 的唯一区别是正文
+        // 换成白名单符号名——控制字节永远由 Rust 决定，手机端构造不出来。
+        .route("/api/sessions/{id}/key", post(session_keys))
         // 滚轮：手机把「上翻 / 下翻」的意图交给桌面，由桌面按自己的 xterm 状态决定发不发。
         .route("/api/sessions/{id}/wheel", post(session_wheel))
         .route("/api/handoff", post(handoff_issue))
@@ -942,6 +980,76 @@ pub async fn listen(
             }
             Err(e) => last_err = e.to_string(),
         }
+    }
+    Err(format!(
+        "{host} 上从 {preferred} 起 {PORT_ATTEMPTS} 个端口都无法监听：{last_err}"
+    ))
+}
+
+/// 起一个 **TLS** 监听（局域网直连用）。
+///
+/// 证书与 MCP 的 HTTPS 服务是**同一张**（都在 `data_dir/certs`）：用户在接入向导里
+/// 信任过一次，手机上就不必再信任第二张自签证书。SAN 里的 IP 集合每次启动重算，
+/// 换了网络会重新签（`ensure_cert` 自己判断），旧地址的证书不会被继续用。
+///
+/// 端口顺延、异常上报的规则与 [`listen`] 一致；`axum::serve` 不支持 TLS，所以这里
+/// 换 `axum_server::from_tcp_rustls`——它收 std listener，tokio 的要先转过去。
+pub async fn listen_tls(
+    state: std::sync::Arc<AppState>,
+    entry: Entry,
+    preferred: u16,
+) -> Result<Listener, String> {
+    let ips = crate::mcp::tls::detect_local_ips();
+    crate::mcp::tls::ensure_cert(&state.data_dir, &ips)
+        .map_err(|e| format!("生成局域网直连证书失败：{e}"))?;
+    let tls_cfg = crate::mcp::tls::load_rustls_config(&state.data_dir).await?;
+
+    let host: IpAddr = match entry {
+        Entry::Loopback => IpAddr::from([127, 0, 0, 1]),
+        Entry::Lan => IpAddr::from([0, 0, 0, 0]),
+    };
+    let mut last_err = String::new();
+    for offset in 0..PORT_ATTEMPTS {
+        let listener = match tokio::net::TcpListener::bind((host, preferred + offset)).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("读取监听地址失败：{e}"))?
+            .port();
+        let std_listener = match listener.into_std() {
+            Ok(listener) => listener,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let app = build_router_tls(state.clone(), entry, port, true)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let inner_state = state.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let failed = match axum_server::from_tcp_rustls(std_listener, tls_cfg) {
+                Ok(server) => server.serve(app).await.err().map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            // 被 abort 是正常停止；其它错误意味着这个入口已经不在了，要让人看见。
+            if let Some(message) = failed {
+                log::error!(
+                    "[mobile] {:?} 入口（TLS）监听异常退出（端口 {port}）：{message}",
+                    entry
+                );
+                inner_state
+                    .mobile
+                    .note_listener_stopped(port, format!("手机入口（{port}）已停止：{message}"))
+                    .await;
+            }
+        });
+        log::info!("[mobile] {entry:?} 入口（TLS）监听 {host}:{port}");
+        return Ok(Listener { port, task });
     }
     Err(format!(
         "{host} 上从 {preferred} 起 {PORT_ATTEMPTS} 个端口都无法监听：{last_err}"
@@ -1167,6 +1275,242 @@ mod wire_tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "没令牌不许翻页");
     }
 
+    /// 按键接口同样必须真的注册上（漏注册 → 404 → 手机读成「版本不支持」）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn key_endpoint_is_registered_and_requires_a_token() {
+        let server = serve(Entry::Loopback).await;
+        let res = client()
+            .post(format!("{}/api/sessions/t1/key", server.base))
+            .json(&serde_json::json!({ "key": "esc", "operationId": "op-0123456789abcdef" }))
+            .send()
+            .await
+            .expect("key");
+        assert_ne!(res.status(), StatusCode::NOT_FOUND, "按键路由必须注册");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "没令牌不许按键");
+    }
+
+    /// 🔴 白名单之外的名字在**登记之前**就被拒，而且不留任何痕迹。
+    /// 这是「手机端变不出表外字节」的唯一一道门，被绕过就等于正文通道那条红线失效。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_key_is_refused_before_registration() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+
+        let res = client()
+            .post(format!("{}/api/sessions/t1/key", server.base))
+            .header("authorization", format!("Bearer {token}"))
+            // 这是一条真的方向键序列：手机端想自己拼字节，必须拼不出来。
+            .json(&serde_json::json!({ "key": "\u{1b}[A", "operationId": "op-0123456789abcdef" }))
+            .send()
+            .await
+            .expect("key");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "unknown-key");
+        assert_eq!(
+            server.state.mobile.keys().pending(),
+            0,
+            "拒掉的键不能留下登记"
+        );
+    }
+
+    /// 键的登记表被打满时，正文仍然发得出去。
+    ///
+    /// 这条钉的是 BUG 的核心：键限流 120/min、回执留 600s，共用一张表时连按两分钟就把
+    /// 256 条占满，之后正文得到 `Full`——而它根本没有「上一条」在等，用户只能去电脑上看
+    /// 一个不存在的东西。键必须有自己的表（`runtime::MobileRuntime::keys`）。
+    ///
+    /// 这里直接把键表填满（走真登记 + 立即完结，模拟「连按了一堆」），再发一句正文。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_full_of_keys_does_not_block_a_sentence() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+
+        // 把键表填到满：每个键都登记并立刻完结，等价于「连按了两分钟的已确认的键」。
+        let keys = server.state.mobile.keys();
+        let mut filled = 0;
+        while keys.pending() + (256 - filled) > 0 && filled < 300 {
+            let id = format!("key:dev:{filled:016}");
+            let execution = super::super::execution::Execution {
+                session_id: "t1".into(),
+                ssh_session_id: "ssh-t1".into(),
+                token_hash: "hash-only".into(),
+                data: "\u{1b}[A".into(),
+                approval_id: None,
+                serial: false,
+            };
+            if let Ok((request_id, _rx)) = keys.enqueue(id, execution) {
+                assert!(keys.execute(&request_id, |_| Ok(())));
+                filled += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(filled >= 256, "键表应当真的被填满（实际 {filled}）");
+
+        // 先钉住「键的 HTTP 请求登记在哪张表」：它必须落在 `keys()`。
+        // 只填 `keys()` 而不查这一条的话，把键改回共用 `inputs()` 这个变异照样绿。
+        let key_request = tokio::spawn({
+            let base = server.base.clone();
+            let token = token.clone();
+            async move {
+                client()
+                    .post(format!("{base}/api/sessions/t1/key"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .json(&serde_json::json!({
+                        "key": "up",
+                        "operationId": "op-key-0123456789"
+                    }))
+                    .send()
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            server.state.mobile.inputs().pending(),
+            0,
+            "键不能登记进正文的表——否则连按两分钟就把正文挤死"
+        );
+        assert_eq!(
+            server.state.mobile.keys().pending(),
+            1,
+            "键必须登记在自己的表里"
+        );
+        server.state.mobile.keys().cancel_pending();
+        key_request.await.expect("join").expect("key");
+
+        // 现在发一句正文：它必须进登记，而不是被 `Full` 拒在门外。
+        let request = tokio::spawn({
+            let base = server.base.clone();
+            let token = token.clone();
+            async move {
+                client()
+                    .post(format!("{base}/api/sessions/t1/input"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .json(&serde_json::json!({
+                        "text": "继续",
+                        "operationId": "op-0123456789abcdef"
+                    }))
+                    .send()
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            server.state.mobile.inputs().pending(),
+            1,
+            "键表满了也挡不住正文：正文有自己的表"
+        );
+        server.state.mobile.inputs().cancel_pending();
+        let res = request.await.expect("join").expect("input");
+        // 桌面端没回话，这里按「没写入」收尾（既有行为）；要守的是它不能是 `busy`：
+        // 那才是「表被键占满」的信号。
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_ne!(body["error"], "busy", "正文不能因为键把表占满而拿到 busy");
+    }
+
+    /// 键请求不占全局 API 额度：连按方向键不该把画面轮询挤到 429。
+    ///
+    /// 键有自己的桶（`KEY_PER_MIN`，按设备算），再扣一次 `api:{ip}` 等于把速率算两遍：
+    /// 连按到 90/min 时全局池就被键 + 画面轮询吃满，手机上看画面开始报「操作太频繁」，
+    /// 正好抵消「按下即发、马上看到反馈」。这条守的是中间件里那个 `is_key` 判断。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn key_requests_do_not_consume_the_global_api_budget() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        let auth = format!("Bearer {token}");
+
+        // 先用掉大半格键自己的桶（KEY_PER_MIN = 120）：表外的名字，400 且不留登记。
+        for i in 0..100 {
+            let res = client()
+                .post(format!("{}/api/sessions/t1/key", server.base))
+                .header("authorization", auth.clone())
+                .json(&serde_json::json!({
+                    "key": format!("nope-{i}"),
+                    "operationId": "op-0123456789abcdef"
+                }))
+                .send()
+                .await
+                .expect("key");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "第 {i} 次键请求");
+        }
+
+        // 全局 API 额度此时应当一点没动：再打 100 次 /api/state 全部成功。
+        // 键若也扣 api:{ip}，100 + 100 > API_PER_MIN(120)，这里早就开始 429 了。
+        for i in 0..100 {
+            let res = client()
+                .get(format!("{}/api/state", server.base))
+                .header("authorization", auth.clone())
+                .send()
+                .await
+                .expect("state");
+            assert_eq!(res.status(), StatusCode::OK, "第 {i} 次状态请求被限流了");
+        }
+    }
+
+    /// `working` 时也要能按 Esc：那正是打断的时机。
+    ///
+    /// 这条守的是「键不判 agent 状态」——把 `session_input` 那套状态判定抄过来就会红。
+    /// 桌面端不回话时请求会等满超时，所以这里用 `cancel_pending` 提前收尾。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esc_reaches_the_desk_while_the_agent_is_working() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server.state.mobile.sessions().replace(vec![SessionReport {
+            agent: Some(AgentReport {
+                state: "working".into(),
+                kind: None,
+                app: Some("claude-code".into()),
+                title: None,
+                msg: None,
+                progress: Some(20.0),
+                approval_id: None,
+            }),
+            ..report("t1", "c1")
+        }]);
+
+        let request = tokio::spawn({
+            let base = server.base.clone();
+            let token = token.clone();
+            async move {
+                client()
+                    .post(format!("{base}/api/sessions/t1/key"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .json(&serde_json::json!({
+                        "key": "esc",
+                        "operationId": "op-0123456789abcdef"
+                    }))
+                    .send()
+                    .await
+            }
+        });
+        // 请求已经在等桌面端回话，登记必须在表里——说明它没被状态判定挡回去。
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            server.state.mobile.keys().pending(),
+            1,
+            "working 状态下的 Esc 也必须进登记"
+        );
+        server.state.mobile.keys().cancel_pending();
+        let res = request.await.expect("join").expect("key");
+        assert_eq!(res.status(), StatusCode::CONFLICT, "取消后按「没写入」回话");
+    }
+
     /// 二维码写的是 `<入口>/pair/#code=…`，浏览器请求的路径带尾斜杠。
     /// axum 的路径匹配是精确的，只注册 `/pair` 会让扫码落到 fallback，
     /// 手机上就只剩一行 `{"error":"not-found","message":"not found"}`。
@@ -1247,7 +1591,7 @@ mod wire_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pairing_code_is_single_use_and_token_scopes_one_device() {
-        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        // 明文 HTTP 的协议规则用回环入口验证；LAN 入口现在是 TLS，另有守卫用例。
         let server = serve(Entry::Loopback).await;
         let client = client();
         let now = store::now_ms();
@@ -1347,7 +1691,7 @@ mod wire_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn expired_code_is_reported_as_gone() {
-        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        // 明文 HTTP 的协议规则用回环入口验证；LAN 入口现在是 TLS，另有守卫用例。
         let server = serve(Entry::Loopback).await;
         // 把出码时刻拨到 1970 年：相对真实时钟早已过期，但没有任何人读过它（读了会被顺手清掉），
         // 所以这次请求走的是 consume 里的过期分支，而不是「没有码」。
@@ -1372,7 +1716,7 @@ mod wire_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn revoke_and_logout_take_effect_on_the_next_request() {
-        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        // 明文 HTTP 的协议规则用回环入口验证；LAN 入口现在是 TLS，另有守卫用例。
         let server = serve(Entry::Loopback).await;
         let client = client();
 
@@ -1413,7 +1757,7 @@ mod wire_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn repeated_bad_codes_ban_the_source() {
-        // 明文 LAN 入口已停：这些 HTTP 规则用回环入口验证，TLS 拒绝另有守卫用例。
+        // 明文 HTTP 的协议规则用回环入口验证；LAN 入口现在是 TLS，另有守卫用例。
         let server = serve(Entry::Loopback).await;
         let client = client();
         let (threshold, _) = super::super::runtime::ban_policy();
@@ -1605,7 +1949,7 @@ mod wire_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lan_handoff_stays_unavailable_while_plaintext_direct_connection_is_paused() {
+    async fn lan_handoff_only_ever_hands_out_https_direct_addresses() {
         let running = serve_with_tunnel(
             "handoff",
             Scripted::new(vec![Scripted::up("abc-123.trycloudflare.com")]),
@@ -1614,16 +1958,22 @@ mod wire_tests {
         )
         .await;
         let client = client();
-        // 开关即使是开的，TLS 没实现就不监听、不发证、不切换到明文地址。
-        assert!(running.lan_base.is_none(), "不能起明文 LAN 监听");
+        // 开关为真 ⇒ 起的是 TLS 监听。`lan_base` 只是「端口有没有起来」的标记，
+        // 别拿它发请求（它是明文 URL，真实入口要 https + 自签证书）。
+        assert!(running.lan_base.is_some(), "局域网 TLS 入口应该起来了");
         let snapshot = running.state.mobile.snapshot(&running.state).await;
-        assert!(snapshot.lan.is_none(), "手机页不该看见直连地址");
+        let lan = snapshot.lan.expect("手机页该看见直连地址");
         assert!(
-            snapshot
+            !lan.urls.is_empty() && lan.urls.iter().all(|url| url.starts_with("https://")),
+            "🔴 直连地址必须全是 https，不能把手机引到明文端口：{:?}",
+            lan.urls
+        );
+        assert!(
+            !snapshot
                 .last_error
                 .as_deref()
                 .is_some_and(|message| message.contains("TLS")),
-            "要在界面上说清为什么直连不可用"
+            "TLS 已实现，不该还报「直连因尚无 TLS 暂停」"
         );
 
         let now = store::now_ms();
@@ -1653,16 +2003,29 @@ mod wire_tests {
             .await
             .expect("json");
         assert_eq!(state["entry"], "tunnel");
-        assert!(state["lan"].is_null(), "手机页不该画切换卡片");
+        let lan_urls = state["lan"].as_array().expect("手机页该拿到直连地址");
+        assert!(
+            !lan_urls.is_empty()
+                && lan_urls
+                    .iter()
+                    .all(|url| url.as_str().is_some_and(|s| s.starts_with("https://"))),
+            "🔴 /api/state 里的直连地址也只能是 https：{state}"
+        );
 
         let res = via_tunnel(client.clone(), &running, "/api/handoff")
             .header("authorization", format!("Bearer {tunnel_token}"))
             .send()
             .await
             .expect("handoff");
-        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = res.json().await.expect("json");
-        assert_eq!(body["error"], "lan-offline");
+        assert!(
+            body["lanUrl"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://")),
+            "🔴 交接票里的地址必须是 https：{body}"
+        );
+        assert!(body["ticket"].as_str().is_some_and(|t| !t.is_empty()));
 
         running.state.mobile.stop().await;
     }
@@ -1774,6 +2137,10 @@ mod wire_tests {
         let sessions = body["sessions"].as_array().expect("sessions");
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0]["label"], "标签 t1");
+        assert_eq!(
+            sessions[0]["title"], "✳ 对话 t1",
+            "标签页的 OSC 标题要原样下发"
+        );
         assert_eq!(sessions[0]["agent"]["kind"], "permission");
         assert_eq!(sessions[1]["connected"], false);
         assert!(
@@ -1823,6 +2190,7 @@ mod wire_tests {
             ssh_session_id: format!("ssh-{id}"),
             label: format!("标签 {id}"),
             server: "公司开发服务器".into(),
+            title: Some(format!("✳ 对话 {id}")),
             cwd: Some("/workspace/nc".into()),
             connected: true,
             agent: None,
