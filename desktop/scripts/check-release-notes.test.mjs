@@ -384,3 +384,37 @@ describe("CLI 退出码", () => {
     // 与 stablePermission / release 的 e2e 统一按 60 秒算。
   }, 60000);
 });
+
+describe("发版日志强化门禁（只对 [Unreleased] 生效，不回溯判红历史段）", () => {
+  const NO_USER = "- **防火墙规则匹配精度提升**：规则匹配更贴合实际配置。";
+
+  it("修复类条目缺「以前/现在」→ NO_COMPARISON；同样的话放进「新增」就豁免", () => {
+    const fixMd = replace(WALL, NO_USER);
+    expect(codesOf(fixMd)).toContain("NO_COMPARISON");
+    const addMd = GOOD.replace("### 修复", "### 新增").replace(WALL, NO_USER);
+    expect(codesOf(addMd)).not.toContain("NO_COMPARISON");
+  });
+
+  it("已发布段不按新规则回溯判红（strict 只认 [Unreleased]）", () => {
+    const latest = GOOD.replace("## [Unreleased]", "## [3.5.0] - 2026-12-07").replace(WALL, NO_USER);
+    expect(codesOf(latest, "latest")).not.toContain("NO_COMPARISON");
+  });
+
+  it("单节超过 15 条硬拦，超过 12 条只提醒", () => {
+    const many = (n) => Array.from({ length: n }, (_, i) =>
+      `- **修复第 ${i + 1} 项**：以前会出问题，现在都好了`).join("\n");
+    const r13 = validate(parseNotes(GOOD.replace(/### 修复[\s\S]*$/, `### 修复\n${many(13)}\n`)));
+    expect(r13.errors.map((e) => e.code)).not.toContain("TOO_MANY_ITEMS");
+    expect(r13.warnings.map((w) => w.code)).toContain("MANY_ITEMS");
+    const r16 = validate(parseNotes(GOOD.replace(/### 修复[\s\S]*$/, `### 修复\n${many(16)}\n`)));
+    expect(r16.errors.map((e) => e.code)).toContain("TOO_MANY_ITEMS");
+  });
+
+  it("分号 / 多项列举的长条目 → POSSIBLY_MULTI_EVENT 提醒（不拦）", () => {
+    const multi = replace(WALL,
+      "- **防火墙和更新的老毛病都好了**：以前防火墙判定很慢、更新检查一直转圈、关闭窗口还卡住、重连也要等很久；现在这些都快了。");
+    const r = validate(parseNotes(multi));
+    expect(r.errors).toEqual([]);
+    expect(r.warnings.map((w) => w.code)).toContain("POSSIBLY_MULTI_EVENT");
+  });
+});

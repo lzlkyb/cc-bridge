@@ -98,6 +98,16 @@ const HOLLOW_TITLES = new Set([
  */
 const MAX_ITEM_LEN = 80;
 
+/** 单节条目数：超过 SOFT 只提醒，超过 HARD 直接拦，逼发版人做取舍。 */
+const MAX_ITEMS_SOFT = 12;
+const MAX_ITEMS_HARD = 15;
+
+/**
+ * 这些「问题类」小节必须说清「以前怎样、现在怎样」，缺对比词直接拦。
+ * 「新增」豁免：纯新功能本来就没有「以前」。
+ */
+const COMPARISON_REQUIRED_SECTIONS = new Set(["修复", "优化", "变更", "改进", "安全"]);
+
 /** 用户可感知的动词/现象词。一条都没有时给个「从现象写起」的提醒。 */
 const USER_WORDS = [
   "不再", "现在", "以前", "会", "不会", "可以", "打开", "点击", "显示", "提示",
@@ -300,15 +310,28 @@ export function validate(parsed) {
   const seen = new Map();
   const itemSections = parsed.sections.filter((s) => ITEM_SECTIONS.has(s.name));
   const highlightItems = parsed.highlights;
+  // 「对比词 / 条目数 / 多事件」新规只对 [Unreleased] 生效。已发布段是既成事实，
+  // 升一条规则不该把 main 上的旧文案全部判红——否则每条历史版本都过不了 pre-push。
+  const strict = parsed.stage === "unreleased";
   let itemCount = 0;
   for (const s of itemSections) {
     if (!s.items.length) {
       add(s.line, s.name, "EMPTY_SECTION", `### ${s.name} 下面一条内容都没有`,
         "没有内容就删掉这个小节，别留空标题。");
     }
+    if (strict) {
+      const n = s.items.length;
+      if (n > MAX_ITEMS_HARD) {
+        add(s.line, s.name, "TOO_MANY_ITEMS", `### ${s.name} 有 ${n} 条，超过 ${MAX_ITEMS_HARD} 条上限`,
+          "合并同类条目、只留最想让用户看到的变化；细节交给提交记录。");
+      } else if (n > MAX_ITEMS_SOFT) {
+        warnings.push({ line: s.line, section: s.name, code: "MANY_ITEMS",
+          message: `${s.name} 有 ${n} 条，偏多，考虑合并或精选` });
+      }
+    }
     for (const item of s.items) {
       itemCount++;
-      checkItem(item, s.name, add, warnings);
+      checkItem(item, s.name, add, warnings, strict);
       const key = norm(item.text);
       if (key && seen.has(key)) {
         add(item.line, s.name, "DUPLICATE_ITEM", `与第 ${seen.get(key)} 行内容重复`,
@@ -318,7 +341,7 @@ export function validate(parsed) {
       }
     }
   }
-  for (const item of highlightItems) checkItem(item, "亮点", add, warnings);
+  for (const item of highlightItems) checkItem(item, "亮点", add, warnings, strict);
 
   if (itemCount === 0) {
     add(parsed.startLine, "文件", "NO_ITEMS", "没有任何「修复 / 变更 / 新增」条目",
@@ -345,7 +368,7 @@ export function validate(parsed) {
   return { errors, warnings };
 }
 
-function checkItem(item, section, add, warnings) {
+function checkItem(item, section, add, warnings, strict = false) {
   const { text, line } = item;
   const raw = item.raw ?? text;
   const isCommitTitle = COMMIT_PREFIX.test(text);
@@ -392,10 +415,27 @@ function checkItem(item, section, add, warnings) {
     warnings.push({ line, section, code: "SOFT_TECH",
       message: `用了「${soft.join("、")}」，可以考虑换成更日常的说法` });
   }
-  if (!USER_WORDS.some((w) => text.includes(w))) {
-    warnings.push({ line, section, code: "NO_USER_WORD",
-      message: "没看到「以前 / 现在 / 会 / 不再」这类说法，试着从用户会遇到的事写起" });
-  }
+    if (!USER_WORDS.some((w) => text.includes(w))) {
+      // 「问题类」小节必须让用户对上自己的经历：缺对比词直接拦（只在 [Unreleased]）。
+      if (strict && COMPARISON_REQUIRED_SECTIONS.has(section)) {
+        add(line, section, "NO_COMPARISON",
+          "修复 / 优化类条目没写清「以前怎样、现在怎样」",
+          "补一句对比再发版：以前会遇到什么、现在变成什么。纯新增功能放进「新增」小节，那里不要求对比。");
+      } else {
+        warnings.push({ line, section, code: "NO_USER_WORD",
+          message: "没看到「以前 / 现在 / 会 / 不再」这类说法，试着从用户会遇到的事写起" });
+      }
+    }
+    if (strict) {
+      // 「一条多件事」的可测代理：分号分隔两段、或一口气列了好几项。只提醒不拦——
+      // 本仓认可的写法里就有分号长句，硬拦会误伤，所以这里做提醒而非错误。
+      const semis = (text.match(/[；;]/g) || []).length;
+      const dunhao = (text.match(/、/g) || []).length;
+      if ((semis >= 1 && len > 60) || (dunhao >= 3 && len > 50)) {
+        warnings.push({ line, section, code: "POSSIBLY_MULTI_EVENT",
+          message: "这条可能塞了不止一件事（分号 / 多项列举），考虑拆成两条" });
+      }
+    }
 }
 
 function checkUserFacing(text, line, section, add, warnings) {
