@@ -182,7 +182,7 @@ afterEach(() => {
 });
 
 /** 打开手机页。每个用例一个全新的窗口：地址栏、存储、定时器互不干扰。 */
-function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | "bar"; reduceMotion?: boolean; viewTransition?: boolean | 'deferred'; setup?: (bridge: Bridge) => void } = {}): {
+function openPhone(options: { url?: string; token?: string; width?: number; panMode?: "swipe" | "bar"; reduceMotion?: boolean; viewTransition?: boolean | 'deferred'; setup?: (bridge: Bridge) => void } = {}): {
   dom: JSDOM;
   bridge: Bridge;
   viewTransitionCalls: string[];
@@ -219,6 +219,7 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
   // 页面脚本一执行就会发第一个请求：场景要先于它配好。
   options.setup?.(bridge);
   const win = dom.window;
+  if (options.width) Object.defineProperty(win.document.documentElement, 'clientWidth', { configurable: true, value: options.width });
   const viewTransitionCalls: string[] = [];
   const finishViewTransitions: Array<() => void> = [];
   if (options.viewTransition) {
@@ -334,6 +335,10 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
 }
 
 const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+function resizeTablet(dom: JSDOM, width: number) {
+  Object.defineProperty(dom.window.document.documentElement, 'clientWidth', { configurable: true, value: width });
+  dom.window.dispatchEvent(new dom.window.Event('resize'));
+}
 const transcriptCalls = (bridge: Bridge) => bridge.calls.filter((call) => call.path.includes("/transcript"));
 /** 点会话列表里的某一行（按它的名字找）。 */
 async function openSession(dom: JSDOM, label: string) {
@@ -373,6 +378,90 @@ it('单屏升级：顶栏使用原品牌图标，正式页面没有 B 占位或�
   expect(text(dom)).not.toContain('示例数据');
   expect(dom.window.document.querySelector('.mark')).toBeNull();
   expect(dom.window.document.querySelector('.session-list')).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('平板首次进入双栏等待选择，不自动读取任何终端；窄分屏恢复原列表', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, width: 1180, setup: b => { b.sessions = SESSIONS; } });
+  await wait();
+  const doc = dom.window.document;
+  expect(doc.querySelector('#tablet-sessions .session-list')).not.toBeNull();
+  expect(doc.querySelector('.tablet-welcome')?.textContent).toContain('选择一个会话');
+  expect(doc.querySelectorAll('.session-list')).toHaveLength(1);
+  expect(bridge.calls.filter(c => c.path.includes('/terminal'))).toHaveLength(0);
+  const search = doc.querySelector<HTMLInputElement>('[aria-label="搜索手机会话"]')!;
+  search.focus();
+  resizeTablet(dom, 767);
+  expect(doc.querySelector('#tablet-sessions')).toBeNull();
+  expect(doc.querySelector('#app .session-list')).not.toBeNull();
+  expect(doc.querySelector('[aria-label="搜索手机会话"]')).toBe(search);
+  expect(doc.activeElement).toBe(search);
+  resizeTablet(dom, 1024);
+  expect(doc.querySelector('#tablet-sessions [aria-label="搜索手机会话"]')).toBe(search);
+  expect(doc.activeElement).toBe(search);
+  expect(doc.querySelectorAll('.session-list')).toHaveLength(1);
+  resizeTablet(dom, 507);
+  Object.defineProperty(dom.window, 'innerHeight', { configurable: true, value: 400 });
+  resizeTablet(dom, 820);
+  expect(doc.body.classList.contains('tablet-layout')).toBe(true);
+  expect(doc.body.classList.contains('tablet-workspace')).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('平板侧栏搜索在其他会话轮询更新与主栏刷新时保留输入节点和焦点', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, width: 1180, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁');
+  const doc = dom.window.document;
+  const input = doc.querySelector<HTMLInputElement>('#tablet-sessions input')!;
+  input.focus(); input.value = '/srv/app';
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  bridge.sessions = [...SESSIONS, { ...SESSIONS[1], id: 't3', label: '另一个日志会话' }];
+  await wait(100);
+  expect(doc.querySelector('#tablet-sessions input')).toBe(input);
+  expect(doc.activeElement).toBe(input);
+  expect(doc.querySelectorAll('#tablet-sessions button.session')).toHaveLength(2);
+  expect(bridge.calls.some(c => c.path.includes('/sessions/t2/terminal') || c.path.includes('/sessions/t3/terminal'))).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('平板旋转、分屏与收起侧栏只调整布局，不重开会话或丢失草稿和当前标签', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, width: 1180, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁'); await click(dom, '记录');
+  const doc = dom.window.document;
+  const input = doc.querySelector<HTMLTextAreaElement>('.compose-input')!;
+  input.value = '保留平板草稿'; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const frame = doc.querySelector('.message-list');
+  const before = bridge.calls.filter(c => c.path.includes('/terminal')).length;
+  for (const width of [820, 507, 1023, 1024, 1366]) resizeTablet(dom, width);
+  expect(doc.querySelector('.message-list')).toBe(frame);
+  expect(doc.querySelector('.compose-input')).toBe(input);
+  expect(input.value).toBe('保留平板草稿');
+  expect(bridge.calls.filter(c => c.path.includes('/terminal'))).toHaveLength(before);
+  await clickLabel(dom, '切换会话侧栏');
+  expect(doc.querySelector<HTMLElement>('#tablet-sessions')?.hidden).toBe(true);
+  expect(doc.querySelector('.tablet-toggle')?.getAttribute('aria-expanded')).toBe('false');
+  expect(doc.querySelector('.message-list')).toBe(frame);
+  expect(bridge.calls.some(c => /resize|\/input$/.test(c.path))).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('平板侧栏切换会话复用独立草稿并标出当前项，撤权时同时清理侧栏和输入', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, width: 1180, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁');
+  const doc = dom.window.document;
+  const input = doc.querySelector<HTMLTextAreaElement>('.compose-input')!;
+  input.value = '会话一'; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await openSession(dom, '检查服务日志');
+  expect(input.value).toBe('');
+  input.value = '会话二'; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await openSession(dom, '编译 NC 补丁');
+  expect(input.value).toBe('会话一');
+  expect(doc.querySelector('#tablet-sessions [aria-current=true] b')?.textContent).toBe('编译 NC 补丁');
+  bridge.stateStatus = 401; await wait(120);
+  expect(doc.querySelector('#tablet-sessions')).toBeNull();
+  expect(doc.body.classList.contains('tablet-workspace')).toBe(false);
+  expect(doc.querySelector<HTMLElement>('#compose')?.hidden).toBe(true);
+  expect(input.value).toBe('');
   expect(scriptErrors()).toEqual([]);
 });
 

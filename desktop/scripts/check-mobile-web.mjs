@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkTabletWeb } from './check-tablet-web.mjs';
 
 // Only this review harness supplies fixtures. The HTML/CSS/core/app under test are production sources.
 const desktop = fileURLToPath(new URL('../', import.meta.url));
@@ -152,15 +153,16 @@ if (process.argv.includes('--serve')) {
   const require = createRequire(path.join(desktop,'package.json'));
   const runtime = process.env.CCB_PLAYWRIGHT_MODULE || require.resolve('playwright');
   const imported = await import(pathToFileURL(runtime).href);
-  const {chromium} = imported.chromium ? imported : imported.default;
-  const browser = await chromium.launch({executablePath:process.env.CCB_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
-  const context = await browser.newContext({viewport:{width:390,height:844},reducedMotion:'reduce',permissions:['clipboard-read','clipboard-write']});
+  const engines = imported.chromium ? imported : imported.default;
+  const engine = process.env.CCB_ENGINE || 'chromium';
+  const browser = await engines[engine].launch({...(engine==='chromium'?{executablePath:process.env.CCB_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'}:{}),headless:true});
+  const context = await browser.newContext({viewport:{width:390,height:844},hasTouch:true,reducedMotion:'reduce',...(engine==='chromium'?{permissions:['clipboard-read','clipboard-write']}: {})});
   const page = await context.newPage();
   const errors=[],checks=[],fitIssues=[],requests=[];
   let layoutCases=0;
   page.on('pageerror',error=>errors.push(error.stack || error.message));
   page.on('request',request=>{if(!request.url().startsWith(base) && !request.url().startsWith('data:'))requests.push(request.url());});
-  const output = path.join(desktop,'../.impeccable/review/mobile-production');
+  const output = path.join(desktop,'../.impeccable/review/mobile-production'+(engine==='chromium'?'':'-'+engine));
   await mkdir(output,{recursive:true});
   const settle = ()=>page.waitForTimeout(230);
   const open = async (scenario='connected')=>{
@@ -176,25 +178,26 @@ if (process.argv.includes('--serve')) {
     const result = await page.evaluate(()=>{
       const content=document.querySelector('.content'), bounds=content.getBoundingClientRect(), outside=[];
       // `#compose` 是 `position:fixed`、在 `#app` 之外：不把它纳进来，越界与键盘遮挡永远查不出来。
-      for (const element of document.querySelectorAll('.top,.top *,.content *,#compose,#compose *,.exit-dialog[open],.exit-dialog[open] *,.p1-dialog[open],.p1-dialog[open] *,.p1-reading-tools,.p1-reading-tools *,.p2-toast,.p2-toast *')) {
+      for (const element of document.querySelectorAll('.top,.top *,.content *,#compose,#compose *,.tablet-sidebar,.tablet-sidebar *,.exit-dialog[open],.exit-dialog[open] *,.p1-dialog[open],.p1-dialog[open] *,.p1-reading-tools,.p1-reading-tools *,.p2-toast,.p2-toast *')) {
         if(element.closest('svg') || !element.getClientRects().length)continue;
         // 列表独立滚动；连接设置的全部控件须同时显示。
-        const list=element.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.commands-list,.quickscroll,.keypad,.compose-input,.p1-body,.p2-body');
+        const list=element.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.commands-list,.quickscroll,.keypad,.compose-input,.p1-body,.p2-body,.device-details');
         if(list && element !== list)continue;
         const r=element.getBoundingClientRect();
         if(!r.width || !r.height || getComputedStyle(element).visibility === 'hidden')continue;
-        const limit=element.closest('.top,.exit-dialog,#compose,.p1-dialog,.p1-reading-tools,.p2-toast') ? {top:0,left:0,bottom:innerHeight,right:innerWidth} : bounds;
+        const side=element.closest('.tablet-sidebar');
+        const limit=side ? side.getBoundingClientRect() : element.closest('.top,.exit-dialog,#compose,.p1-dialog,.p1-reading-tools,.p2-toast') ? {top:0,left:0,bottom:innerHeight,right:innerWidth} : bounds;
         if(r.top<limit.top-1 || r.bottom>limit.bottom+1 || r.left<limit.left-1 || r.right>limit.right+1)outside.push({tag:element.tagName,class:typeof element.className==='string'?element.className:'',text:element.textContent.slice(0,40),rect:{top:r.top,bottom:r.bottom,left:r.left,right:r.right},limit:{top:limit.top,bottom:limit.bottom,left:limit.left,right:limit.right}});
       }
-      const scroll=[...document.querySelectorAll('body *')].filter(e=>e.getClientRects().length && !e.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.commands-list,.quickscroll,.keypad,.compose-input,.p1-body,.p2-body') && /auto|scroll/.test(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+1).map(e=>e.className);
+      const scroll=[...document.querySelectorAll('body *')].filter(e=>e.getClientRects().length && !e.closest('.session-list,.message-list,.approval-detail-list,.terminal-frame,.commands-list,.quickscroll,.keypad,.compose-input,.p1-body,.p2-body,.device-details') && /auto|scroll/.test(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+1).map(e=>e.className);
       const clipped=[...document.querySelectorAll('.device-page')].filter(e=>e.scrollHeight>e.clientHeight+1).map(e=>({height:e.clientHeight,content:e.scrollHeight}));
-      const details=[...document.querySelectorAll('.device-details')].filter(e=>e.scrollHeight>e.clientHeight+1).map(e=>({height:e.clientHeight,content:e.scrollHeight}));
+      const details=[...document.querySelectorAll('.device-details')].filter(e=>getComputedStyle(e).overflowY!=='auto' && e.scrollHeight>e.clientHeight+1).map(e=>({height:e.clientHeight,content:e.scrollHeight}));
       return {outside,scroll,clipped,details,body:document.documentElement.scrollHeight<=innerHeight+1,width:document.documentElement.scrollWidth<=innerWidth+1,content:content.scrollHeight<=content.clientHeight+1};
     });
     if(result.outside.length || result.scroll.length || result.clipped.length || result.details.length || !result.body || !result.width || !result.content)fitIssues.push({name,viewport:page.viewportSize(),...result});
   };
   try {
-    if(!process.argv.includes('--appearance-only')) {
+    if(!process.argv.includes('--appearance-only') && !process.argv.includes('--tablet-only')) {
     await open('pair');
     assert.equal(await page.getByAltText('CC Bridge',{exact:true}).getAttribute('src'),icon);
     await fit('pair');await capture('phone-pair');
@@ -422,6 +425,7 @@ if (process.argv.includes('--serve')) {
     checks.push('跨会话迟到滚轮响应不清新会话的在途标志，不并发第二条');
 
     }
+    if(!process.argv.includes('--tablet-only')) {
     // The terminal tools run against production sources; only transport and SSH output are simulated.
     await page.setViewportSize({width:390,height:844});await open('idle');
     await page.evaluate(()=>{window.ccbFixture.screen={seq:9,full:true,cols:40,rows:3,changed:[0,1,2],lines:{0:[[0,'$ service status',-1,-1,0]],1:[[0,'error: database unavailable',-1,-1,0]],2:[[0,'check logs',-1,-1,0]]},defaultFg:'#edf1f9',defaultBg:'#111722'};});
@@ -608,7 +612,10 @@ if (process.argv.includes('--serve')) {
       if(width===390)await capture('phone-p2-reminders-'+colorScheme);await click('关闭提醒');
     }
     checks.push('P2深浅主题×320竖屏/390短屏/667横屏，长提醒列表单独滚动、标题关闭固定、通知设置可达');
+    }
 
+    if(!process.argv.includes('--appearance-only')) await checkTabletWeb({page,open,session,click,fit,capture,checks,settle});
+    if(!process.argv.includes('--tablet-only')) {
     // Exercise the real settings rather than injecting root attributes: persistence and CSS must agree.
     await page.setViewportSize({width:390,height:844});await page.emulateMedia({colorScheme:'light'});
     const appearances=[];
@@ -677,6 +684,7 @@ if (process.argv.includes('--serve')) {
     });
     assert.equal(workerState.scriptURL,base+'mobile-notifications-sw.js');assert.equal(workerState.scope,base);await workerPage.close();
     checks.push('P2真实service worker在生产CSP与JS路由下注册并激活，无系统通知权限申请');
+    }
     assert.deepEqual(errors,[],'browser script errors');assert.deepEqual(requests,[],'unexpected external requests');
     assert.deepEqual(fitIssues,[],'layout bounds or scroll ownership errors');
     console.log(JSON.stringify({passed:true,groups:checks.length,checks,layoutCases,output},null,2));
@@ -684,7 +692,7 @@ if (process.argv.includes('--serve')) {
     console.error('FAILED: mobile browser acceptance',error.message);
     await capture('failed');throw error;
   } finally {
-    await writeFile(path.join(output,'report.json'),JSON.stringify({source:'production mobile web with isolated simulated API',checks,layoutCases,errors,requests,fitIssues},null,2));
+    await writeFile(path.join(output,'report.json'),JSON.stringify({source:'production mobile web with isolated simulated API',engine,checks,layoutCases,errors,requests,fitIssues},null,2));
     await browser.close();await new Promise(resolve=>server.close(resolve));
   }
 }

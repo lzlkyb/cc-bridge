@@ -78,7 +78,9 @@
         }
       }).then(function () { if (trigger.isConnected) trigger.disabled = !canWrite(); });
     }
-    function newSession() {
+    function newSession(event) {
+      // Safari does not focus a button on pointer activation; retain the real opener.
+      if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
       var host = open("新建终端会话"), token = state.token; note(host, "正在读取电脑保存的连接…");
       api.connections().then(function (result) {
         if (!host.isConnected || state.token !== token) return;
@@ -144,7 +146,8 @@
       host.appendChild(button("恢复默认字号", function () { update(0); }));
       host.appendChild(el("p", { class: "note", text: "仅调整手机阅读大小，不改变电脑终端行列。" }));
     }
-    function menu() {
+    function menu(event) {
+      if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
       var session = env.currentSession(); if (!session) return;
       var host = open("会话工具"), writable = canWrite();
       host.appendChild(button("查看文件", files, !session.connected || state.offline));

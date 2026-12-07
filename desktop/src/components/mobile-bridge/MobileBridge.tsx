@@ -17,7 +17,7 @@ const MobileQuickPanel = lazy(() => import("./MobileQuickPanel").then((module) =
 export function MobileBridge({ collapsed }: { collapsed: boolean }) {
   const [surface, setSurface] = useState<"quick" | "drawer" | null>(null);
   const [closing, setClosing] = useState(false);
-  const closeTimer = useRef<ReturnType<typeof setTimeout>>();
+  const closeTimer = useRef<number>();
   const [drawerTab, setDrawerTab] = useState<MobileDrawerTab>("devices");
   const trigger = useRef<HTMLButtonElement>(null);
   const { status, error, refresh, setStatus } = useMobileBridge(surface !== null && !closing);

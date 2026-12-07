@@ -137,6 +137,9 @@
   var activeViewTransition = null;
   var motionRevision = 0;
   var terminalTabNavigation = false;
+  var tabletSidebar = null;
+  var tabletSidebarCollapsed = false;
+  var tabletWindowKnown = false;
 
   function freshInput() {
     return { text: "", revision: 0, sending: false, error: "", sent: "", operationId: "", action: "" };
@@ -460,6 +463,9 @@
     options = options || {};
     return el("header", { class: "top" }, [
       el("div", { class: "who" }, [
+        el("button", { type: "button", class: "tablet-toggle", "aria-label": "切换会话侧栏", "aria-expanded": tabletSidebarCollapsed ? "false" : "true", "aria-controls": "tablet-sessions", onClick: function () {
+          tabletSidebarCollapsed = !tabletSidebarCollapsed; syncTabletWorkspace(); measureCompose();
+        } }, [icon("terminal", 20)]),
         options.back ? el("button", { type: "button", class: "back", "aria-label": options.backLabel || "返回", "data-focus": "back", onClick: options.back }, [icon("chevronLeft", 22)]) : null,
         el("img", { class: "brand", src: document.querySelector('link[rel="icon"]').getAttribute("href"), width: 32, height: 32, alt: "CC Bridge" }),
         el("b", { title: options.title || "CC Bridge", text: options.title || "CC Bridge" })
@@ -584,7 +590,7 @@
     var info = C.sessionState(session);
     // 标签名通常就是机器名（同机多开时才是「公司 2」），再写一遍机器名只剩噪音。
     var machine = session.server && session.label.indexOf(session.server) !== 0 ? el("small", { text: session.server }) : null;
-    return el("button", { type: "button", class: "session", "data-focus": "session:" + session.id, onClick: function () { openSession(session.id, false, state.filter === "pending"); } }, [
+    return el("button", { type: "button", class: "session", "aria-current": session.id === state.sessionId ? "true" : null, "data-focus": "session:" + session.id, onClick: function () { openSession(session.id, false, state.filter === "pending"); } }, [
       el("span", { class: "session-symbol" }, [icon("terminal", 21)]), el("span", { class: "grow" }, [
         sessionHeading(session), machine, session.cwd ? el("code", { text: session.cwd }) : null,
         info.text ? el("span", { class: "state " + info.tone, text: info.text }) : null
@@ -601,7 +607,8 @@
     });
   }
   function updateSessionList() {
-    var list = root.querySelector(".session-list");
+    var host = sessionListHost();
+    var list = host && host.querySelector(".session-list");
     if (!list) return;
     var focused = document.activeElement;
     var focusKey = list.contains(focused) ? focused.getAttribute("data-focus") : "";
@@ -613,11 +620,11 @@
       var targets = list.querySelectorAll("[data-focus]");
       for (var j = 0; j < targets.length; j++) if (targets[j].getAttribute("data-focus") === focusKey) targets[j].focus({ preventScroll: true });
     }
-    var count = root.querySelector(".session-count");
+    var count = host.querySelector(".session-count");
     count.textContent = (state.computer || "我的电脑") + " · " + state.sessions.length + " 个";
-    var create = root.querySelector(".p1-create");
+    var create = host.querySelector(".p1-create");
     if (create) create.disabled = state.offline || (state.device || {}).permission !== "approve";
-    var filters = root.querySelectorAll(".session-filters button");
+    var filters = host.querySelectorAll(".session-filters button");
     var totals = [state.sessions.length, state.sessions.filter(awaitingPermission).length, state.sessions.filter(function (session) { return session.connected && session.agent && session.agent.state === "working"; }).length];
     for (var i = 0; i < filters.length; i++) {
       filters[i].setAttribute("aria-pressed", filters[i].dataset.filter === state.filter ? "true" : "false");
@@ -692,25 +699,76 @@
     );
   }
 
+  function sessionListHost() {
+    return root.querySelector(".sessions-page") || (tabletSidebar && tabletSidebar.querySelector(".sessions-page"));
+  }
+
+  function sessionsPanel() {
+    var input = el("input", { type: "search", placeholder: "搜索对话名、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
+    input.value = state.search;
+    var filters = [{ value: "all", label: "全部", aria: "筛选全部会话" }, { value: "pending", label: "待审批", aria: "筛选待审批会话" }, { value: "running", label: "进行中", aria: "筛选进行中会话" }].map(function (item) {
+      return el("button", { type: "button", "data-filter": item.value, "data-focus": "filter:" + item.value, "aria-label": item.aria, "aria-pressed": state.filter === item.value ? "true" : "false", onClick: function () { state.filter = item.value; updateSessionList(); } }, [item.label, el("span", { text: "0" })]);
+    });
+    return el("div", { class: "sessions-page" }, [offlineBanner(), el("div", { class: "section" }, [el("h1", { text: "会话" }), el("small", { class: "session-count" }), el("button", { type: "button", class: "p1-create", "aria-label": "新建终端会话", text: "新建", disabled: state.offline || (state.device || {}).permission !== "approve", onClick: p1.newSession })]), el("label", { class: "search" }, [icon("search", 19), input]), el("div", { class: "session-filters", role: "group", "aria-label": "筛选会话" }, filters), el("div", { class: "session-list", "aria-label": "会话列表", tabindex: 0 })]);
+  }
+
+  // Keep the sidebar outside the polled screen: rebuilding it would interrupt search/IME.
+  function moveSessionsPanel(parent, panel) {
+    var focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    parent.replaceChildren(panel);
+    // Reparenting a connected input can blur it on Safari during split-view changes.
+    if (focused) focused.focus({ preventScroll: true });
+  }
+
+  function syncTabletWorkspace() {
+    var width = document.documentElement.clientWidth;
+    // A landscape phone can be 844px wide. Remember a full tablet viewport so
+    // widening a narrow split while the keyboard is open still restores tablet UI.
+    tabletWindowKnown = tabletWindowKnown || width >= 768 && Math.max(document.documentElement.clientHeight, window.innerHeight) > 500;
+    var tabletLayout = width >= 768 && tabletWindowKnown;
+    document.body.classList.toggle("tablet-layout", tabletLayout);
+    var wide = tabletLayout && width >= 1024;
+    var active = !!state.token && (state.view === "app" || state.view === "session");
+    var reading = document.body.classList.contains("mobile-reading");
+    var panel = root.querySelector(".sessions-page");
+    if (wide && active) {
+      if (!tabletSidebar) {
+        tabletSidebar = el("aside", { id: "tablet-sessions", class: "tablet-sidebar", "aria-label": "会话导航" });
+        document.body.appendChild(tabletSidebar);
+      }
+      if (panel) {
+        moveSessionsPanel(tabletSidebar, panel);
+        root.querySelector(".content").appendChild(el("div", { class: "state-screen tablet-welcome" }, [symbol("terminal"), el("h1", { text: "选择一个会话" }), el("p", { text: "从会话列表打开终端、查看记录或处理审批。" })]));
+      } else if (!tabletSidebar.firstChild) tabletSidebar.appendChild(sessionsPanel());
+    } else if (tabletSidebar) {
+      if (active && state.view === "app" && !panel) moveSessionsPanel(root.querySelector(".content"), tabletSidebar.firstChild);
+      tabletSidebar.remove(); tabletSidebar = null;
+    }
+    document.body.classList.toggle("tablet-workspace", wide && active);
+    document.body.classList.toggle("tablet-sidebar-collapsed", tabletSidebarCollapsed);
+    if (tabletSidebar) tabletSidebar.hidden = tabletSidebarCollapsed || reading;
+    var toggle = root.querySelector(".tablet-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", String(!tabletSidebarCollapsed));
+    if (tabletSidebar) {
+      tabletSidebar.querySelector(".offline-banner").hidden = !state.offline;
+      updateSessionList();
+    }
+  }
+
   function viewApp() {
     var fingerprint = JSON.stringify([state.offline, state.entry, state.computer, (state.device || {}).permission, state.sessions]);
     // A poll must not recreate the focused search input or dismiss the phone keyboard.
-    if (state.view === "app" && root.querySelector(".session-list")) {
+    if (state.view === "app" && sessionListHost()) {
       if (state.painted === fingerprint) return;
       state.painted = fingerprint;
       var header = root.querySelector(".top");
       var headerFocused = header.contains(document.activeElement);
       header.replaceWith(top());
       if (headerFocused) root.querySelector(".connection-status").focus({ preventScroll: true });
-      var banner = root.querySelector(".offline-banner"); banner.hidden = !state.offline;
+      sessionListHost().querySelector(".offline-banner").hidden = !state.offline;
       updateSessionList(); return;
     }
-    var input = el("input", { type: "search", placeholder: "搜索对话名、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
-    input.value = state.search;
-    var filters = [{ value: "all", label: "全部", aria: "筛选全部会话" }, { value: "pending", label: "待审批", aria: "筛选待审批会话" }, { value: "running", label: "进行中", aria: "筛选进行中会话" }].map(function (item) {
-      return el("button", { type: "button", "data-filter": item.value, "data-focus": "filter:" + item.value, "aria-label": item.aria, "aria-pressed": state.filter === item.value ? "true" : "false", onClick: function () { state.filter = item.value; updateSessionList(); } }, [item.label, el("span", { text: "0" })]);
-    });
-    show(screen([top(), el("div", { class: "sessions-page" }, [offlineBanner(), el("div", { class: "section" }, [el("h1", { text: "会话" }), el("small", { class: "session-count" }), el("button", { type: "button", class: "p1-create", "aria-label": "新建终端会话", text: "新建", disabled: state.offline || (state.device || {}).permission !== "approve", onClick: p1.newSession })]), el("label", { class: "search" }, [icon("search", 19), input]), el("div", { class: "session-filters", role: "group", "aria-label": "筛选会话" }, filters), el("div", { class: "session-list", "aria-label": "会话列表", tabindex: 0 })])]), "app", fingerprint);
+    show(screen([top(), sessionsPanel()]), "app", fingerprint);
     updateSessionList();
     rememberRoute(false);
   }
@@ -1780,6 +1838,7 @@
    * 只在内容真的变了才碰 DOM：每次打字都重设 value 会把光标顶到末尾。
    */
   function syncCompose() {
+    syncTabletWorkspace();
     var session = currentSession();
     var visible = !!session && state.view === "session" && !!state.token && !(p1 && p1.reading());
     if (composeRoot.hidden === visible) composeRoot.hidden = !visible;
@@ -1951,6 +2010,12 @@
 
   /** 量一次输入条高度，给 `.screen` 留出物理空间。键盘弹出/收起时高度会变，所以不写死。 */
   function measureCompose() {
+    var workspace = root.querySelector(".screen");
+    if (workspace) {
+      var bounds = workspace.getBoundingClientRect();
+      document.documentElement.style.setProperty("--workspace-left", bounds.left + "px");
+      document.documentElement.style.setProperty("--workspace-width", bounds.width + "px");
+    }
     if (!composeRoot || composeRoot.hidden) return;
     var height = Math.round(composeRoot.offsetHeight);
     // 上面再留一点空隙，否则最后一行内容贴着边框。
@@ -2646,6 +2711,7 @@
 
   /** 重画当前页面；内容没变时 show() 会直接跳过。 */
   function paint() {
+    if (tabletSidebar) updateSessionList();
     if (state.view === "app") viewApp();
     else if (state.view === "session") viewSession();
     else if (state.view === "device") viewDevice();
@@ -2793,6 +2859,7 @@
   }
 
   // Use the visual viewport so a mobile toolbar or keyboard never pushes controls below the screen.
+  window.addEventListener("resize", function () { syncTabletWorkspace(); measureCompose(); });
   if (window.visualViewport) {
     var viewport = window.visualViewport;
     var fitViewport = function () {
