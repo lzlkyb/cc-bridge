@@ -501,13 +501,14 @@ pub async fn mobile_open_firewall(state: State<'_, Arc<AppState>>) -> Result<Mob
         .map_err(|e| format!("开放防火墙端口任务异常：{e}"))?;
         applied?;
         state.mobile.refresh_firewall(&state).await;
+        Ok(state.mobile.snapshot(&state).await)
     }
     #[cfg(not(windows))]
     {
         // macOS 的防火墙按应用放行，没有按端口的规则可写。界面据此不提供这个动作。
-        return Err("这个系统不需要按端口放行".into());
+        let _ = &state;
+        Err("这个系统不需要按端口放行".into())
     }
-    Ok(state.mobile.snapshot(&state).await)
 }
 
 /// 导入配置后的运行时同步：入口开着时按新设置重起（「允许同一网络直连」可能变了）。
