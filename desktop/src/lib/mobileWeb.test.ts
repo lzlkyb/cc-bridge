@@ -602,7 +602,7 @@ it('工作中可以浏览命令但不能填入；按键板的收起按钮始终�
   expect(keypad.dataset.motionState, '先进入离场状态').toBe('leaving');
   await wait(240);
   expect(keypad.hidden, '离场动画结束后收起').toBe(true);
-  expect(dom.window.document.querySelector<HTMLElement>('.compose-quick')?.hidden).toBe(false);
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-quick')?.hidden).toBe(true);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -1560,7 +1560,7 @@ it('连续外接键盘输入合并画面请求，不按字符消耗读取预算'
   expect(scriptErrors()).toEqual([]);
 });
 
-it('终端行数变化替换画面节点后恢复焦点，外接键盘能继续写入新画面', async () => {
+it('终端行数变化保留滚动容器与焦点，外接键盘能继续写入新画面', async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
   await wait();await openSession(dom, '静默终端');
   const doc = dom.window.document;
@@ -1571,7 +1571,7 @@ it('终端行数变化替换画面节点后恢复焦点，外接键盘能继续�
   } });
   keyboard(dom, oldFrame, 'x');await wait(850);
   const newFrame = doc.querySelector<HTMLElement>('.terminal-frame')!;
-  expect(newFrame).not.toBe(oldFrame);
+  expect(newFrame).toBe(oldFrame);
   expect(newFrame.querySelectorAll('.term-line')).toHaveLength(3);
   expect(newFrame.textContent).toContain('改变行数后的第三行');
   expect(doc.activeElement).toBe(newFrame);
@@ -2014,45 +2014,34 @@ it("翻页偏好：认不得的值一律回落到手势", () => {
 });
 
 /** 点设置页里的翻页选项（按钮里是 `b` + `small`，不是纯文字）。返回那个按钮供断言。 */
-async function clickPanChoice(dom: JSDOM, title: string) {
-  const button = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>(".pan-choices > button")).find(
-    (candidate) => candidate.querySelector("b")?.textContent === title
-  );
-  if (!button) throw new Error(`找不到翻页选项「${title}」`);
-  button.click();
-  await wait();
-  return button;
+async function remoteTools(dom: JSDOM) {
+  await clickLabel(dom, '更多会话操作'); await clickLabel(dom, '远端翻页');
 }
 
-it("默认手势；在「当前连接」里切成工具条后，画面下方出现按钮条且记在本机", async () => {
-  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  // 默认是手势：没有按钮条，说明文字讲的是滑动。
-  expect(dom.window.document.querySelector(".term-bar")).toBeNull();
-  expect(text(dom)).toContain("上下滑动翻远端画面");
+it('默认只保留一行输入；输入时展开工具，主动收起保留草稿，发送成功后收起', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const doc = dom.window.document, quick = doc.querySelector<HTMLElement>('.compose-quick')!;
+  expect(quick.hidden).toBe(true);
+  expect(doc.querySelector('.terminal-top')).toBeNull();
+  expect(doc.querySelector('.terminal-pan-note')).toBeNull();
+  composeField(dom).focus(); await type(dom, '保留这段草稿');
+  expect(quick.hidden).toBe(false);
+  await clickLabel(dom, '收起输入');
+  expect(quick.hidden).toBe(true); expect(composeField(dom).value).toBe('保留这段草稿');
+  composeSend(dom).click(); await wait();
+  expect(quick.hidden).toBe(true); expect(composeField(dom).value).toBe('');
+  expect(doc.activeElement).not.toBe(composeField(dom));
+  expect(bridge.calls.filter(c => c.path.endsWith('/input'))).toHaveLength(1);
+  expect(scriptErrors()).toEqual([]);
+});
 
-  await clickLabel(dom, "返回会话列表");
-  await clickLabel(dom, "查看当前连接");
-  expect(text(dom)).toContain("画面翻页");
-  await clickPanChoice(dom, "工具条");
-  expect(dom.window.localStorage.getItem("ccBridge.mobilePanMode")).toBe("bar");
-  // 选中的那一项要立刻变成按下态：设置页的指纹里必须带上 panMode，否则
-  // 轮询重画时会拿旧指纹判「没变」，按钮停在未选中。切换会重画整页，
-  // 所以要按新 DOM 重新查一次，不能拿切换前那个按钮断言。
-  const pressed = Array.from(dom.window.document.querySelectorAll(".pan-choices > button")).find(
-    (candidate) => candidate.querySelector("b")?.textContent === "工具条"
-  );
-  expect(pressed?.getAttribute("aria-pressed")).toBe("true");
-
-  // 回到画面页：这次该有按钮条。会话页的 `show()` 用指纹判「内容变没变」，
-  // 翻页方式必须进指纹，否则这里会停在切设置之前的那一屏。
-  await clickLabel(dom, "返回会话列表");
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  expect(dom.window.document.querySelector(".term-bar")).not.toBeNull();
-  expect(text(dom)).toContain("会同时移动电脑上的画面");
+it('旧手机翻页偏好不再恢复远端手势或常驻工具条，连接设置无需选择翻页模式', async () => {
+  const { dom } = openPhone({ token: TOKEN, panMode: 'bar', setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁');
+  expect(dom.window.document.querySelector('.term-bar')).toBeNull();
+  await clickLabel(dom, '查看当前连接');
+  expect(dom.window.document.querySelector('.pan-setting')).toBeNull();
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -2067,15 +2056,16 @@ const wheelCalls = (bridge: Bridge) =>
   bridge.calls.filter((call) => call.path.endsWith("/wheel")).map((call) => call.body);
 const lastWheel = (bridge: Bridge) => wheelCalls(bridge).slice(-1)[0] as { direction: number; steps: number } | undefined;
 
-it("工具条：点上翻/下翻各发一次滚轮，方向与格数都对", async () => {
+it("显式远端翻页：点上翻/下翻各发一次滚轮，方向与格数都对", async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, panMode: "bar", setup: (b) => { b.sessions = SESSIONS; } });
   await wait();
   await openSession(dom, "编译 NC 补丁");
   await click(dom, "画面");
-  await click(dom, "↑ 上翻");
+  await remoteTools(dom);
+  await clickLabel(dom, "向远端画面上翻");
   await wait(200);
   expect(lastWheel(bridge)).toMatchObject({ direction: -1 });
-  await click(dom, "↓ 下翻");
+  await clickLabel(dom, "向远端画面下翻");
   await wait(200);
   expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
   // 合并后的格数只能在 1..8 之间（与 Rust 的 `clamp(1, 8)` 一致）。
@@ -2098,7 +2088,8 @@ it("🔴 滚轮的响应就是画面：请求带 since，回来直接画，不�
   await wait();
   await openSession(dom, "重构导出模块");
   await click(dom, "画面");
-  await click(dom, "↓ 下翻");
+  await remoteTools(dom);
+  await clickLabel(dom, "向远端画面下翻");
   await wait(80);
 
   // 请求体带上手里那一帧的编号：服务端据此只回增量，手机也能把响应直接当帧用。
@@ -2109,112 +2100,52 @@ it("🔴 滚轮的响应就是画面：请求带 since，回来直接画，不�
   expect(scriptErrors()).toEqual([]);
 });
 
-it("🔴 手指一动画面就动：本地预测最多领先 3 行，不等网络", async () => {
-  // 画面本身只有 2 行，所以每行按兜底行高 16px 算——判据是「行数」而不是像素值。
-  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  const frame = dom.window.document.querySelector<HTMLElement>(".terminal-frame")!;
-  const shift = frame.querySelector<HTMLElement>(".term-shift")!;
-  expect(shift).not.toBeNull();
-  expect(shift.style.transform).toBe("");
-
-  // 第一次移动只判方向（阈值 10px），画面这时候还不该动。
-  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
-  expect(shift.style.transform).toBe("");
-
-  // 够一格（28px）就立刻平移一行——此时一条请求都还没回来。
-  // 手指是往下走的：自然滚动里内容跟着手指下移（看到更早的内容 = 上翻），
-  // 与 `swipeIntent(down=true) === -1` 同一套约定。
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
-  expect(shift.style.transform).toBe("translateY(16.0px)");
-
-  // 一路滑到底：领先量卡在 LEAD_MAX(3) 行，再多就只在攒格数，画面不再往下顶
-  // （否则边缘会露出一大片还没回来的空白）。
-  for (let y = 420; y <= 700; y += 40) frame.dispatchEvent(touchEvent(dom, "touchmove", 100, y));
-  expect(shift.style.transform).toBe("translateY(48.0px)");
-
-  // 攒下的格数确实发出去了（单在途串行，第一条已经走完回来了）。
-  await wait(80);
-  expect(wheelCalls(bridge).length).toBeGreaterThanOrEqual(1);
+it('上下与左右滑动始终交给浏览器；到顶部底部也不发远端滚轮，不移动预测层', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  for (const [x,y] of [[100,300],[100,380],[100,200],[220,205]]) {
+    frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+    const event = touchEvent(dom, 'touchmove', x, y); frame.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    frame.dispatchEvent(touchEvent(dom, 'touchend', x, y));
+  }
+  await wait(100);
+  expect(wheelCalls(bridge)).toHaveLength(0);
+  expect(frame.querySelector<HTMLElement>('.term-shift')?.style.transform).toBe('');
   expect(scriptErrors()).toEqual([]);
 });
 
-it("🔴 结果回来就把预测位移归零；远端把这一滚丢了就缓动收回", async () => {
-  const after = { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, "> 已滚动三行", -1, -1, 0]] } };
-  const { dom } = openPhone({
-    token: TOKEN,
-    panMode: "bar",
-    setup: (b) => { b.sessions = IDLE_SESSIONS; b.wheel = { status: 200, body: after }; }
-  });
-  await wait();
-  await openSession(dom, "重构导出模块");
-  await click(dom, "画面");
-  const frame = dom.window.document.querySelector<HTMLElement>(".terminal-frame")!;
-  const shift = frame.querySelector<HTMLElement>(".term-shift")!;
-
-  // 同步点击：`click()` 自带 60ms 等待，而滚轮现在即发即回，等回来时新帧已经把
-  // 领先位移收掉了。要看「结果回来之前」的那一下，必须在同一个宏任务里断言。
-  const down = buttons(dom).find((b) => b.textContent === "↓ 下翻");
-  down?.click();
-  // 工具条一次翻 3 格 ⇒ 领先量顶到上限 3 行（下翻 = 内容上移，负值）。
-  expect(shift.style.transform).toBe("translateY(-48.0px)");
-  await wait(80);
-  // 新内容已经含了这一滚的结果：位移瞬间归零，视觉上无缝（不是先闪一下再滑回）。
-  expect(shift.style.transform).toBe("");
-
-  // 远端丢弃（普通屏、没开鼠标追踪）：只能把位移收回去，但要有过渡，别弹。
-  const dropped = openPhone({
-    token: TOKEN,
-    panMode: "bar",
-    setup: (b) => { b.sessions = IDLE_SESSIONS; b.wheel = { status: 200, body: { seq: 7, unchanged: true, forwarded: true } }; }
-  });
-  await wait();
-  await openSession(dropped.dom, "重构导出模块");
-  await click(dropped.dom, "画面");
-  const shift2 = dropped.dom.window.document.querySelector<HTMLElement>(".term-shift")!;
-  const down2 = buttons(dropped.dom).find((b) => b.textContent === "↓ 下翻");
-  down2?.click();
-  expect(shift2.style.transform).toBe("translateY(-48.0px)");
-  await wait(80);
-  expect(shift2.style.transform).toBe("");
+it('本地回看冻结内容和位置，后台新帧只提示；状态重画也不替换为新内容，返回实时才显示', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  await wait(); await openSession(dom, '静默终端');
+  const doc = dom.window.document, frame = doc.querySelector<HTMLElement>('.terminal-frame')!;
+  frame.focus(); keyboard(dom, frame, 'x');
+  Object.defineProperties(frame, { clientHeight: { value: 300 }, scrollHeight: { value: 1000 } });
+  frame.scrollTop = 200; frame.dispatchEvent(new dom.window.Event('scroll')); await wait(30);
+  const before = frame.textContent;
+  bridge.terminal = () => ({ status: 200, body: { ...SCREEN, seq: 8, full: true, changed: [0,1], lines: {0:[[0,'新的实时内容',-1,-1,0]],1:[]} } });
+  await wait(850);
+  expect(frame.textContent).toBe(before); expect(frame.scrollTop).toBe(200);
+  expect(doc.querySelector('.reader-latest')?.textContent).toContain('有新画面');
+  bridge.sessions = [{ ...SILENT_SESSIONS[0], title: '回看中的新标题' }]; await wait(100);
+  expect(doc.querySelector('.who b')?.textContent).toBe('回看中的新标题');
+  expect(doc.querySelector('.reader-current')?.textContent).not.toContain('新的实时内容');
+  await clickLabel(dom, '返回实时画面');
+  expect(doc.querySelector('.reader-current')?.textContent).toContain('新的实时内容');
+  expect(doc.querySelector<HTMLButtonElement>('.reader-latest')?.hidden).toBe(true);
   expect(scriptErrors()).toEqual([]);
 });
 
-it("手势：手指下滑发上翻，上滑发下翻；横滑不拦", async () => {
-  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  const frame = dom.window.document.querySelector(".terminal-frame")!;
-
-  // 下滑：第一次移动只判方向，第二次才够一格（阈值 10px、格距 28px）。
-  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
-  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 380));
-  await wait(200);
-  expect(lastWheel(bridge)).toMatchObject({ direction: -1 });
-
-  // 上滑：方向反过来。
-  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 380));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 300));
-  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 300));
-  await wait(200);
-  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
-
-  // 横滑（想看长行右边）一条滚轮都不该发。
-  const before = wheelCalls(bridge).length;
-  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 160, 310));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 220, 312));
-  frame.dispatchEvent(touchEvent(dom, "touchend", 220, 312));
-  await wait(200);
-  expect(wheelCalls(bridge).length).toBe(before);
-  expect(scriptErrors()).toEqual([]);
+it('普通正文可按手机宽度折行；表格、代码缩进与光标行保留列结构，冻结副本不受后续增量影响', () => {
+  const { dom } = openPhone();
+  const c = coreOf(dom) as MobileCore & { copyTerminal(v: TerminalView): TerminalView; isWideTerminalRow(t: string, cursor?: boolean): boolean };
+  expect(c.isWideTerminalRow('普通的终端说明文字')).toBe(false);
+  for (const text of ['│ 位置 │ 用途 │','NAME    STATUS','    return value;','+------+-----+']) expect(c.isWideTerminalRow(text)).toBe(true);
+  expect(c.isWideTerminalRow('输入',true)).toBe(true);
+  const live = c.emptyTerminal(); c.applyFrame(live, SCREEN); const frozen = c.copyTerminal(live);
+  c.applyFrame(live, { ...SCREEN, seq: 8, changed: [0], lines: {0:[[0,'已变化',-1,-1,0]]} });
+  expect(c.lineText(frozen.lines[0])).toBe('$ claude'); expect(c.lineText(live.lines[0])).toBe('已变化');
 });
 
 /** 一屏历史：`n` 号，两行内容，行文本带 `tag` 便于断言翻到的是哪一屏。 */
@@ -2273,7 +2204,7 @@ it('历史搜索命中精确打开那一屏，已淘汰画面显示原因而不�
   await wait();await openSession(dom, '重构导出模块');
   await searchPhone(dom, '独有错误', 'screen');
   expect(historyCalls(bridge)).toContain('/api/sessions/t3/history?n=9');
-  expect(dom.window.document.querySelector('.history-bar')).not.toBeNull();
+  expect(dom.window.document.querySelector('[data-snap="9"]')).not.toBeNull();
   expect(dom.window.document.querySelector('.terminal-frame')?.textContent).toContain('独有错误');
   expect(dom.window.document.querySelector('.terminal-search')).not.toBeNull();
   bridge.history = () => ({ status: 404, body: { error: 'history-unavailable', message: '这屏历史已经淘汰' } });
@@ -2314,125 +2245,155 @@ const lastHistory = (bridge: Bridge) => {
   return calls[calls.length - 1] ?? "";
 };
 
-/** 翻开历史：画面页 → 「看历史」。 */
-async function openHistoryView(dom: JSDOM) {
-  await click(dom, "看历史");
-  await wait();
-}
-
-it("历史：先给最新一屏，「更早」带上一屏的编号，「更晚」走手里缓存不再请求", async () => {
-  const { dom, bridge } = openPhone({
-    token: TOKEN,
-    setup: (b) => {
-      b.sessions = SESSIONS;
-      // 3 号是最新，2 号更早。`more` 跟着给：问最新时说「还有更旧的」。
-      b.history = (_id, before) => {
-        if (!before) return { status: 200, body: { snaps: [historySnap(3, "c")], more: true } };
-        if (before === "3") return { status: 200, body: { snaps: [historySnap(2, "b")], more: true } };
-        return { status: 200, body: { snaps: [], more: false } };
-      };
-    }
-  });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  await openHistoryView(dom);
-
-  // 进入历史：拿到最新一屏（3 号）。
-  expect(lastHistory(bridge)).not.toContain("before=");
-  expect(text(dom)).toContain("c0");
-
-  await click(dom, "↑ 更早");
-  await wait();
-  // 第二次请求必须带 `before=3`（手里那一屏的编号），否则会一直拿到最新屏。
-  expect(lastHistory(bridge)).toContain("before=3");
-  expect(text(dom)).toContain("b0");
-
-  // 「最新历史」仍留在快照浏览，只有「返回实时」才恢复终端与轮询。
-  await click(dom, "最新历史");
-  expect(text(dom)).toContain("c0");
-  expect(dom.window.document.querySelector('.history-bar')).not.toBeNull();
-  await click(dom, "↑ 更早");
-
-  // 「更晚」回到 3 号：走缓存，一个请求都不发。
-  const sent = historyCalls(bridge).length;
-  await click(dom, "↓ 更晚");
-  await wait();
-  expect(historyCalls(bridge).length).toBe(sent);
-  expect(text(dom)).toContain("c0");
-  await clickLabel(dom, "返回实时画面");
-  expect(dom.window.document.querySelector('.history-bar')).toBeNull();
-  expect(dom.window.document.querySelector('.terminal-live')?.textContent).toBe('实时');
+it('历史快照接在同一滚动容器中，带最早编号读取并保持边界；返回实时不丢缓存', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = SESSIONS;
+    b.history = (_id,before) => ({status:200,body:{snaps:[historySnap(before ? 2 : 3,before ? 'older' : 'newer')],more:!before}});
+  } });
+  await wait(); await openSession(dom,'编译 NC 补丁');
+  const frame = dom.window.document.querySelector('.terminal-frame');
+  await clickLabel(dom,'读取更早画面');
+  expect(lastHistory(bridge)).not.toContain('before='); expect(frame?.textContent).toContain('newer0');
+  await clickLabel(dom,'读取更早画面'); expect(lastHistory(bridge)).toContain('before=3');
+  expect(dom.window.document.querySelector('.terminal-frame')).toBe(frame);
+  expect(frame?.querySelectorAll('.reader-snapshot')).toHaveLength(2);
+  expect(frame?.textContent).toContain('older0'); expect(frame?.textContent).toContain('newer0');
+  expect(frame?.querySelector('.reader-current')?.textContent).toContain('$ claude');
+  const calls=historyCalls(bridge).length; await clickLabel(dom,'返回实时画面');
+  expect(historyCalls(bridge)).toHaveLength(calls); expect(frame?.querySelectorAll('.reader-snapshot')).toHaveLength(2);
   expect(scriptErrors()).toEqual([]);
 });
 
-it("历史：翻到最旧之后「更早」置灰，不再发请求", async () => {
-  const { dom, bridge } = openPhone({
-    token: TOKEN,
-    setup: (b) => {
-      b.sessions = SESSIONS;
-      b.history = (_id, before) =>
-        before
-          ? { status: 200, body: { snaps: [], more: false } }
-          : { status: 200, body: { snaps: [historySnap(1, "only")], more: false } };
-    }
-  });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  await openHistoryView(dom);
-
-  const older = buttons(dom).find((button) => button.getAttribute("aria-label") === "更早的一屏");
-  expect(older?.disabled).toBe(true);
-  // 「更晚」也没有可回的了（还没往上翻过）。
-  const newer = buttons(dom).find((button) => button.getAttribute("aria-label") === "更晚的一屏");
-  expect(newer?.disabled).toBe(true);
-  const sent = historyCalls(bridge).length;
-  await click(dom, "↑ 更早");
-  await wait();
-  expect(historyCalls(bridge).length).toBe(sent);
+it('历史开头与暂无历史不当成错误，不再重复请求；历史内容不泄漏到另一会话', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions=IDLE_SESSIONS; b.history=()=>({status:200,body:{snaps:[historySnap(1,'only')],more:false}});
+  } });
+  await wait(); await openSession(dom,'重构导出模块'); await clickLabel(dom,'读取更早画面');
+  expect(dom.window.document.querySelector<HTMLButtonElement>('.reader-older')?.disabled).toBe(true);
+  const count=historyCalls(bridge).length; await clickLabel(dom,'读取更早画面'); expect(historyCalls(bridge)).toHaveLength(count);
+  await clickLabel(dom,'返回会话列表'); bridge.history=()=>({status:404,body:{error:'history-unavailable'}});
+  await openSession(dom,'重构导出模块'); await clickLabel(dom,'读取更早画面');
+  expect(dom.window.document.querySelector('.reader-older')?.textContent).toContain('还没有可回翻的历史');
+  expect(dom.window.document.querySelector('.reader-snapshot')).toBeNull(); expect(dom.window.document.querySelector('.reader-error')).toBeNull();
   expect(scriptErrors()).toEqual([]);
 });
 
-it("历史：一屏都没有时说清楚「还没有」，不当成错误", async () => {
-  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  await openHistoryView(dom);
-
-  expect(text(dom)).toContain("还没有可回翻的历史");
-  // 404 是「还没攒够」，不该显示成红色错误（那会让人以为功能坏了）。
-  expect(dom.window.document.querySelector(".msg.bad")).toBeNull();
+it('历史读取失败保留当前内容并能重试；加载快照不停止后台实时请求', async () => {
+  const { dom, bridge } = openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=()=>({status:500,body:{error:'failed'}})} });
+  await wait(); await openSession(dom,'重构导出模块'); await clickLabel(dom,'读取更早画面');
+  expect(dom.window.document.querySelector('.reader-error')).not.toBeNull();
+  expect(dom.window.document.querySelector('.reader-current')?.textContent).toContain('$ claude');
+  bridge.history=()=>({status:200,body:{snaps:[historySnap(3,'retry')],more:false}});
+  await clickLabel(dom,'读取更早画面'); expect(dom.window.document.querySelector('.reader-error')).toBeNull();
+  const before=bridge.calls.filter(c=>c.path.includes('/terminal')).length;
+  await wait(2200); expect(bridge.calls.filter(c=>c.path.includes('/terminal')).length).toBeGreaterThan(before);
   expect(scriptErrors()).toEqual([]);
 });
 
-it("历史页：上下滑是翻屏，绝不发给远端滚轮", async () => {
-  const { dom, bridge } = openPhone({
-    token: TOKEN,
-    setup: (b) => {
-      b.sessions = SESSIONS;
-      b.history = (_id, before) =>
-        before
-          ? { status: 200, body: { snaps: [historySnap(1, "older")], more: false } }
-          : { status: 200, body: { snaps: [historySnap(2, "newer")], more: true } };
-    }
-  });
-  await wait();
-  await openSession(dom, "编译 NC 补丁");
-  await click(dom, "画面");
-  await openHistoryView(dom);
-  const before = wheelCalls(bridge).length;
+it('往上读取历史保留原可见内容的像素锚点，不改变当前画面节点', async () => {
+  const { dom } = openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=()=>({status:200,body:{snaps:[historySnap(3,'prepend')],more:false}})} });
+  await wait(); await openSession(dom,'重构导出模块');
+  const frame=dom.window.document.querySelector<HTMLElement>('.terminal-frame')!, current=frame.querySelector('.reader-current');
+  Object.defineProperties(frame,{clientHeight:{value:300},scrollHeight:{get:()=>1000+(frame.querySelectorAll('.reader-snapshot').length*200)}});
+  frame.scrollTop=100;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(20);
+  frame.scrollTop=10;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(80);
+  expect(frame.scrollTop).toBe(210);expect(frame.querySelector('.reader-current')).toBe(current);
+  expect(scriptErrors()).toEqual([]);
+});
 
-  const frame = dom.window.document.querySelector(".terminal-frame")!;
-  // 手指下滑（看更早的内容）：翻一屏历史，但不往远端发滚轮。
-  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 340));
-  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 380));
-  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 380));
-  await wait(200);
 
-  expect(wheelCalls(bridge).length).toBe(before);
-  expect(lastHistory(bridge)).toContain("before=2");
+it('返回实时使在途历史失效，迟到回包不再跳回顶部且可重新读取', async () => {
+  const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=()=>({status:200,body:{snaps:[historySnap(3,'late')],more:true}})}});
+  await wait();await openSession(dom,'重构导出模块');
+  const fetch=dom.window.fetch as (path: string, init?: { method?: string; headers?: Record<string,string>; body?: string }) => Promise<unknown>;
+  let release!:()=>void;
+  dom.window.fetch=async (...args:Parameters<typeof fetch>)=>{
+    const answer=await fetch(...args);
+    if(String(args[0]).includes('/history')) await new Promise<void>(resolve=>{release=resolve;});
+    return answer;
+  };
+  await clickLabel(dom,'读取更早画面');
+  const frame=dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  Object.defineProperties(frame,{clientHeight:{value:300},scrollHeight:{value:900}});
+  await clickLabel(dom,'返回实时画面');const top=frame.scrollTop;
+  release();await wait(80);
+  expect(frame.scrollTop).toBe(top);expect(frame.querySelector('.reader-snapshot')).toBeNull();
+  expect(dom.window.document.querySelector<HTMLButtonElement>('.reader-older')?.disabled).toBe(false);
+  expect(dom.window.document.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(true);
+  dom.window.fetch=fetch;await clickLabel(dom,'读取更早画面');
+  expect(historyCalls(bridge)).toHaveLength(2);expect(frame.textContent).toContain('late0');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each(['tab','popstate'])('显式回到画面取消已命中但仍在加载的历史搜索 %s', async navigation => {
+  const {dom}=openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.search=()=>({status:200,body:{matches:[{n:3,row:0,text:'late0'}]}});b.history=()=>({status:200,body:{snaps:[historySnap(3,'late')],more:true}})}});
+  await wait();await openSession(dom,'重构导出模块');
+  const fetch=dom.window.fetch as (path: string, init?: { method?: string; headers?: Record<string,string>; body?: string }) => Promise<unknown>;let release!:()=>void;
+  dom.window.fetch=async (...args:Parameters<typeof fetch>)=>{
+    const answer=await fetch(...args);
+    if(String(args[0]).includes('/history?n=')) await new Promise<void>(resolve=>{release=resolve;});
+    return answer;
+  };
+  await searchPhone(dom,'late','screen');
+  if(navigation==='tab') await clickLabel(dom,'查看终端画面');
+  else {dom.window.dispatchEvent(new dom.window.PopStateEvent('popstate',{state:{ccBridgeMobile:true,view:'session',sessionId:'t3',pane:'screen',panel:''}}));await wait(30);}
+  release();await wait(80);
+  expect(dom.window.document.querySelector('.reader-snapshot')).toBeNull();
+  expect(dom.window.document.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(true);
+  expect(dom.window.document.querySelector('.search-status')?.textContent).not.toContain('正在查找');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each([false,true])('实时有新帧后刷新历史入口与最新快照，回看期间保持已有历史 empty=%s', async empty => {
+  const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=()=>empty?{status:404,body:{error:'history-unavailable'}}:{status:200,body:{snaps:[historySnap(3,'old')],more:false}}}});
+  await wait();await openSession(dom,'重构导出模块');await clickLabel(dom,'读取更早画面');
+  bridge.terminal=()=>({status:200,body:{...SCREEN,seq:8,full:true,changed:[0,1],lines:{0:[[0,'new live',-1,-1,0]],1:[]}}});
+  bridge.history=()=>({status:200,body:{snaps:[historySnap(9,'newest')],more:true}});
+  await wait(2200);
+  expect(dom.window.document.querySelectorAll('.reader-snapshot')).toHaveLength(empty?0:1);
+  await clickLabel(dom,'返回实时画面');
+  expect(dom.window.document.querySelector<HTMLButtonElement>('.reader-older')?.disabled).toBe(false);
+  await clickLabel(dom,'读取更早画面');
+  expect(lastHistory(bridge)).not.toContain('before=');
+  expect(dom.window.document.querySelector('.reader-history')?.textContent).toContain('newest0');
+  expect(dom.window.document.querySelector('.reader-history')?.textContent).not.toContain('old0');
+  expect(scriptErrors()).toEqual([]);
+});
+
+
+it('历史满20屏淘汰尾部时仍按保留快照的位置锚定', async () => {
+  const {dom}=openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=(_id,before)=>({status:200,body:{snaps:[historySnap(before?Number(before)-1:100,'snapshot')],more:true}})}});
+  await wait();await openSession(dom,'重构导出模块');
+  for(let i=0;i<20;i++) await clickLabel(dom,'读取更早画面');
+  const frame=dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  const proto=(dom.window as unknown as Window & typeof globalThis).HTMLElement.prototype;
+  const original=proto.getBoundingClientRect;
+  const metric=Object.getOwnPropertyDescriptor(proto,'offsetHeight');
+  Object.defineProperty(proto,'offsetHeight',{configurable:true,get(){return this.classList.contains('reader-snapshot')?200:0;}});
+  proto.getBoundingClientRect=function(){
+    if(!this.classList.contains('reader-snapshot'))return original.call(this);
+    const index=Array.from(frame.querySelectorAll('.reader-snapshot')).indexOf(this);
+    return {top:index*200-frame.scrollTop,bottom:(index+1)*200-frame.scrollTop,left:0,right:100,width:100,height:200,x:0,y:0,toJSON:()=>({})};
+  };
+  Object.defineProperties(frame,{clientHeight:{value:300},scrollHeight:{get:()=>1000+frame.querySelectorAll('.reader-snapshot').length*200}});
+  frame.scrollTop=100;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(20);
+  frame.scrollTop=10;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(80);
+  expect(frame.querySelectorAll('.reader-snapshot')).toHaveLength(20);
+  expect(frame.querySelector('.reader-snapshot')?.getAttribute('data-snap')).toBe('80');
+  expect(frame.scrollTop).toBe(210);
+  proto.getBoundingClientRect=original;
+  if(metric)Object.defineProperty(proto,'offsetHeight',metric);else Reflect.deleteProperty(proto,'offsetHeight');
+  expect(scriptErrors()).toEqual([]);
+});
+
+
+it('取消旧翻页偏好后外观仍能持久保存材质与明暗', async () => {
+  const {dom}=openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;}});
+  await wait();await clickLabel(dom,'查看当前连接');
+  await click(dom,'经典');await click(dom,'深色');
+  expect(JSON.parse(dom.window.localStorage.getItem('ccBridge.mobileAppearance')||'null')).toEqual({material:'classic',mode:'dark'});
+  expect(dom.window.document.documentElement.getAttribute('data-mobile-mode')).toBe('dark');
+  await click(dom,'柔光玻璃');await click(dom,'浅色');
+  expect(JSON.parse(dom.window.localStorage.getItem('ccBridge.mobileAppearance')||'null')).toEqual({material:'glass',mode:'light'});
   expect(scriptErrors()).toEqual([]);
 });

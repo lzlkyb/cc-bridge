@@ -36,27 +36,12 @@
   /** 刚收到过变化：还要盯着看，按「盯屏档」。 */
   var POLL_CHANGE_WINDOW_MS = 2000;
   var POLL_CHANGE_MS = 750;
-  /** 「画面翻页」偏好存在这个浏览器的哪个键里（`swipe` / `bar`，见设置页）。 */
-  var PAN_KEY = "ccBridge.mobilePanMode";
   var APPEARANCE_KEY = "ccBridge.mobileAppearance";
-  /** 竖滑每移动这么多像素算一格滚轮。太密会把一次轻滑变成十几格。 */
-  var SWIPE_STEP = 28;
-  /** 方向判定阈值：小于这个距离的位移既不算横也不算竖（多半是点击时的手抖）。 */
-  var SWIPE_SLOP = 10;
-  /** 竖滑要明显压过横滑才归竖：否则想横滑看长行时会被判成翻页。 */
-  var SWIPE_RATIO = 1.2;
-  /** 一个请求最多合并几格，与 Rust `clamp(1, 8)` 一致。 */
+  /** 一个显式远端翻页请求最多合并八格。 */
   var WHEEL_MAX_STEPS = 8;
-  /**
-   * 本地预测最多领先几行。
-   *
-   * 领先多少就得在边缘露出一片「还没回来的内容」的空白。3 行 ≈ 45px，是能被当成
-   * 「正在加载」的上限；再多就不是丝滑，而是画面破了。
-   */
-  var LEAD_MAX = 3;
 
   var state = {
-    token: "", sessionEpoch: 0, frameRequest: 0, composing: false, commandsOpen: false, commandSearch: "", commandPending: null, commandScrollTop: 0, digits: false,
+    token: "", sessionEpoch: 0, frameRequest: 0, composing: false, commandsOpen: false, inputExpanded: false, commandSearch: "", commandPending: null, commandScrollTop: 0, digits: false,
     writeQueues: {}, readBusy: {}, drafts: Object.create(null),
     computer: "",
     device: null,
@@ -89,7 +74,7 @@
     wheelInFlight: false,
     /** 连续几拍拉到的都是「没变化」。够多就认为没人在看画面，轮询退到最慢那档。 */
     quietPolls: 0,
-    /** 手指是不是按在画面上。按着的时候，轮询来的帧不拿它归零预测位移。 */
+    /** 手指仍按在画面上时，不自动结束本地回看。 */
     touching: false,
     /**
      * 底部输入条的状态。`text` 是唯一真源——DOM 里的 `value` 只是它的投影，
@@ -112,23 +97,7 @@
     /** 用户驱动的页面关系变化才入场；轮询更新不重复播放整页动画。 */
     motionKey: "",
     search: "", filter: "all", pane: "screen", unread: false, scrollOffsets: {},
-    /** 「画面翻页」：`swipe`（默认，上下滑动）或 `bar`（画面下方的按钮条）。 */
-    panMode: loadPanMode(),
-    /**
-     * 「看历史」：电脑端在 Claude Code 擦掉已保存行之前抢下的那几十屏。
-     * `active` 时「画面」页整个换成历史浏览；`stack` 是已看过的更晚的屏
-     * （客户端缓存，「更晚」往回走不再请求——隧道一次往返 0.5–1.2 秒）。
-     */
-    history: {
-      active: false,
-      view: C.emptyTerminal(),
-      n: 0,
-      stack: [],
-      more: false,
-      loading: false,
-      error: "",
-      empty: false
-    },
+    history: freshHistory(),
     appearance: loadAppearance()
   };
   var searchState = freshSearch();
@@ -137,6 +106,10 @@
   var activeViewTransition = null;
   var motionRevision = 0;
   var terminalTabNavigation = false;
+
+  function freshHistory() {
+    return { active: false, view: C.emptyTerminal(), n: 0, stack: [], more: true, loading: false, error: "", empty: false, pending: 0, fetched: false, cacheVersion: "" };
+  }
 
   function freshInput() {
     return { text: "", revision: 0, sending: false, error: "", sent: "", operationId: "", action: "" };
@@ -174,6 +147,10 @@
     currentSession: currentSession, render: paint, openSession: openSession, closeSession: closeSession,
     disconnected: disconnected, syncCompose: syncCompose, measureCompose: measureCompose, copy: copyOperation,
     refreshSessions: refreshSessions,
+    notifications: function () { p2.open(); },
+    readerLayout: syncReaderControls,
+    remoteScroll: function (direction) { closeHistory(); queueWheel(direction, 3); },
+    openKeys: function () { state.keys.open = true; state.inputExpanded = true; rememberRoute(true); syncCompose(); },
     fillPath: function (path) {
       if (writeReason(false) || state.input.sending) return false;
       var quoted = "'" + path.replace(/'/g, "'\"'\"'") + "'";
@@ -238,7 +215,7 @@
     if (!window.history || typeof window.history.replaceState !== "function") return;
     var route = {
       ccBridgeMobile: true, view: state.view === "device" ? "device" : state.sessionId ? "session" : "app", sessionId: state.sessionId || "", pane: state.pane,
-      panel: state.commandsOpen ? "commands" : state.keys.open ? "keys" : state.history.active ? "history" : ""
+      panel: state.commandsOpen ? "commands" : state.keys.open ? "keys" : ""
     };
     try { window.history[push ? "pushState" : "replaceState"](route, "", window.location.href); } catch (err) { /* sandboxed webview may block history state */ }
   }
@@ -276,30 +253,6 @@
     }
   }
 
-  // ── 翻页偏好 ─────────────────────────────────────────────
-  // 与令牌一样处理无痕模式：写不进去就只在这次打开期间生效。
-  function loadPanMode() {
-    try {
-      return C.normalizePanMode(localStorage.getItem(PAN_KEY));
-    } catch (err) {
-      return "swipe";
-    }
-  }
-  function savePanMode(mode) {
-    var next = C.normalizePanMode(mode);
-    if (state.panMode === next) return;
-    state.panMode = next;
-    try {
-      localStorage.setItem(PAN_KEY, next);
-    } catch (err) {
-      /* 只留在内存里 */
-    }
-    // 会话页的指纹里没有 `panMode`：切换只发生在「当前连接」页，回到画面必然经过
-    // 一次页面名变化（`show` 会整体重画）。将来若把切换入口搬进画面页，这一行就
-    // 不够了——那时要么改指纹，要么在这里把 `state.painted` 清掉。
-    paint();
-  }
-
   // ── 渲染工具 ─────────────────────────────────────────────
   function el(tag, props, children) {
     var node = document.createElement(tag);
@@ -334,6 +287,9 @@
     arrowDown: "M12 5v14M5 12l7 7 7-7",
     arrowUp: "M12 19V5M5 12l7-7 7 7",
     // 键区开关。一个键盘轮廓 + 一排键位点：在 32px 里比「⌨」字符更稳定（不挑字体）。
+    chevronDown: "M6 9l6 6 6-6",
+    expand: "M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5",
+    more: "M5 12h.01M12 12h.01M19 12h.01",
     keyboard: "M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10",
     bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"
   };
@@ -355,7 +311,7 @@
     var sameView = state.view === view;
     var previousMotion = state.motionKey ? state.motionKey.split("|") : [];
     var wasOffline = !!root.querySelector(".offline-banner:not([hidden])");
-    var nextMotionKey = [view, state.sessionId, state.pane, state.commandsOpen, state.history.active].join("|");
+    var nextMotionKey = [view, state.sessionId, state.pane, state.commandsOpen].join("|");
     if (view === "session" && state.view === view && nextMotionKey === state.motionKey && contentSelection()) {
       selectionDeferred = true;
       syncCompose();
@@ -369,8 +325,7 @@
       } else if ((previousMotion[0] === "session" && view === "app") ||
         (previousMotion[0] === "device" && (view === "session" || view === "app"))) {
         motionDirection = "back";
-      } else if (previousMotion[0] === view && previousMotion[4] !== String(state.history.active)) {
-        motionDirection = state.history.active ? "forward" : "back";
+
       } else if (previousMotion[0] === view && previousMotion[2] !== state.pane) {
         motionDirection = "crossfade";
       }
@@ -416,7 +371,10 @@
       var connectionStatus = root.querySelector(".connection-status");
       if (connectionStatus && wasOffline && !state.offline) connectionStatus.classList.add("motion-state-enter");
       var list = root.querySelector(".message-list,.session-list,.approval-detail-list,.terminal-frame,.commands-list");
-      if (list) list.scrollTop = state.scrollOffsets[list.className] || 0;
+      if (list) {
+        list.__restoring = true; list.scrollTop = state.scrollOffsets[list.className] || 0;
+        window.requestAnimationFrame(function () { list.__restoring = false; });
+      }
       if (heading && (!previousHeading || heading.id !== previousHeading.id)) {
         heading.focus({ preventScroll: true });
       } else if (focusKey && !root.contains(document.activeElement)) {
@@ -560,8 +518,8 @@
     if (current && previous && previous.connected !== current.connected) {
       if (!current.connected) {
         stopTerminalPoll(); abandonReads(); resetWheelState();
-        state.terminal = C.emptyTerminal(); state.history.active = false; state.history.stack = []; state.history.view = C.emptyTerminal();
-      } else if (state.view === "session" && state.pane === "screen" && !state.history.active) {
+        state.terminal = C.emptyTerminal(); state.history = freshHistory();
+      } else if (state.view === "session" && state.pane === "screen") {
         startTerminalPoll();
       }
     }
@@ -729,7 +687,7 @@
     abandonReads();
     state.commandsOpen = false; state.commandPending = null;
     searchState = freshSearch(); searchRevision++;
-    state.history.active = false;
+    state.history = freshHistory(); state.inputExpanded = false;
     state.sessionId = id;
     state.scrollOffsets['message-list'] = 0; state.scrollOffsets['approval-detail-list'] = 0; state.scrollOffsets['terminal-frame'] = 0;
     // 只有明确从「待审批」列表进入才直达审批，普通列表与历史路由沿用原来的入口。
@@ -761,10 +719,7 @@
     // 上一个会话留下的「刚滑过 / 刚变过」不带走：否则下一个会话开屏先按跟手档空转几拍。
     resetWheelState();
     // 历史是这台会话的画面，换了会话不能留着（否则「看历史」会先闪一下上一个会话的屏）。
-    state.history.active = false;
-    state.history.stack = [];
-    state.history.view = C.emptyTerminal();
-    state.history.n = 0;
+    state.history = freshHistory(); state.inputExpanded = false;
     state.input = freshInput();
     clearTimeout(state.keys.errorTimer);
     state.keys = { open: false, error: "", errorTimer: 0 };
@@ -921,350 +876,212 @@
     return row;
   }
 
-  /**
-   * 终端画面。等宽字体下一列就是一个 `ch`，所以光标按 `cursor.x` 直接定位。
-   *
-   * 每次**新建**容器，不复用旧节点：外层重建（切页、指纹变化）时，复用的节点会被
-   * `appendChild` 先挪进新树，而 `show()` 若因指纹相同提前返回，新树不会被挂上去——
-   * 节点就跟着悬在半空，页面上什么都不剩。
-   * 节点身份只在**帧更新**里要求不变，而那条路走 `repaintTerminal`，不经过这里。
-   *
-   * 行都挂在里面那层 `.term-shift` 上：预测滚动平移的是它。外层是裁剪盒、也是本地
-   * 滚动的位置（`scrollTop`），平移它会把手指正在滚的那个盒子一起动掉。
-   */
-  function terminalFrame(term, label) {
-    var frame = el("div", { class: "terminal-frame", tabindex: 0, "data-focus": "terminal-frame", role: "region", "aria-label": label || "终端当前画面" });
-    if (!label && !writeReason(false)) {
+  /** Consecutive grid rows get their own horizontal scroller; prose uses the phone width. */
+  function terminalLines(term) {
+    var shift = el("div", { class: "term-shift" }), wide = null;
+    for (var y = 0; y < term.rows; y++) {
+      var spans = term.lines[y] || [], text = C.lineText(spans);
+      var grid = C.isWideTerminalRow(text, term.cursor && term.cursor.visible && term.cursor.y === y);
+      var row = termLine(spans, term, y);
+      row.classList.toggle("term-prose", !grid);
+      if (grid) {
+        if (!wide) { wide = el("div", { class: "term-wide", "data-row": String(y), tabindex: 0, role: "region", "aria-label": "横向查看宽内容" }); shift.appendChild(wide); }
+        wide.appendChild(row);
+      } else { wide = null; shift.appendChild(row); }
+    }
+    return shift;
+  }
+
+  function terminalFrame(term) {
+    var frame = el("div", { class: "terminal-frame", tabindex: 0, "data-focus": "terminal-frame", role: "region", "aria-label": "终端当前画面与历史" });
+    if (!writeReason(false)) {
       frame.setAttribute("aria-describedby", "terminal-keyboard-hint");
       frame.setAttribute("aria-keyshortcuts", "Control+M");
     }
-    // 底色与默认前景跟电脑端的终端主题走：主题是浅色的人不该看到一块黑底。
     if (term.defaultBg) frame.style.backgroundColor = term.defaultBg;
     if (term.defaultFg) frame.style.color = term.defaultFg;
-    if (!term.rows) {
-      frame.appendChild(el("p", { class: "muted", role: "status", text: state.offline ? "离线，画面暂停。" : "正在获取画面…" }));
-      return frame;
-    }
-    var shift = el("div", { class: "term-shift" });
-    for (var y = 0; y < term.rows; y++) shift.appendChild(termLine(term.lines[y] || [], term, y));
-    frame.appendChild(shift);
-    // 预测了多少行。跟着节点走而不是放进 `state`：容器一换它就该归零，
-    // 挂在节点上天然满足，也不会出现「新画面顶着旧位移」。
-    frame.__lead = 0;
+    frame.appendChild(el("div", { class: "reader-history" }));
+    frame.appendChild(el("section", { class: "reader-current", "data-snap": "0" }, [
+      el("div", { class: "reader-boundary", text: "当前画面" }),
+      term.rows ? terminalLines(term) : el("p", { class: "muted", role: "status", text: state.offline ? "离线，画面暂停。" : "正在获取画面…" })
+    ]));
+    frame.addEventListener("scroll", function () {
+      if (!frame.clientHeight || frame.__restoring) return;
+      var top = frame.scrollTop, previous = frame.__top || 0;
+      frame.__top = top;
+      var bottom = frame.scrollHeight - top - frame.clientHeight < 20;
+      if (!bottom) pauseReader();
+      if (bottom && state.history.active && !state.touching) closeHistory();
+      // Load only after an upward user scroll, never because an incoming frame changed the height.
+      if (top < 36 && top < previous && state.history.more && !state.history.loading && !contentSelection()) loadHistory(state.history.n || null);
+      syncReaderControls();
+    }, { passive: true });
     return frame;
   }
 
-  /** 一行的像素高度。平移必须按真实行高算，估错会一行一行地累积成半屏误差。 */
-  function rowHeight(frame) {
-    var row = frame.querySelector(".term-line");
-    var h = row ? row.getBoundingClientRect().height : 0;
-    if (h < 2 && frame.clientHeight && state.terminal.rows) {
-      h = frame.clientHeight / state.terminal.rows;
-    }
-    return h > 2 ? h : 16;
-  }
-
-  /**
-   * 把「预测的位移」画上去。
-   *
-   * - `rows > 0`：内容整体上移（手指上滑 = 往前滚），底部让出 `rows` 行空白——
-   *   那些内容还没从远端回来，这是本地预测必须付的代价。
-   * - `instant`：不带动画。**画好新一屏之后要把位移归零**，那时新内容已经包含了
-   *   这一滚的结果，带过渡就会先闪一下再滑回来。
-   */
-  function shiftBy(frame, rows, instant) {
-    var shift = frame.firstElementChild;
-    if (!shift || shift.className !== "term-shift") return;
-    frame.__lead = rows;
-    shift.style.transition = instant ? "none" : "";
-    shift.style.transform = rows ? "translateY(" + (-rows * rowHeight(frame)).toFixed(1) + "px)" : "";
-    if (instant) {
-      // 读一次布局，逼 `transition:none` 在这一帧就生效，再把过渡还回去。
-      void shift.offsetHeight;
-      shift.style.transition = "";
-    }
-  }
-
-  /**
-   * 新一屏到货 / 这一滚被远端丢弃：把预测的位移收回来。
-   *
-   * `animate` 为真时缓动回去（远端没滚，画面上是真的没动，直接弹回会像闪了一下）；
-   * 为假时瞬间归零（新内容已经含了位移，瞬间归零在视觉上是**无缝**的）。
-   */
-  function settleLead(animate) {
-    var frame = root.querySelector(".terminal-frame");
-    if (!frame || !frame.__lead) return;
-    shiftBy(frame, 0, !animate);
-  }
-
-  /**
-   * 只换变了的行。`term.dirty` 由 `core.js::applyFrame` 写入（`null` = 整屏）。
-   *
-   * 光标那一行要单独照顾：它在 `dirty` 之外也会动（一闪一闪不一定是内容变了），
-   * 所以「该有 caret 却没有」「不该有却有」两种情况都要处理。
-   */
-  function replaceTerminalFrame(frame, term) {
-    var focused = document.activeElement === frame;
-    var next = terminalFrame(term);
-    frame.replaceWith(next);
-    if (focused) next.focus({ preventScroll: true });
+  function pauseReader() {
+    if (!state.history.view.rows) state.history.view = C.copyTerminal(state.terminal);
+    state.history.active = true;
+    syncReaderControls();
   }
 
   function repaintTerminal(frame, term) {
     if (contentSelection()) { selectionDeferred = true; return; }
-    var shift = frame.firstElementChild;
-    // 行数对不上（首帧 / 尺寸变化）、或里面那层不是平移层：只能整块换掉
-    // （`terminalFrame` 新建容器，必须把旧的替换掉，否则画好的新节点根本不在页面上）。
-    if (
-      !term.rows ||
-      !shift ||
-      shift.className !== "term-shift" ||
-      shift.childElementCount !== term.rows
-    ) {
-      replaceTerminalFrame(frame, term);
-      return;
-    }
+    var current = frame.querySelector(".reader-current");
+    if (!current) return;
     frame.style.backgroundColor = term.defaultBg || "";
     frame.style.color = term.defaultFg || "";
-    var dirty = term.dirty;
-    var set = null;
-    if (dirty) {
-      set = {};
-      for (var i = 0; i < dirty.length; i++) set[dirty[i]] = 1;
-    }
-    var keepTop = frame.scrollTop, keepLeft = frame.scrollLeft;
-    for (var y = 0; y < term.rows; y++) {
-      var row = shift.children[y];
-      if (!row || !row.classList.contains("term-line")) {
-        replaceTerminalFrame(frame, term);
-        return;
-      }
-      var wantsCaret = !!(term.cursor && term.cursor.visible && term.cursor.y === y);
-      var caret = row.querySelector(".term-caret");
-      if (!set || set[y]) {
-        row.replaceChildren.apply(row, (term.lines[y] || []).map(function (span) { return termSpan(span, term); }));
-        if (wantsCaret) {
-          var fresh = el("i", { class: "term-caret", "aria-hidden": "true" });
-          fresh.style.left = term.cursor.x + "ch";
-          row.appendChild(fresh);
-        }
-      } else if (wantsCaret && !caret) {
-        var added = el("i", { class: "term-caret", "aria-hidden": "true" });
-        added.style.left = term.cursor.x + "ch";
-        row.appendChild(added);
-      } else if (!wantsCaret && caret) {
-        caret.remove();
-      } else if (wantsCaret) {
-        caret.style.left = term.cursor.x + "ch";
-      }
-    }
-    frame.scrollTop = keepTop; frame.scrollLeft = keepLeft;
+    var horizontal = {};
+    current.querySelectorAll(".term-wide").forEach(function (block) {
+      horizontal[block.dataset.row] = block.scrollLeft / Math.max(1, block.scrollWidth - block.clientWidth);
+    });
+    var label = current.firstElementChild;
+    current.replaceChildren(label, term.rows ? terminalLines(term) : el("p", { class: "muted", text: "正在获取画面…" }));
+    current.querySelectorAll(".term-wide").forEach(function (block) {
+      block.scrollLeft = (horizontal[block.dataset.row] || 0) * (block.scrollWidth - block.clientWidth);
+    });
+    syncReaderControls();
   }
 
-  /** 画面页底部的翻页条（设置里选「工具条」时才有）。 */
-  function termBar() {
-    return el("div", { class: "term-bar" }, [
-      el("button", { type: "button", "aria-label": "向远端画面上翻", onClick: function () { nudgeWheel(screenFrame(), -1, 3); } }, ["↑ 上翻"]),
-      el("button", { type: "button", "aria-label": "向远端画面下翻", onClick: function () { nudgeWheel(screenFrame(), 1, 3); } }, ["↓ 下翻"])
-    ]);
-  }
-
-  /** 眼下那个画面容器；不在画面页时是 `null`。 */
-  function screenFrame() {
-    return root.querySelector(".terminal-frame");
-  }
-
-  /**
-   * 画面页底部那行说明。两种翻页方式的手感不一样，不能共用一句话：
-   * 手势要告诉人「滑哪里」，工具条要提醒「它会同时移动电脑上的画面」。
-   */
-  function screenNote() {
-    if (state.panMode === "bar") {
-      return "上下翻发给远端应用，会同时移动电脑上的画面 · 要读对话请切「记录」";
-    }
-    return "上下滑动翻远端画面（需程序支持滚轮）· 要读对话请切「记录」";
-  }
-
-  /** 「画面」这一页。 */
-  function viewScreen() {
-    if (state.history.active) return viewHistory();
-    return el("div", { class: "record-panel live-panel" }, [
-      el("div", { class: "terminal-top" }, [
-        el("code", { text: (currentSession() || {}).cwd || "当前终端" }),
-        el("button", { type: "button", class: "history-open", "aria-label": "看历史画面", onClick: openHistory }, ["看历史"]),
-        el("span", { class: "terminal-live", role: "status", text: state.terminal.error || (!currentSession().connected ? "已断开" : state.offline ? "离线" : "实时") })
-      ]),
-      terminalFrame(state.terminal), state.panMode === "bar" ? termBar() : null,
-      el("p", { class: "screen-note terminal-pan-note", text: screenNote() }),
-      el("p", { class: "screen-note terminal-keyboard-hint", id: "terminal-keyboard-hint", role: "status", text: terminalKeyboardHint() })
-    ]);
-  }
-
-  // ── 「看历史」 ────────────────────────────────────────────
-  // Claude Code 每次重绘都发 `CSI 3J` 把已保存的行擦掉，xterm 的 scrollback 因此是空的
-  // （往上滚过去全白，见 docs §八）。电脑端在写进 xterm **之前**抢下那一屏推过来
-  // （`desktop/src/lib/terminalScreenHistory.ts`），这里只管一屏一屏地翻。
-  //
-  // 三条口径：
-  // ① **不是完整对话**。只有电脑上出现过的画面，不含工具调用的细节——要看完整记录请切「记录」。
-  // ② **「更晚」走本地缓存**。往回走不再请求：隧道一次往返 0.5–1.2 秒，连点会一顿一顿。
-  // ③ **一屏一屏给**。每屏约 10 KB，一次预取三屏只会让用户更晚看到第一屏。
-
-  /** 「更晚」方向的缓存上限。超过就丢最旧的（宁可重新请求，也别把内存吃着走）。 */
-  var HISTORY_STACK_MAX = 20;
-  /** 每次请求 +1：先发的慢响应回来时不能覆盖后发的（用户连点「更早」再「回到最新」）。 */
-  var historySeq = 0;
-
-  /** 把一屏历史套进与画面同构的视图对象，好复用 `terminalFrame` 的渲染。 */
   function historyView(snap) {
     var view = C.emptyTerminal();
-    var changed = [];
-    for (var i = 0; i < snap.rows; i++) changed.push(i);
-    C.applyFrame(view, {
-      seq: snap.n,
-      full: true,
-      cols: snap.cols,
-      rows: snap.rows,
-      changed: changed,
-      lines: snap.lines,
-      defaultFg: snap.defaultFg,
-      defaultBg: snap.defaultBg,
-      // 历史屏不画光标：读的是「那一刻的画面」，不是「那一刻的焦点」。
-      cursor: { x: 0, y: 0, visible: false }
-    });
+    C.applyFrame(view, { seq: snap.n, full: true, cols: snap.cols, rows: snap.rows,
+      changed: Array.from({ length: snap.rows }, function (_, y) { return y; }), lines: snap.lines,
+      defaultFg: snap.defaultFg, defaultBg: snap.defaultBg, cursor: { x: 0, y: 0, visible: false } });
     return view;
   }
 
-  /** 打开历史：先拿最新的一屏，再让用户往上翻。 */
-  function openHistory() {
-    if (state.view !== "session" || state.pane !== "screen") return;
-    var h = state.history;
-    h.active = true;
-    h.view = C.emptyTerminal();
-    h.n = 0;
-    h.stack = [];
-    h.more = false;
-    h.error = "";
-    h.empty = false;
-    rememberRoute(true);
-    // 画面页的 2 秒轮询在这里看不到，停掉省流量；回画面时补一帧。
-    stopTerminalPoll();
-    paint();
-    loadHistory(null);
+  var historySeq = 0;
+  var HISTORY_STACK_MAX = 20;
+  function readerHistory(frame) {
+    var host = frame.querySelector(".reader-history"), h = state.history;
+    if (!host) return;
+    host.replaceChildren(el("button", { type: "button", class: "reader-older", "aria-label": "读取更早画面", disabled: h.loading || !h.more,
+      onClick: function () { loadHistory(h.n || null, true); },
+      text: h.loading ? "正在读取更早画面…" : h.error ? "读取失败，点此重试" : h.empty ? "还没有可回翻的历史" : h.more ? "读取更早画面" : "已到已保留历史的开头" }));
+    if (h.error) host.appendChild(el("p", { class: "reader-error", role: "status", text: h.error }));
+    h.stack.forEach(function (item) {
+      var section = el("section", { class: "reader-snapshot", "data-snap": String(item.n) }, [
+        el("div", { class: "reader-boundary", text: "历史画面 · #" + item.n }), terminalLines(item.view)
+      ]);
+      section.style.color = item.view.defaultFg; section.style.backgroundColor = item.view.defaultBg;
+      host.appendChild(section);
+    });
   }
 
-  function closeHistory() {
-    var h = state.history;
-    h.active = false;
-    h.stack = [];
-    rememberRoute(false);
-    startTerminalPoll();
-    loadTerminal();
-    paint();
-  }
-
-  /**
-   * 拉一屏。`before` 为空 = 最新一屏（进入历史 / 回到最新）；
-   * 有值 = 那一屏之前的一屏（更早）。
-   */
-  function loadHistory(before) {
-    var id = state.sessionId, epoch = state.sessionEpoch;
-    var h = state.history;
-    if (!id || !h.active) return Promise.resolve();
-    // 不拦 `h.loading`：「回到最新」要能穿过正在跑的「更早」。过期响应靠 seq 丢掉。
+  /** Prepend snapshots without guessing overlapping rows: explicit boundaries preserve source truth. */
+  function loadHistory(before, reveal) {
+    var h = state.history, id = state.sessionId, epoch = state.sessionEpoch;
+    if (!id || h.loading || !h.more || state.pane !== "screen") return Promise.resolve();
+    pauseReader(); h.loading = true; h.error = "";
+    if (!h.cacheVersion) h.cacheVersion = readerVersion();
     var seq = ++historySeq;
-    h.loading = true;
-    h.error = "";
-    return api.history(id, before).then(
-      function (res) {
-        if (seq !== historySeq) return;
-        if (!liveRequest(id, epoch) || !h.active) return;
-        h.loading = false;
-        var snap = (res.snaps || [])[0];
-        // 入栈要用**更新前**的 more：存的是「当前这一屏还有没有更早的」。
-        var prevMore = h.more;
-        h.more = !!res.more;
-        if (!snap) {
-          // 没有更旧的了（或这个会话还没攒够）。保留手里这一屏，只把按钮置灰。
-          if (!h.n) h.empty = true;
-          paint();
-          return;
-        }
-        if (before && h.n) {
-          h.stack.push({ n: h.n, more: prevMore, view: h.view });
-          if (h.stack.length > HISTORY_STACK_MAX) h.stack.shift();
-        } else {
-          // 拉的是最新一屏：手里的缓存全部作废，否则「更晚」会走回旧内容。
-          h.stack = [];
-        }
-        h.view = historyView(snap);
-        h.n = snap.n;
-        h.empty = false;
-        paint();
-      },
-      function (err) {
-        if (seq !== historySeq) return;
-        if (!liveRequest(id, epoch) || !h.active) return;
-        h.loading = false;
-        if (err.status === 401) { disconnected(); return; }
-        // 404 = 这个会话还没有历史，不是故障（刚打开、远端还没重绘过）。
-        if (err.code === "history-unavailable") { h.empty = true; paint(); return; }
-        h.error = C.errorText(err);
-        paint();
+    var trigger = root.querySelector(".reader-older"); if (trigger) { trigger.disabled = true; trigger.textContent = "正在读取更早画面…"; }
+    return api.history(id, before).then(function (res) {
+      if (!liveRequest(id, epoch) || seq !== historySeq || state.history !== h) return;
+      h.loading = false; h.fetched = true; h.more = !!res.more;
+      var snaps = (res.snaps || []).filter(function (snap) { return !before || snap.n < before; });
+      snaps.forEach(function (snap) {
+        if (!h.stack.some(function (item) { return item.n === snap.n; })) h.stack.push({ n: snap.n, view: historyView(snap) });
+      });
+      if (!snaps.length) h.more = false;
+      h.stack.sort(function (a, b) { return a.n - b.n; });
+      // Bound phone memory; discarded newer snapshots remain recoverable through history search.
+      if (h.stack.length > HISTORY_STACK_MAX) h.stack.length = HISTORY_STACK_MAX;
+      h.n = h.stack.length ? h.stack[0].n : 0; h.empty = !h.stack.length;
+      updateHistoryDom(reveal);
+    }, function (err) {
+      if (!liveRequest(id, epoch) || seq !== historySeq || state.history !== h) return;
+      h.loading = false;
+      if (err.status === 401) { disconnected(); return; }
+      if (err.code === "history-unavailable") { h.fetched = true; h.empty = !h.stack.length; h.more = false; }
+      else h.error = C.errorText(err);
+      updateHistoryDom(reveal);
+    });
+  }
+  function updateHistoryDom(reveal) {
+    if (state.view !== "session" || state.pane !== "screen" || state.commandsOpen || contentSelection()) { selectionDeferred = true; return; }
+    var frame = root.querySelector(".terminal-frame"); if (!frame) return;
+    var top = frame.scrollTop, height = frame.scrollHeight;
+    var anchor = frame.querySelector(".reader-snapshot");
+    var anchorTop = anchor && anchor.offsetHeight ? anchor.getBoundingClientRect().top : null;
+    frame.__restoring = true; readerHistory(frame);
+    var retained = anchor && frame.querySelector('[data-snap="' + anchor.dataset.snap + '"]');
+    var shift = retained && anchorTop !== null ? retained.getBoundingClientRect().top - anchorTop : frame.scrollHeight - height;
+    frame.scrollTop = reveal ? 0 : top + shift;
+    frame.__top = frame.scrollTop;
+    window.requestAnimationFrame(function () { frame.__restoring = false; });
+    syncReaderControls();
+  }
+  function readerVersion() { return state.terminal.epoch + "/" + state.terminal.seq; }
+  function refreshHistoryCache() {
+    var h = state.history;
+    if (!h.fetched || h.cacheVersion === readerVersion()) return false;
+    // Restart from the newest retained snapshot only after leaving the frozen reader.
+    h.stack = []; h.n = 0; h.more = true; h.empty = false; h.error = ""; h.fetched = false; h.cacheVersion = "";
+    return true;
+  }
+  function closeHistory() {
+    historySeq++; searchRevision++; searchState.busy = false; updateSearchStatus();
+    var h = state.history; h.loading = false; h.active = false; h.pending = 0; h.view = C.copyTerminal(state.terminal);
+    refreshHistoryCache();
+    var frame = root.querySelector(".terminal-frame");
+    if (frame) { frame.__restoring = true; readerHistory(frame); repaintTerminal(frame, h.view); frame.scrollTop = frame.scrollHeight; frame.__top = frame.scrollTop;
+      window.requestAnimationFrame(function () { frame.__restoring = false; }); }
+    syncReaderControls();
+  }
+  function syncReaderControls() {
+    var h = state.history, panel = root.querySelector(".live-panel"); if (!panel) return;
+    var latest = panel.querySelector(".reader-latest");
+    latest.hidden = !h.active;
+    latest.textContent = h.pending ? "回到实时 · 有新画面" : "回到实时";
+    var status = panel.querySelector(".reader-status");
+    status.textContent = state.terminal.error || ""; status.hidden = !status.textContent;
+    var blocks = panel.querySelectorAll(".term-wide"), wide = false, visible = null;
+    var bounds = panel.querySelector(".terminal-frame").getBoundingClientRect();
+    blocks.forEach(function (block) {
+      block.style.fontSize = "";
+      var overflow = block.scrollWidth > block.clientWidth + 1;
+      if (document.body.classList.contains("mobile-fit") && overflow && block.clientWidth) {
+        block.style.fontSize = (parseFloat(getComputedStyle(block).fontSize) * block.clientWidth / block.scrollWidth).toFixed(2) + "px";
       }
-    );
+      var rect = block.getBoundingClientRect();
+      if (overflow && rect.bottom > bounds.top && rect.top < bounds.bottom) { wide = true; if (!visible) visible = block; }
+    });
+    panel.querySelector(".reader-horizontal").hidden = !wide || document.body.classList.contains("mobile-fit");
+    if (visible) {
+      var percent = Math.round(visible.scrollLeft / Math.max(1, visible.scrollWidth - visible.clientWidth) * 100);
+      panel.querySelector(".reader-horizontal input").value = String(percent);
+      panel.querySelector(".reader-horizontal output").textContent = percent + "%";
+    }
   }
-
-  function historyOlder() {
-    var h = state.history;
-    if (!h.n || !h.more || h.loading) return;
-    loadHistory(h.n);
-  }
-
-  function historyNewer() {
-    var h = state.history;
-    var prev = h.stack.pop();
-    if (!prev) return;
-    h.n = prev.n;
-    h.view = prev.view;
-    h.more = prev.more;
-    h.empty = false;
-    h.error = "";
-    paint();
-  }
-
-  function historyLatest() {
-    var h = state.history;
-    if (!h.stack.length) return;
-    h.stack = [];
-    loadHistory(null);
-  }
-
-  /** 历史浏览页：一屏一屏往上翻，翻到头再「回到最新」。 */
-  function viewHistory() {
-    var h = state.history;
-    var rows = [];
-    rows.push(el("div", { class: "history-bar" }, [
-      el("button", { type: "button", class: "history-back", "aria-label": "返回实时画面", "data-focus": "history-back", onClick: closeHistory }, [icon("chevronLeft", 18), "返回实时"]),
-      el("b", { text: "历史画面" }),
-      el("button", { type: "button", class: "history-latest", "aria-label": "查看最新历史画面", disabled: !h.stack.length, onClick: historyLatest }, ["最新历史"])
-    ]));
-    if (h.error) rows.push(el("p", { class: "msg bad", role: "status", text: h.error }));
-    if (h.empty) rows.push(el("p", { class: "muted", role: "status", text: "还没有可回翻的历史。电脑上的程序重绘一屏之后就会出现。" }));
-    rows.push(terminalFrame(h.view, "终端历史画面"));
-    rows.push(el("div", { class: "history-nav" }, [
-      el("button", { type: "button", "aria-label": "更早的一屏", disabled: !h.n || !h.more || h.loading, onClick: historyOlder }, [h.loading ? "读取中…" : "↑ 更早"]),
-      el("button", { type: "button", "aria-label": "更晚的一屏", disabled: !h.stack.length, onClick: historyNewer }, ["↓ 更晚"])
-    ]));
-
-    return el("div", { class: "record-panel" }, rows);
+  function viewScreen() {
+    var h = state.history, term = h.active && h.view.rows ? h.view : state.terminal;
+    var frame = terminalFrame(term); readerHistory(frame);
+    var range = el("input", { type: "range", min: 0, max: 100, value: 0, "aria-label": "横向位置", onInput: function () {
+      frame.querySelectorAll(".term-wide").forEach(function (block) { block.scrollLeft = (block.scrollWidth - block.clientWidth) * Number(range.value) / 100; });
+      position.textContent = range.value + "%";
+    } });
+    var position = el("output", { text: "0%" });
+    frame.addEventListener("scroll", function (event) {
+      var block = event.target;
+      if (!block.classList || !block.classList.contains("term-wide")) return;
+      var value = Math.round(block.scrollLeft / Math.max(1, block.scrollWidth - block.clientWidth) * 100);
+      range.value = String(value); position.textContent = value + "%";
+    }, true);
+    return el("div", { class: "record-panel live-panel" }, [frame,
+      el("p", { class: "reader-status", role: "status", hidden: !state.terminal.error, text: state.terminal.error }),
+      el("div", { class: "reader-horizontal", hidden: true }, [el("span", { text: "横向位置" }), range, position]),
+      el("button", { type: "button", class: "reader-latest", "aria-label": "返回实时画面", hidden: !h.active, onClick: closeHistory }, ["回到实时"]),
+      el("p", { class: "terminal-keyboard-hint", id: "terminal-keyboard-hint", role: "status", text: terminalKeyboardHint() })
+    ]);
   }
 
   // ── 远端翻页 ─────────────────────────────────────────────
   /**
    * 攒着还没发出去的格数，**带符号**：正 = 下翻，负 = 上翻。
    *
-   * 用带符号的总数而不是「方向 + 格数」，是因为一次手势里用户会来回改主意：
+   * 用带符号的总数而不是「方向 + 格数」，是因为连续操作可能改变方向：
    * 攒 5 格往下、再拨 2 格往上，正确的答案是往下 3 格，而不是「按方向拆成两批」。
    * 合并交给「同一时刻只有一条在途」去做，不需要定时器——定时器等于把每一次上滑
    * 都凭空往后推 120 毫秒。
@@ -1329,148 +1146,41 @@
         state.lastFrameAt = Date.now();
         state.quietPolls = 0;
         paintTerminal();
-        // 新内容已经含了这一滚的结果：位移瞬间归零，视觉上是无缝的。
-        settleLead(false);
       } else {
         // 「没变化」= 远端把这一滚丢了（普通屏、没开鼠标追踪），或者还没画上来。
-        // 缓动收回去：画面上是真的没动，直接弹回会像闪了一下。
         state.quietPolls++;
-        settleLead(true);
       }
-    } else {
-      settleLead(true);
     }
-    // 在途期间手指又滑了几格：立刻接着发。
+    // 在途期间又点了翻页：结算后接着发。
     if (state.terminal.needsFull) scheduleTerminalBeat(0);
     if (pendingWheel.steps) flushWheel();
   }
 
-  /** 手指滑出一格：累进待发格数，没有在途就当场发。 */
+  /** 显式翻页累进待发格数，没有在途就当场发。 */
   function queueWheel(dir, steps) {
     var next = pendingWheel.steps + dir * (steps || 1);
     pendingWheel.steps = Math.max(-WHEEL_PENDING_MAX, Math.min(WHEEL_PENDING_MAX, next));
     if (!state.wheelInFlight) flushWheel();
   }
 
-  /**
-   * 「要翻这么多格」：**先把画面推上去，再排队发请求**。
-   *
-   * 手势和工具条共用这一条——两边的手感不该有差别。领先量卡在 ±`LEAD_MAX`：
-   * 多出来的格数照常攒着、等结果回来接着发，画面不再往上顶（否则边缘会露出一大片
-   * 还没从远端回来的空白）。
-   */
-  function nudgeWheel(frame, dir, steps) {
-    if (writeReason(false)) return;
-    if (frame) {
-      var want = frame.__lead;
-      // 换方向：那不是「接着往前推」，是「回到确认过的那一屏」。
-      if (want && (want > 0) !== (dir > 0)) want = 0;
-      want += dir * Math.min(steps || 1, LEAD_MAX);
-      if (Math.abs(want) > LEAD_MAX) want = dir * LEAD_MAX;
-      if (want !== frame.__lead) shiftBy(frame, want, false);
-    }
-    queueWheel(dir, steps);
-  }
-
-  /**
-   * 竖滑 → 远端滚轮。
-   *
-   * 三条边界：
-   * - **只认单指竖滑**。多指（缩放）与横滑（看长行）直接放行给浏览器，不抢。
-   * - **本地能滚就先滚本地**：画面比屏幕高时（字号调大、横排场景），先把手里这段滚完，
-   *   滚到边才把剩下的位移交给远端——否则用户会觉得画面自己跳了。
-   * - **接管后自己滚**：判定成竖滑就 `preventDefault` 并手动改 `scrollTop`，不用浏览器
-   *   的惯性。惯性会和「到边后转发」抢同一个位移，表现出来就是滚过头或卡一下。
-   */
   function attachTerminalSwipe(container) {
-    var st = null;
-
-    function frameOf(target) {
-      return target && target.closest ? target.closest(".terminal-frame") : null;
-    }
-
-    function onStart(event) {
-      st = null;
-      if (state.view !== "session" || state.pane !== "screen") return;
-      if (event.touches.length !== 1) return;
-      var frame = frameOf(event.target);
-      if (!frame) return;
+    container.addEventListener("touchstart", function (event) {
+      if (!event.target.closest || !event.target.closest(".terminal-frame")) return;
       state.touching = true;
-      if (p1 && p1.reading()) return;
-      var t = event.touches[0];
-      if (state.history.active) { st = { x: t.clientX, y: t.clientY, axis: "", frame: frame, history: true, flipped: false }; return; }
-      if (writeReason(false)) return;
-      if (state.panMode !== "swipe") return;
-      st = { x: t.clientX, y: t.clientY, lastY: t.clientY, axis: "", frame: frame };
-    }
-
-    function onMove(event) {
-      if (contentSelection()) { st = null; return; }
-      if (!st || event.touches.length !== 1) return;
-      var t = event.touches[0];
-      if (!st.axis) {
-        var dx = t.clientX - st.x;
-        var dy = t.clientY - st.y;
-        if (Math.abs(dx) < SWIPE_SLOP && Math.abs(dy) < SWIPE_SLOP) return;
-        // 横滑占优就整个放弃这一下：那时用户想看的是长行右边，不该被翻页拦走。
-        if (!(Math.abs(dy) > Math.abs(dx) * SWIPE_RATIO)) {
-          st = null;
-          return;
-        }
-        st.axis = "y";
-        st.lastY = t.clientY;
-        event.preventDefault();
-        if (!st.history) return;
-      }
-      if (st.history) {
-        event.preventDefault();
-        if (!st.flipped && Math.abs(t.clientY - st.y) >= SWIPE_STEP) {
-          st.flipped = true;
-          if (t.clientY > st.y) historyOlder(); else historyNewer();
-        }
-        return;
-      }
-      var delta = t.clientY - st.lastY;
-      if (!delta) return;
-      event.preventDefault();
-      // **现取**画面节点：外层重建（切页、状态轮询、审批卡变化）会把它换成新节点，
-      // 手势开始时记住的那个 `st.frame` 就成了一棵离树的旧树——`scrollTop` 与
-      // `scrollHeight` 读到的全是 0，「本地还能不能滚」判错，手感就是滑到一半卡住。
-      var frame = container.querySelector(".terminal-frame") || st.frame;
-      var canScroll = frame.scrollHeight > frame.clientHeight + 1;
-      var atTop = frame.scrollTop <= 0;
-      var atBottom = frame.scrollTop + frame.clientHeight >= frame.scrollHeight - 1;
-      var intent = C.swipeIntent(t.clientY > st.y, atTop, atBottom, canScroll);
-      if (!intent) {
-        // 本地这一段：手指下滑则内容跟着下滑（scrollTop 减小）。
-        frame.scrollTop -= delta;
-        st.lastY = t.clientY;
-        return;
-      }
-      while (Math.abs(delta) >= SWIPE_STEP) {
-        // 先把画面推上去，再排队发请求：手指到画面 0 毫秒，网络在后面追。
-        // `intent` 正负就是内容要移动的方向（`1` 下翻 = 内容上移）。
-        nudgeWheel(frame, intent, 1);
-        st.lastY += delta > 0 ? SWIPE_STEP : -SWIPE_STEP;
-        delta = t.clientY - st.lastY;
-      }
-    }
-
-    function onEnd() {
-      st = null;
+    }, { passive: true });
+    function end() {
       state.touching = false;
+      var frame = root.querySelector(".terminal-frame");
+      if (state.history.active && frame && frame.clientHeight && frame.scrollHeight - frame.scrollTop - frame.clientHeight < 20 && !contentSelection()) closeHistory();
     }
-
-    container.addEventListener("touchstart", onStart, { passive: true });
-    container.addEventListener("touchmove", onMove, { passive: false });
-    container.addEventListener("touchend", onEnd, { passive: true });
-    container.addEventListener("touchcancel", onEnd, { passive: true });
+    container.addEventListener("touchend", end, { passive: true });
+    container.addEventListener("touchcancel", end, { passive: true });
   }
 
   /** 拉这一屏的下一帧。停在其他页上、或页面不可见时不发请求。 */
   function loadTerminal() {
     var id = state.sessionId, epoch = state.sessionEpoch;
-    if (!id || state.view !== "session" || state.pane !== "screen" || state.history.active || !currentSession() || !currentSession().connected || document.visibilityState === "hidden") return Promise.resolve();
+    if (!id || state.view !== "session" || state.pane !== "screen" || !currentSession() || !currentSession().connected || document.visibilityState === "hidden") return Promise.resolve();
     if (state.readBusy.terminal) return state.readBusy.terminal;
     state.lastTerminalRequestAt = Date.now();
     var request = ++state.frameRequest, full = state.terminal.needsFull;
@@ -1481,7 +1191,7 @@
         return;
       }
       state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0; paintTerminal();
-      if (!state.touching && !state.wheelInFlight) settleLead(false);
+
     }, function (err) {
       if (!liveRequest(id, epoch) || err.code === "aborted") return;
       if (err.status === 401) { disconnected(); return; }
@@ -1498,13 +1208,17 @@
    * 为什么不能直接 `paint()`：它走 `show()` 的整页 `replaceChildren`，手指底下那个
    * `.terminal-frame` 会被换成一棵新树里的节点，`scrollTop / scrollHeight / clientHeight`
    * 在滑动中途被重置 ——「本地还能不能滚」判错，表现出来就是滑到一半忽然卡住。
-   * 这里只按 `dirty` 换行；只有行数变了（首帧 / 尺寸变化）才整块替换。
+   * 保留滚动容器，仅更新当前画面；回看时保留冻结副本并提示新内容。
    */
   function paintTerminal() {
-    if (state.view !== "session" || state.pane !== "screen" || state.history.active) return paint();
-    var frame = root.querySelector(".terminal-frame");
+    if (state.view !== "session" || state.pane !== "screen" || state.commandsOpen) return;
+    var h = state.history, frame = root.querySelector(".terminal-frame");
+    if (h.active && h.view.rows) { if (h.view.seq !== state.terminal.seq || h.view.epoch !== state.terminal.epoch) h.pending = 1; syncReaderControls(); return; }
+    if (contentSelection()) { selectionDeferred = true; return; }
+    h.view = C.copyTerminal(state.terminal);
     if (!frame) return paint();
-    repaintTerminal(frame, state.terminal);
+    frame.__restoring = true; if (refreshHistoryCache()) readerHistory(frame); repaintTerminal(frame, h.view); frame.scrollTop = frame.scrollHeight; frame.__top = frame.scrollTop;
+    window.requestAnimationFrame(function () { frame.__restoring = false; });
   }
 
   /** 下一拍隔多久：有滚轮在途就等它、刚滑过快、刚变过中速、久无变化最慢。 */
@@ -1527,7 +1241,7 @@
    */
   function terminalBeat() {
     state.terminalTimer = 0;
-    if (!state.token || !state.sessionId || state.view !== "session" || state.pane !== "screen" || state.history.active || !currentSession() || !currentSession().connected) return;
+    if (!state.token || !state.sessionId || state.view !== "session" || state.pane !== "screen" || !currentSession() || !currentSession().connected) return;
     // 页面在后台：不发请求，但**要把链续上**——直接 return 的话切回前台就再也不会轮询了。
     if (document.visibilityState === "hidden") {
       scheduleTerminalBeat(TERMINAL_POLL_MS);
@@ -1647,6 +1361,7 @@
         state.input.error = "";
         syncCompose();
       },
+      onFocus: function () { state.inputExpanded = true; syncCompose(); },
       onCompositionStart: function () { state.composing = true; },
       onCompositionEnd: function () { state.composing = false; },
       onKeydown: function (event) {
@@ -1682,7 +1397,10 @@
     var quick = el("div", { class: "compose-quick" }, [
       toggle,
       commandsButton,
-      el("button", { type: "button", class: "compose-insert", "aria-label": "插入文字，不按回车", title: "把草稿填入远端，不按回车", onClick: function () { sendInput("insert"); } }, [icon("chevronRight", 16), el("span", { text: "插入文字" })])
+      el("button", { type: "button", class: "compose-insert", "aria-label": "插入文字，不按回车", title: "把草稿填入远端，不按回车", onClick: function () { sendInput("insert"); } }, [icon("chevronRight", 16), el("span", { text: "插入文字" })]),
+      el("button", { type: "button", class: "compose-collapse", "aria-label": "收起输入", onClick: function () {
+        state.inputExpanded = false; input.blur(); syncCompose();
+      } }, [icon("chevronDown", 18)])
     ]);
 
     // ② 键区：上排四个 + 十字方向 + 数字 + 回车。全部按下即发。
@@ -1813,12 +1531,11 @@
     var open = !!state.keys.open;
     document.body.classList.toggle("has-keypad", open);
     var approvalOnly = state.pane === "approval" && !state.commandsOpen;
-    var approvalChanged = compose.approvalOnly !== approvalOnly;
     compose.approvalOnly = approvalOnly;
     composeRoot.classList.toggle("approval-compose", approvalOnly);
     compose.toggleLabel.hidden = !approvalOnly;
     compose.commands.hidden = approvalOnly;
-    compose.quick.hidden = open;
+    compose.quick.hidden = open || (!state.inputExpanded && !approvalOnly && !state.commandsOpen);
     compose.inner.hidden = open || approvalOnly;
     if (compose.open !== open) {
       compose.open = open;
@@ -1877,7 +1594,8 @@
       || (open ? hints.notice : "")
       || (approvalOnly ? (sessionQueue(session.id).blocked() ? reason : "") : state.input.error
         || reason || state.input.sent || (sending ? "正在发送…" : C.inputNotice(session.agent)));
-    compose.hint.hidden = approvalOnly && !hint;
+    compose.hint.hidden = !hint || (approvalOnly && !sessionQueue(session.id).blocked()) ||
+      (!state.inputExpanded && !open && !state.input.error && !state.input.sent && !writeReason(false));
     var tone = state.keys.error
       ? " bad"
       : open && hints.notice
@@ -1901,7 +1619,7 @@
       // 有话说的时候会多占一行，重新量一次留白。
       measureCompose();
     }
-    if (approvalChanged) measureCompose();
+    measureCompose();
   }
 
   function setKeyGroup(digits) {
@@ -1954,7 +1672,10 @@
     if (!composeRoot || composeRoot.hidden) return;
     var height = Math.round(composeRoot.offsetHeight);
     // 上面再留一点空隙，否则最后一行内容贴着边框。
-    if (height > 0) document.documentElement.style.setProperty("--compose-h", height + 20 + "px");
+    if (height > 0) document.documentElement.style.setProperty("--compose-h", height + "px");
+    var frame = root.querySelector(".terminal-frame");
+    if (frame && !state.history.active) { frame.scrollTop = frame.scrollHeight; frame.__top = frame.scrollTop; }
+    syncReaderControls();
   }
 
   /**
@@ -2041,7 +1762,12 @@
         input.operationId = "";
         input.sent = action === "insert" ? "已插入，未按回车" : "已发送";
         if (state.input !== input) return;
-        if (compose) compose.input.value = "";
+        state.inputExpanded = false;
+        if (compose) {
+          compose.input.value = "";
+          // A completed mobile submission should release the soft keyboard and restore the reading space.
+          if (document.activeElement === compose.input) compose.input.blur();
+        }
         syncCompose();
         // 立即拉一帧，不用等下一个 2 秒才看到它出现。
         loadTerminal();
@@ -2238,12 +1964,13 @@
 
   function liveKeyboardTarget(event) {
     return !event.defaultPrevented && !(p1 && p1.reading()) && state.view === "session" && state.pane === "screen" && !state.history.active &&
-      event.target.closest && event.target.closest(".terminal-frame");
+      event.target.closest && !event.target.closest(".term-wide") && event.target.closest(".terminal-frame");
   }
   function terminalKeyboardHint() {
     return terminalTabNavigation ? "Tab 切换页面焦点 · Ctrl+M 恢复终端按键" : "Ctrl+M 切换页面焦点模式，再按 Tab 离开终端";
   }
   document.addEventListener("keydown", function (event) {
+    if (liveKeyboardTarget(event)) document.body.classList.add("has-terminal-keyboard");
     if (!liveKeyboardTarget(event) || event.isComposing || event.keyCode === 229 || contentSelection()) return;
     if (writeReason(false)) return;
     if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "m") {
@@ -2356,7 +2083,7 @@
   function highlightSearchHit(hit) {
     if (contentSelection()) return;
     root.querySelectorAll(".search-hit").forEach(function (node) { node.classList.remove("search-hit"); });
-    var target = hit.turn !== undefined ? root.querySelector('[data-turn="' + hit.turn + '"]') : root.querySelectorAll(".term-line")[hit.row];
+    var target = hit.turn !== undefined ? root.querySelector('[data-turn="' + hit.turn + '"]') : root.querySelectorAll('[data-snap="' + (hit.n || 0) + '"] .term-line')[hit.row];
     if (!target) return;
     var turn = hit.turn !== undefined && state.transcript.turns[hit.turn];
     var text = turn ? [turn.prompt, turn.reply].join("\n") : target.textContent;
@@ -2375,16 +2102,18 @@
     }
     state.pane = "screen";
     if (!hit.n) {
-      state.history.active = false; startTerminalPoll(); viewSession(); return;
+      closeHistory(); pauseReader(); startTerminalPoll(); viewSession(); return;
     }
-    stopTerminalPoll(); f.busy = true; updateSearchStatus();
+    startTerminalPoll(); f.busy = true; updateSearchStatus();
     api.history(id, null, hit.n).then(function (res) {
       if (!liveRequest(id, epoch) || revision !== searchRevision || searchState !== f) return;
       var snap = (res.snaps || [])[0];
       if (!snap || snap.n !== hit.n) throw writeError("history-unavailable", "这屏历史已不再保留，请重新搜索");
       historySeq++;
-      state.history.active = true; state.history.view = historyView(snap); state.history.n = snap.n;
-      state.history.stack = []; state.history.more = !!res.more; state.history.loading = false; state.history.error = ""; state.history.empty = false;
+      pauseReader();
+      state.history.n = snap.n; state.history.stack = [{ n: snap.n, view: historyView(snap) }];
+      state.history.more = !!res.more; state.history.loading = false; state.history.error = ""; state.history.empty = false;
+      state.history.fetched = true; state.history.cacheVersion = readerVersion();
       f.busy = false; viewSession();
     }).catch(function (err) {
       if (!liveRequest(id, epoch) || revision !== searchRevision || searchState !== f) return;
@@ -2413,12 +2142,8 @@
           var alreadyHere = state.pane === pane && !state.commandsOpen;
           state.commandsOpen = false;
           state.pane = pane;
-          // 离开画面、或在历史页里再点「画面」，都回到当前屏：历史是画面的子视图，
-          // 点「画面」的语义永远是「看现在」，不是「看我上次翻到的那一屏」。
-          if (pane !== "screen" || state.history.active) {
-            state.history.active = false;
-            state.history.stack = [];
-          }
+          // Explicit navigation cancels history reads and delayed search reveals.
+          closeHistory();
           // 画面页自己会先拉一拍（见 `startTerminalPoll`），这里不再重复请求。
           if (pane === "screen") startTerminalPoll(); else stopTerminalPoll();
           rememberRoute(false);
@@ -2435,9 +2160,10 @@
       tab("screen", "画面", "查看终端画面", icon("terminal", 16)),
       tab("record", "记录", "查看会话记录", icon("message", 16)),
       el("button", { type: "button", class: "session-search-trigger", "aria-label": "搜索终端与记录", "aria-pressed": searchState.open ? "true" : "false", onClick: toggleSearch }, [icon("search", 16)]),
-      el("button", { type: "button", class: "screen-copy", "aria-label": "复制当前画面", onClick: function (event) { var f = root.querySelector(".terminal-frame"); copyOperation(f ? Array.prototype.map.call(f.querySelectorAll(".term-line"), function (row) { return row.textContent; }).join("\n") : terminalText(state.history.active ? state.history.view : state.terminal), event.currentTarget); } }, [icon("copy", 16), el("span", { class: "sr-only", text: "复制" })]),
+      el("button", { type: "button", class: "screen-copy", "aria-label": "复制当前画面", onClick: function (event) { var f = root.querySelector(".terminal-frame"); copyOperation(f ? Array.prototype.map.call(f.querySelectorAll(".reader-current .term-line"), function (row) { return row.textContent; }).join("\n") : terminalText(state.history.active ? state.history.view : state.terminal), event.currentTarget); } }, [icon("copy", 16), el("span", { class: "sr-only", text: "复制" })]),
       hasApproval ? tab("approval", state.approval.status === "done" ? "审批结果" : "待审批 1", "查看待审批操作", icon("shield", 16), "warn") : null,
-      el("span", { title: session.server, text: (state.device || {}).permission === "read" ? "只读" : session.server })
+      el("span", { class: "session-tabs-spacer", text: (state.device || {}).permission === "read" ? "只读" : "" }),
+      el("button", { type: "button", class: "screen-full", "aria-label": "全屏阅读", onClick: function () { p1.fullscreen(); } }, [icon("expand", 18)])
     ]);
     var content;
     if (state.commandsOpen) content = commandPanel();
@@ -2461,22 +2187,24 @@
     // 若把 `terminal.seq` 放进来，5 秒一次的状态轮询会顺手把整页重建一遍，
     // 手指底下的画面节点就被换掉了——那正是要避免的卡顿。
     // 历史浏览要带编号与按钮状态：那一页的内容不是从帧增量来的。
-    var screenPrint;
-    if (state.history.active) {
-      screenPrint = ["history", state.history.n, state.history.more, state.history.loading, state.history.error, state.history.empty, state.history.stack.length];
-    } else {
-      screenPrint = ["screen", state.terminal.error];
-    }
+    var screenPrint = [state.terminal.error];
     // 顶栏只放对话名：那里横向只剩不到 200px，再排两段两边都会被截断。
     var header = top({ back: closeSession, backLabel: "返回会话列表", title: session.title || session.label });
-    header.appendChild(el("button", { type: "button", class: "p1-more", "aria-label": "更多会话操作", "data-focus": "session-more", onClick: p1.menu }, ["更多"]));
+    header.querySelector(".p2-trigger").remove();
+    header.classList.add("session-top");
+    header.appendChild(el("button", { type: "button", class: "p1-more", "aria-label": "更多会话操作", "data-focus": "session-more", onClick: p1.menu }, [icon("more", 20)]));
     var terminalSequence = state.terminal.seq;
     show(screen([header, el("div", { class: "conversation" }, [offlineBanner(), tabs, searchState.open ? searchBar() : null, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, state.commandsOpen, searchState, screenPrint]), function () {
       var liveFrame = root.querySelector(".live-panel .terminal-frame");
-      if (liveFrame && state.terminal.seq !== terminalSequence) repaintTerminal(liveFrame, state.terminal);
+      if (liveFrame) {
+        if (!state.history.view.rows) state.history.view = C.copyTerminal(state.terminal);
+        if (!state.history.active && state.terminal.seq !== terminalSequence) repaintTerminal(liveFrame, state.terminal);
+        if (!state.history.active) liveFrame.scrollTop = liveFrame.scrollHeight;
+        syncReaderControls();
+      }
       var hit = searchState.matches[searchState.index];
       if (searchState.open && !state.commandsOpen && !searchState.busy && !searchState.error && hit &&
-        (hit.turn !== undefined ? state.pane === "record" : state.pane === "screen" && (hit.n ? state.history.active && state.history.n === hit.n : !state.history.active))) highlightSearchHit(hit);
+        (hit.turn !== undefined ? state.pane === "record" : state.pane === "screen" && (hit.n ? state.history.stack.some(function (item) { return item.n === hit.n; }) : true))) highlightSearchHit(hit);
     });
     rememberRoute(false);
   }
@@ -2546,10 +2274,10 @@
       offlineBanner(), el("div", { class: "device-details" }, [
         el("div", { class: "computer-intro" }, [symbol("monitor"), el("div", { class: "grow" }, [el("h1", { title: state.computer, text: state.computer || "我的电脑" }), el("p", { class: "note", text: state.offline ? "暂时离线" : "已连接" })])]),
         el("dl", { class: "kv" }, [kv("连接方式", state.entry === "lan" ? "同一网络直连" : "外网连接"), kv("此设备", device.name || "当前浏览器"), kv("访问权限", C.permissionLabel(device.permission)), kv("有效期", "7 天 · 自动续期")]),
-        panSetting(), appearanceSetting()
+        appearanceSetting()
       ]),
       el("div", { class: "device-controls" }, [handoffCard(), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"]), el("button", { type: "button", class: "btn danger logout", "data-focus": "logout", onClick: confirmLogout }, [icon("power", 17), "退出此设备"])])
-    ])]), "device", JSON.stringify([state.offline, state.entry, state.computer, device, state.lan, state.handoffError, !!state.handoffPending, state.panMode, state.appearance]));
+    ])]), "device", JSON.stringify([state.offline, state.entry, state.computer, device, state.lan, state.handoffError, !!state.handoffPending, state.appearance]));
     rememberRoute(false);
   }
 
@@ -2570,28 +2298,6 @@
     ]);
   }
 
-  /** 设置里的「画面翻页」：手势 / 工具条，默认手势。 */
-  function panSetting() {
-    return el("div", { class: "pan-setting" }, [
-      el("div", { class: "section" }, [el("h2", { text: "画面翻页" }), el("small", { text: "默认手势" })]),
-      el("div", { class: "pan-choices" }, [
-        panChoice("swipe", "手势", "上下滑动画面，不占地方"),
-        panChoice("bar", "工具条", "画面下方两个按钮，看得见")
-      ])
-    ]);
-  }
-
-  function panChoice(mode, title, detail) {
-    return el(
-      "button",
-      {
-        type: "button",
-        "aria-pressed": state.panMode === mode ? "true" : "false",
-        onClick: function () { savePanMode(mode); }
-      },
-      [el("b", { text: title }), el("small", { text: detail })]
-    );
-  }
   function closeExit() {
     if (!exitDialog) return;
     var dialog = exitDialog; exitDialog = null;
@@ -2721,11 +2427,12 @@
     state.commandsOpen = panel === "commands";
     state.keys.open = panel === "keys";
     state.history.active = panel === "history" && state.pane === "screen";
-    if (state.pane === "screen" && !state.history.active) startTerminalPoll();
+    if (!state.history.active) closeHistory();
+    if (state.pane === "screen") startTerminalPoll();
     else stopTerminalPoll();
     viewSession();
     if (state.pane === "record") loadTranscript();
-    if (state.history.active && !wasHistory) loadHistory(null);
+    if (state.history.active && !wasHistory) loadHistory(state.history.n || null);
   }
 
   window.addEventListener("popstate", function (event) { restoreRoute(event.state); });
@@ -2792,27 +2499,50 @@
     );
   }
 
-  // Use the visual viewport so a mobile toolbar or keyboard never pushes controls below the screen.
-  if (window.visualViewport) {
-    var viewport = window.visualViewport;
-    var fitViewport = function () {
-      document.documentElement.style.setProperty("--app-height", Math.round(viewport.height) + "px");
-      // 软键盘弹出时 iOS 只缩视觉视口、布局视口不动 ⇒ `position:fixed;bottom:0` 的元素
-      // 会被键盘盖住。两者之差就是键盘占掉的高度，把输入条按它顶上去。
-      // Android（键盘会让布局视口一起缩）算出来是 0，不影响。
-      var covered = Math.max(
-        0,
-        Math.round(document.documentElement.clientHeight - viewport.height - viewport.offsetTop)
-      );
-      document.documentElement.style.setProperty("--compose-bottom", covered + "px");
-      // 键盘一开一合，输入条的可视高度也变了，留白跟着重量一次。
-      measureCompose();
-    };
-    viewport.addEventListener("resize", fitViewport);
-    viewport.addEventListener("scroll", fitViewport);
-    fitViewport();
+  // Keep the shell and fixed composer aligned with both keyboard and browser-chrome viewport changes.
+  var viewport = window.visualViewport;
+  var viewportFitFrame = 0;
+  var viewportFitTimer = 0;
+  var fitViewport = function () {
+    var height = viewport ? viewport.height : window.innerHeight;
+    if (height > 0) document.documentElement.style.setProperty("--app-height", Math.round(height) + "px");
+    // 软键盘弹出时 iOS 只缩视觉视口、布局视口不动 ⇒ `position:fixed;bottom:0` 的元素
+    // 会被键盘盖住。两者之差就是键盘占掉的高度，把输入条按它顶上去。
+    // Android（键盘会让布局视口一起缩）算出来是 0，不影响。
+    var covered = viewport ? Math.max(
+      0,
+      Math.round(document.documentElement.clientHeight - viewport.height - viewport.offsetTop)
+    ) : 0;
+    document.documentElement.style.setProperty("--compose-bottom", covered + "px");
+    // Keyboard transitions can settle after blur; remeasure the composer with the final viewport.
+    measureCompose(); syncReaderControls();
+  };
+  var scheduleViewportFit = function () {
+    if (viewportFitFrame) return;
+    viewportFitFrame = window.requestAnimationFrame(function () {
+      viewportFitFrame = 0;
+      fitViewport();
+    });
+  };
+  if (viewport) {
+    viewport.addEventListener("resize", scheduleViewportFit, { passive: true });
+    viewport.addEventListener("scroll", scheduleViewportFit, { passive: true });
   }
-  // 画面翻页用的滑动手势：绑一次到 `#app`，靠委托找 `.terminal-frame`。
+  window.addEventListener("resize", scheduleViewportFit, { passive: true });
+  window.addEventListener("orientationchange", scheduleViewportFit);
+  window.addEventListener("pageshow", scheduleViewportFit);
+  document.addEventListener("focusout", function (event) {
+    var target = event.target;
+    if (!target || !/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+    scheduleViewportFit();
+    if (viewportFitTimer) window.clearTimeout(viewportFitTimer);
+    viewportFitTimer = window.setTimeout(function () {
+      viewportFitTimer = 0;
+      fitViewport();
+    }, 300);
+  });
+  fitViewport();
+  // 跟踪原生触摸起止，避免手指尚未离开时自动恢复实时。
   // 不绑在画面元素上——它每 2 秒被 `paint()` 重建一次，绑上去第一帧之后就失效了。
   attachTerminalSwipe(root);
   boot();

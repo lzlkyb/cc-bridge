@@ -318,8 +318,15 @@ describe("P1 phone tools", () => {
     expect(p.document.documentElement.style.getPropertyValue("--mobile-terminal-font")).toBe("22px");
     for (let i = 0; i < 20; i++) await p.click("减小字号");
     expect(p.button("减小字号").disabled).toBe(true); await p.click("恢复默认字号");
-    expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("11"); await p.click("关闭工具面板");
+    expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("12"); await p.click("关闭工具面板");
     p.document.dispatchEvent(new p.win.KeyboardEvent("keydown", { key: "Escape" }));
     expect(p.tool.reading()).toBe(false); expect(p.api.sessionAction).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
   });
+});
+
+
+it('entering fullscreen from commands renders the terminal after closing the command panel', async () => {
+  const p=phone();p.state.commandsOpen=true;p.tool.menu();await p.click('全屏阅读');
+  expect(p.state.commandsOpen).toBe(false);expect(p.env.render).toHaveBeenCalledOnce();
+  expect(p.tool.reading()).toBe(true);expect(p.errors).toEqual([]);
 });

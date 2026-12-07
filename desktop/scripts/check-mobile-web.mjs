@@ -167,7 +167,14 @@ if (process.argv.includes('--serve')) {
     await page.goto(base+'?scenario='+scenario);
     await page.locator(scenario === 'pair' || scenario === 'expired' ? '.confirm-page' : ['revoked','unreachable'].includes(scenario) ? '.state-screen' : '.session-list').waitFor();
   };
-  const click = name=>page.getByRole('button',{name,exact:true}).click();
+  const click = async name=>{
+    const active=page.locator('dialog[open]');
+    const inside=active.getByRole('button',{name,exact:true});
+    const target=await inside.count() ? inside : page.getByRole('button',{name,exact:true});
+    if (['常用命令','按键板'].includes(name) && !await target.isVisible()) await page.locator('.compose-input').focus();
+    await target.click();
+  };
+  const remoteTools=async()=>{await click('更多会话操作');await click('远端翻页');};
   const session = ()=>page.locator('button.session').first().click();
   const approval = ()=>click('查看待审批操作');
   const capture = name=>page.screenshot({path:path.join(output,name+'.png')});
@@ -220,17 +227,16 @@ if (process.argv.includes('--serve')) {
     assert.equal(await page.locator('.screen').count(),1,'reduced motion replaces the page without leaving an exit layer');
     await fit('terminal-default');await capture('phone-terminal');
     checks.push('进入会话默认显示实时终端，终端内容保持在页面内');
-    await click('看历史画面');await page.locator('.history-bar').waitFor();
-    await click('更早的一屏');await page.waitForFunction(()=>document.querySelector('.terminal-frame')?.textContent.includes('历史 2'));
-    await click('查看最新历史画面');await page.waitForFunction(()=>document.querySelector('.terminal-frame')?.textContent.includes('历史 3'));
-    assert(await page.locator('.history-bar').isVisible());
-    await fit('history-latest');await capture('phone-history');
+    await click('读取更早画面');await page.locator('.reader-snapshot').waitFor();
+    await click('读取更早画面');await page.waitForFunction(()=>document.querySelector('.terminal-frame')?.textContent.includes('历史 2'));
+    assert.equal(await page.locator('.reader-snapshot').count(),2);
+    await fit('history-inline');await capture('phone-history');
     for (const [width,height] of [[320,568],[390,420],[667,375]]) {
       await page.setViewportSize({width,height});await settle();await fit('history-'+width);
     }
     await page.setViewportSize({width:390,height:844});
-    await click('返回实时画面');await page.locator('.terminal-live').waitFor();
-    checks.push('最新历史仍是快照，返回实时明确恢复当前画面');
+    await click('返回实时画面');assert(await page.locator('.reader-latest').isHidden());
+    checks.push('历史保留边界并接入同一本地滚动；返回实时后保留已读快照');
     await approval();
     assert.equal(await page.locator('.compose-inner').isVisible(),false);
     assert.equal(await page.locator('.commands-trigger').isVisible(),false);
@@ -255,7 +261,7 @@ if (process.argv.includes('--serve')) {
     checks.push('独立审批视图、复制真实操作、提交中禁用以及审批结果');
     await open();await click('筛选待审批会话');await session();
     assert(await page.locator('#approval-title').isVisible());
-    assert.equal(await page.locator('.terminal-live').count(),0);
+    assert.equal(await page.locator('.terminal-frame').count(),0);
     checks.push('待审批筛选直达审批，普通列表维持实时入口，审批页收起无效输入并保留按键板');
     await open();await session();await approval();await click('拒绝');
     await page.getByRole('heading',{name:'已拒绝本次操作',exact:true}).waitFor();
@@ -290,8 +296,16 @@ if (process.argv.includes('--serve')) {
     assert(await composeField.evaluate(e=>e===document.activeElement));
     assert.equal(await page.evaluate(()=>window.ccbFixture.calls.filter(call=>call.path.endsWith('/input')).length),0);
     checks.push('Claude Code 命令支持别名搜索；选择命令只填草稿，不触发发送');
+    await composeField.fill('长输入内容'.repeat(30));
+    assert(Number.parseFloat(await composeField.evaluate(e=>e.style.height))>44,'long drafts expand the composer');
     await composeField.fill('看下 lint 报错');
-    await page.locator('#compose button.compose-send').click();
+    await page.setViewportSize({width:390,height:420});
+    await page.waitForFunction(()=>getComputedStyle(document.documentElement).getPropertyValue('--app-height').trim()==='420px');
+    assert(await page.locator('#compose').evaluate(e=>Math.abs(e.getBoundingClientRect().bottom-window.innerHeight)<1),'composer stays above the resized viewport');
+    await fit('compose-keyboard-open');
+    await capture('phone-compose-keyboard-open');
+    // Programmatic activation keeps textarea focus unless production code explicitly releases it.
+    await page.locator('#compose button.compose-send').evaluate(e=>e.click());
     await page.waitForFunction(()=>window.ccbFixture.calls.some(call=>call.path.endsWith('/input')));
     // 整句一次性提交：不是逐字符写入。
     const sent = await page.evaluate(()=>window.ccbFixture.calls.filter(call=>call.path.endsWith('/input'))[0].body);
@@ -299,10 +313,15 @@ if (process.argv.includes('--serve')) {
     assert.match(sent.operationId || '', /^[0-9a-f-]{36}$/, '每次提交带一个幂等编号，防重复写入');
     await page.waitForFunction(()=>document.querySelector('.compose-input')?.value === '');
     assert.equal(await composeField.inputValue(), '');
+    assert.equal(await composeField.evaluate(e=>e===document.activeElement),false,'successful submission releases the input focus');
+    assert(Number.parseFloat(await composeField.evaluate(e=>e.style.height))<=48,'clearing a long draft collapses the composer');
     await page.locator('#compose .compose-hint').getByText('已发送').waitFor();
-    // 软键盘：视觉视口变矮，输入条要跟着抬起来，不能被盖住、也不能把内容挤出屏幕。
-    await page.setViewportSize({width:390,height:420});await fit('compose-keyboard');
+    // 软键盘关闭后视觉视口恢复，输入条和页面也要重新使用完整高度。
     await page.setViewportSize({width:390,height:844});
+    await page.waitForFunction(()=>getComputedStyle(document.documentElement).getPropertyValue('--app-height').trim()==='844px');
+    assert(await page.locator('#compose').evaluate(e=>Math.abs(e.getBoundingClientRect().bottom-window.innerHeight)<1),'composer returns to the restored viewport');
+    await fit('compose-keyboard-restored');
+    await capture('phone-compose-restored');
     // 「等你确认」的会话：置灰，点了也不发。
     await click('返回会话列表');await session();
     assert.equal(await page.locator('#compose .compose-send').isDisabled(), true);
@@ -316,7 +335,7 @@ if (process.argv.includes('--serve')) {
     assert.equal(await page.evaluate(()=>window.ccbFixture.calls.filter(c=>c.path.endsWith('/input')).length),0);
     checks.push('会话草稿独立恢复，切换不自动发送，命令浏览不抢键盘、选中后聚焦输入');
     await open('idle');await page.locator('button.session').nth(1).click();
-    await page.locator('.keytoggle').click();await page.locator('.keypad:not([hidden])').waitFor();
+    await click('按键板');await page.locator('.keypad:not([hidden])').waitFor();
     for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){
       await page.setViewportSize({width,height});await fit('expanded-keypad-'+width);
       assert(await page.locator('.keypad-close').isVisible(),'每个视口都保留按键板关闭入口');
@@ -410,10 +429,10 @@ if (process.argv.includes('--serve')) {
     // 远端收到一串迟到的跳变。fixture 把每条 /wheel 挂起，手动只放行第一条。
     await open('wheelrace');
     await page.locator('button.session').first().click();
-    await click('查看终端画面'); await click('向远端画面上翻');                  // t1：请求 1 挂起
+    await click('查看终端画面'); await remoteTools(); await click('向远端画面上翻'); await click('关闭工具面板'); // t1：请求 1 挂起
     await click('返回会话列表');
     await page.locator('button.session').nth(1).click();
-    await click('查看终端画面'); await click('向远端画面上翻'); await click('向远端画面上翻'); // t2：请求 2 挂起，第二下排队
+    await click('查看终端画面'); await remoteTools(); await click('向远端画面上翻'); await click('向远端画面上翻'); // t2：请求 2 挂起，第二下排队
     const midway = await page.evaluate(()=>({calls:window.ccbFixture.wheelCalls.length,held:window.ccbFixture.wheelResolvers.length}));
     assert.deepEqual(midway,{calls:2,held:2},'两条滚轮请求都应停在在途');
     await page.evaluate(()=>window.ccbFixture.wheelResolvers[0]());               // 放行 t1 的迟到响应
@@ -506,8 +525,8 @@ if (process.argv.includes('--serve')) {
     assert.equal(await page.locator('.compose').isVisible(),false);assert.equal(await page.locator('.top').isVisible(),false);
     const frameBefore=await page.evaluate(()=>JSON.stringify(window.ccbFixture.screen || {cols:40,rows:3}));
     await click('调整阅读字号');await click('增大字号');
-    assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--mobile-terminal-font').trim()),'12px');
-    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileFontSize')),'12');
+    assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--mobile-terminal-font').trim()),'13px');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileFontSize')),'13');
     await click('关闭工具面板');
     const remoteWrites=()=>page.evaluate(()=>window.ccbFixture.calls.filter(c=>/\/(input|key|wheel)$/.test(c.path)).length);
     const writesBeforeReading=await remoteWrites();
@@ -571,7 +590,7 @@ if (process.argv.includes('--serve')) {
     await click('返回会话列表');await click('任务提醒，2条未读');await click('全部标为已读');await click('关闭提醒');
     assert.equal(await page.getByRole('button',{name:'任务提醒，0条未读',exact:true}).count(),1);
     await click('任务提醒，0条未读');await page.evaluate(()=>{window.ccbFixture.sessions[0].agent={state:'working',kind:null,msg:null};});
-    await page.locator('.p2-event').filter({hasText:'等待审批的部署任务'}).click();await page.locator('.terminal-live').waitFor();assert.equal(await page.locator('#approval-title').count(),0);
+    await page.locator('.p2-event').filter({hasText:'等待审批的部署任务'}).click();await page.locator('.terminal-frame').waitFor();assert.equal(await page.locator('#approval-title').count(),0);
     checks.push('P2首轮不补报、增量三类事件页内提示/未读数、审批提醒仅导航、全已读、过期审批回到当前画面');
 
     await open('activity');await emitActivities(sampleActivity);await click('任务提醒，3条未读');
@@ -650,6 +669,7 @@ if (process.argv.includes('--serve')) {
     await motionPage.locator('button.session').first().click();
     await motionPage.locator('.session-tabs').waitFor();
     await motionPage.waitForTimeout(340);
+    await motionPage.locator('.compose-input').focus();
     const keyToggle=motionPage.locator('.keytoggle');
     const pressTransition=await keyToggle.evaluate(e=>getComputedStyle(e).transitionProperty.split(',').map(x=>x.trim()));
     assert(pressTransition.includes('transform'),'the press transition must retain its scale animation');

@@ -354,6 +354,18 @@
     }).join("");
   }
 
+  /** Freeze the displayed frame separately from the live delta accumulator while reading back. */
+  function copyTerminal(view) {
+    var copy = Object.assign({}, view, { lines: {}, cursor: Object.assign({}, view.cursor) });
+    Object.keys(view.lines).forEach(function (y) { copy.lines[y] = view.lines[y].map(function (span) { return span.slice(); }); });
+    return copy;
+  }
+
+  /** Only prose may reflow. Column spacing, borders, code and the active cursor keep their grid. */
+  function isWideTerminalRow(text, cursorRow) {
+    return !!cursorRow || /[│┃┌┐└┘├┤┬┴┼─━╭╮╰╯]|\S[ \t]{2,}\S|^\s{2,}\S|^\s*[|+].*[|+]|[{};]\s*$/.test(text);
+  }
+
   /** 路径的最后两段：列表行里靠它区分同一台机器上的几个终端（`/home/dev/work/nc` → `work/nc`）。 */  function pathTail(path) {
     var text = String(path || "");
     var parts = text.split(/[\\/]+/).filter(Boolean);
@@ -625,6 +637,8 @@
     emptyTerminal: emptyTerminal,
     applyFrame: applyFrame,
     lineText: lineText,
+    copyTerminal: copyTerminal,
+    isWideTerminalRow: isWideTerminalRow,
     pathTail: pathTail,
     sessionKeyOf: sessionKeyOf,
     mergeTurns: mergeTurns,

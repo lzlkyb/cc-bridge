@@ -3,9 +3,9 @@
   "use strict";
   root.CCBP1 = function (env) {
     var state = env.state, el = env.el, api = env.api, dialog = null, body = null;
-    var attempts = Object.create(null), reading = false, font = 11, openedAt = null;
+    var attempts = Object.create(null), reading = false, font = 12, openedAt = null;
     try { var saved = Number(localStorage.getItem("ccBridge.mobileFontSize")); if (saved >= 10 && saved <= 22) font = saved; } catch (e) { /* Private browsing keeps the default. */ }
-    function applyFont() { document.documentElement.style.setProperty("--mobile-terminal-font", font + "px"); }
+    function applyFont() { document.documentElement.style.setProperty("--mobile-terminal-font", font + "px"); if (env.readerLayout) env.readerLayout(); }
     applyFont();
     function canWrite() { return !!state.token && !state.offline && (state.device || {}).permission === "approve"; }
     function live(id, epoch, token) { return !!dialog && state.sessionId === id && state.sessionEpoch === epoch && state.token === token; }
@@ -124,7 +124,9 @@
       reading = !!value; document.body.classList.toggle("mobile-reading", reading);
       var old = document.getElementById("p1-reading-tools"); if (old) old.remove();
       if (reading) {
+        var hadCommands = state.commandsOpen;
         close(); state.keys.open = false; state.commandsOpen = false;
+        if (hadCommands) env.render();
         document.body.appendChild(el("div", { id: "p1-reading-tools", class: "p1-reading-tools" }, [
           button("退出全屏阅读", function () { setReading(false); }), button("调整阅读字号", fontPanel)
         ]));
@@ -137,19 +139,32 @@
     }
     function fontPanel() {
       var host = open("阅读字号"), size = el("output", { text: font + " px", "aria-live": "polite" });
-      function update(delta) { changeFont(delta === 0 ? 11 : font + delta); size.textContent = font + " px"; less.disabled = font <= 10; more.disabled = font >= 22; }
+      function update(delta) { changeFont(delta === 0 ? 12 : font + delta); size.textContent = font + " px"; less.disabled = font <= 10; more.disabled = font >= 22; }
       var less = button("减小字号", function () { update(-1); }, font <= 10);
       var more = button("增大字号", function () { update(1); }, font >= 22);
       host.appendChild(el("div", { class: "p1-font-controls" }, [less, size, more]));
       host.appendChild(button("恢复默认字号", function () { update(0); }));
+      var fit = button(document.body.classList.contains("mobile-fit") ? "恢复可读字号" : "适合宽度", function () {
+        var enabled = document.body.classList.toggle("mobile-fit"); fit.textContent = enabled ? "恢复可读字号" : "适合宽度";
+        if (env.readerLayout) env.readerLayout();
+      });
+      host.appendChild(fit);
       host.appendChild(el("p", { class: "note", text: "仅调整手机阅读大小，不改变电脑终端行列。" }));
     }
     function menu() {
       var session = env.currentSession(); if (!session) return;
       var host = open("会话工具"), writable = canWrite();
+      if (env.notifications) host.appendChild(button("任务提醒", function () { close(); env.notifications(); }));
+      if (env.openKeys) host.appendChild(button("特殊按键", function () { close(); env.openKeys(); }));
       host.appendChild(button("查看文件", files, !session.connected || state.offline));
       host.appendChild(button("全屏阅读", function () { setReading(true); }));
       host.appendChild(button("调整字号", fontPanel));
+      if (env.remoteScroll) host.appendChild(button("远端翻页", function () {
+        var target = open("远端翻页");
+        target.appendChild(el("p", { class: "note", text: "下面的按钮会同时移动电脑上的程序画面。手机画面上的滑动只用于本地阅读。" }));
+        target.appendChild(button("向远端画面上翻", function () { env.remoteScroll(-1); }, !writable));
+        target.appendChild(button("向远端画面下翻", function () { env.remoteScroll(1); }, !writable));
+      }));
       host.appendChild(button("重命名会话", function () { rename(session); }, !writable));
       if (!session.connected) {
         var reconnect = button("重新连接会话", function () { act({ action: "reconnect", sessionId: session.id }, host, reconnect); }, !writable); host.appendChild(reconnect);
@@ -234,6 +249,6 @@
       load(session.cwd || "");
     }
     document.addEventListener("keydown", function (event) { if (reading && event.key === "Escape" && !dialog) { event.preventDefault(); setReading(false); } });
-    return { menu: menu, newSession: newSession, reading: function () { return reading; }, reset: function () { close(); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
+    return { fullscreen: function () { setReading(true); }, menu: menu, newSession: newSession, reading: function () { return reading; }, reset: function () { close(); document.body.classList.remove("mobile-fit"); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
   };
 })(window);
