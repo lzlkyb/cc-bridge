@@ -46,12 +46,6 @@ export function DevicesTab() {
 
   return (
     <>
-      <div className="mb-section-heading">
-        <h3>已配对设备</h3>
-        <span className="mb-caption">
-          {devices.length ? `${devices.length} 台设备` : "暂无设备"}
-        </span>
-      </div>
       {!status ? (
         <p className="mb-muted">正在读取…</p>
       ) : devices.length === 0 ? (

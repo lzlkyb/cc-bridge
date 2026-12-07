@@ -124,10 +124,25 @@ const advance = (ms: number) =>
     await vi.advanceTimersByTimeAsync(ms);
   });
 function Probe(props: Parameters<typeof useMobileBridgeSessions>) {
-  useMobileBridgeSessions(props[0], props[1], props[2]);
+  useMobileBridgeSessions(props[0], props[1], props[2], props[3]);
   return null;
 }
 const sent = () => h.invoke.mock.calls.filter((c) => c[0] === "mobile_sessions_report");
+
+it("无手机需求时不读取会话内容，唤醒发送最新快照，停止后取消待发任务", async () => {
+  const guarded = { ...tab(), get label(): string { throw new Error("不应序列化"); } };
+  await render([[guarded], {}, {}, false]);
+  await advance(60_000);
+  expect(sent()).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+  await render([[tab({ label: "最新任务" })], {}, {}, true]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()[0][1]).toEqual({ sessions: [expect.objectContaining({ label: "最新任务" })] });
+  await render([[tab({ label: "待发" })], {}, {}, true]);
+  await render([[guarded], {}, {}, false]);
+  await advance(60_000);
+  expect(sent()).toHaveLength(1);
+});
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

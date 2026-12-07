@@ -1,4 +1,6 @@
 import { useEffect, useRef } from "react";
+import { getTerminal } from "../lib/terminalRegistry";
+import { enqueueMobileWrite } from "../lib/mobileWriteQueue";
 import { invoke, listen } from "../lib/tauri";
 import {
   MOBILE_KEY_EVENT,
@@ -40,14 +42,15 @@ export function useMobileKeys(sessions: SshSessionRef[]) {
       const resolution = resolveKey(request, live.current.sessions);
       if (!resolution.ok) {
         reply(request.requestId, false, resolution.reason);
-        return;
+        return false;
       }
       try {
-        await invoke("mobile_execute", {
+        return await invoke<boolean>("mobile_execute", {
           kind: "key",
           requestId: request.requestId,
           sshSessionId: resolution.sshSessionId,
           approvalId: null,
+          ...(getTerminal(resolution.sshSessionId)?.modes.applicationCursorKeysMode ? { applicationCursorKeys: true } : {}),
         });
       } catch (error) {
         reply(
@@ -55,11 +58,18 @@ export function useMobileKeys(sessions: SshSessionRef[]) {
           false,
           error instanceof Error ? error.message : String(error)
         );
+        return false;
       }
     };
 
     void listen<MobileKeyRequest>(MOBILE_KEY_EVENT, (payload) => {
-      void handle(payload);
+      void enqueueMobileWrite(payload.sessionId, () => {
+        if (!alive) {
+          reply(payload.requestId, false, "前一个按键未确认，后续按键已取消，请核对终端后重试");
+          return Promise.resolve(false);
+        }
+        return handle(payload);
+      }, () => reply(payload.requestId, false, "前一个按键或文字未确认，后续操作已取消，请核对终端后重试"));
     })
       .then((off) => {
         if (alive) unlisten = off;

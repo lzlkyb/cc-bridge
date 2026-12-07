@@ -51,11 +51,22 @@ pub async fn mobile_status(state: State<'_, Arc<AppState>>) -> Result<MobileStat
     Ok(state.mobile.snapshot(&state).await)
 }
 
+#[tauri::command]
+pub fn mobile_runtime_demand(
+    state: State<'_, Arc<AppState>>,
+) -> crate::mobile::demand::DemandSnapshot {
+    state.mobile.demand().snapshot()
+}
+
 /// 桌面前端把「开着哪些终端、各自在干什么」整份报上来（`hooks/useMobileBridgeSessions.ts`，
-/// 内容变了才发）。只换内存里的一份快照：不落盘、不等数据库锁、手机连接没开时也照收。
+/// 内容变了才发）。仅在手机实际查看期间换内存快照：不落盘、不等数据库锁。
 #[tauri::command]
 pub fn mobile_sessions_report(state: State<'_, Arc<AppState>>, sessions: Vec<SessionReport>) {
-    // 前端只在状态变化时发（300 ms 去抖），所以这条频率很低。手机上看不到会话时，
+    let demand = state.mobile.demand().snapshot();
+    if !demand.enabled || !demand.sessions {
+        return;
+    }
+    // 前端只在状态变化时发（300 ms 节流），所以这条频率很低。手机上看不到会话时，
     // 先看这里有没有「0 个」——有 0 就是前端没在用这个页面（或没开终端），不是手机侧的事。
     let with_cwd = sessions.iter().filter(|s| s.cwd.is_some()).count();
     log::info!(
@@ -69,31 +80,89 @@ pub fn mobile_sessions_report(state: State<'_, Arc<AppState>>, sessions: Vec<Ses
 /// 桌面前端把「终端当前一屏」推上来（`hooks/useMobileTerminalFrame.ts`，每 500 ms 采样，
 /// 只推变了的那几行）。手机通过 `GET /api/terminal/{id}?since=` 来拉。
 ///
-/// 返回 `false` 表示**手机入口没在跑**，没人会来拉。前端据此把采样降到 5 秒一拍——
-/// 一台没开手机的机器不该每 500 毫秒折一遍所有标签的屏幕。
+/// `active=false` 表示没有有效终端订阅。未订阅的目标与旧 SSH 身份不能写入缓存。
 ///
 /// 参数里带 `State`，Tauri 要求 async 命令返回 `Result`，所以外面包一层——永远不返回 `Err`。
 #[tauri::command]
 pub async fn mobile_terminal_frames_report(
     state: State<'_, Arc<AppState>>,
     frames: Vec<FrameReport>,
-) -> Result<bool, String> {
-    if frames.is_empty() {
-        return Ok(state.mobile.is_running().await);
-    }
-    if !state.mobile.is_running().await {
-        return Ok(false);
+    sessions: Option<Vec<FrameSession>>,
+) -> Result<FrameAck, String> {
+    Ok(report_terminal_frames(&state, frames, sessions))
+}
+
+fn report_terminal_frames(
+    state: &Arc<AppState>,
+    frames: Vec<FrameReport>,
+    sessions: Option<Vec<FrameSession>>,
+) -> FrameAck {
+    let demand = state.mobile.demand().snapshot();
+    let active = demand.enabled && !demand.terminal_ids.is_empty();
+    let mut ack = FrameAck {
+        active,
+        resync: Vec::new(),
+        history_resync: Vec::new(),
+    };
+    if !active {
+        return ack;
     }
     let count = frames.len();
     let cache = state.mobile.frames();
     for frame in frames {
-        if cache.apply(frame) {
+        if !demand.terminal_ids.contains(&frame.id) {
+            continue;
+        }
+        let id = frame.id.clone();
+        let ssh_id = frame.ssh_session_id.clone();
+        let applied = ssh_id.as_deref().and_then(|ssh_id| {
+            state
+                .mobile
+                .sessions()
+                .with_identity(&id, ssh_id, || cache.apply_checked(frame))
+        });
+        if applied == Some(Some(true)) {
             // 每个标签只在第一次推帧时记一笔。手机看不到画面时，先看日志里有没有这一行：
             // 有 ⇒ 帧到了缓存，问题在 HTTP 那一侧；没有 ⇒ 桌面前端根本没采到（终端没挂载）。
             log::info!("[mobile] 收到一个新的终端画面（共 {count} 个标签）");
+        } else if applied == Some(None) {
+            ack.resync.push(id);
         }
     }
-    Ok(true)
+    for session in sessions.unwrap_or_default() {
+        if !demand.terminal_ids.contains(&session.id) {
+            continue;
+        }
+        state
+            .mobile
+            .sessions()
+            .with_identity(&session.id, &session.ssh_session_id, || {
+                if session.has_history && !state.mobile.history().touch(&session.id) {
+                    ack.history_resync.push(session.id.clone());
+                }
+                if !cache.touch(&session.id) && !ack.resync.contains(&session.id) {
+                    ack.resync.push(session.id.clone());
+                }
+            });
+    }
+    ack
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameSession {
+    id: String,
+    ssh_session_id: String,
+    #[serde(default)]
+    has_history: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameAck {
+    active: bool,
+    resync: Vec<String>,
+    history_resync: Vec<String>,
 }
 
 /// 桌面前端把「擦除前的历史屏」推上来（`hooks/useMobileTerminalFrame.ts`，500 毫秒一跳；
@@ -102,22 +171,31 @@ pub async fn mobile_terminal_frames_report(
 /// 一次可能带几屏新内容 + 一个「队尾最新版」：Claude Code 流式输出时同一屏会连续变化十几次，
 /// 前端把那些中间态折叠成「替换队尾」，只有真的翻过去一屏才多一条。
 ///
-/// 返回 `false` 表示手机入口没在跑，没人会来翻——前端据此把这些屏直接丢掉。
+/// 返回 `false` 表示没有终端查看需求；只接收已订阅目标的历史。
 #[tauri::command]
 pub async fn mobile_terminal_history_report(
     state: State<'_, Arc<AppState>>,
     screens: Vec<HistoryReport>,
 ) -> Result<bool, String> {
-    if screens.is_empty() {
-        return Ok(state.mobile.is_running().await);
-    }
-    if !state.mobile.is_running().await {
+    let demand = state.mobile.demand().snapshot();
+    if !demand.enabled || demand.terminal_ids.is_empty() {
         return Ok(false);
     }
     let history = state.mobile.history();
     let mut fresh = 0;
     for report in screens {
-        if history.apply(report).first {
+        if !demand.terminal_ids.contains(&report.id) {
+            continue;
+        }
+        let id = report.id.clone();
+        let ssh_id = report.ssh_session_id.clone();
+        if ssh_id.as_deref().and_then(|ssh_id| {
+            state
+                .mobile
+                .sessions()
+                .with_identity(&id, ssh_id, || history.apply(report).first)
+        }) == Some(true)
+        {
             fresh += 1;
         }
     }
@@ -166,11 +244,17 @@ pub fn mobile_input_result(
     request_id: String,
     ok: bool,
     message: Option<String>,
+    action: Option<crate::mobile::input::InputAction>,
 ) -> bool {
     if ok {
         return false;
     }
-    let delivered = state.mobile.inputs().refuse(
+    let waits = if action == Some(crate::mobile::input::InputAction::Insert) {
+        state.mobile.inserts()
+    } else {
+        state.mobile.inputs()
+    };
+    let delivered = waits.refuse(
         &request_id,
         message.unwrap_or_else(|| "电脑端没能把这句发出去".to_string()),
     );
@@ -321,6 +405,7 @@ pub async fn mobile_device_revoke(
         })?
     };
     if removed {
+        state.mobile.demand().revoke(&device_id);
         crate::mobile::http::audit(
             &state,
             "mobile_revoke",
@@ -437,5 +522,43 @@ pub(crate) async fn sync_after_import(state: &Arc<AppState>) {
     }
     if let Err(e) = state.mobile.start(state, lan_enabled).await {
         log::warn!("[mobile] 导入后重起入口失败：{e}");
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+
+    fn frame(id: &str) -> FrameReport {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "sshSessionId": format!("ssh-{id}"),
+            "update": {"full": true, "cols": 2, "rows": 1, "lines": {"0": [[0,"ok",-1,-1,0]]},
+                "changed": [0], "defaultFg": "#fff", "defaultBg": "#000",
+                "cursor": {"x":0,"y":0,"visible":true}}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn frame_reports_require_current_subscription_and_stop_rejects_queued_frames() {
+        let state = crate::mobile::testing::state("frame-demand");
+        let sessions: Vec<SessionReport> = serde_json::from_value(serde_json::json!([
+            {"id":"t1","sshSessionId":"ssh-t1","connectionId":"c1","label":"one","server":"host","connected":true},
+            {"id":"t2","sshSessionId":"ssh-t2","connectionId":"c1","label":"two","server":"host","connected":true}
+        ])).unwrap();
+        state.mobile.sessions().replace(sessions);
+        assert!(!report_terminal_frames(&state, vec![frame("t1")], None).active);
+        assert_eq!(state.mobile.frames().count(), 0);
+        state.mobile.demand().set_enabled(true);
+        assert!(!report_terminal_frames(&state, vec![frame("t1")], None).active);
+        state
+            .mobile
+            .demand()
+            .note_terminal("phone", "t1", state.mobile.demand().epoch());
+        assert!(report_terminal_frames(&state, vec![frame("t1"), frame("t2")], None).active);
+        assert_eq!(state.mobile.frames().count(), 1);
+        state.mobile.stop().await;
+        assert!(!report_terminal_frames(&state, vec![frame("t1")], None).active);
+        assert_eq!(state.mobile.frames().count(), 0);
     }
 }

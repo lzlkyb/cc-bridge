@@ -60,7 +60,7 @@ export function DiagnosticsTab() {
   const rows: Array<readonly [string, ReactNode]> = [
     [
       "入口方式",
-      tunnel?.state === "ready" ? "外网入口 + 同一网络直连" : "同一网络直连",
+      tunnel?.state === "ready" ? lan ? "外网入口 + 同一网络直连" : "外网入口" : lan ? "同一网络直连" : "暂无可用入口",
     ],
     [
       "外网入口",
@@ -141,7 +141,7 @@ export function DiagnosticsTab() {
           高级配置
           <Icon name="chevronDown" size={14} />
         </summary>
-        <p>同一网络直连是明文 HTTP，只在局域网内使用；每台设备的访问都可以在「已配对设备」里随时撤销。</p>
+        <p>同一网络直连只在局域网内使用；每台设备的访问都可以在「已配对设备」里随时撤销。</p>
         <p>外网入口使用临时地址，无需注册域名。固定域名接入保留为后续可选升级。</p>
       </details>
     </>

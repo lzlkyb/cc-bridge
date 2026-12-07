@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMobileBridge } from "../../hooks/useMobileBridge";
 import { permissionLabel, summarizeMobile } from "../../lib/mobileBridge";
 import { toast } from "../ui/toast";
 import { MobileBridgeContext, type MobileBridgeUi, type MobileDrawerTab } from "./context";
 import { QrIcon } from "./icons";
-import { MobileBridgeDrawer } from "./MobileBridgeDrawer";
-import { MobileQuickPanel } from "./MobileQuickPanel";
+const MobileBridgeDrawer = lazy(() => import("./MobileBridgeDrawer").then((module) => ({ default: module.MobileBridgeDrawer })));
+const MobileQuickPanel = lazy(() => import("./MobileQuickPanel").then((module) => ({ default: module.MobileQuickPanel })));
 
 /**
  * 「手机连接」：挂在侧栏底部的工具（入口按钮 + 快捷浮层 + 管理抽屉）。
@@ -15,11 +15,12 @@ import { MobileQuickPanel } from "./MobileQuickPanel";
  * 起停连接的只有总开关；关浮层、关抽屉都不碰监听。
  */
 export function MobileBridge({ collapsed }: { collapsed: boolean }) {
-  const [quickOpen, setQuickOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<MobileDrawerTab>("pair");
+  const [surface, setSurface] = useState<"quick" | "drawer" | null>(null);
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout>>();
+  const [drawerTab, setDrawerTab] = useState<MobileDrawerTab>("devices");
   const trigger = useRef<HTMLButtonElement>(null);
-  const { status, error, refresh, setStatus } = useMobileBridge(quickOpen || drawerOpen);
+  const { status, error, refresh, setStatus } = useMobileBridge(surface !== null && !closing);
   const summary = summarizeMobile(status, error);
 
   // 新设备配对成功要弹一条通知：这个入口没有邮箱门槛，「有人连上了」得让用电脑的人看见。
@@ -38,15 +39,26 @@ export function MobileBridge({ collapsed }: { collapsed: boolean }) {
     known.current = ids;
   }, [status]);
 
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
   const manage = useCallback((tab: MobileDrawerTab) => {
+    window.clearTimeout(closeTimer.current);
+    setClosing(false);
     setDrawerTab(tab);
-    setQuickOpen(false);
-    setDrawerOpen(true);
+    // 扫码只有一个入口，管理页里的“添加手机”也回到同一浮层。
+    setSurface(tab === "pair" ? "quick" : "drawer");
   }, []);
-  const closeQuick = useCallback(() => setQuickOpen(false), []);
-  const closeDrawer = useCallback(() => {
-    setDrawerOpen(false);
-    trigger.current?.focus();
+  const close = useCallback((restoreFocus = true) => {
+    window.clearTimeout(closeTimer.current);
+    if (restoreFocus) trigger.current?.focus();
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setSurface(null);
+      setClosing(false);
+      return;
+    }
+    setClosing(true);
+    // 退出态立即停止交互与二维码工作，等短淡出结束才卸载表面。
+    closeTimer.current = window.setTimeout(() => { setSurface(null); setClosing(false); }, 140);
   }, []);
 
   const ui = useMemo<MobileBridgeUi>(
@@ -63,13 +75,12 @@ export function MobileBridge({ collapsed }: { collapsed: boolean }) {
         className="app-side-item mb-sidebar-entry"
         aria-label="手机连接"
         title={collapsed ? `手机连接 · ${summary.text}` : undefined}
-        aria-expanded={quickOpen}
-        aria-controls={quickOpen ? "mobile-quick-panel" : undefined}
+        aria-expanded={surface !== null && !closing}
+        aria-controls={surface && !closing ? surface === "quick" ? "mobile-quick-panel" : "mobile-management-panel" : undefined}
         aria-haspopup="dialog"
         onClick={() => {
-          // 抽屉开着时点入口：收起抽屉、弹出浮层（与设计稿一致）。
-          setDrawerOpen(false);
-          setQuickOpen((open) => !open);
+          if (surface === "quick" && !closing) close();
+          else manage("pair");
         }}
       >
         <QrIcon />
@@ -80,8 +91,10 @@ export function MobileBridge({ collapsed }: { collapsed: boolean }) {
           </span>
         )}
       </button>
-      {quickOpen && <MobileQuickPanel anchorRef={trigger} onClose={closeQuick} />}
-      {drawerOpen && <MobileBridgeDrawer anchorRef={trigger} tab={drawerTab} onClose={closeDrawer} />}
+      <Suspense fallback={null}>
+        {surface === "quick" && <MobileQuickPanel anchorRef={trigger} closing={closing} onClose={close} />}
+        {surface === "drawer" && <MobileBridgeDrawer anchorRef={trigger} tab={drawerTab} closing={closing} onClose={close} />}
+      </Suspense>
     </MobileBridgeContext.Provider>
   );
 }

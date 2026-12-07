@@ -73,6 +73,118 @@ fn pending_timeout_allows_a_fresh_attempt_with_the_same_key() {
     );
 }
 
+fn approval_request() -> Execution {
+    Execution {
+        data: "\r".into(),
+        approval_id: Some("approval-A".into()),
+        ..request()
+    }
+}
+
+#[test]
+fn cancelled_approval_can_change_decision_and_authorized_device() {
+    let waits = Waits::new();
+    let (old_id, _rx) = waits
+        .enqueue("approval:tab-1:A".into(), approval_request())
+        .unwrap();
+    assert!(matches!(waits.timeout(&old_id), Outcome::Refused(_)));
+    let changed = Execution {
+        data: "\x1b".into(),
+        token_hash: "another-authorized-device".into(),
+        ..approval_request()
+    };
+    let (next_id, mut rx) = waits
+        .enqueue("approval:tab-1:A".into(), changed)
+        .expect("明确未执行后，应允许对同一审批实例改为拒绝或由合法设备接手");
+    assert_ne!(old_id, next_id);
+    assert!(!waits.execute(&old_id, |_| panic!("cancelled approval wrote")));
+    assert!(waits.execute(&next_id, |bytes| {
+        assert_eq!(bytes, "\x1b");
+        Ok(())
+    }));
+    assert_eq!(rx.try_recv(), Ok(Outcome::Sent));
+}
+
+#[test]
+fn cancelled_approval_cannot_rebind_to_a_different_terminal_or_instance() {
+    for changed in [
+        Execution {
+            session_id: "tab-2".into(),
+            ..approval_request()
+        },
+        Execution {
+            ssh_session_id: "ssh-2".into(),
+            ..approval_request()
+        },
+        Execution {
+            approval_id: Some("approval-B".into()),
+            ..approval_request()
+        },
+        Execution {
+            approval_id: None,
+            ..approval_request()
+        },
+    ] {
+        let waits = Waits::new();
+        let (id, _rx) = waits
+            .enqueue("approval:tab-1:A".into(), approval_request())
+            .unwrap();
+        waits.timeout(&id);
+        assert!(matches!(
+            waits.enqueue("approval:tab-1:A".into(), changed),
+            Err(RegisterError::Conflict)
+        ));
+    }
+}
+
+#[test]
+fn finished_or_unknown_approval_cannot_change_decision_or_device() {
+    for unknown in [false, true] {
+        let waits = Waits::new();
+        let (id, _rx) = waits
+            .enqueue("approval:tab-1:A".into(), approval_request())
+            .unwrap();
+        assert!(waits.execute(&id, |_| if unknown {
+            Err("partial write".into())
+        } else {
+            Ok(())
+        }));
+        let changed = Execution {
+            data: "\x1b".into(),
+            token_hash: "device-2".into(),
+            ..approval_request()
+        };
+        assert!(matches!(
+            waits.enqueue("approval:tab-1:A".into(), changed),
+            Err(RegisterError::Conflict)
+        ));
+    }
+}
+
+#[test]
+fn cancelled_input_still_binds_its_content_and_device() {
+    for changed in [
+        Execution {
+            data: "different\r".into(),
+            ..request()
+        },
+        Execution {
+            token_hash: "device-2".into(),
+            ..request()
+        },
+    ] {
+        let waits = Waits::new();
+        let (id, _rx) = waits
+            .enqueue("input:device-1:operation-1".into(), request())
+            .unwrap();
+        waits.timeout(&id);
+        assert!(matches!(
+            waits.enqueue("input:device-1:operation-1".into(), changed),
+            Err(RegisterError::Conflict)
+        ));
+    }
+}
+
 #[test]
 fn duplicate_events_and_http_retries_write_exactly_once() {
     let waits = Waits::new();
@@ -241,4 +353,27 @@ fn a_full_table_refuses_when_nothing_finished_can_be_evicted() {
         "正文撞上满表同样是 Full，不是 Busy"
     );
     assert_eq!(waits.pending(), MAX_ENTRIES, "拒掉的登记不留痕迹");
+}
+
+#[test]
+fn frequent_insert_receipts_never_evict_unknown_execution() {
+    let waits = Waits::new();
+    let item = Execution {
+        data: "x".into(),
+        serial: false,
+        ..request()
+    };
+    let (unknown, _rx) = waits
+        .enqueue("unknown-insert".into(), item.clone())
+        .unwrap();
+    waits.lock().waits.get_mut(&unknown).unwrap().phase =
+        Phase::Finished(Outcome::Unknown("write interrupted".into()));
+    for i in 0..(MAX_ENTRIES + 64) {
+        let (id, _rx) = waits.enqueue(format!("insert-{i}"), item.clone()).unwrap();
+        assert!(waits.execute(&id, |_| Ok(())));
+    }
+    assert!(matches!(
+        waits.enqueue("unknown-insert".into(), item),
+        Err(RegisterError::Replay(Outcome::Unknown(_)))
+    ));
 }

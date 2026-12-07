@@ -1132,6 +1132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::set_audit_stream,
             // 手机扫码连桥：入口开关、二维码、已配对设备、局域网端口的防火墙。
             commands::mobile_status,
+            commands::mobile_runtime_demand,
             commands::mobile_sessions_report,
             commands::mobile_enable,
             commands::mobile_disable,
@@ -1143,6 +1144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mobile_firewall_check,
             commands::mobile_open_firewall,
             commands::mobile_execute,
+            commands::mobile_session_action_claim,
+            commands::mobile_session_action_result,
             commands::mobile_approval_result,
             commands::mobile_input_result,
             commands::mobile_key_result,

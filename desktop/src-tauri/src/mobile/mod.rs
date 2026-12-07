@@ -15,7 +15,9 @@
 //! `sessions` 留着桌面前端上报的会话快照并读会话记录；`runtime` 把监听、隧道与快照收在一处
 //! 放进 `AppState`。
 
+mod activity;
 pub mod approval;
+pub mod demand;
 pub mod engine;
 pub mod execution;
 pub mod frame;
@@ -23,11 +25,14 @@ pub mod guard;
 pub mod handoff;
 pub mod history;
 pub mod http;
+pub(super) mod http_files;
+pub mod http_session_actions;
 mod http_write;
 pub mod input;
 pub mod pair;
 pub mod ratelimit;
 pub mod runtime;
+pub mod session_actions;
 mod session_report;
 pub mod sessions;
 pub mod store;
@@ -39,6 +44,7 @@ pub use runtime::MobileRuntime;
 
 /// 入口起停、设备配对或撤销时发给桌面端的事件；界面收到后重新拉一次 `mobile_status`。
 pub const EVENT_CHANGED: &str = "mobile:changed";
+pub const EVENT_DEMAND_CHANGED: &str = "mobile:demand-changed";
 
 /// 手机提交了一条审批，请桌面端按实时状态核对后往终端写键。
 /// 载荷：`{ requestId, sessionId, action, label }`；桌面端必须用 `mobile_approval_result` 回话，
@@ -67,6 +73,7 @@ pub const EVENT_WHEEL: &str = "mobile:wheel-request";
 ///
 /// 桌面端必须用 `mobile_key_result` 回话，超 [`approval::ACK_TIMEOUT`] 按「电脑端没有响应」处理。
 pub const EVENT_KEY: &str = "mobile:key-request";
+pub const EVENT_SESSION_ACTION: &str = "mobile:session-action-request";
 
 /// 桌面端事件句柄。启动时由 main.rs 注入，与审计那份（`audit::set_emit_handle`）
 /// 同样的做法与理由：不跟着通知插件那个 feature 门控走；没注入时静默跳过。
@@ -81,6 +88,13 @@ pub(crate) fn notify_changed() {
     if let Some(Some(handle)) = EMIT_HANDLE.get() {
         use tauri::Emitter as _;
         let _ = handle.emit(EVENT_CHANGED, ());
+    }
+}
+
+pub(crate) fn notify_demand(snapshot: &demand::DemandSnapshot) {
+    if let Some(Some(handle)) = EMIT_HANDLE.get() {
+        use tauri::Emitter as _;
+        let _ = handle.emit(EVENT_DEMAND_CHANGED, snapshot);
     }
 }
 
@@ -108,6 +122,10 @@ pub(crate) fn emit_wheel(payload: serde_json::Value) {
 /// 载荷里只有符号名，不含字节——日志里出现一个 `key: "up"` 不会泄露任何东西。
 pub(crate) fn emit_key(payload: serde_json::Value) {
     emit(EVENT_KEY, payload, "手机按键");
+}
+
+pub(crate) fn emit_session_action(payload: serde_json::Value) {
+    emit(EVENT_SESSION_ACTION, payload, "手机会话操作");
 }
 
 fn emit(event: &str, payload: serde_json::Value, what: &str) {

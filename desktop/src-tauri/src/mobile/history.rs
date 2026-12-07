@@ -6,8 +6,7 @@
 //!
 //! 三条口径与 `frame.rs` 一致，理由也一样：
 //!
-//! - **不解析内容。** 行内容原样存 `serde_json::Value`，结构在 `terminalFrame.ts` 里，
-//!   前端改一次不该引起 Rust 侧跟着改。
+//! - **保留原始 spans。** 缓存与翻页不改内容；搜索只读取 span 的文本字段。
 //! - **`n`（屏号）由这里递增，不信前端报的。** 手机按 `n` 分页，编号连续性由后端保证。
 //! - **`n` 会不连续。** 超过 `MAX_SNAPS` 时从最旧的开始丢，所以手机不能假设 `n-1` 一定存在。
 //!
@@ -26,6 +25,9 @@ pub const STALE_AFTER: Duration = Duration::from_secs(300);
 pub const MAX_TABS: usize = 8;
 /// 每个标签最多留几屏。60 屏 30 行约 0.6 MB，够回翻一段对话。
 pub const MAX_SNAPS: usize = 60;
+/// 搜索只对保留的画面做字面匹配，不运行正则或读取远端文件。
+pub const MAX_SEARCH_BYTES: usize = 128;
+const MAX_SEARCH_MATCHES: usize = 100;
 
 /// 前端报上来的一屏。字段与 `ScreenSnap`（TS）一一对应。
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +52,11 @@ pub struct SnapIn {
 pub struct HistoryReport {
     /// 标签 id（= 手机侧的会话 id）。
     pub id: String,
+    #[serde(default)]
+    pub ssh_session_id: Option<String>,
+    /// 生产者恢复时重传它仍保留的完整历史，避免失败过的 drain 永久丢屏。
+    #[serde(default)]
+    pub replace: bool,
     /// 新翻过去的那几屏（按时间顺序）。
     #[serde(default)]
     pub append: Vec<SnapIn>,
@@ -104,10 +111,19 @@ impl History {
 
     /// 收下前端的一次批量上报。
     pub fn apply(&self, report: HistoryReport) -> Applied {
-        let HistoryReport { id, append, tail } = report;
+        let HistoryReport {
+            id,
+            append,
+            tail,
+            replace,
+            ..
+        } = report;
         let mut guard = self.lock();
         // 顺手清掉过期的：标签都关了还留着人家屏幕原文，既没用也不该留。
         guard.retain(|_, tab| tab.updated.elapsed() < STALE_AFTER);
+        if replace {
+            guard.remove(&id);
+        }
 
         let mut first = false;
         if !guard.contains_key(&id) {
@@ -163,6 +179,18 @@ impl History {
                     last.lines = snap.lines;
                     last.default_fg = snap.default_fg;
                     last.default_bg = snap.default_bg;
+                } else {
+                    // 缓存重建后可能先收到 tail：它本身是完整快照，不能静默丢掉。
+                    tab.next_n = tab.next_n.wrapping_add(1);
+                    tab.items.push_back(Snap {
+                        n: tab.next_n,
+                        cols: snap.cols,
+                        rows: snap.rows,
+                        lines: snap.lines,
+                        default_fg: snap.default_fg,
+                        default_bg: snap.default_bg,
+                    });
+                    added += 1;
                 }
             }
         }
@@ -184,6 +212,60 @@ impl History {
             None => tab.items.back(),
             Some(before) => tab.items.iter().rev().find(|snap| snap.n < before),
         };
+        Self::page(tab, picked)
+    }
+
+    /// 搜索命中后必须精确打开那一屏；已淘汰的编号不能退回相邻屏。
+    pub fn read_exact(&self, id: &str, n: u64) -> Page {
+        let mut guard = self.lock();
+        let Some(tab) = guard.get(id) else {
+            return Page::NotFound;
+        };
+        if tab.updated.elapsed() >= STALE_AFTER {
+            guard.remove(id);
+            return Page::NotFound;
+        }
+        let Some(snap) = tab.items.iter().find(|snap| snap.n == n) else {
+            return Page::NotFound;
+        };
+        Self::page(tab, Some(snap))
+    }
+
+    /// 只搜索仍保留的历史画面；最新画面优先，一行只返回一次。
+    pub fn search(&self, id: &str, query: &str) -> Value {
+        let mut guard = self.lock();
+        guard.retain(|_, tab| tab.updated.elapsed() < STALE_AFTER);
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        let query = query.to_lowercase();
+        if let Some(tab) = guard.get(id).filter(|_| !query.is_empty()) {
+            'screens: for snap in tab.items.iter().rev() {
+                for (row, spans) in &snap.lines {
+                    if *row >= snap.rows {
+                        continue;
+                    }
+                    let Some(spans) = spans.as_array() else {
+                        continue;
+                    };
+                    // 颜色把同一句话拆成多个 span，拼起来才能匹配跨颜色的词。
+                    let text: String = spans
+                        .iter()
+                        .filter_map(|span| span.get(1).and_then(Value::as_str))
+                        .collect();
+                    if text.to_lowercase().contains(&query) {
+                        if matches.len() == MAX_SEARCH_MATCHES {
+                            truncated = true;
+                            break 'screens;
+                        }
+                        matches.push(json!({ "n": snap.n, "row": row, "text": text }));
+                    }
+                }
+            }
+        }
+        json!({ "matches": matches, "truncated": truncated })
+    }
+
+    fn page(tab: &Tab, picked: Option<&Snap>) -> Page {
         let oldest = tab.items.front().map_or(0, |snap| snap.n);
         let snaps: Vec<Value> = picked
             .map(|snap| {
@@ -208,6 +290,22 @@ impl History {
     /// 丢掉一个标签的历史（标签关掉时叫一下，不用等它自己过期）。
     pub fn forget(&self, id: &str) {
         self.lock().remove(id);
+    }
+
+    pub fn touch(&self, id: &str) -> bool {
+        let mut guard = self.lock();
+        if let Some(tab) = guard.get_mut(id) {
+            if tab.updated.elapsed() < STALE_AFTER {
+                tab.updated = Instant::now();
+                return true;
+            }
+        }
+        guard.remove(id);
+        false
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
     }
 
     /// 现在记着几个标签。单测与诊断用。
@@ -240,6 +338,8 @@ mod tests {
     fn report(id: &str, texts: &[&str]) -> HistoryReport {
         HistoryReport {
             id: id.to_string(),
+            ssh_session_id: None,
+            replace: false,
             append: texts.iter().map(|text| snap(3, text)).collect(),
             tail: None,
         }
@@ -299,6 +399,8 @@ mod tests {
         history.apply(report("t1", &["a"]));
         let mut second = HistoryReport {
             id: "t1".to_string(),
+            ssh_session_id: None,
+            replace: false,
             append: Vec::new(),
             tail: Some(snap(3, "a2")),
         };
@@ -322,19 +424,32 @@ mod tests {
     }
 
     #[test]
-    fn tail_on_an_empty_tab_is_ignored() {
-        // 没有屏可以替换时不能凭空造出一屏：那样队尾会缺编号，手机翻页会跳到空。
+    fn tail_on_an_empty_tab_restores_the_latest_screen() {
         let history = History::new();
         history.apply(HistoryReport {
             id: "t1".to_string(),
+            ssh_session_id: None,
+            replace: false,
             append: Vec::new(),
             tail: Some(snap(3, "orphan")),
         });
-        // 标签建了（记了时间），但一屏都没有。
         let Page::Screens { body } = history.read("t1", None) else {
             panic!("标签在，所以不是 NotFound");
         };
-        assert_eq!(body["snaps"].as_array().expect("snaps").len(), 0);
+        assert_eq!(body["snaps"][0]["n"], 1);
+        assert_eq!(body["snaps"][0]["lines"]["0"][0][1], "orphan");
+    }
+
+    #[test]
+    fn recovery_replaces_history_instead_of_duplicating_it() {
+        let history = History::new();
+        history.apply(report("t1", &["old"]));
+        let mut recovered = report("t1", &["a", "b"]);
+        recovered.replace = true;
+        history.apply(recovered.clone());
+        history.apply(recovered);
+        assert_eq!(n_of(history.read("t1", None)), Some(2));
+        assert_eq!(n_of(history.read("t1", Some(2))), Some(1));
     }
 
     #[test]
@@ -376,6 +491,105 @@ mod tests {
     #[test]
     fn unknown_tab_is_not_found() {
         assert_eq!(History::new().read("nope", None), Page::NotFound);
+    }
+
+    #[test]
+    fn search_is_literal_unicode_safe_and_joins_colored_spans() {
+        let history = History::new();
+        let mut colored = snap(3, "unused");
+        colored.lines.insert(
+            0,
+            json!([[0, "错误 Ä", "#f00", -1, 0], [6, "BC [.*] 😀", -1, -1, 0]]),
+        );
+        history.apply(HistoryReport {
+            append: vec![colored],
+            ..report("t1", &[])
+        });
+        let found = history.search("t1", "äbc");
+        assert_eq!(
+            found["matches"][0],
+            json!({"n":1,"row":0,"text":"错误 ÄBC [.*] 😀"})
+        );
+        assert_eq!(
+            history.search("t1", "[.*]")["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            history.search("t1", "错误")["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            history.search("t1", "😀")["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(history.search("t1", "missing")["matches"], json!([]));
+    }
+
+    #[test]
+    fn search_is_scoped_newest_first_and_capped_with_truthful_truncation() {
+        let history = History::new();
+        history.apply(report("other", &["private"]));
+        let mut snaps = Vec::new();
+        for i in 0..MAX_SNAPS {
+            let mut screen = snap(3, &format!("match {i}"));
+            screen
+                .lines
+                .insert(1, json!([[0, "match second", -1, -1, 0]]));
+            snaps.push(screen);
+        }
+        history.apply(HistoryReport {
+            append: snaps,
+            ..report("t1", &[])
+        });
+        let found = history.search("t1", "match");
+        assert_eq!(
+            found["matches"].as_array().unwrap().len(),
+            MAX_SEARCH_MATCHES
+        );
+        assert_eq!(found["matches"][0]["n"], MAX_SNAPS);
+        assert_eq!(found["matches"][0]["row"], 0);
+        assert_eq!(found["matches"][1]["row"], 1);
+        assert_eq!(found["truncated"], true);
+        assert_eq!(history.search("t1", "private")["matches"], json!([]));
+        assert_eq!(history.search("absent", "match")["matches"], json!([]));
+        assert_eq!(history.search("t1", "")["matches"], json!([]));
+        let mut exact_limit = report("t1", &["match"; 50]);
+        exact_limit.replace = true;
+        for screen in &mut exact_limit.append {
+            screen.lines.insert(1, json!([[0, "match", -1, -1, 0]]));
+        }
+        history.apply(exact_limit);
+        let found = history.search("t1", "match");
+        assert_eq!(
+            found["matches"].as_array().unwrap().len(),
+            MAX_SEARCH_MATCHES
+        );
+        assert_eq!(found["truncated"], false);
+        history.forget("t1");
+        assert_eq!(history.search("t1", "match")["matches"], json!([]));
+    }
+
+    #[test]
+    fn exact_read_does_not_fall_back_after_eviction_or_expiry() {
+        let history = History::new();
+        history.apply(report("t1", &["first", "second"]));
+        assert_eq!(n_of(history.read_exact("t1", 1)), Some(1));
+        assert_eq!(history.read_exact("t1", 0), Page::NotFound);
+        assert_eq!(history.read_exact("t1", 3), Page::NotFound);
+        history.apply(report("t1", &["new"; MAX_SNAPS]));
+        assert_eq!(history.read_exact("t1", 1), Page::NotFound);
+        history.lock().get_mut("t1").unwrap().updated = Instant::now() - STALE_AFTER;
+        assert_eq!(history.search("t1", "first")["matches"], json!([]));
+        assert_eq!(history.read_exact("t1", 1), Page::NotFound);
     }
 
     #[test]

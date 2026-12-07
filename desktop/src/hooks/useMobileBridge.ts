@@ -21,6 +21,7 @@ import {
  */
 export function useMobileBridge(active: boolean) {
   const [status, setStatus] = useState<MobileStatus | null>(null);
+  const polling = active && status?.enabled !== false;
   const [error, setError] = useState<string | null>(null);
   const busy = useRef(false);
   const again = useRef(false);
@@ -72,7 +73,7 @@ export function useMobileBridge(active: boolean) {
     // 与挂载同一次提交时，上面那个 effect 刚发过读取：这次不重复，从 5 秒后排起。
     const sameCommitAsMount = mountedNow.current;
     mountedNow.current = false;
-    if (!active) return;
+    if (!polling) return;
     let timer = 0;
     let stopped = false;
     function schedule() {
@@ -95,7 +96,7 @@ export function useMobileBridge(active: boolean) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [active, refresh]);
+  }, [polling, refresh]);
 
   return { status, error, refresh, setStatus };
 }

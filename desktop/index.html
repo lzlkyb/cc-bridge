@@ -81,6 +81,31 @@
         --sk-on-card: rgb(255 255 255 / 0.22);
         --sk-on-card-soft: rgb(255 255 255 / 0.12);
       }
+      /* 经典首帧与正式实色面料同步，避免挂载时整张状态卡换色。 */
+      :root[data-ui-style="classic"] {
+        --sk-bg: #eff1f6;
+        --sk-card: #ffffff;
+        --sk-border: #dce3ee;
+        --sk-block: #e5eaf2;
+        --sk-on: #e4e8fc;
+        --sk-on-card: rgb(73 92 130 / 0.18);
+        --sk-on-card-soft: rgb(73 92 130 / 0.09);
+        --sk-classic-side: #edf1f7;
+        --sk-classic-status: #e8edf9;
+        --sk-classic-depth: 0 2px 3px rgb(27 43 77 / .025), 0 8px 24px rgb(27 43 77 / .045);
+      }
+      :root.dark[data-ui-style="classic"] {
+        --sk-bg: #141a24;
+        --sk-card: #1d2635;
+        --sk-border: #344156;
+        --sk-block: #344156;
+        --sk-on: #2e3657;
+        --sk-on-card: rgb(189 203 226 / 0.22);
+        --sk-on-card-soft: rgb(189 203 226 / 0.12);
+        --sk-classic-side: #141c29;
+        --sk-classic-status: #28334a;
+        --sk-classic-depth: inset 0 1px 0 rgb(223 234 255 / .035), 0 3px 8px rgb(4 9 19 / .16), 0 10px 28px rgb(4 9 19 / .12);
+      }
       /* 玻璃材质：壳透明、骨架块半透明（叠在光晕底上），与 appearance.css 的
          --glass-panel / --glass-edge 同一路取值逻辑 —— 不自己发明新色。 */
       :root[data-ui-style="glass"] {
@@ -510,6 +535,14 @@
         background: transparent;
         border-color: transparent;
       }
+
+      :root[data-ui-style="classic"] .boot-side { background: var(--sk-classic-side); border-color: transparent; }
+      :root[data-ui-style="classic"] :is(.boot-status, .boot-metric, .boot-panel, .boot-guide) {
+        border-color: transparent;
+        box-shadow: var(--sk-classic-depth);
+      }
+      :root[data-ui-style="classic"] .boot-status { background: var(--sk-classic-status); padding: 18px; }
+      :root[data-ui-style="classic"] .boot-metric { padding: 15px 16px; }
 
       /* 全局减弱动效守卫在 Tailwind CSS 里，而这段在它之外，得自己写一份。
          只停扫光，静态底色保留 —— 连背景一起停会让整块消失。 */

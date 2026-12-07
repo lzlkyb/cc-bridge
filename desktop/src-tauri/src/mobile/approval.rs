@@ -1,6 +1,6 @@
 //! 手机审批的按键契约与执行结果。登记、超时、幂等统一由 execution 管理。
 //! 实时状态由桌面端核对；真正写入只能通过 mobile_execute，不能直接调用 ssh_input。
-//! 回车允许默认选项、Esc 取消（Claude Code 2.1.331 实测口径）。
+//! 回车只确认当前高亮选项，Esc 取消；没有「仅允许一次」的结构化授权保证。
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};

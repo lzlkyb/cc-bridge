@@ -1,38 +1,11 @@
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { TermTabMeta } from "./terminalTabMeta";
 import { currentMobileStatus } from "./mobileExecutionState";
+import { getTerminal } from "./terminalRegistry";
+import { preparePaste } from "./terminalPaste";
 
-/**
- * 手机往终端里发一句话：桌面端这一侧的契约与判定。
- *
- * 与 Rust 侧 `mobile::input` / `mobile::EVENT_INPUT` 一一对应。流程是：
- * 手机 `POST /api/sessions/:id/input` → Rust 清洗正文、登记、发下面这个事件 → 这里
- * **用此刻的实时状态**核对 → 交给 `mobile_execute` 写进终端并回话。
- *
- * # 为什么这里必须是唯一的状态判定点
- *
- * Rust 手里的会话快照是前端 300 毫秒去抖才上报的，`working` / `idle` 在一次工具调用
- * 前后高频切换，那份快照永远偏旧。拿它判「现在能不能打字」会误拒、也会误放。
- * 所以 `mobile/http.rs::session_input` 刻意不判状态，只在这里读 OSC 7501 的实时值。
- *
- * # 闸门（任一不过就不发）
- *
- * - 终端不在了 / 已断开 → 不发
- * - `working` → 不发（正在跑工具，发进去只会排队，用户会以为没送到）
- * - `blocked` → 不发（它在等确认 / 提问 / 登录，这时打字会变成答案）
- * - `idle` / `done` / `error` → 发。这三个都是「程序停下来了，在等输入」。
- * - **没有任何状态上报 → 发，但要提示用户**。
- *
- * # 为什么「未知」放行而不是拒绝
- *
- * 一开始写的是拒绝（不知道它在不在输入框，赌不起）。在真机上想清楚后改了：Claude Code
- * 不一定上报 OSC 7501（这台共享服务账号的机器就没法确认），一律拒绝等于输入条永远置灰、
- * 功能等于不存在。
- *
- * 而且**最大的风险已经被设计消掉了**：发的是「整句 + 一个回车」一次性写入，不存在
- * 「半句话卡在输入框、过一会儿被别的东西回车送出去」——那是逐字符实时写入的毛病。
- * 剩下的最坏情况是「字进去了但它没理会」，用户看画面就知道，可以重发。
- * 所以这里按可用性优先，把「不知道」当放行处理，但界面必须明说。
+/** 手机输入：submit 沿用整句提交闸门，insert 用于 TUI 编辑而不自动回车。
+ * 换行与 Tab 只在桌面实时确认 bracketed paste 后放行，避免裸发成执行或补全。
  */
 
 /** Rust 发来「手机发了一句话」的事件名（`mobile::EVENT_INPUT`）。 */
@@ -44,8 +17,10 @@ export interface MobileInputRequest {
   /** 手机会话 id = 标签的 `tabId`，**不是** SSH 的 `sessionId`。 */
   sessionId: string;
   label: string;
-  /** 已由 Rust 清洗过：无首尾空白、无控制字符、长度在上限内。不带回车。 */
+  /** 已由 Rust 校验，保留缩进，允许换行和 Tab；不含 Esc 等控制字符。 */
   text: string;
+  /** insert 只插入文字，不按回车；缺省为 submit。 */
+  action?: "submit" | "insert";
 }
 
 /** 核对结论：能交就带「写进哪个 SSH 会话、写什么字节」，不能交就带一句给手机看的原因。 */
@@ -56,9 +31,9 @@ export type InputResolution =
 /** 提交用的回车。与 `mobile/input.rs::SUBMIT` 一致：PTY 输入侧只认 CR。 */
 export const SUBMIT_KEY = "\r";
 
-/** 正文里是否含控制字符（含换行、Tab、Esc、方向键序列）。 */
+/** 允许文本换行和 Tab；Esc、其他 C0/C1 控制字符仍由按键白名单负责。 */
 // eslint-disable-next-line no-control-regex -- 要查的就是控制字符
-const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
 /**
  * 用此刻的实时状态判断这句话能不能发。
@@ -67,7 +42,7 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
  * 一个 `\x1b` 就能在 TUI 里当按键用，绕过下面所有闸门。
  */
 export function resolveInput(
-  request: Pick<MobileInputRequest, "sessionId" | "text">,
+  request: Pick<MobileInputRequest, "sessionId" | "text" | "action">,
   sessions: readonly SshSessionRef[],
   metaBySession: Readonly<Record<string, TermTabMeta>>
 ): InputResolution {
@@ -78,12 +53,23 @@ export function resolveInput(
   if (session.closedReason) {
     return { ok: false, reason: "这个终端已经断开，请在电脑上看看" };
   }
-  if (!request.text.trim()) {
+  const action = request.action ?? "submit";
+  if (action !== "submit" && action !== "insert") return { ok: false, reason: "不支持的输入操作，请刷新手机页面" };
+  if (!request.text || (action === "submit" && !request.text.trim())) {
     return { ok: false, reason: "没有内容可以发送" };
   }
   if (CONTROL.test(request.text)) {
-    return { ok: false, reason: "内容里有控制字符，已拦下（换行、Tab、方向键不能通过手机发送）" };
+    return { ok: false, reason: "内容里有控制字符，请使用按键板发送特殊按键" };
   }
+  if (new TextEncoder().encode(request.text).length > 4096) return { ok: false, reason: "内容超过 4096 字节，请分段发送" };
+  const text = request.text.replace(/\r\n?/g, "\n");
+  const bracketed = /[\n\t]/.test(text);
+  if (bracketed && !getTerminal(session.sessionId)?.modes.bracketedPasteMode) {
+    return { ok: false, reason: "当前程序未开启多行粘贴支持，请分行输入或在电脑端处理" };
+  }
+  const data = (bracketed ? preparePaste(text, true) : text) + (action === "submit" ? SUBMIT_KEY : "");
+  // 显式插入与按键板一样操作 TUI，不自动回车，也不套用 Claude 整句提交的忙闲闸门。
+  if (action === "insert") return { ok: true, sshSessionId: session.sessionId, data };
   const agent = currentMobileStatus(session.sessionId, metaBySession[session.sessionId]?.agent ?? null);
   switch (agent?.state) {
     case "idle":
@@ -92,7 +78,7 @@ export function resolveInput(
       return {
         ok: true,
         sshSessionId: session.sessionId,
-        data: `${request.text}${SUBMIT_KEY}`,
+        data,
       };
     case "working":
       return { ok: false, reason: "它还在干活，等它回到输入框再发" };
@@ -113,7 +99,7 @@ export function resolveInput(
       return {
         ok: true,
         sshSessionId: session.sessionId,
-        data: `${request.text}${SUBMIT_KEY}`,
+        data,
       };
   }
 }

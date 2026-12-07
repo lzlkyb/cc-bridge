@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   手机连接：侧栏底部工具、快捷浮层（320px）、管理抽屉（右侧一整列）。
+   手机连接：侧栏底部工具、快捷浮层（336px）、管理抽屉（428px）。
    设计稿：src/design-preview/mobile-bridge/
 
    类名一律 mb- 前缀。浮层与抽屉挂在 body 下——侧栏是 overflow:hidden，
@@ -33,6 +33,7 @@
   color: hsl(var(--foreground));
 }
 .mb-quick-panel :focus-visible, .mb-drawer :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
+.mb-quick-panel .ui-button:focus-visible, .mb-drawer .ui-button:focus-visible { box-shadow: none; }
 .mb-quick-panel :is(button, summary, select), .mb-drawer :is(button, summary, select) { cursor: pointer; }
 .mb-quick-panel ::selection, .mb-drawer ::selection { background: hsl(var(--primary) / .22); color: hsl(var(--foreground)); }
 
@@ -53,11 +54,15 @@
   overflow-y: auto; overscroll-behavior: contain;
   border-radius: var(--r-card, 14px); padding: 20px 20px 0;
   background: var(--glass-floating, hsl(var(--card)));
-  backdrop-filter: blur(32px);
+  backdrop-filter: none;
   box-shadow: var(--sh-pop, 0 12px 36px -12px rgb(25 40 65 / .28));
-  animation: mb-quick-in 160ms cubic-bezier(.16, 1, .3, 1);
+  animation: mb-quick-in var(--dur-enter, 180ms) var(--ease, ease-out);
   scrollbar-width: thin; scrollbar-color: hsl(var(--muted-foreground) / .3) transparent;
 }
+@supports (backdrop-filter: blur(1px)) {
+  html[data-ui-style="glass"] .mb-quick-panel { backdrop-filter: blur(14px) saturate(1.08); }
+}
+html[data-ui-style="glass"] .mb-quick-panel { box-shadow: var(--glass-depth), var(--sh-pop); }
 .mb-quick-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .mb-quick-head h2 { font-size: 16px; font-weight: 650; line-height: 1.5; margin: 0 0 6px; }
 .mb-quick-head .mb-status { font-size: 11px; }
@@ -69,14 +74,18 @@
 .mb-quick-scope { display: flex; align-items: flex-start; gap: 6px; margin: 14px 0 0; font-size: 11px; line-height: 1.6; color: hsl(var(--muted-foreground)); }
 .mb-quick-scope > svg { flex-shrink: 0; margin-top: 2px; }
 .mb-quick-scope.is-warn { color: var(--mb-warn); }
+.mb-quick-footer { margin: 20px -20px 0; border-top: 1px solid var(--mb-line); padding: 6px 8px; }
 .mb-quick-manage {
   display: flex; align-items: center; gap: 8px;
-  width: calc(100% + 40px); margin: 20px -20px 0; padding: 15px 20px;
-  border: 0; border-top: 1px solid var(--mb-line);
+  width: 100%; padding: 11px 12px; min-height: 40px; border-radius: var(--r-control, 8px);
+  border: 0; background: transparent;
   font: inherit; font-size: 12px; color: hsl(var(--muted-foreground)); text-align: left;
 }
 .mb-quick-manage:hover { color: hsl(var(--foreground)); background: hsl(var(--secondary) / .6); }
 .mb-quick-manage > svg:last-child { margin-left: auto; }
+.mb-quick-action { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; color: hsl(var(--primary)); font-size: 11px; }
+.mb-quick-more { color: hsl(var(--muted-foreground)); }
+.mb-pair-success { display: flex; align-items: center; justify-content: center; gap: 7px; margin: 18px 0 -5px; font-size: 12px; color: var(--mb-good); animation: mb-success-in var(--dur-enter, 180ms) var(--ease, ease-out); overflow-wrap: anywhere; }
 .mb-quick-setup { padding-top: 22px; }
 .mb-quick-setup h3 { font-size: 15px; font-weight: 600; line-height: 1.6; margin: 0 0 7px; }
 .mb-quick-setup > p { font-size: 12px; line-height: 1.8; color: hsl(var(--muted-foreground)); margin: 0 0 18px; }
@@ -112,16 +121,18 @@
   font-size: 11px; border: 1px solid var(--mb-line); background: var(--mb-inset); border-radius: 7px;
   min-height: 28px; padding: 0 6px; color: hsl(var(--foreground)); max-width: 150px;
 }
+.mb-qr-networks { margin-top: 8px; text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.mb-qr-networks summary { padding: 5px 0; }
 
 /* ── 管理抽屉 ───────────────────────────────────────────── */
 .mb-drawer {
-  position: fixed; top: 52px; right: 0; bottom: 0; max-width: 600px;
+  position: fixed; top: 64px; right: 12px; bottom: 12px; width: 428px;
   display: flex; flex-direction: column; z-index: 90;
-  border-left: 1px solid var(--mb-line);
+  border-radius: var(--r-card, 14px); overflow: hidden; isolation: isolate;
   background: var(--glass-floating, hsl(var(--card)));
   backdrop-filter: none;
   box-shadow: -12px 0 36px -20px rgb(31 45 77 / .28);
-  animation: mb-slide-in 180ms cubic-bezier(.16, 1, .3, 1);
+  animation: mb-slide-in var(--dur-enter, 180ms) var(--ease, ease-out);
   container: phone-drawer / inline-size;
 }
 /* 玻璃风格的浮层底色自带 5% 透明度，而抽屉特意不做背景模糊：它后面常是终端画面，
@@ -130,6 +141,7 @@
 .mb-drawer::before {
   content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
   background: linear-gradient(var(--glass-floating, hsl(var(--card))), var(--glass-floating, hsl(var(--card)))), hsl(var(--card));
+  border-radius: inherit;
 }
 .mb-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 20px 20px 16px; }
 .mb-heading { display: flex; align-items: center; gap: 11px; }
@@ -147,19 +159,8 @@
 .mb-stop-confirm { display: flex; gap: 8px; align-items: center; width: 100%; flex-wrap: wrap; }
 .mb-stop-confirm > span { font-size: 12px; margin-right: auto; }
 
-/* ── 扫码连接页 ─────────────────────────────────────────── */
-.mb-setup { text-align: center; padding: 20px 24px 10px; max-width: 430px; margin: auto; }
-.mb-feature-icon { display: grid; place-items: center; width: 68px; height: 68px; border-radius: 16px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); margin: 0 auto 22px; }
-.mb-setup h3 { font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0 0 10px; }
-.mb-setup > p { font-size: 12px; line-height: 1.9; color: hsl(var(--muted-foreground)); margin: 0 0 25px; }
-.mb-pair-grid { display: grid; grid-template-columns: 198px minmax(0, 1fr); gap: 26px; align-items: start; }
-.mb-pair-steps { padding-top: 4px; }
-.mb-pair-steps h3 { font-size: 15px; font-weight: 600; margin: 0 0 5px; }
-.mb-pair-steps > p { margin: 0 0 18px; }
-.mb-pair-steps ol { margin: 0; padding-left: 21px; display: flex; flex-direction: column; gap: 15px; list-style: decimal; }
-.mb-pair-steps li { padding-left: 3px; font-size: 12px; color: hsl(var(--primary)); font-variant-numeric: tabular-nums; }
-.mb-pair-steps li b { display: block; color: hsl(var(--foreground)); font-size: 12px; font-weight: 600; }
-.mb-pair-steps li span { display: block; color: hsl(var(--muted-foreground)); font-size: 11px; margin-top: 3px; overflow-wrap: anywhere; line-height: 1.5; }
+/* ── 连接选项 ───────────────────────────────────────────── */
+.mb-option-note { padding: 4px 0 16px; }
 .mb-settings-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 18px 0; }
 .mb-settings-row label, .mb-settings-row .mb-row-label { font-weight: 600; font-size: 12px; }
 .mb-settings-row p { font-size: 11px; color: hsl(var(--muted-foreground)); margin: 4px 0 0; }
@@ -181,10 +182,10 @@
 .mb-section-heading { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 16px; }
 .mb-section-heading:first-child { margin-top: 10px; }
 .mb-section-heading h3 { font-size: 14px; font-weight: 600; margin: 0; }
-.mb-device-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 18px 0; border-block: 1px solid var(--mb-line); }
+.mb-device-row { display: grid; grid-template-columns: 43px minmax(0, 1fr) auto; gap: 10px 12px; align-items: center; padding: 18px 0; border-block: 1px solid var(--mb-line); }
 .mb-device-row:first-of-type { border-top: 0; }
 .mb-device-icon { display: grid; place-items: center; flex-shrink: 0; width: 43px; height: 49px; border-radius: 10px; background: var(--mb-inset); color: hsl(var(--primary)); }
-.mb-device-main { flex: 1 1 140px; min-width: 0; }
+.mb-device-main { grid-column: 2 / -1; min-width: 0; overflow-wrap: anywhere; }
 .mb-device-main b { font-size: 13px; }
 .mb-device-main p { font-size: 11px; color: hsl(var(--muted-foreground)); margin: 5px 0 0; }
 .mb-device-main p.is-warn { color: var(--mb-warn); }
@@ -192,9 +193,9 @@
 .mb-live .mb-dot { width: 5px; height: 5px; }
 .mb-device-permission {
   font-size: 11px; border: 1px solid var(--mb-line); background: var(--mb-inset); border-radius: 7px;
-  min-height: 28px; padding: 0 6px; color: hsl(var(--foreground)); max-width: 132px; margin-left: auto;
+  min-height: 32px; padding: 0 8px; color: hsl(var(--foreground)); max-width: 150px; grid-column: 2; border-radius: var(--r-control, 8px);
 }
-.mb-device-row > .ui-button { flex-shrink: 0; }
+.mb-device-row > .ui-button { grid-column: 3; }
 .mb-device-help { margin-top: 14px; }
 
 /* ── 连接诊断页 ─────────────────────────────────────────── */
@@ -213,17 +214,14 @@
 .mb-diagnostic-detail p { font-size: 12px; line-height: 1.8; color: hsl(var(--muted-foreground)); margin: 0 0 10px; }
 
 /* ── 动效 ───────────────────────────────────────────────── */
-@keyframes mb-quick-in { from { opacity: .7; translate: -6px 0; } to { opacity: 1; translate: 0 0; } }
-@keyframes mb-slide-in { from { opacity: .7; translate: 14px 0; } to { opacity: 1; translate: 0 0; } }
+@keyframes mb-quick-in { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes mb-slide-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes mb-surface-out { to { opacity: 0; transform: translateX(4px); } }
+@keyframes mb-success-in { from { opacity: 0; } to { opacity: 1; } }
+.mb-quick-panel[data-state="closing"], .mb-drawer[data-state="closing"] { pointer-events: none; animation: mb-surface-out var(--dur-exit, 140ms) var(--ease, ease-out) both; }
 
 /* ── 窄抽屉：窗口很小、或侧栏展开时挤掉一半宽度 ──────────── */
 @container phone-drawer (max-width: 480px) {
-  .mb-pair-grid { grid-template-columns: 160px minmax(0, 1fr); gap: 16px; }
-  .mb-qr { width: 160px; height: 160px; }
-  .mb-pair-steps h3 { font-size: 14px; }
-  .mb-pair-steps ol { gap: 10px; }
-  .mb-pair-steps > p { margin-bottom: 12px; }
-  .mb-caption { font-size: 10px; }
   .mb-drawer-head { padding-inline: 16px; }
   .mb-heading p { font-size: 11px; }
   .mb-drawer-scroll { padding-inline: 16px; }
@@ -232,14 +230,13 @@
   .mb-settings-row select { width: 100%; max-width: none; }
 }
 @container phone-drawer (max-width: 350px) {
-  .mb-pair-grid { grid-template-columns: 1fr; }
-  .mb-qr-column { width: 198px; margin: auto; }
-  .mb-qr { width: 198px; height: 198px; }
-  .mb-pair-steps ol { display: none; }
   .mb-link-summary { flex-wrap: wrap; }
   .mb-drawer-foot { flex-wrap: wrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mb-quick-panel, .mb-drawer { animation: none; }
+  .mb-quick-panel, .mb-drawer, .mb-pair-success { animation: none !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  html[data-ui-style="glass"] .mb-quick-panel { backdrop-filter: none; background: hsl(var(--card)); }
 }

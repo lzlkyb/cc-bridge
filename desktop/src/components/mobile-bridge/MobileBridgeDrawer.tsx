@@ -13,23 +13,25 @@ import { PhoneIcon } from "./icons";
 import { PairTab } from "./PairTab";
 
 const TABS: ReadonlyArray<readonly [MobileDrawerTab, string]> = [
-  ["pair", "扫码连接"],
   ["devices", "已配对设备"],
+  ["options", "连接选项"],
   ["diagnostics", "连接诊断"],
 ];
 
 /**
- * 管理抽屉：贴在窗口右侧的一整列，从顶栏下沿到底，不压住侧栏。
+ * 管理抽屉：窗口右侧留边的独立面板，不压住侧栏。
  * 它是非模态的——开着的时候页面照常可用；关掉它连接照常继续，只有「停止手机连接」才断。
  */
 export function MobileBridgeDrawer({
   anchorRef,
   tab,
   onClose,
+  closing = false,
 }: {
   anchorRef: RefObject<HTMLElement>;
   tab: MobileDrawerTab;
   onClose: () => void;
+  closing?: boolean;
 }) {
   const { status, error, manage } = useMobileBridgeUi();
   const [confirmStop, setConfirmStop] = useState(false);
@@ -42,13 +44,14 @@ export function MobileBridgeDrawer({
   // 打开时把焦点交给选中的标签页：抽屉是从别处（浮层里的按钮）进来的，焦点还留在原处。
   useLayoutEffect(() => {
     panel.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
-  }, []);
+  }, [tab]);
+  useLayoutEffect(() => { if (panel.current) panel.current.inert = closing; }, [closing]);
 
   const dismiss = useCallback(() => {
     onClose();
     anchorRef.current?.focus();
   }, [onClose, anchorRef]);
-  useEscapeToClose(true, panel, dismiss);
+  useEscapeToClose(!closing, panel, dismiss);
 
   /** 焦点所在的按钮消失后（停止、撤销），把焦点接回标签页，别让它掉到页面主体上。 */
   const refocus = () => {
@@ -86,7 +89,10 @@ export function MobileBridgeDrawer({
     <aside
       ref={panel}
       className="mb-drawer modal-surface"
-      style={edge === undefined ? { visibility: "hidden" } : { left: edge }}
+      id="mobile-management-panel"
+      style={{ maxWidth: edge === undefined ? "calc(100vw - 24px)" : `max(240px, calc(100vw - ${edge + 24}px))` }}
+      data-state={closing ? "closing" : "open"}
+      aria-hidden={closing || undefined}
       aria-label="手机连接面板"
     >
       <div className="mb-drawer-head">
@@ -96,7 +102,7 @@ export function MobileBridgeDrawer({
           </span>
           <div>
             <h2>手机连接</h2>
-            <p>扫码打开浏览器，随时查看进度与审批</p>
+            <p>管理已配对设备与访问权限</p>
           </div>
         </div>
         <Button
@@ -140,11 +146,9 @@ export function MobileBridgeDrawer({
             <span className="mb-dot" />
             {summary.text}
           </span>
-          <span className="mb-caption">
-            {!status?.enabled ? "临时地址 · 本次运行期间有效" : status.lan ? "仅同一网络可用" : ""}
-          </span>
+          <Button variant="outline" size="sm" onClick={() => manage("pair")}>添加手机</Button>
         </div>
-        {tab === "pair" && <PairTab />}
+        {tab === "options" && <PairTab />}
         {tab === "devices" && <DevicesTab />}
         {tab === "diagnostics" && <DiagnosticsTab />}
       </div>

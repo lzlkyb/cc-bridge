@@ -443,6 +443,7 @@ describe("手机页纯逻辑 core.js", () => {
         "history-unavailable",
         "internal",
         "invalid",
+        "invalid-query",
         "keys-busy",
         "lan-offline",
         "misdirected",
@@ -488,7 +489,8 @@ describe("手机页纯逻辑 core.js", () => {
       expect(CCB.errorText({ code: "not-now" })).toContain("稍后");
       // 正文清洗的三个码是 `TextError::code()` 给的（不是字面量），上面那个扫描够不着，
       // 所以在这里显式登记：改名字会让手机上只剩一句兜底，必须有人拦。
-      expect(CCB.errorText({ code: "control-chars" })).toContain("纯文本");
+      expect(CCB.errorText({ code: "control-chars" })).toContain("控制字符");
+      expect(CCB.errorText({ code: "control-chars" })).toContain("按键板");
       expect(CCB.errorText({ code: "empty-input" })).toContain("没有内容");
       expect(CCB.errorText({ code: "input-too-long" })).toContain("太长了");
       expect(CCB.errorText({ code: "not-waiting" })).toContain("电脑");

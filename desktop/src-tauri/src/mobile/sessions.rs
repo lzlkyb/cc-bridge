@@ -118,7 +118,10 @@ pub(super) fn clip(text: &str, max: usize) -> (String, bool) {
 #[derive(Default)]
 pub struct Sessions {
     snapshot: StdMutex<Vec<SessionReport>>,
+    activity: StdMutex<super::activity::Activity>,
     cache: StdMutex<TranscriptCache>,
+    frames: Arc<super::frame::Frames>,
+    history: Arc<super::history::History>,
 }
 
 #[derive(Default)]
@@ -301,6 +304,46 @@ async fn live_or_empty(source: &impl HistorySource) -> Vec<LiveSession> {
 }
 
 impl Sessions {
+    pub fn with_screens(
+        frames: Arc<super::frame::Frames>,
+        history: Arc<super::history::History>,
+    ) -> Self {
+        Self {
+            frames,
+            history,
+            ..Default::default()
+        }
+    }
+
+    /// 验证与缓存访问同持快照锁，关闭/重连不能被晚到的旧帧重新填回。
+    pub fn with_connected<T>(
+        &self,
+        id: &str,
+        ssh_session_id: Option<&str>,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let snapshot = self.lock_snapshot();
+        snapshot.iter().find(|report| {
+            report.id == id
+                && report.connected
+                && ssh_session_id.is_none_or(|ssh_id| report.ssh_session_id == ssh_id)
+        })?;
+        Some(read())
+    }
+
+    pub fn with_identity<T>(
+        &self,
+        id: &str,
+        ssh_session_id: &str,
+        write: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let snapshot = self.lock_snapshot();
+        snapshot.iter().find(|report| {
+            report.id == id && report.connected && report.ssh_session_id == ssh_session_id
+        })?;
+        Some(write())
+    }
+
     /// 整份替换前端上报的会话。重复的身份只留第一条。
     pub fn replace(&self, reports: Vec<SessionReport>) {
         let mut seen = HashSet::new();
@@ -311,14 +354,31 @@ impl Sessions {
             .take(MAX_SESSIONS)
             .collect();
         let live: HashSet<String> = sessions.iter().map(|report| report.id.clone()).collect();
-        *self.lock_snapshot() = sessions;
+        let mut snapshot = self.lock_snapshot();
+        self.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(&snapshot, &sessions, super::store::now_ms());
+        for old in snapshot.iter() {
+            if !sessions.iter().any(|new| {
+                new.id == old.id && new.connected && new.ssh_session_id == old.ssh_session_id
+            }) {
+                self.frames.forget(&old.id);
+                self.history.forget(&old.id);
+            }
+        }
+        *snapshot = sessions;
         // 已经不存在的会话不该留着上次的结论（`reasons` 否则会随标签来来去去无界增长）。
         self.lock_cache().reasons.retain(|id, _| live.contains(id));
     }
 
     /// 桌面前端没了（窗口销毁）：它报的会话跟着作废，免得手机看到一列已经不存在的终端。
     pub fn clear(&self) {
-        *self.lock_snapshot() = Vec::new();
+        let mut snapshot = self.lock_snapshot();
+        snapshot.clear();
+        *self.activity.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+        self.frames.clear();
+        self.history.clear();
         let mut cache = self.lock_cache();
         cache.entries.clear();
         // 主目录的结论也是「这一轮运行」的：桌面没了可能换了机器或账号，
@@ -352,6 +412,20 @@ impl Sessions {
             .iter()
             .map(SessionReport::view)
             .collect()
+    }
+
+    pub(super) fn state_view(
+        &self,
+        after: Option<u64>,
+        epoch: Option<&str>,
+    ) -> (Vec<SessionView>, super::activity::Page) {
+        // Keep the snapshot and its journal cursor from the same report, using replace's lock order.
+        let snapshot = self.lock_snapshot();
+        let activity = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            snapshot.iter().map(SessionReport::view).collect(),
+            activity.page(after, epoch),
+        )
     }
 
     pub fn get(&self, id: &str) -> Option<SessionReport> {
@@ -621,6 +695,55 @@ mod tests {
                 .collect(),
             truncated,
         }
+    }
+
+    #[test]
+    fn disconnected_or_replaced_session_revokes_screen_caches_and_rejects_late_reports() {
+        let frames = Arc::new(super::super::frame::Frames::new());
+        let history = Arc::new(super::super::history::History::new());
+        let sessions = Sessions::with_screens(Arc::clone(&frames), Arc::clone(&history));
+        sessions.replace(vec![report("t1", "conn-1")]);
+        frames.apply(
+            serde_json::from_value(serde_json::json!({
+                "id": "t1",
+                "sshSessionId": "ssh-t1",
+                "update": {"full":true,"cols":1,"rows":1,"changed":[0],"lines":{"0":[]}}
+            }))
+            .unwrap(),
+        );
+        history.apply(super::super::history::HistoryReport {
+            id: "t1".into(),
+            ssh_session_id: Some("ssh-t1".into()),
+            replace: false,
+            append: vec![super::super::history::SnapIn {
+                cols: 1,
+                rows: 1,
+                lines: Default::default(),
+                default_fg: String::new(),
+                default_bg: String::new(),
+            }],
+            tail: None,
+        });
+        assert_eq!(sessions.with_identity("t1", "ssh-t1", || true), Some(true));
+
+        let mut disconnected = report("t1", "conn-1");
+        disconnected.connected = false;
+        sessions.replace(vec![disconnected]);
+        assert_eq!(
+            frames.read("t1", None),
+            super::super::frame::ReadResult::NotFound
+        );
+        assert_eq!(
+            history.read("t1", None),
+            super::super::history::Page::NotFound
+        );
+        assert_eq!(sessions.with_identity("t1", "ssh-t1", || true), None);
+
+        let mut reconnected = report("t1", "conn-1");
+        reconnected.ssh_session_id = "ssh-new".into();
+        sessions.replace(vec![reconnected]);
+        assert_eq!(sessions.with_identity("t1", "ssh-t1", || true), None);
+        assert_eq!(sessions.with_identity("t1", "ssh-new", || true), Some(true));
     }
 
     struct Fake {

@@ -9,10 +9,8 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  *
  * # 为什么键必须是另一条通道
  *
- * 正文通道（`mobileInput.ts`）的证明是「手机发不出一句话之外的东西」——`input::clean` 拒
- * 一切控制字符。放开它去收 `\x1b` 就等于把 Esc / 方向键 / Ctrl-C 塞进正文里，那条证明
- * 立刻失效。所以手机上按的键只能传**符号名**，字节由 Rust 的白名单决定；这里这一份清单
- * 是它的镜像，只用来在写之前再挡一次（前端不该假设上游一定对）。
+ * 正文只允许可打印文字以及受 bracketed paste 保护的换行、Tab。
+ * Esc、Ctrl 等操作只能传符号名，Rust 查固定白名单，不接受手机提供的任意字节。
  *
  * # 为什么这里不判程序状态
  *
@@ -27,7 +25,7 @@ export const MOBILE_KEY_EVENT = "mobile:key-request";
 /**
  * 允许的符号名，与 Rust `mobile::input::KEY_NAMES` **逐字一致**。
  *
- * 顺序也照抄（Rust 的 `KEY_NAMES` 是 `esc tab shift-tab enter ctrl-c up down left right 1 2 3 4`）。
+ * 顺序也与 Rust 的 KEY_NAMES 同步。
  * 两边任何一边加了键、另一边没加，手机按下去就会得到 `unknown-key` 或「没反应」——
  * 那两种症状都看不出原因，所以有一条单测钉住这份清单。
  */
@@ -37,6 +35,37 @@ export const MOBILE_KEYS = [
   "shift-tab",
   "enter",
   "ctrl-c",
+  "backspace",
+  "delete",
+  "home",
+  "end",
+  "page-up",
+  "page-down",
+  "ctrl-a",
+  "ctrl-e",
+  "ctrl-u",
+  "ctrl-k",
+  "ctrl-w",
+  "ctrl-d",
+  "ctrl-l",
+  "ctrl-r",
+  "ctrl-z",
+  "ctrl-b",
+  "ctrl-f",
+  "shift-enter",
+  "alt-enter",
+  "f1",
+  "f2",
+  "f3",
+  "f4",
+  "f5",
+  "f6",
+  "f7",
+  "f8",
+  "f9",
+  "f10",
+  "f11",
+  "f12",
   "up",
   "down",
   "left",

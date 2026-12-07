@@ -105,7 +105,8 @@ export function mobileSessionsOf(
 export function useMobileBridgeSessions(
   sessions: SshSessionRef[],
   metaBySession: Readonly<Record<string, TermTabMeta>>,
-  cwdBySession: Readonly<Record<string, string | null>>
+  cwdBySession: Readonly<Record<string, string | null>>,
+  active = true
 ): void {
   /** 上一次真正发出去的内容。一个字没变就不发——`metaBySession` 每次都是新对象，不能拿引用比。 */
   const sent = useRef("");
@@ -142,13 +143,20 @@ export function useMobileBridgeSessions(
   };
 
   useEffect(() => {
+    if (!active) {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = null;
+      sent.current = "";
+      latest.current = "";
+      return;
+    }
     latest.current = JSON.stringify(mobileSessionsOf(sessions, metaBySession, cwdBySession));
     if (latest.current === sent.current) return;
     if (timer.current !== null) return; // 已排队：让那一次去发最新的，别重置
     timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
     // ⚠️ 这里**刻意不返回 clearTimeout**：一清就等于退回旧实现，高频变化下永远轮不到它触发。
     // 组件卸载时的清理在下面单独一个 effect 里（语义和以前一致：还没发的就作废）。
-  }, [sessions, metaBySession, cwdBySession]);
+  }, [sessions, metaBySession, cwdBySession, active]);
 
   useEffect(
     () => () => {

@@ -89,10 +89,19 @@ impl Waits {
             .map(|(id, _)| id.clone())
         {
             let w = inner.waits.get(&existing_id).expect("刚查到的登记还在");
-            if w.execution != execution {
+            let retryable = w.retryable && matches!(w.phase, Phase::Finished(Outcome::Refused(_)));
+            // 审批实例只在「明确未执行」后才能换决定/合法设备；正文的操作号仍绑定原内容。
+            // HTTP 与真正写入前都会重新鉴权，不能借此跨终端或跨审批实例复用编号。
+            let same_cancelled_approval = retryable
+                && w.execution.approval_id.is_some()
+                && w.execution.approval_id == execution.approval_id
+                && w.execution.session_id == execution.session_id
+                && w.execution.ssh_session_id == execution.ssh_session_id
+                && w.execution.serial
+                && execution.serial;
+            if w.execution != execution && !same_cancelled_approval {
                 return Err(RegisterError::Conflict);
             }
-            let retryable = w.retryable && matches!(w.phase, Phase::Finished(Outcome::Refused(_)));
             if !retryable {
                 return Err(match &w.phase {
                     Phase::Finished(outcome) => RegisterError::Replay(outcome.clone()),
@@ -100,7 +109,7 @@ impl Waits {
                 });
             }
             // 上一次只是「没等到桌面回话、明确未写入」，留着旧登记只会永远回放错误。
-            // 正文仍与旧登记一致才会走到这里，所以换内容重发照样被上面的 Conflict 挡住。
+            // 正文必须仍与旧登记一致；审批只复用实例身份，新的尝试重新绑定决定和设备。
             inner.waits.remove(&existing_id);
         }
         if execution.serial
@@ -126,7 +135,13 @@ impl Waits {
                 let victim = inner
                     .waits
                     .iter()
-                    .filter(|(_, w)| !w.execution.serial && matches!(w.phase, Phase::Finished(_)))
+                    .filter(|(_, w)| {
+                        !w.execution.serial
+                            && matches!(
+                                w.phase,
+                                Phase::Finished(Outcome::Sent | Outcome::Refused(_))
+                            )
+                    })
                     .min_by_key(|(_, w)| w.created)
                     .map(|(id, _)| id.clone());
                 if let Some(victim) = victim {

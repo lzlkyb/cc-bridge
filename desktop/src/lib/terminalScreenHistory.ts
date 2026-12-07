@@ -185,6 +185,7 @@ export class ScreenHistory {
     this.items.push(snap);
     this.pending.push(snap);
     while (this.items.length > MAX_SNAPS) this.items.shift();
+    while (this.pending.length > MAX_SNAPS) this.pending.shift();
     return true;
   }
 
@@ -252,6 +253,8 @@ export interface EraseCapture {
 }
 
 export interface EraseCaptureDeps {
+  /** No phone subscription means no erase scanning or screen capture. */
+  enabled?: () => boolean;
   /** 抓当前一屏。**必须在含 3J 的那批数据写进 xterm 之前**调用。 */
   snapshot(): ScreenSnap | null;
   /** 真正写进 xterm，`done` 在解析完成后调用（xterm 的 write 回调就是这个语义）。 */
@@ -279,6 +282,7 @@ export function createEraseCapture(deps: EraseCaptureDeps): EraseCapture {
   const deferred: Array<{ data: string; done: () => void }> = [];
 
   const capture = () => {
+    if (deps.enabled && !deps.enabled()) return;
     // 限频：Claude Code 流式输出时每秒能重绘十几次，每次都折一屏是纯浪费。
     const at = now();
     if (at - lastSnapAt < SNAP_MIN_GAP_MS) return;
@@ -300,7 +304,7 @@ export function createEraseCapture(deps: EraseCaptureDeps): EraseCapture {
   const flush = () => {
     while (!disposed && inflight === 0 && deferred.length > 0) {
       const next = deferred.shift() as { data: string; done: () => void };
-      if (hasEraseSaved(next.data)) capture();
+      if ((!deps.enabled || deps.enabled()) && hasEraseSaved(next.data)) capture();
       writeNow(next.data, next.done);
     }
   };
@@ -308,16 +312,17 @@ export function createEraseCapture(deps: EraseCaptureDeps): EraseCapture {
   return {
     feed(data: string, done: () => void) {
       if (disposed) return;
-      if (!hasEraseSaved(data)) {
-        writeNow(data, done);
-        return;
-      }
-      if (inflight > 0) {
+      if ((!deps.enabled || deps.enabled()) && hasEraseSaved(data)) {
+        if (inflight > 0 || deferred.length > 0) {
+          deferred.push({ data, done });
+          return;
+        }
+        capture();
+      } else if (deferred.length > 0) {
+        // A pending erase batch must retain its place when demand disappears.
         deferred.push({ data, done });
         return;
       }
-      // 先抢屏，再让它擦：此刻 buffer 里还是擦除前的内容。
-      capture();
       writeNow(data, done);
     },
     dispose() {

@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import type { Terminal } from "@xterm/xterm";
+import { registerTerminal } from "./terminalRegistry";
 import type { SshConnection } from "./types";
 import type { ProgramStatus, ProgramState } from "./terminalProgramStatus";
 import type { TermTabMeta } from "./terminalTabMeta";
@@ -98,8 +100,8 @@ it("空白不发", () => {
  * 纵深防线：Rust 已经清洗过正文，但这一层不能假设上游一定对。
  * 一个 `\x1b` 就能在 TUI 里当按键用，绕过上面所有闸门。
  */
-it("控制字符在桌面端再拦一次（Esc / Ctrl-C / 方向键 / 换行）", () => {
-  for (const text of ["run\x1b[A", "\x03", "a\nb", "a\rb", "a\tb"]) {
+it("控制字符在桌面端再拦一次（Esc / Ctrl-C / 方向键）", () => {
+  for (const text of ["run\x1b[A", "\x03", "a\u0085b"]) {
     const out = send(text, status("idle"));
     expect(out.ok, JSON.stringify(text)).toBe(false);
     expect(out.ok === false && out.reason).toContain("控制字符");
@@ -118,4 +120,27 @@ it("手机侧置灰文案与闸门同源：只有 working / blocked 会灰", () 
   expect(inputBlockedReason(null)).toBeNull();
   expect(inputBlockedReason(undefined)).toBeNull();
   expect(inputBlockedReason(status("clear"))).toBeNull();
+});
+
+it("插入保留空格和缩进，不自动回车，也不受整句提交忙闲闸门影响", () => {
+  for (const agent of [status("working"), status("blocked", "question"), null]) {
+    expect(resolveInput({ sessionId: "t1", text: "  a  ", action: "insert" }, [tab()], { s1: meta(agent) })).toEqual({ ok: true, sshSessionId: "s1", data: "  a  " });
+  }
+  expect(resolveInput({ sessionId: "t1", text: " " , action: "insert" }, [tab()], {})).toEqual({ ok: true, sshSessionId: "s1", data: " " });
+  expect(resolveInput({ sessionId: "t1", text: "" , action: "insert" }, [tab()], {}).ok).toBe(false);
+});
+
+it("多行和 Tab 需要实时 bracketed paste，保留缩进并正确区分插入和提交", () => {
+  const request = { sessionId: "t1", text: "  a\r\n\tb\r", action: "insert" as const };
+  expect(resolveInput(request, [tab()], {}).ok).toBe(false);
+  const off = registerTerminal("s1", { modes: { bracketedPasteMode: true } } as Terminal);
+  try {
+    expect(resolveInput(request, [tab()], {})).toEqual({ ok: true, sshSessionId: "s1", data: "\x1b[200~  a\r\tb\r\x1b[201~" });
+    expect(resolveInput({ ...request, action: "submit" }, [tab()], {})).toEqual({ ok: true, sshSessionId: "s1", data: "\x1b[200~  a\r\tb\r\x1b[201~\r" });
+  } finally { off(); }
+});
+
+it("正文长度按 UTF-8 字节限制，避免桌面分支接收超长内容", () => {
+  expect(send("汉".repeat(1365), null).ok).toBe(true);
+  expect(send("汉".repeat(1366), null).ok).toBe(false);
 });

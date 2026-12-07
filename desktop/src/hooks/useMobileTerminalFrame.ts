@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "../lib/tauri";
-import { peekHistory, type ScreenSnap } from "../lib/terminalScreenHistory";
+import { setMobileHistorySessions } from "../lib/mobileDemand";
+import { forgetHistory, peekHistory, type ScreenSnap } from "../lib/terminalScreenHistory";
 import {
   clearFrameSink,
   reportFrames,
@@ -11,61 +12,79 @@ import {
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
 /**
- * 把电脑上每个终端的**当前一屏**定期折成帧，交给 Rust 侧的帧缓存（手机来取）。
- *
- * 方案见 `docs/手机端共享服务账号环境最优形态-2026-12-06.md` §三（乙 屏幕镜像）。
- * 采样本身与基线在 `lib/terminalFrameSink.ts`（滚轮补采也要用它，两边必须共用一份基线），
- * 这个 hook 只负责**节奏**：多久采一次、没人看时降到多慢。
- *
- * 三条设计取舍：
- *
- * - **采样而不是订阅。** xterm 没有「这一行变了」的钩子（`onRender` 只有「重绘了」，
- *   拿不到是哪些格，而且它每帧都触发，比 500ms 更频繁）。读 buffer 的代价是
- *   `getCell` 数组索引级别，一屏 120×40 = 4800 次，比订阅少一层状态同步。
- * - **窗口最小化也照样采样。** 手机正是在「人不在电脑前」时最需要看屏，
- *   一旦按「窗口是否可见」停掉，这个功能在最该用的时候失灵。
- * - **没人看就不采。** 手机入口没开时（上一轮上报返回 `false`）降到 5 秒探一次。
- *   不能让一台没开手机的机器每 500ms 折 10 个标签的屏幕。
- */
-
-/**
- * 采样间隔。这是「静止时」的兜底节奏：用户滚动画面的那一下由
- * `terminalFrameSink::sampleBurst` 立刻补采，不用等这个拍点。
+ * 按固定节奏采集静止终端；滚轮产生的变化由 terminalFrameSink 的补采另行处理。
+ * 后端租约决定采哪些标签；无人查看时没有定时器，也不做入口探测。
  */
 export const FRAME_SAMPLE_MS = 500;
-/** 手机入口没开时的探测间隔（按拍数算，`FRAME_SAMPLE_MS` × 10）。 */
-const IDLE_EVERY = 10;
-
-export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
-  // 监听只建一次，用 ref 读最新会话列表：sessions 数组每次渲染都是新引用，
-  // 依赖它会每渲染重建一次定时器（而且会把上一份帧基线丢掉，导致每帧都变「整屏」）。
+export function useMobileTerminalFrame(sessions: SshSessionRef[], terminalIds: readonly string[] = []): void {
   const live = useRef(sessions);
+  const historyOwned = useRef<ReadonlySet<string>>(new Set());
+  const historyBusy = useRef(false);
   live.current = sessions;
+  const targetKey = JSON.stringify(terminalIds);
+  const identityKey = terminalIds.length
+    ? JSON.stringify(sessions.filter((s) => terminalIds.includes(s.tabId)).map((s) => [s.tabId, s.sessionId, !!s.closedReason]))
+    : "";
 
   useEffect(() => {
-    /** 上一次上报有没有人要（= 手机入口在跑）。初值 `false`：先按「没人看」探一次。 */
+    const targets = new Set<string>(JSON.parse(targetKey));
+    const wanted = () => live.current.filter((s) => !s.closedReason && targets.has(s.tabId));
+    const ids = new Set(wanted().map((s) => s.sessionId));
+    for (const id of historyOwned.current) if (!ids.has(id)) forgetHistory(id);
+    historyOwned.current = ids;
+    retainSessions(ids);
+    setMobileHistorySessions(ids);
+    if (ids.size === 0) return () => {
+      setMobileHistorySessions(new Set());
+      clearFrameSink();
+    };
     let sinkActive = false;
     let beat = 0;
     let alive = true;
+    let reporting = false;
+    const historyNeedsSync = new Set([...ids].filter((id) => (peekHistory(id)?.size ?? 0) > 0));
+    let previousLive = new Set(ids);
 
-    /** 只问一句「手机入口开着吗」，不带任何帧内容。 */
-    const probe = () => {
-      void reportFrames([])
-        .then((on) => {
-          sinkActive = on;
-        })
-        .catch(() => {});
+    const sendHistory = (screens: unknown[]) => {
+      // 慢消费者只保留有界的本地历史，恢复后整批替换，不排无界增量队列。
+      if (!alive || historyBusy.current) return Promise.resolve(false);
+      historyBusy.current = true;
+      return invoke<boolean>("mobile_terminal_history_report", { screens })
+        .finally(() => { historyBusy.current = false; });
     };
 
-    /**
-     * 每个会话待上报的「擦除前快照」。
-     *
-     * 采集点在 `useSshTerminalSession`（按 `sessionId` 存），这里要用 `tabId` 报给手机，
-     * 两个 id 只有这个 hook 同时拿得到（`sessions` 里既有 `tabId` 也有 `sessionId`）。
-     */
+    const syncHistory = (sshIds: string[] = [...historyNeedsSync], historyIds: string[] = []) => {
+      if (!alive || historyBusy.current) return;
+      const selected = new Set([...sshIds, ...historyIds]);
+      const screens = wanted().flatMap((session) => {
+        if (session.closedReason || !selected.has(session.sessionId)) return [];
+        const history = peekHistory(session.sessionId);
+        if (!history?.screens.length) return [];
+        // 全量快照包含此前所有待发增量；之后生成的屏继续留在pending里。
+        history.drain();
+        return [{
+          id: session.tabId,
+          sshSessionId: session.sessionId,
+          replace: true,
+          append: [...history.screens],
+          tail: null,
+        }];
+      });
+      if (!screens.length) return;
+      void sendHistory(screens)
+        .then((on) => {
+          if (on) for (const screen of screens) historyNeedsSync.delete(screen.sshSessionId);
+          else for (const screen of screens) historyNeedsSync.add(screen.sshSessionId);
+        })
+        .catch(() => {
+          for (const screen of screens) historyNeedsSync.add(screen.sshSessionId);
+        });
+    };
+
     const drainHistories = () => {
       const out: Array<{ id: string; append: ScreenSnap[]; tail: ScreenSnap | null }> = [];
-      for (const session of live.current) {
+      for (const session of wanted()) {
+        if (session.closedReason) continue;
         const delta = peekHistory(session.sessionId)?.drain();
         if (delta) out.push({ id: session.tabId, ...delta });
       }
@@ -73,59 +92,88 @@ export function useMobileTerminalFrame(sessions: SshSessionRef[]): void {
     };
 
     const tick = () => {
-      if (!alive) return;
+      if (!alive || reporting) return;
       beat += 1;
-      // 历史屏先取走。**不管有没有人看都要取**：不取的话待发队列会随每次重绘无限
-      // 增长，而那是终端原文，不能就这么留在内存里。没人看时取出来直接丢掉。
-      const histories = drainHistories();
-      if (histories.length > 0 && sinkActive) {
-        void invoke<boolean>("mobile_terminal_history_report", { screens: histories })
-          .then((on) => {
-            sinkActive = on;
-          })
-          .catch(() => {
-            /* 上报失败不打扰用户：屏还在前端的历史里，下一拍会带着新屏再试。 */
-          });
+      const current = wanted();
+      const identities = current.map((session) => ({ id: session.tabId, sshSessionId: session.sessionId, hasHistory: (peekHistory(session.sessionId)?.screens.length ?? 0) > 0 }));
+      const currentIds = new Set(identities.map((session) => session.sshSessionId));
+      for (const id of previousLive) {
+        if (!currentIds.has(id)) {
+          forgetHistory(id);
+          historyNeedsSync.delete(id);
+        }
       }
-      // 没人看的时候每 10 拍（5 秒）探一次，**不采样**：一台没开手机连接的机器
-      // 不该每 5 秒把每个标签的屏幕折一遍。
-      if (!sinkActive) {
-        if (beat % IDLE_EVERY !== 1) return;
-        probe();
-        return;
+      previousLive = currentIds;
+      retainSessions(new Set(identities.map((session) => session.sshSessionId)));
+
+      // 仅处理订阅会话，完整环形缓冲用于缓存失效后的重发。
+      const histories = !sinkActive || historyBusy.current ? [] : drainHistories();
+      if (histories.length > 0 && sinkActive) {
+        const payload = histories.flatMap((screen) => {
+          const session = current.find((item) => item.tabId === screen.id);
+          return session ? [{ ...screen, sshSessionId: session.sessionId, replace: false }] : [];
+        });
+        if (payload.length) {
+          void sendHistory(payload)
+            .then((on) => {
+              if (!on) for (const screen of payload) historyNeedsSync.add(screen.sshSessionId);
+            })
+            .catch(() => {
+              for (const screen of payload) historyNeedsSync.add(screen.sshSessionId);
+            });
+        }
       }
 
-      const current = live.current;
-      const liveSessionIds = new Set(current.map((s) => s.sessionId));
-      // 对账：关掉的标签、重连换掉的 sessionId 不能留着基线（长开的工作区会攒成泄漏）。
-      retainSessions(liveSessionIds);
+      if (!sinkActive) {
+        reporting = true;
+        void reportFrames([], identities, syncHistory)
+          .then((on) => { if (alive) sinkActive = on; })
+          .catch(() => {})
+          .finally(() => { reporting = false; });
+        return;
+      }
 
       const frames: FramePayload[] = [];
       for (const session of current) {
         const update = sampleSession(session.sessionId);
-        if (update) frames.push({ id: session.tabId, update });
+        if (update) frames.push({ id: session.tabId, sshSessionId: session.sessionId, update });
       }
 
       if (frames.length === 0) {
-        // 画面静止时也要偶尔确认一次「还有没有人收」：手机入口关掉之后，
-        // 这里不该继续按 500 毫秒采样（每 20 拍 = 10 秒探一次，比采样便宜得多）。
-        if (beat % 20 === 0) probe();
+        if (beat % 20 === 0 || historyNeedsSync.size > 0) {
+          reporting = true;
+          void reportFrames([], identities, syncHistory)
+            .then((on) => {
+              if (!alive) return;
+              sinkActive = on;
+              if (on && historyNeedsSync.size > 0) syncHistory();
+            })
+            .catch(() => { sinkActive = false; })
+            .finally(() => { reporting = false; });
+        }
         return;
       }
-      void reportFrames(frames)
+      reporting = true;
+      void reportFrames(frames, identities, syncHistory)
         .then((on) => {
+          if (!alive) return;
           sinkActive = on;
+          if (on && historyNeedsSync.size > 0) syncHistory();
         })
-        .catch(() => {
-          /* 上报失败（窗口正在关、或 Rust 侧没这个命令）不打扰用户：下一拍还会再试。 */
-        });
+        .catch(() => {})
+        .finally(() => { reporting = false; });
     };
 
     const timer = window.setInterval(tick, FRAME_SAMPLE_MS);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      setMobileHistorySessions(new Set());
       clearFrameSink();
     };
+  }, [targetKey, identityKey]);
+
+  useEffect(() => () => {
+    for (const id of historyOwned.current) forgetHistory(id);
   }, []);
 }

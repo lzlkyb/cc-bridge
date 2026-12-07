@@ -16,6 +16,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use super::approval::Approvals;
+use super::demand::Demand;
 use super::engine::{Engine, QuickTunnelEngine};
 use super::frame::Frames;
 use super::guard::Entry;
@@ -97,6 +98,7 @@ struct Inner {
 
 pub struct MobileRuntime {
     inner: Mutex<Inner>,
+    demand: Demand,
     /// 监督任务写、这里读的那一格外网入口状态。
     tunnel: Arc<TunnelCell>,
     /// 起隧道的方式。生产是库引擎；单测换成不出网的假引擎。
@@ -113,14 +115,17 @@ pub struct MobileRuntime {
     approvals: Approvals,
     /// 手机发过来的那句话，同样等桌面端核对完状态再写进终端。
     inputs: Inputs,
+    /// 逐字符编辑独立于整句提交，完成回执可淘汰而未决执行不可挤掉。
+    inserts: Inputs,
+    session_actions: super::session_actions::Actions,
     /// 手机按下的键。**单独一张表**，不与正文共用 `inputs`：
-    /// 键限流是 [`http::KEY_PER_MIN`]（120/min，正文的 4 倍），共用时连按两分钟就会把
+    /// 键限流是 [`http::KEY_PER_MIN`]（600/min），共用时持续按键会把
     /// 256 条的表占满，之后正文一律 `Full`——而正文根本没有「上一条」在等。
     keys: Inputs,
     /// 桌面前端推上来的终端屏幕帧，手机来拉。只在内存里，会话断开即失效。
-    frames: Frames,
+    frames: Arc<Frames>,
     /// 桌面前端在 `CSI 3J` 之前抢下来的历史屏，手机往上翻。同样只在内存里。
-    history: History,
+    history: Arc<History>,
 }
 
 impl Default for MobileRuntime {
@@ -142,11 +147,14 @@ impl MobileRuntime {
     /// 换一个起隧道的方式。只有单测会传别的东西。
     pub(crate) fn with_engine(engine: Arc<dyn Engine>) -> Self {
         let (threshold, window_min) = ban_policy();
+        let frames = Arc::new(Frames::new());
+        let history = Arc::new(History::new());
         Self {
             inner: Mutex::new(Inner {
                 lan_firewall: FirewallState::Unsupported,
                 ..Default::default()
             }),
+            demand: Demand::with_screens(Arc::clone(&frames), Arc::clone(&history)),
             tunnel: Arc::new(TunnelCell::default()),
             engine,
             pairing: Pairing::new(),
@@ -156,17 +164,23 @@ impl MobileRuntime {
             // 不像 MCP 那份只在绑 0.0.0.0 时才有意义。
             ban: BanRegistry::new(true, threshold, window_min),
             seen: StdMutex::new(HashMap::new()),
-            sessions: Sessions::default(),
+            sessions: Sessions::with_screens(Arc::clone(&frames), Arc::clone(&history)),
             approvals: Approvals::new(),
             inputs: Inputs::new(),
+            inserts: Inputs::new(),
+            session_actions: super::session_actions::Actions::default(),
             keys: Inputs::new(),
-            frames: Frames::new(),
-            history: History::new(),
+            frames,
+            history,
         }
     }
 
     pub fn pairing(&self) -> &Pairing {
         &self.pairing
+    }
+
+    pub fn demand(&self) -> &Demand {
+        &self.demand
     }
 
     /// 前端上报的会话：`/api/state` 列给手机，`/api/sessions/:id/transcript` 据此读会话记录。
@@ -186,6 +200,14 @@ impl MobileRuntime {
     /// 手机发的那句话：同一套登记-回话，但走 `EVENT_INPUT` 与 `mobile_input_result`。
     pub fn inputs(&self) -> &Inputs {
         &self.inputs
+    }
+
+    pub fn inserts(&self) -> &Inputs {
+        &self.inserts
+    }
+
+    pub fn session_actions(&self) -> &super::session_actions::Actions {
+        &self.session_actions
     }
 
     /// 手机按的键：同一套登记-回话，但走 `EVENT_KEY` 与 `mobile_key_result`，**单独一张表**。
@@ -317,6 +339,7 @@ impl MobileRuntime {
                 Err(e) => inner.last_error = Some(format!("局域网直连没有启动：{e}")),
             }
         }
+        self.demand.set_enabled(!inner.listeners.is_empty());
         Ok(())
     }
 
@@ -328,6 +351,7 @@ impl MobileRuntime {
 
     /// 只停监听。隧道留着：改局域网开关不该把外网地址换掉。
     fn stop_listeners_locked(&self, inner: &mut Inner) {
+        self.demand.set_enabled(false);
         for listener in inner.listeners.drain(..) {
             listener.task.abort();
         }
@@ -351,8 +375,13 @@ impl MobileRuntime {
         self.handoffs.clear();
         self.approvals.cancel_pending();
         self.inputs.cancel_pending();
+        self.inserts.cancel_pending();
+        self.session_actions.cancel_pending();
         self.keys.cancel_pending();
         self.lock_seen().clear();
+        self.sessions.clear();
+        self.frames.clear();
+        self.history.clear();
     }
 
     /// 退出路径用：拿不到锁（正好有人在起停）就跳过——进程马上结束，监听随之消失。
@@ -375,6 +404,7 @@ impl MobileRuntime {
             self.stop_tunnel_locked(&mut inner);
         }
         inner.last_error = Some(message);
+        self.demand.set_enabled(!inner.listeners.is_empty());
         super::notify_changed();
     }
 

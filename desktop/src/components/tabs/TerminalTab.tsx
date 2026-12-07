@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useTerminalWorkspace } from "../../hooks/useTerminalWorkspace";
+import { useMobileSessionActions } from "../../hooks/useMobileSessionActions";
 import { useTerminalOpenRequest, type TerminalOpenRequest } from "../../hooks/useTerminalOpenRequest";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "../../lib/tauri";
@@ -43,7 +44,6 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
     queryKey: ["sshConnections"],
     queryFn: () => invoke<SshConnectionList>("ssh_list_connections"),
   });
-
   const enabled = data?.enabled ?? false;
   const connections = data?.connections ?? [];
 
@@ -59,6 +59,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const surface = TERMINAL_SURFACE[preset][mode];
 
   const ssh = useSshSessions();
+  useMobileSessionActions(ssh, connections, enabled);
   const { sessions, activeId } = ssh;
   useSessionRestore({ ssh, connections, ready: data !== undefined });
   const { collapsed, setCollapsed, fullscreen, setFullscreen } = useTerminalViewState(rootRef, activeId, { collapsed: sidebarCollapsed, setCollapsed: onSidebarCollapsedChange });

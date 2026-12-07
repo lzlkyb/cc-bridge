@@ -1,3 +1,5 @@
+@import "./classic-appearance.css";
+
 /* Shared window shell; glass materials stay scoped so classic keeps its solid surfaces. */
 html[data-ui-style="glass"] {
   --glass-panel: linear-gradient(145deg, rgb(255 255 255 / .64), rgb(255 255 255 / .30));

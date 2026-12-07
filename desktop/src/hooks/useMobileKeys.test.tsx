@@ -6,6 +6,8 @@ import type { SshConnection } from "../lib/types";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import { MOBILE_KEY_EVENT } from "../lib/mobileKeys";
 import { useMobileKeys } from "./useMobileKeys";
+import { registerTerminal } from "../lib/terminalRegistry";
+import type { Terminal } from "@xterm/xterm";
 
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -118,4 +120,102 @@ it("会话不在清单里：同样只回话", async () => {
   expect(executions()).toHaveLength(0);
   expect(replies()).toHaveLength(1);
   expect(String(replies()[0][1].message)).toContain("关掉了");
+});
+
+it("同会话先方向键后回车：前一个执行未确认时，回车不能越过它", async () => {
+  let finishFirst!: (value: boolean) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((resolve) => { finishFirst = resolve; })
+      : Promise.resolve(true));
+  await render([tab()]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "second", sessionId: "t1", label: "x", key: "enter" });
+  expect(executions().map((call) => call[1].requestId)).toEqual(["first"]);
+  await act(async () => { finishFirst(true); });
+  expect(executions().map((call) => call[1].requestId)).toEqual(["first", "second"]);
+});
+
+it("不同会话的按键互不等待", async () => {
+  let finishFirst!: (value: boolean) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((resolve) => { finishFirst = resolve; })
+      : Promise.resolve(true));
+  await render([tab(), tab({ tabId: "t2", sessionId: "s2" })]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "other", sessionId: "t2", label: "x", key: "enter" });
+  expect(executions().map((call) => call[1].requestId)).toEqual(["first", "other"]);
+  await act(async () => { finishFirst(true); });
+});
+
+it("前键失败时拒绝已排队的回车，防止确认错误选项", async () => {
+  let failFirst!: (reason: Error) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((_, reject) => { failFirst = reject; })
+      : Promise.resolve(true));
+  await render([tab()]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "second", sessionId: "t1", label: "x", key: "enter" });
+  await act(async () => { failFirst(new Error("连接中断")); });
+  expect(executions()).toHaveLength(1);
+  expect(replies()).toHaveLength(2);
+  expect(replies()[1][1]).toMatchObject({ requestId: "second", ok: false });
+  expect(String(replies()[1][1].message)).toContain("前一个按键");
+});
+
+it("排队期间终端断开：轮到该键时重新核对，不写入旧连接", async () => {
+  let finishFirst!: (value: boolean) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((resolve) => { finishFirst = resolve; })
+      : Promise.resolve(true));
+  await render([tab()]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "second", sessionId: "t1", label: "x", key: "enter" });
+  await render([tab({ closedReason: "已断开" })]);
+  await act(async () => { finishFirst(true); });
+  expect(executions()).toHaveLength(1);
+  expect(replies()[0][1]).toMatchObject({ requestId: "second", ok: false });
+});
+
+it("前键已取消也阻断已排队回车，队列结束后允许重新操作", async () => {
+  let finishFirst!: (value: boolean) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((resolve) => { finishFirst = resolve; })
+      : Promise.resolve(true));
+  await render([tab()]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "second", sessionId: "t1", label: "x", key: "enter" });
+  await act(async () => { finishFirst(false); });
+  expect(executions()).toHaveLength(1);
+  expect(replies()[0][1]).toMatchObject({ requestId: "second", ok: false });
+  await deliver({ requestId: "fresh", sessionId: "t1", label: "x", key: "esc" });
+  expect(executions().map((call) => call[1].requestId)).toEqual(["first", "fresh"]);
+});
+
+it("监听卸载后不执行尚在排队的按键", async () => {
+  let finishFirst!: (value: boolean) => void;
+  h.invoke.mockImplementation((command: string, args: { requestId: string }) =>
+    command === "mobile_execute" && args.requestId === "first"
+      ? new Promise<boolean>((resolve) => { finishFirst = resolve; })
+      : Promise.resolve(true));
+  await render([tab()]);
+  await deliver({ requestId: "first", sessionId: "t1", label: "x", key: "down" });
+  await deliver({ requestId: "second", sessionId: "t1", label: "x", key: "enter" });
+  await act(async () => { root!.render(null); });
+  await act(async () => { finishFirst(true); });
+  expect(executions()).toHaveLength(1);
+  expect(replies()[0][1]).toMatchObject({ requestId: "second", ok: false });
+});
+
+it("应用方向键模式开启时让唯一执行点生成 SS3，避免 Vim 导航打出字母", async () => {
+  const off = registerTerminal("s1", { modes: { applicationCursorKeysMode: true } } as Terminal);
+  try {
+    await render([tab()]);
+    await deliver({ requestId: "app-cursor", sessionId: "t1", key: "up" });
+    expect(executions()[0][1]).toMatchObject({ kind: "key", applicationCursorKeys: true });
+  } finally { off(); }
 });

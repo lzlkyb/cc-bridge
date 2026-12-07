@@ -61,7 +61,11 @@ pub(super) const WHEEL_PER_MIN: usize = 300;
 ///
 /// 这个额度只管「手速上限」，挡的是拿着令牌的脚本，不是人。键不携带正文，
 /// 所以它比 [`INPUT_PER_MIN`] 宽松一档不会放宽任何内容层面的限制。
-pub(super) const KEY_PER_MIN: usize = 120;
+pub(super) const KEY_PER_MIN: usize = 600;
+/// 逐字符插入与整句提交分开计数，外接键盘不消耗命令额度。
+pub(super) const INSERT_PER_MIN: usize = 600;
+/// 有效写令牌的鉴权包络，覆盖插字、按键与提交；不占读取预算。
+const WRITE_AUTH_PER_MIN: usize = INSERT_PER_MIN + KEY_PER_MIN + INPUT_PER_MIN + 30;
 /// 令牌长度上限（`mb_` + 64 位十六进制，留点余量）。超长直接拒，不进哈希。
 const MAX_TOKEN_LEN: usize = 128;
 
@@ -270,6 +274,7 @@ pub struct DeviceAuth {
     pub authed: Authed,
     pub token_hash: String,
     pub ip: IpAddr,
+    pub demand_epoch: u64,
 }
 
 impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
@@ -298,15 +303,15 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
                 return Err(unauthorized());
             }
             let limiter = state.mobile.limiter();
-            if !limiter.allow(
-                &format!("auth:{}", ctx.ip),
-                AUTH_PER_MIN,
-                Duration::from_secs(60),
-            ) {
+            let auth_key = format!("auth:{}", ctx.ip);
+            let Some(auth_ticket) =
+                limiter.reserve(&auth_key, AUTH_PER_MIN, Duration::from_secs(60))
+            else {
                 return Err(too_many());
-            }
+            };
             let token_hash = token::hash(presented);
             let now = store::now_ms();
+            let demand_epoch = state.mobile.demand().epoch();
             let found = {
                 let conn = state.db.lock().await;
                 store::authenticate(&conn, &token_hash, now)
@@ -322,12 +327,23 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
             }
             // 令牌有效：记一笔「这台设备此刻在」。桌面端的「N 台手机已连接」读的是它。
             state.mobile.note_seen(&authed.device_id, Instant::now());
-            // 按键通道不占全局 API 额度：它有自己的桶（`KEY_PER_MIN`，按设备算）。
-            // 再扣一次全局额度等于把键的速率算两遍——连按方向键到 90/min 时全局池就被
-            // 键 + 画面轮询吃满，画面拉取开始 429，正好抵消「按下即发、马上看到反馈」。
-            // 鉴权（`AUTH_PER_MIN`）与键自己的限流都还在，豁免的只是这一份重复计费。
-            let is_key = parts.uri.path().ends_with("/key");
-            if !is_key && !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60)) {
+            // 只对已验证且有写权限的高频通道退还自己的鉴权票据。无效令牌和只读写入
+            // 仍受查库前的来源预算约束；写通道另有设备包络和处理器各自的速率预算。
+            let path = parts.uri.path();
+            let write_channel = path.ends_with("/key") || path.ends_with("/input");
+            if write_channel && authed.permission == store::PERMISSION_APPROVE {
+                if !limiter.allow(
+                    &format!("write-auth:{}", authed.device_id),
+                    WRITE_AUTH_PER_MIN,
+                    Duration::from_secs(60),
+                ) {
+                    limiter.refund(&auth_key, auth_ticket);
+                    return Err(too_many());
+                }
+                limiter.refund(&auth_key, auth_ticket);
+            } else if !write_channel
+                && !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60))
+            {
                 return Err(too_many());
             }
             {
@@ -340,6 +356,7 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
                 authed,
                 token_hash,
                 ip: ctx.ip,
+                demand_epoch,
             })
         }
     }
@@ -382,6 +399,24 @@ async fn page() -> Response {
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
+}
+
+async fn notification_worker() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::HeaderName::from_static("service-worker-allowed"),
+                "/",
+            ),
+        ],
+        super::web::notification_worker_live(),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -546,19 +581,40 @@ fn token_response(authed: Authed, token: String, token_hash: &str) -> Response {
     .into_response()
 }
 
-async fn app_state(State(state): State<std::sync::Arc<AppState>>, device: DeviceAuth) -> Response {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityQuery {
+    activity_after: Option<u64>,
+    activity_epoch: Option<String>,
+}
+
+async fn app_state(
+    State(state): State<std::sync::Arc<AppState>>,
+    device: DeviceAuth,
+    query: Result<Query<ActivityQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    state
+        .mobile
+        .demand()
+        .note_sessions(&device.authed.device_id, device.demand_epoch);
     // 局域网入口开着时，告诉外网页面它能切到哪（「切换到直连」）。
     let lan = state
         .mobile
         .lan_port()
         .await
         .map(|port| runtime::lan_urls(&state.cached_lan_ips(), port));
+    let query = query.map(|Query(query)| query).unwrap_or_default();
+    let (sessions, activity) = state
+        .mobile
+        .sessions()
+        .state_view(query.activity_after, query.activity_epoch.as_deref());
     Json(serde_json::json!({
         "computerName": crate::config::device_hostname(),
         "device": device_info(&device.authed, &device.token_hash),
         "entry": device.authed.entry,
         "lan": lan,
-        "sessions": state.mobile.sessions().views(),
+        "sessions": sessions,
+        "activity": activity,
     }))
     .into_response()
 }
@@ -574,6 +630,8 @@ struct Since {
     /// 手机手里那一帧的 `seq`。第一次拉不传。
     #[serde(default)]
     since: Option<u64>,
+    #[serde(default)]
+    epoch: Option<String>,
 }
 
 /// 手机看某个会话的**当前一屏**（方案 §三「乙 屏幕镜像」）。
@@ -583,12 +641,25 @@ struct Since {
 /// 一台手机盯着看时 2 秒一轮询，静止时每轮只有 `{"seq":N,"unchanged":true}`。
 async fn session_terminal(
     State(state): State<std::sync::Arc<AppState>>,
-    _device: DeviceAuth,
+    device: DeviceAuth,
     Path(id): Path<String>,
     query: Result<Query<Since>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let since = query.ok().and_then(|Query(query)| query.since);
-    match state.mobile.frames().read(&id, since) {
+    let query = query.ok().map(|Query(query)| query);
+    let epoch = query.as_ref().and_then(|query| query.epoch.as_deref());
+    let since = query.as_ref().and_then(|query| query.since);
+    let frame = state
+        .mobile
+        .sessions()
+        .with_connected(&id, None, || {
+            state
+                .mobile
+                .demand()
+                .note_terminal(&device.authed.device_id, &id, device.demand_epoch);
+            state.mobile.frames().read_with_epoch(&id, since, epoch)
+        })
+        .unwrap_or(FrameRead::NotFound);
+    match frame {
         FrameRead::NotFound => json_error(
             StatusCode::NOT_FOUND,
             "screen-unavailable",
@@ -596,7 +667,8 @@ async fn session_terminal(
         ),
         // 零字节不行——手机上那层 fetch 要解析 JSON。给一个和「有内容」同构的短回包。
         FrameRead::Unchanged { seq } => {
-            Json(serde_json::json!({ "seq": seq, "unchanged": true })).into_response()
+            Json(serde_json::json!({ "seq": seq, "epoch": epoch, "unchanged": true }))
+                .into_response()
         }
         FrameRead::Frame { body, .. } => Json(body).into_response(),
     }
@@ -608,6 +680,9 @@ struct Before {
     /// 手机手里那一屏的编号。不传 = 要最新一屏。
     #[serde(default)]
     before: Option<u64>,
+    /// 搜索结果指定的精确屏号，与 before 互斥。
+    #[serde(default)]
+    n: Option<u64>,
 }
 
 /// 手机往上翻：给 `before` 之前的一屏（不传 `before` 就取最新一屏）。
@@ -616,12 +691,35 @@ struct Before {
 /// 而隧道 RTT 0.5–1.2 秒本来就慢，预取只会让第一屏更晚到、总流量更大。
 async fn session_history(
     State(state): State<std::sync::Arc<AppState>>,
-    _device: DeviceAuth,
+    device: DeviceAuth,
     Path(id): Path<String>,
     query: Result<Query<Before>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let before = query.ok().and_then(|Query(query)| query.before);
-    match state.mobile.history().read(&id, before) {
+    let Ok(Query(query)) = query else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid-query", "历史画面参数无效");
+    };
+    if query.before.is_some() && query.n.is_some() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid-query",
+            "不能同时指定翻页和屏号",
+        );
+    }
+    let page = state
+        .mobile
+        .sessions()
+        .with_connected(&id, None, || {
+            state
+                .mobile
+                .demand()
+                .note_terminal(&device.authed.device_id, &id, device.demand_epoch);
+            match query.n {
+                Some(n) => state.mobile.history().read_exact(&id, n),
+                None => state.mobile.history().read(&id, query.before),
+            }
+        })
+        .unwrap_or(HistoryPage::NotFound);
+    match page {
         // 404 = 「这个会话还没有历史」，手机端据此安静地回一句「还没有可回翻的内容」，
         // 不当错误报——刚进会话、或视频还没重绘过时本来就没有。
         HistoryPage::NotFound => json_error(
@@ -630,6 +728,48 @@ async fn session_history(
             "这个会话还没有可回翻的历史：可能刚打开，或已经关掉了",
         ),
         HistoryPage::Screens { body } => Json(body).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+/// 搜索保留的历史画面，不触发 SSH、磁盘读取或审计内容记录。
+async fn session_search(
+    State(state): State<std::sync::Arc<AppState>>,
+    device: DeviceAuth,
+    Path(id): Path<String>,
+    query: Result<Query<SearchQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid-query", "请输入搜索文字");
+    };
+    let text = query.q.trim();
+    if text.is_empty()
+        || query.q.len() > super::history::MAX_SEARCH_BYTES
+        || query.q.chars().any(char::is_control)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid-query",
+            "搜索文字不能为空、包含控制字符或超过 128 字节",
+        );
+    }
+    match state.mobile.sessions().with_connected(&id, None, || {
+        state
+            .mobile
+            .demand()
+            .note_terminal(&device.authed.device_id, &id, device.demand_epoch);
+        state.mobile.history().search(&id, text)
+    }) {
+        Some(body) => Json(body).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "session-not-found",
+            "这个会话已经不在了，请回到列表重新进入",
+        ),
     }
 }
 
@@ -863,6 +1003,7 @@ async fn logout(State(state): State<std::sync::Arc<AppState>>, device: DeviceAut
             return internal("注销手机令牌失败", e);
         }
     }
+    state.mobile.demand().revoke(&device.authed.device_id);
     audit(
         &state,
         "mobile_logout",
@@ -911,15 +1052,25 @@ pub fn build_router_tls(
         // 两种形式都要收，且都必须是页面而不是重定向——重定向会丢掉片段里的码。
         .route("/pair/", get(page))
         .route("/index.html", get(page))
+        .route("/mobile-notifications-sw.js", get(notification_worker))
         .route("/api/pair/info", get(pair_info))
         .route("/api/pair", post(pair))
         .route("/api/state", get(app_state))
+        .route(
+            "/api/connections",
+            get(super::http_session_actions::connections),
+        )
+        .route(
+            "/api/session-actions",
+            post(super::http_session_actions::session_action),
+        )
         .route("/api/sessions/{id}/transcript", get(session_transcript))
         .route("/api/sessions/{id}/approval", post(session_approval))
         // 当前一屏。桌面前端推帧走 IPC（它在进程内，没必要自己再发 HTTP），这里只给手机拉。
         .route("/api/sessions/{id}/terminal", get(session_terminal))
         // 往上的历史屏：同样由桌面前端在 `CSI 3J` 擦掉之前抢下、经 IPC 推上来。
         .route("/api/sessions/{id}/history", get(session_history))
+        .route("/api/sessions/{id}/search", get(session_search))
         // 往终端里发一句话。同样绕桌面端一圈：状态判定只有前端手里的实时值可信。
         .route("/api/sessions/{id}/input", post(session_input))
         // 按一个键（Esc / 方向 / Tab / Ctrl-C / 回车 / 数字）。与 input 的唯一区别是正文
@@ -931,14 +1082,33 @@ pub fn build_router_tls(
         .route("/api/lan-handoff", post(handoff_redeem))
         .route("/api/device/logout", post(logout))
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(gate, gate_mw))
         // 超时回 503：处理器迟迟不返回（转录在等远端 SFTP）时手机页据此提示「电脑处理超时」。
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
             TIMEOUT,
         ))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(CONCURRENCY))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(BODY_LIMIT))
+        // File transfers alone get the larger body/time budget; ordinary writes stay at 64 KiB.
+        .merge(
+            Router::new()
+                .route(
+                    "/api/sessions/{id}/files",
+                    get(super::http_files::list_files),
+                )
+                .route(
+                    "/api/sessions/{id}/file",
+                    get(super::http_files::read_file).post(super::http_files::upload_file),
+                )
+                .layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    super::http_files::MAX_FILE_BYTES,
+                ))
+                .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Duration::from_secs(60),
+                )),
+        )
+        .layer(middleware::from_fn_with_state(gate, gate_mw))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(CONCURRENCY))
         .with_state(state)
 }
 
@@ -1253,6 +1423,94 @@ mod wire_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p1_routes_require_auth_and_keep_file_budgets_separate() {
+        let server = serve(Entry::Loopback).await;
+        let http = client();
+        for path in [
+            "/api/connections",
+            "/api/sessions/t1/files",
+            "/api/sessions/t1/file?path=/tmp/a",
+        ] {
+            assert_eq!(
+                http.get(format!("{}{path}", server.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            http.post(format!("{}/api/session-actions", server.base))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (token, _) = paired(&server).await;
+        let url = format!("{}/api/sessions/missing/file?path=/tmp/a", server.base);
+        let res = http
+            .post(&url)
+            .bearer_auth(&token)
+            .body(vec![0; BODY_LIMIT + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "file handler must accept bodies above the ordinary limit"
+        );
+        // In-process requests avoid Windows resetting the socket when a large body is refused unread.
+        use tower::ServiceExt;
+        let router = build_router(server.state.clone(), Entry::Loopback, 7824);
+        let request = |path: &str, size: usize| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "127.0.0.1:7824")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-length", size)
+                .body(axum::body::Body::from(vec![0; size]))
+                .unwrap()
+        };
+        let res = router
+            .clone()
+            .oneshot(request(
+                "/api/sessions/missing/file?path=/tmp/a",
+                super::super::http_files::MAX_FILE_BYTES + 1,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let res = router
+            .clone()
+            .oneshot(request("/api/session-actions", BODY_LIMIT + 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ordinary action budget must remain 64 KiB"
+        );
+        let res = http
+            .post(&url)
+            .bearer_auth(&token)
+            .header("origin", "https://evil.example")
+            .body(vec![0; BODY_LIMIT + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "merged file router must retain the origin guard"
+        );
+    }
+
     /// 滚轮接口必须真的注册上，而且没令牌一律 401。
     ///
     /// 这条守的不是限流也不是权限——是「路由有没有接上」。漏注册时 axum 回的是 404，
@@ -1461,6 +1719,122 @@ mod wire_tests {
                 .expect("state");
             assert_eq!(res.status(), StatusCode::OK, "第 {i} 次状态请求被限流了");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keyboard_inserts_do_not_exhaust_submit_read_auth_or_receipt_budgets() {
+        use crate::mobile::execution::Execution;
+        let server = serve(Entry::Loopback).await;
+        let (token, _device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        let auth = format!("Bearer {token}");
+        let hash = token::hash(&token);
+        // 预先落地回执模拟桌面逐字符执行；每次 HTTP 仍经过完整设备鉴权、预算与回放。
+        // 320 同时跨过原30条输入、240条鉴权和256条回执上限。
+        for i in 0..320 {
+            let operation = format!("op-insert-{i:016}");
+            let execution = Execution {
+                session_id: "t1".into(),
+                ssh_session_id: "ssh-t1".into(),
+                token_hash: hash.clone(),
+                data: "x".into(),
+                approval_id: None,
+                serial: false,
+            };
+            let (id, _rx) = server
+                .state
+                .mobile
+                .inserts()
+                .enqueue(format!("input:{}:{operation}", _device), execution)
+                .unwrap();
+            assert!(server.state.mobile.inserts().execute(&id, |_| Ok(())));
+            let response = client()
+                .post(format!("{}/api/sessions/t1/input", server.base))
+                .header("authorization", auth.clone())
+                .json(&serde_json::json!({"text":"x","action":"insert","operationId":operation}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "插入第 {i} 个字符");
+        }
+        assert_eq!(server.state.mobile.inputs().pending(), 0);
+        let operation = "op-submit-0123456789abcdef";
+        let execution = Execution {
+            session_id: "t1".into(),
+            ssh_session_id: "ssh-t1".into(),
+            token_hash: hash,
+            data: format!("echo ok{}", crate::mobile::input::SUBMIT),
+            approval_id: None,
+            serial: true,
+        };
+        let (id, _rx) = server
+            .state
+            .mobile
+            .inputs()
+            .enqueue(format!("input:{}:{operation}", _device), execution)
+            .unwrap();
+        assert!(server.state.mobile.inputs().execute(&id, |_| Ok(())));
+        let response = client()
+            .post(format!("{}/api/sessions/t1/input", server.base))
+            .header("authorization", auth.clone())
+            .json(&serde_json::json!({"text":"echo ok","operationId":operation}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "打字后仍可整句提交");
+        for i in 0..100 {
+            let response = client()
+                .get(format!("{}/api/state", server.base))
+                .header("authorization", auth.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "打字后第 {i} 次读取");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn insert_auth_exemption_does_not_accept_invalid_or_read_only_tokens() {
+        let server = serve(Entry::Loopback).await;
+        let (token, device) = paired(&server).await;
+        let post = |token: String| {
+            let base = server.base.clone();
+            async move {
+                client().post(format!("{base}/api/sessions/t1/input")).header("authorization", format!("Bearer {token}")).json(&serde_json::json!({"text":"x","action":"insert","operationId":"op-insert-0123456789"})).send().await.unwrap()
+            }
+        };
+        assert_eq!(
+            post("invalid-token".into()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        {
+            let db = server.state.db.lock().await;
+            store::set_permission(&db, &device, store::PERMISSION_READ).unwrap();
+        }
+        assert_eq!(post(token).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.state.mobile.inserts().pending(), 0);
+        // 无效和只读写入各自消耗原查库前预算，没有获得有效写令牌的退款。
+        let auth_key = "auth:127.0.0.1";
+        for _ in 0..(AUTH_PER_MIN - 2) {
+            assert!(server.state.mobile.limiter().allow(
+                auth_key,
+                AUTH_PER_MIN,
+                Duration::from_secs(60)
+            ));
+        }
+        assert!(!server.state.mobile.limiter().allow(
+            auth_key,
+            AUTH_PER_MIN,
+            Duration::from_secs(60)
+        ));
+        assert_eq!(
+            post("another-invalid-token".into()).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     /// `working` 时也要能按 Esc：那正是打断的时机。
@@ -2195,6 +2569,369 @@ mod wire_tests {
             connected: true,
             agent: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demand_requires_authenticated_live_session_and_logout_clears_it() {
+        let server = serve(Entry::Loopback).await;
+        server.state.mobile.demand().set_enabled(true);
+        let client = client();
+        let terminal = format!("{}/api/sessions/t1/terminal", server.base);
+        assert_eq!(
+            client.get(&terminal).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!server.state.mobile.demand().snapshot().sessions);
+        let (token, _) = paired(&server).await;
+        let auth = format!("Bearer {token}");
+        client
+            .get(format!("{}/api/state", server.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        let listing = server.state.mobile.demand().snapshot();
+        assert!(listing.sessions && listing.terminal_ids.is_empty());
+        assert_eq!(
+            client
+                .get(&terminal)
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(server
+            .state
+            .mobile
+            .demand()
+            .snapshot()
+            .terminal_ids
+            .is_empty());
+        let mut closed = report("t2", "c2");
+        closed.connected = false;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1"), closed]);
+        client
+            .get(format!("{}/api/sessions/t2/terminal", server.base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert!(server
+            .state
+            .mobile
+            .demand()
+            .snapshot()
+            .terminal_ids
+            .is_empty());
+        // 没有缓存帧时仍应唤醒采样，而不是陷入“没有帧所以永不采样”。
+        client
+            .get(&terminal)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        let snapshot = server.state.mobile.demand().snapshot();
+        assert!(snapshot.enabled && snapshot.sessions);
+        assert_eq!(snapshot.terminal_ids, ["t1"]);
+        client
+            .post(format!("{}/api/device/logout", server.base))
+            .header("authorization", &auth)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(!server.state.mobile.demand().snapshot().sessions);
+        server.state.mobile.demand().set_enabled(false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_cursor_http_preserves_auth_origin_baselines_and_revoke() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let (token, device_id) = paired(&server).await;
+        let path = format!("{}/api/state", server.base);
+        let get = |after: Option<u64>, epoch: Option<&str>| {
+            let mut url = url::Url::parse(&path).unwrap();
+            if let Some(after) = after {
+                url.query_pairs_mut()
+                    .append_pair("activityAfter", &after.to_string());
+            }
+            if let Some(epoch) = epoch {
+                url.query_pairs_mut().append_pair("activityEpoch", epoch);
+            }
+            client.get(url).bearer_auth(&token).send()
+        };
+        let make_agent = |state: &str| AgentReport {
+            state: state.into(),
+            kind: (state == "blocked").then(|| "permission".into()),
+            app: None,
+            title: None,
+            msg: Some("PRIVATE_COMMAND".into()),
+            progress: None,
+            approval_id: Some("approval-1".into()),
+        };
+        let mut original = report("t1", "c1");
+        original.agent = Some(make_agent("working"));
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![original.clone()]);
+        let baseline: serde_json::Value = get(None, None).await.unwrap().json().await.unwrap();
+        let epoch = baseline["activity"]["epoch"].as_str().unwrap();
+        assert_eq!(baseline["activity"]["events"], serde_json::json!([]));
+        let mut done = original.clone();
+        done.agent = Some(make_agent("idle"));
+        server.state.mobile.sessions().replace(vec![done]);
+        let delta: serde_json::Value = get(Some(0), Some(epoch))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(delta["activity"]["cursor"], 1);
+        assert_eq!(delta["activity"]["events"][0]["kind"], "completed");
+        assert_eq!(delta["activity"]["events"][0].as_object().unwrap().len(), 5);
+        assert!(!delta["activity"].to_string().contains("PRIVATE_COMMAND"));
+        assert!(!delta["activity"].to_string().contains("ssh-t1"));
+        let repeated: serde_json::Value = get(Some(1), Some(epoch))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(repeated["activity"]["events"], serde_json::json!([]));
+        for (after, epoch) in [
+            (None, None),
+            (Some(0), Some("wrong-epoch")),
+            (Some(2), Some(epoch)),
+        ] {
+            let body: serde_json::Value = get(after, epoch).await.unwrap().json().await.unwrap();
+            assert_eq!(body["activity"]["cursor"], 1);
+            assert_eq!(body["activity"]["events"], serde_json::json!([]));
+        }
+        let malformed: serde_json::Value = client
+            .get(format!("{path}?activityAfter=invalid&unused=old-client"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(malformed["activity"]["events"], serde_json::json!([]));
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&token)
+                .header("origin", "https://attacker.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client.get(&path).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        {
+            let db = server.state.db.lock().await;
+            store::set_permission(&db, &device_id, store::PERMISSION_READ).unwrap();
+        }
+        let read_only: serde_json::Value = get(Some(0), Some(epoch))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(read_only["device"]["permission"], store::PERMISSION_READ);
+        assert_eq!(read_only["activity"]["events"].as_array().unwrap().len(), 1);
+        server.state.mobile.sessions().clear();
+        original.agent = Some(make_agent("blocked"));
+        server.state.mobile.sessions().replace(vec![original]);
+        let cleared: serde_json::Value = get(Some(1), Some(epoch))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(cleared["activity"]["epoch"], epoch);
+        assert_eq!(cleared["activity"]["cursor"], 0);
+        assert_eq!(cleared["activity"]["events"], serde_json::json!([]));
+        {
+            let db = server.state.db.lock().await;
+            store::revoke_device(&db, &device_id).unwrap();
+        }
+        assert_eq!(
+            get(Some(0), Some(epoch)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notification_worker_is_fixed_public_code_behind_the_same_origin_gate() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let url = format!("{}/mobile-notifications-sw.js", server.base);
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()["service-worker-allowed"], "/");
+        assert!(!response.text().await.unwrap().is_empty());
+        assert_eq!(
+            client
+                .get(&url)
+                .header("sec-fetch-site", "cross-site")
+                .header("sec-fetch-mode", "same-origin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .header("host", "attacker.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/arbitrary-sw.js", server.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_search_auth_validation_isolation_and_exact_open() {
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let with_query = |base: &str, pairs: &[(&str, &str)]| {
+            let mut url = url::Url::parse(base).unwrap();
+            url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+            url
+        };
+        let path = format!("{}/api/sessions/t1/search", server.base);
+        assert_eq!(
+            client
+                .get(with_query(&path, &[("q", "error")]))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (token, _) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1"), report("t2", "c2")]);
+        for (id, text) in [("t1", "Error 中文"), ("t2", "private")] {
+            server.state.mobile.history().apply(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "append": [{"cols":40,"rows":3,"lines":{"0":[[0,text,-1,-1,0]]}}]
+                }))
+                .unwrap(),
+            );
+        }
+        let auth = format!("Bearer {token}");
+        for query in ["", " ", "\n", "error\n", &"中".repeat(43)] {
+            assert_eq!(
+                client
+                    .get(with_query(&path, &[("q", query)]))
+                    .header("authorization", &auth)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let found: serde_json::Value = client
+            .get(with_query(&path, &[("q", "ERROR")]))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            serde_json::json!({"matches":[{"n":1,"row":0,"text":"Error 中文"}],"truncated":false})
+        );
+        let other: serde_json::Value = client
+            .get(with_query(&path, &[("q", "private")]))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(other["matches"], serde_json::json!([]));
+        let history_path = format!("{}/api/sessions/t1/history", server.base);
+        let screen: serde_json::Value = client
+            .get(with_query(&history_path, &[("n", "1")]))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(screen["snaps"][0]["n"], 1);
+        assert_eq!(
+            client
+                .get(with_query(&history_path, &[("n", "2")]))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(with_query(&history_path, &[("n", "1"), ("before", "2")]))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        server.state.mobile.sessions().clear();
+        assert_eq!(
+            client
+                .get(with_query(&path, &[("q", "error")]))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     /// 一个「Claude Code 正在等权限确认」的会话。

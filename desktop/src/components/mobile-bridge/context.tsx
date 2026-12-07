@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 import { errorMessage, type MobileStatus } from "../../lib/mobileBridge";
 import { toast } from "../ui/toast";
 
-export type MobileDrawerTab = "pair" | "devices" | "diagnostics";
+export type MobileDrawerTab = "pair" | "devices" | "options" | "diagnostics";
 
 /** 手机连接的入口按钮、快捷浮层、管理抽屉共用的一份状态与动作（由 `MobileBridge` 提供）。 */
 export interface MobileBridgeUi {

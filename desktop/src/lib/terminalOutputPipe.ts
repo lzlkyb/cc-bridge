@@ -19,6 +19,7 @@
  */
 
 import { invoke } from "./tauri";
+import { isMobileHistoryActive } from "./mobileDemand";
 import { createOscQueryResponder, type OscQueryColors } from "./terminalOscQuery";
 import {
   createEraseCapture,
@@ -52,6 +53,7 @@ export function createTerminalOutputPipe(
     reply: (data) => void invoke("ssh_input", { sessionId, data }).catch(() => {}),
   });
   const capture = createEraseCapture({
+    enabled: () => isMobileHistoryActive(sessionId),
     snapshot: () => snapshotScreen(term),
     write: (data, done) => term.write(data, done),
     onSnap: (snap) => {

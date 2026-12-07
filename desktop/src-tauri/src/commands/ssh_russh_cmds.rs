@@ -119,6 +119,66 @@ pub struct RusshFileSession {
 }
 
 impl RusshFileSession {
+    /// 手机目录只取有界条目；高层 read_dir 会先攒完整目录，不能在它返回后再截断。
+    /// 复用已有 SSH 连接开短命 SFTP 子通道，不重新握手，也不挤掉桌面共享通道。
+    pub(crate) async fn mobile_list_dir_bounded(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> Result<(Vec<(String, russh_sftp::protocol::FileAttributes)>, bool), String> {
+        use russh_sftp::client::{error::Error, RawSftpSession};
+        use russh_sftp::protocol::StatusCode;
+        let channel = self
+            .handle
+            .lock()
+            .await
+            .channel_open_session()
+            .await
+            .map_err(|e| e.to_string())?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| e.to_string())?;
+        let raw = RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(15);
+        raw.init().await.map_err(|e| e.to_string())?;
+        let handle = raw.opendir(path).await.map_err(|e| e.to_string())?.handle;
+        let mut entries = Vec::with_capacity(limit);
+        let mut truncated = false;
+        // 每轮等一批远端条目；501 项即停，异常服务器持续发空批也有硬上限。
+        let result = async {
+            for _ in 0..128 {
+                let batch = match raw.readdir(handle.clone()).await {
+                    Ok(batch) => batch,
+                    Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
+                        return Ok(())
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                for file in batch.files {
+                    let name = file.filename.to_string();
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if entries.len() == limit {
+                        truncated = true;
+                        return Ok(());
+                    }
+                    entries.push((name, file.attrs));
+                }
+            }
+            truncated = true;
+            Ok(())
+        }
+        .await;
+        let _ = raw.close(handle).await;
+        let _ = raw.close_session();
+        result?;
+        Ok((entries, truncated))
+    }
+}
+
+impl RusshFileSession {
     fn touch(&self) {
         self.last_used.store(now_secs(), Ordering::Relaxed);
     }

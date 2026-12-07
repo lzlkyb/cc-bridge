@@ -3,7 +3,8 @@ use super::approval::ApprovalAction;
 use super::approval::{Outcome, RegisterError, ACK_TIMEOUT};
 use super::execution::Execution;
 use super::http::{
-    audit, json_error, DeviceAuth, ReqCtx, INPUT_PER_MIN, KEY_PER_MIN, WHEEL_PER_MIN,
+    audit, json_error, DeviceAuth, ReqCtx, INPUT_PER_MIN, INSERT_PER_MIN, KEY_PER_MIN,
+    WHEEL_PER_MIN,
 };
 use super::sessions::SessionReport;
 use super::{input, store};
@@ -43,6 +44,8 @@ pub(super) enum Channel {
     Approval,
     /// 用户正文：清洗后加回车，同会话串行。
     Input,
+    /// 编辑文字独立登记，已完成回执可淘汰，避免打字挤满整句提交的表。
+    Insert,
     /// 白名单按键：不串行（连按要跟手），不携带正文。
     Key,
 }
@@ -53,7 +56,7 @@ impl Channel {
     /// 见 `execution::Execution::serial`：键的语义是「现在按一下」，排队等回执会让
     /// 手机上的选菜单卡成一帧一帧；正文则必须串行，否则先发的后到。
     fn serial(self) -> bool {
-        self != Self::Key
+        matches!(self, Self::Approval | Self::Input)
     }
 
     /// 审计里的动作名。
@@ -61,6 +64,7 @@ impl Channel {
         match self {
             Self::Approval => "mobile_approval",
             Self::Input => "mobile_input",
+            Self::Insert => "mobile_insert",
             Self::Key => "mobile_key",
         }
     }
@@ -71,6 +75,7 @@ impl Channel {
         match self {
             Self::Approval => state.mobile.approvals(),
             Self::Input => state.mobile.inputs(),
+            Self::Insert => state.mobile.inserts(),
             Self::Key => state.mobile.keys(),
         }
     }
@@ -79,7 +84,7 @@ impl Channel {
     fn status(self) -> &'static str {
         match self {
             Self::Approval => "submitted",
-            Self::Input => "sent",
+            Self::Input | Self::Insert => "sent",
             Self::Key => "keyed",
         }
     }
@@ -115,7 +120,7 @@ pub(super) async fn submit(
             event["sessionId"] = session.id.clone().into();
             match submission.channel {
                 Channel::Approval => super::emit_approval(event),
-                Channel::Input => super::emit_input(event),
+                Channel::Input | Channel::Insert => super::emit_input(event),
                 Channel::Key => super::emit_key(event),
             }
             match tokio::time::timeout(ACK_TIMEOUT, rx).await {
@@ -128,7 +133,7 @@ pub(super) async fn submit(
             // 键不串行（`serial()`），所以它只可能撞上 `Full`；有了独立表 + 淘汰旧回执，
             // 那也得是「256 条键全悬着没回话」，不是「上一条还没确认」。拿正文那句文案
             // 去回键，用户会跑去电脑上看一个根本不存在的东西。
-            if submission.channel == Channel::Key {
+            if matches!(submission.channel, Channel::Key | Channel::Insert) {
                 return json_error(
                     StatusCode::CONFLICT,
                     "keys-busy",
@@ -201,7 +206,13 @@ fn key_submission(
 
 fn response(outcome: Outcome, channel: Channel, timed_out: bool) -> Response {
     match outcome {
-        Outcome::Sent => Json(serde_json::json!({"status":channel.status()})).into_response(),
+        Outcome::Sent => {
+            let mut body = serde_json::json!({"status":channel.status()});
+            if channel == Channel::Approval {
+                body["confirmation"] = "current-selection".into();
+            }
+            Json(body).into_response()
+        }
         Outcome::Unknown(message) => {
             json_error(StatusCode::CONFLICT, "execution-unknown", &message)
         }
@@ -297,6 +308,8 @@ pub(super) async fn session_approval(
 pub(super) struct InputBody {
     text: String,
     operation_id: String,
+    #[serde(default)]
+    action: input::InputAction,
 }
 
 /// 手机往终端里发一句话。
@@ -327,8 +340,20 @@ pub(super) async fn session_input(
     };
     // 按**设备**限流，不按 IP：换一张网不该让同一台手机多打几句。
     if !state.mobile.limiter().allow(
-        &format!("input:{}", device.authed.device_id),
-        INPUT_PER_MIN,
+        &format!(
+            "{}:{}",
+            if body.action == input::InputAction::Insert {
+                "insert"
+            } else {
+                "input"
+            },
+            device.authed.device_id
+        ),
+        if body.action == input::InputAction::Insert {
+            INSERT_PER_MIN
+        } else {
+            INPUT_PER_MIN
+        },
         Duration::from_secs(60),
     ) {
         return json_error(
@@ -337,7 +362,10 @@ pub(super) async fn session_input(
             "发送太频繁了，请稍后再试",
         );
     }
-    let text = match input::clean(&body.text) {
+    let text = match match body.action {
+        input::InputAction::Submit => input::clean(&body.text),
+        input::InputAction::Insert => input::clean_text(&body.text),
+    } {
         Ok(text) => text,
         Err(e) => {
             return json_error(StatusCode::BAD_REQUEST, e.code(), e.message());
@@ -358,11 +386,15 @@ pub(super) async fn session_input(
         );
     }
     let submission = Submission {
-        channel: Channel::Input,
+        channel: if body.action == input::InputAction::Insert {
+            Channel::Insert
+        } else {
+            Channel::Input
+        },
         key: format!("input:{}:{}", device.authed.device_id, body.operation_id),
-        data: input::keystrokes(&text),
+        data: input::text_keystrokes(&text, body.action),
         approval_id: None,
-        event: serde_json::json!({"label":session.label,"text":text}),
+        event: serde_json::json!({"label":session.label,"text":text,"action":body.action}),
         audit_key: None,
     };
     submit(state, ctx, device, session, submission).await
@@ -457,6 +489,9 @@ pub(super) struct WheelBody {
     /// 手机不必再单独发一条 `/terminal` —— 那正好是隧道上最贵的一条往返。
     #[serde(default)]
     since: Option<u64>,
+    /// 数字 seq 只在这一缓存代次内有意义；缓存重建后必须返回全量。
+    #[serde(default)]
+    epoch: Option<String>,
 }
 
 /// 一击落下之后最多等这么久，看桌面端有没有把结果画上来。
@@ -537,7 +572,17 @@ pub(super) async fn session_wheel(
     // 只等「画面」这一件事，不等终端里发生什么：滚轮写不写 PTY 由桌面端判定，
     // 这里既不确认它有没有滚，也不因为没滚而报错。
     let frames = state.mobile.frames();
-    frame_reply(settle_frame(frames, &id, body.since, WHEEL_SETTLE, WHEEL_SETTLE_POLL).await)
+    frame_reply(
+        settle_frame(
+            frames,
+            &id,
+            body.since,
+            body.epoch.as_deref(),
+            WHEEL_SETTLE,
+            WHEEL_SETTLE_POLL,
+        )
+        .await,
+    )
 }
 
 /// 等这一滚结算成新的一屏。`since` 之前已经有帧、但一直没变 ⇒ 到点就把「没变化」回上去。
@@ -548,12 +593,13 @@ async fn settle_frame(
     frames: &super::frame::Frames,
     id: &str,
     since: Option<u64>,
+    epoch: Option<&str>,
     budget: Duration,
     poll: Duration,
 ) -> super::frame::ReadResult {
     let deadline = Instant::now() + budget;
     loop {
-        let read = frames.read(id, since);
+        let read = frames.read_with_epoch(id, since, epoch);
         match read {
             super::frame::ReadResult::Frame { .. } | super::frame::ReadResult::NotFound => {
                 return read
@@ -562,7 +608,7 @@ async fn settle_frame(
         }
         if Instant::now() >= deadline {
             // 到点再读一次：这一段里可能刚好补上了，别把最新的一屏漏掉。
-            return frames.read(id, since);
+            return frames.read_with_epoch(id, since, epoch);
         }
         tokio::time::sleep(poll).await;
     }
@@ -593,6 +639,24 @@ mod tests {
     use axum::body::to_bytes;
     use serde_json::{json, Value};
 
+    #[test]
+    fn input_action_defaults_to_submit_and_only_accepts_known_actions() {
+        let body = json!({"text":"hi","operationId":"op-0123456789abcdef"});
+        let legacy: InputBody = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(legacy.action, input::InputAction::Submit);
+        let mut inserted = body.clone();
+        inserted["action"] = json!("insert");
+        assert_eq!(
+            serde_json::from_value::<InputBody>(inserted)
+                .unwrap()
+                .action,
+            input::InputAction::Insert
+        );
+        let mut invalid = body;
+        invalid["action"] = json!("raw");
+        assert!(serde_json::from_value::<InputBody>(invalid).is_err());
+    }
+
     /// `FrameReport` 本身不带 seq：帧缓存每收到一帧自己 +1。这里只用行内容区分两屏。
     fn report(id: &str, tag: u16) -> FrameReport {
         serde_json::from_value(json!({
@@ -614,6 +678,48 @@ mod tests {
     async fn body_of(res: Response) -> Value {
         let bytes = to_bytes(res.into_body(), 64 * 1024).await.expect("响应体");
         serde_json::from_slice(&bytes).expect("响应体是 JSON")
+    }
+
+    #[tokio::test]
+    async fn approval_receipt_only_promises_current_selection_confirmation() {
+        let approved = body_of(response(Outcome::Sent, Channel::Approval, false)).await;
+        assert_eq!(
+            approved,
+            json!({"status":"submitted","confirmation":"current-selection"})
+        );
+        let key = body_of(response(Outcome::Sent, Channel::Key, false)).await;
+        assert_eq!(key, json!({"status":"keyed"}));
+    }
+
+    #[tokio::test]
+    async fn wheel_with_an_old_cache_epoch_gets_a_full_frame_immediately() {
+        let frames = Frames::new();
+        frames.apply(report("t1", 1));
+        let started = Instant::now();
+        let read = settle_frame(
+            &frames,
+            "t1",
+            Some(999),
+            Some("old-cache-epoch"),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        )
+        .await;
+        let body = body_of(frame_reply(read)).await;
+        assert_eq!(body["full"], json!(true));
+        assert!(body["epoch"]
+            .as_str()
+            .is_some_and(|value| value != "old-cache-epoch"));
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn wheel_request_accepts_epoch_without_breaking_older_clients() {
+        let old: WheelBody = serde_json::from_value(json!({"direction":1,"since":5})).unwrap();
+        assert!(old.epoch.is_none());
+        let current: WheelBody =
+            serde_json::from_value(json!({"direction":1,"since":5,"epoch":"cache-A"})).unwrap();
+        assert_eq!(current.epoch.as_deref(), Some("cache-A"));
     }
 
     /// 键的审计必须带上符号名；正文与审批不带任何内容（正文可能是密钥）。
@@ -654,6 +760,7 @@ mod tests {
             &frames,
             "t1",
             Some(0),
+            None,
             Duration::from_secs(2),
             Duration::from_millis(1),
         )
@@ -679,6 +786,7 @@ mod tests {
             &shared,
             "t1",
             Some(1),
+            None,
             Duration::from_millis(300),
             Duration::from_millis(2),
         )
@@ -699,6 +807,7 @@ mod tests {
             &frames,
             "t1",
             Some(1),
+            None,
             Duration::from_millis(20),
             Duration::from_millis(2),
         )
@@ -718,6 +827,7 @@ mod tests {
             &frames,
             "gone",
             Some(1),
+            None,
             Duration::from_secs(2),
             Duration::from_millis(1),
         )
@@ -734,7 +844,7 @@ mod tests {
         // 有帧：回包与 GET /terminal 同构，手机直接塞给 applyFrame。
         let frames = Frames::new();
         frames.apply(report("t1", 1));
-        let read = settle_frame(&frames, "t1", Some(0), Duration::ZERO, Duration::ZERO).await;
+        let read = settle_frame(&frames, "t1", Some(0), None, Duration::ZERO, Duration::ZERO).await;
         let res = frame_reply(read);
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_of(res).await;

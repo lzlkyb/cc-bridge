@@ -146,3 +146,19 @@ it("读失败时给出原因，下一次读成功就清掉", async () => {
   expect(seen?.error).toBeNull();
   expect(seen?.status).toEqual(ready);
 });
+
+it("未启用时即使面板打开也不轮询，启用事件后才恢复", async () => {
+  h.status.mockResolvedValue({ ...ready, enabled: false, running: false });
+  await render(true);
+  await flush();
+  expect(h.status).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+  await advance(60_000);
+  expect(h.status).toHaveBeenCalledTimes(1);
+  h.status.mockResolvedValue(ready);
+  await emitChanged();
+  await flush();
+  const count = h.status.mock.calls.length;
+  await advance(5_000);
+  expect(h.status).toHaveBeenCalledTimes(count + 1);
+});

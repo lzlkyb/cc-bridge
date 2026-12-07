@@ -19,12 +19,15 @@ import { QrCode } from "./QrCode";
  * 所以浮层开着的时候到点就自动换——用户看到的永远是能扫的码。
  * 另外两个换码时机：入口地址变了（码里写着地址），有新设备配对成功（那张码已经用掉了）。
  */
-export function QrPairBlock({ status, compact = false }: { status: MobileStatus; compact?: boolean }) {
-  const [qr, setQr] = useState<MobileQrInfo | null>(status.qr);
+export function QrPairBlock({ status, compact = false, active = true }: { status: MobileStatus; compact?: boolean; active?: boolean }) {
+  const [{ qr, error, busy }, setRequest] = useState<{ qr: MobileQrInfo | null; error: string | null; busy: boolean }>({ qr: status.qr, error: null, busy: false });
   const [now, setNow] = useState(() => Date.now());
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const renewing = useRef(false);
+  const pending = useRef<boolean | null>(null);
+  const generation = useRef(0);
+  const enabled = useRef(active);
+  enabled.current = active;
+  const [visible, setVisible] = useState(() => !document.hidden);
   /** 用户在多网卡里选定的地址；`undefined` = 用排第一的。 */
   const chosen = useRef<string | undefined>(undefined);
   // 二维码编码的是外网主机名，没有隧道时才是局域网地址列表；换了隧道、换了网络，码都得跟着换。
@@ -32,26 +35,48 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
   const address = entrance === "tunnel" ? `https://${status.tunnel?.host}` : (status.lan?.urls.join("|") ?? "");
   const previous = useRef({ address, paired: status.devices.length });
 
-  const renew = useCallback(async (force: boolean) => {
-    if (renewing.current) return;
+  const renew = useCallback(async function renewCode(force: boolean): Promise<void> {
+    if (!enabled.current || document.hidden) return;
+    if (force) generation.current += 1;
+    if (renewing.current) {
+      // 切网卡、换入口恰好发生在出码中：合并成最后一次请求，不能丢掉新地址。
+      pending.current = force || pending.current === true;
+      return;
+    }
+    const started = generation.current;
     renewing.current = true;
-    setBusy(true);
-    setError(null);
+    setRequest((previous) => ({ ...previous, busy: true, error: null }));
     try {
-      setQr(await mobileApi.pairCode(force, chosen.current));
-      setNow(Date.now());
+      const next = await mobileApi.pairCode(force, chosen.current);
+      if (started === generation.current) { setRequest((previous) => ({ ...previous, qr: next })); setNow(Date.now()); }
     } catch (e) {
-      setError(errorMessage(e));
+      if (started === generation.current) setRequest((previous) => ({ ...previous, error: errorMessage(e) }));
     } finally {
       renewing.current = false;
-      setBusy(false);
+      if (enabled.current) setRequest((previous) => ({ ...previous, busy: false }));
+      const next = pending.current;
+      pending.current = null;
+      if (next !== null) void renewCode(next);
     }
   }, []);
 
-  // 打开时先看服务端手里有没有一张还够用的码；不够就换新的。
   useEffect(() => {
+    enabled.current = active;
+    const onVisibility = () => { setVisible(!document.hidden); setNow(Date.now()); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      enabled.current = false;
+      pending.current = null;
+      generation.current += 1;
+    };
+  }, [active]);
+
+  // 恢复前台时以绝对时间检查，不在后台持续续码。
+  useEffect(() => {
+    if (!active || !visible) return;
     void renew(false);
-  }, [renew]);
+  }, [active, visible, renew]);
 
   // 地址列表变了（换了网络、重启入口、端口顺延）：之前选的可能已经不在，手里的码也指向旧地址。
   useEffect(() => {
@@ -72,7 +97,7 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
   const expired = seconds === 0;
   // 每秒画一次倒计时；到点停表并换码。一张码最多走 60 次。
   useEffect(() => {
-    if (!qr || expired) return;
+    if (!qr || expired || !active || !visible || error) return;
     const expires = qr.expiresAtMs;
     const timer = window.setInterval(() => {
       const left = expires - Date.now();
@@ -80,7 +105,7 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
       if (left <= 0) void renew(true);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [qr, expired, renew]);
+  }, [qr, expired, renew, active, visible, error]);
 
   const waiting = expired && !error;
   return (
@@ -102,7 +127,7 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
       </div>
       <div className="mb-qr-meta">
         <span aria-live="off">
-          {error ? "更新失败" : waiting ? "正在更新…" : `${seconds} 秒后过期`}
+          {error ? "更新失败" : waiting ? "正在更新…" : `${seconds} 秒后更新`}
         </span>
         <Button
           size="sm"
@@ -115,8 +140,10 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
           刷新
         </Button>
       </div>
-      <small>二维码每分钟自动更新</small>
+      {!compact && <small>二维码每分钟自动更新</small>}
       {entrance === "lan" && status.lan && status.lan.urls.length > 1 && (
+        <details className="mb-qr-networks">
+        <summary>其他网络地址</summary>
         <QrAddressSelect
           key={address}
           urls={status.lan.urls}
@@ -125,6 +152,7 @@ export function QrPairBlock({ status, compact = false }: { status: MobileStatus;
             void renew(true);
           }}
         />
+        </details>
       )}
     </div>
   );

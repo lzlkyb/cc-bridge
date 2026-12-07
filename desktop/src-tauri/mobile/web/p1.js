@@ -1,0 +1,239 @@
+/* Low-frequency mobile tools. Their dialog stays outside the polled terminal DOM. */
+(function (root) {
+  "use strict";
+  root.CCBP1 = function (env) {
+    var state = env.state, el = env.el, api = env.api, dialog = null, body = null;
+    var attempts = Object.create(null), reading = false, font = 11, openedAt = null;
+    try { var saved = Number(localStorage.getItem("ccBridge.mobileFontSize")); if (saved >= 10 && saved <= 22) font = saved; } catch (e) { /* Private browsing keeps the default. */ }
+    function applyFont() { document.documentElement.style.setProperty("--mobile-terminal-font", font + "px"); }
+    applyFont();
+    function canWrite() { return !!state.token && !state.offline && (state.device || {}).permission === "approve"; }
+    function live(id, epoch, token) { return !!dialog && state.sessionId === id && state.sessionEpoch === epoch && state.token === token; }
+    function button(label, action, disabled, extra) {
+      return el("button", { type: "button", class: "p1-action" + (extra ? " " + extra : ""), text: label, "aria-label": label, disabled: !!disabled, onClick: action });
+    }
+    function close() {
+      if (!dialog) return;
+      var old = dialog; dialog = null; body = null; old.remove();
+      if (openedAt && openedAt.isConnected) openedAt.focus({ preventScroll: true });
+      openedAt = null;
+    }
+    function open(title) {
+      close(); openedAt = document.activeElement;
+      body = el("div", { class: "p1-body" });
+      dialog = el("dialog", { class: "p1-dialog", "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); close(); } }, [
+        el("header", { class: "p1-header" }, [el("h2", { id: "p1-title", text: title }), button("关闭工具面板", close)]), body
+      ]);
+      document.body.appendChild(dialog);
+      if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
+      dialog.querySelector("button").focus({ preventScroll: true });
+      return body;
+    }
+    function note(host, message, bad) {
+      var old = host.querySelector(".p1-status"); if (old) old.remove();
+      host.appendChild(el("p", { class: "p1-status msg " + (bad ? "bad" : "muted"), role: "status", text: message }));
+    }
+    function failure(host, err) {
+      if (err.status === 401) { close(); env.disconnected(); return; }
+      if (host.isConnected) note(host, err.message || env.errorText(err), true);
+    }
+    function act(payload, host, trigger) {
+      if (!canWrite()) { note(host, "当前无法操作，请检查连接和设备权限", true); return Promise.resolve(); }
+      var token = state.token, signature = JSON.stringify(payload);
+      var operation = attempts[signature] || (attempts[signature] = env.operationId());
+      trigger.disabled = true; note(host, "正在处理…");
+      return api.sessionAction(Object.assign({}, payload, { operationId: operation })).then(function (result) {
+        delete attempts[signature];
+        if (state.token !== token) return;
+        var active = host.isConnected;
+        if (active) close();
+        var epoch = state.sessionEpoch, id = state.sessionId;
+        return env.refreshSessions().then(function () {
+          if (state.token !== token || !active || state.sessionEpoch !== epoch || state.sessionId !== id) return;
+          if (payload.action === "close" || result.stateReady === false) env.closeSession();
+          else if (result.sessionId) env.openSession(result.sessionId);
+          else env.render();
+        });
+      }).catch(function (err) {
+        // Keep the same operation number after a lost response; never create a second terminal.
+        if (["execution-unknown", "network", "timeout", "unreachable", "busy"].indexOf(err.code) < 0) delete attempts[signature];
+        if (state.token === token) {
+          failure(host, err);
+          if ((err.code === "execution-unknown" || err.code === "busy" && err.recovery) && host.isConnected && !host.querySelector(".p1-reconcile")) {
+            var recovery = err.recovery || Object.assign({}, payload, { operationId: operation });
+            host.appendChild(el("p", { class: "note", text: "先关闭面板查看会话列表或电脑终端，确认操作结果。仍需操作时再恢复；恢复不会撤销已经完成的操作。" }));
+            var reconcile = button("已核对，恢复操作", function () {
+              if (!canWrite()) return;
+              reconcile.disabled = true;
+              api.sessionAction(Object.assign({}, recovery, { reconcile: true })).then(function () {
+                if (state.token !== token) return;
+                delete attempts[signature];
+                var oldPayload = Object.assign({}, recovery); delete oldPayload.operationId;
+                delete attempts[JSON.stringify(oldPayload)];
+                if (host.isConnected) { reconcile.remove(); note(host, "已恢复，可重新操作"); trigger.disabled = !canWrite(); }
+              }).catch(function (error) { if (state.token === token) { failure(host, error); if (reconcile.isConnected) reconcile.disabled = !canWrite(); } });
+            }, !canWrite(), "p1-reconcile");
+            host.appendChild(reconcile);
+          }
+        }
+      }).then(function () { if (trigger.isConnected) trigger.disabled = !canWrite(); });
+    }
+    function newSession() {
+      var host = open("新建终端会话"), token = state.token; note(host, "正在读取电脑保存的连接…");
+      api.connections().then(function (result) {
+        if (!host.isConnected || state.token !== token) return;
+        host.replaceChildren();
+        var query = el("input", { type: "search", class: "p1-input", placeholder: "搜索连接", "aria-label": "搜索已保存连接" });
+        var list = el("div", { class: "p1-connection-list" });
+        function render() {
+          var rows = (result.connections || []).filter(function (item) { return [item.name, item.host, item.group].join(" ").toLowerCase().indexOf(query.value.toLowerCase()) >= 0; });
+          list.replaceChildren();
+          rows.forEach(function (item) {
+            var trigger = button("新建：" + (item.name || item.host), function () {
+              Array.prototype.forEach.call(list.querySelectorAll("button"), function (b) { b.disabled = true; });
+              query.disabled = true;
+              act({ action: "create", connectionId: item.id }, host, trigger).then(function () {
+                if (host.isConnected) { query.disabled = false; render(); }
+              });
+            }, !canWrite());
+            trigger.appendChild(el("small", { text: [item.group, item.host].filter(Boolean).join(" · ") })); list.appendChild(trigger);
+          });
+          if (!rows.length) list.appendChild(el("p", { class: "muted", text: result.connections.length ? "没有匹配的连接" : "电脑尚未保存 SSH 连接，请先在电脑端添加。" }));
+        }
+        query.addEventListener("input", render); host.appendChild(query); host.appendChild(list); render();
+      }).catch(function (err) { failure(host, err); });
+    }
+    function rename(session) {
+      var host = open("重命名会话");
+      var input = el("input", { class: "p1-input", maxlength: 64, value: session.label, "aria-label": "会话名称" });
+      var save = button("保存名称", function () {
+        var label = input.value.trim();
+        if (!label) { note(host, "请输入会话名称", true); return; }
+        input.disabled = true;
+        act({ action: "rename", sessionId: session.id, label: label }, host, save).then(function () { if (input.isConnected) input.disabled = false; });
+      }, !canWrite());
+      host.appendChild(el("label", { text: "会话名称" }, [input])); host.appendChild(save); input.focus();
+    }
+    function confirmClose(session) {
+      var host = open("关闭终端会话");
+      host.appendChild(el("p", { text: "关闭“" + session.label + "”也会关闭电脑上的对应终端，可能中断正在运行的程序。" }));
+      var confirm = button("确认关闭会话", function () { act({ action: "close", sessionId: session.id }, host, confirm); }, !canWrite(), "bad");
+      host.appendChild(button("保留会话", close)); host.appendChild(confirm);
+    }
+    function setReading(value) {
+      reading = !!value; document.body.classList.toggle("mobile-reading", reading);
+      var old = document.getElementById("p1-reading-tools"); if (old) old.remove();
+      if (reading) {
+        close(); state.keys.open = false; state.commandsOpen = false;
+        document.body.appendChild(el("div", { id: "p1-reading-tools", class: "p1-reading-tools" }, [
+          button("退出全屏阅读", function () { setReading(false); }), button("调整阅读字号", fontPanel)
+        ]));
+      }
+      env.syncCompose(); env.measureCompose();
+    }
+    function changeFont(value) {
+      font = Math.max(10, Math.min(22, value)); applyFont();
+      try { localStorage.setItem("ccBridge.mobileFontSize", String(font)); } catch (e) { /* Keep the session preference in memory. */ }
+    }
+    function fontPanel() {
+      var host = open("阅读字号"), size = el("output", { text: font + " px", "aria-live": "polite" });
+      function update(delta) { changeFont(delta === 0 ? 11 : font + delta); size.textContent = font + " px"; less.disabled = font <= 10; more.disabled = font >= 22; }
+      var less = button("减小字号", function () { update(-1); }, font <= 10);
+      var more = button("增大字号", function () { update(1); }, font >= 22);
+      host.appendChild(el("div", { class: "p1-font-controls" }, [less, size, more]));
+      host.appendChild(button("恢复默认字号", function () { update(0); }));
+      host.appendChild(el("p", { class: "note", text: "仅调整手机阅读大小，不改变电脑终端行列。" }));
+    }
+    function menu() {
+      var session = env.currentSession(); if (!session) return;
+      var host = open("会话工具"), writable = canWrite();
+      host.appendChild(button("查看文件", files, !session.connected || state.offline));
+      host.appendChild(button("全屏阅读", function () { setReading(true); }));
+      host.appendChild(button("调整字号", fontPanel));
+      host.appendChild(button("重命名会话", function () { rename(session); }, !writable));
+      if (!session.connected) {
+        var reconnect = button("重新连接会话", function () { act({ action: "reconnect", sessionId: session.id }, host, reconnect); }, !writable); host.appendChild(reconnect);
+      }
+      host.appendChild(button("关闭会话", function () { confirmClose(session); }, !writable, "bad"));
+    }
+    function join(dir, name) { return (dir === "/" ? "" : dir.replace(/\/$/, "")) + "/" + name; }
+    function files() {
+      var session = env.currentSession(); if (!session || !session.connected) return;
+      var id = session.id, epoch = state.sessionEpoch, token = state.token, host = open("会话文件");
+      var revision = 0, directory = "", busyUpload = false;
+      function current() { return host.isConnected && live(id, epoch, token); }
+      function fileActions(path, entry) {
+        var target = open("文件操作"), name = entry.name; host = target; revision++;
+        target.appendChild(el("code", { class: "p1-file-path", text: path }));
+        target.appendChild(button("返回目录", function () { load(directory); }));
+        target.appendChild(button("复制文件路径", function (event) { env.copy(path, event.currentTarget); }));
+        target.appendChild(button("填入输入框", function () {
+          if (!current() || !canWrite()) return;
+          if (env.fillPath(path) === false) { note(target, "输入尚未就绪，请先核对终端状态", true); return; }
+          close();
+        }, !canWrite()));
+        var preview = el("pre", { class: "p1-preview", tabindex: 0, "aria-label": "文本文件预览", hidden: true });
+        var previewButton = button("预览文本", function () {
+          previewButton.disabled = true; note(target, "正在读取文本…"); var readRevision = ++revision;
+          api.previewFile(id, path).then(function (result) {
+            if (!current() || readRevision !== revision) return;
+            preview.textContent = result.text; preview.hidden = false;
+            note(target, result.truncated ? "仅预览前 128 KB，下载可查看完整文件。" : "文本预览");
+          }).catch(function (err) { if (current() && readRevision === revision) failure(target, err); })
+            .then(function () { if (previewButton.isConnected) previewButton.disabled = false; });
+        });
+        target.appendChild(previewButton);
+        var download = button("下载文件", function () {
+          download.disabled = true; note(target, "正在准备下载…");
+          api.downloadFile(id, path).then(function (blob) {
+            if (!current()) return;
+            var url = URL.createObjectURL(blob), link = el("a", { href: url, download: name });
+            document.body.appendChild(link); link.click(); link.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 60000); note(target, "已交给浏览器下载");
+          }).catch(function (err) { if (current()) failure(target, err); }).then(function () { if (download.isConnected) download.disabled = false; });
+        }, entry.size > 8 * 1024 * 1024);
+        target.appendChild(download); target.appendChild(preview);
+        if (entry.size > 8 * 1024 * 1024) note(target, "文件超过 8 MB，请在电脑端下载。");
+      }
+      function load(path) {
+        if (!current() || busyUpload) return;
+        var request = ++revision; host.replaceChildren(); note(host, "正在读取目录…");
+        api.files(id, path).then(function (result) {
+          if (!current() || request !== revision) return;
+          directory = result.path; host.replaceChildren();
+          var route = el("input", { class: "p1-input", value: directory, "aria-label": "远端目录", autocapitalize: "off", spellcheck: "false" });
+          host.appendChild(el("form", { class: "p1-directory-form", onSubmit: function (event) { event.preventDefault(); load(route.value); } }, [route, el("button", { type: "submit", text: "前往", "aria-label": "前往目录" })]));
+          var parent = directory.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
+          host.appendChild(button("上级目录", function () { load(parent); }, directory === "/"));
+          var picker = el("input", { type: "file", class: "p1-upload", "aria-label": "上传文件或图片", disabled: !canWrite() });
+          picker.addEventListener("change", function () {
+            var file = picker.files && picker.files[0]; if (!file || !current() || !canWrite() || busyUpload) return;
+            if (!file.size || file.size > 8 * 1024 * 1024) { note(host, file.size ? "文件超过 8 MB，请在电脑端上传。" : "请选择有内容的文件", true); picker.value = ""; return; }
+            busyUpload = true; var uploadHost = host, destination = directory;
+            Array.prototype.forEach.call(host.querySelectorAll("button,input"), function (control) { control.disabled = true; });
+            note(host, "正在上传“" + file.name + "”…");
+            api.uploadFile(id, join(destination, file.name), file).then(function (result) {
+              if (!current()) return; busyUpload = false;
+              load(destination);
+            }).catch(function (err) {
+              if (current()) { failure(uploadHost, err); Array.prototype.forEach.call(host.querySelectorAll("button,input"), function (control) { control.disabled = control === picker && !canWrite(); }); picker.value = ""; }
+            }).then(function () { busyUpload = false; });
+          });
+          host.appendChild(el("label", { class: "p1-upload-label", text: "上传文件或图片（最多 8 MB）" }, [picker]));
+          var list = el("div", { class: "p1-file-list", role: "list", "aria-label": "远端文件列表" });
+          (result.entries || []).forEach(function (entry) {
+            var isDir = entry.isDir || entry.linkTargetIsDir, full = join(directory, entry.name);
+            var trigger = button((isDir ? "目录：" : "文件：") + entry.name, function () { if (isDir) load(full); else fileActions(full, entry); });
+            trigger.appendChild(el("small", { text: isDir ? "目录" : Math.ceil(entry.size / 1024) + " KB" })); list.appendChild(trigger);
+          });
+          host.appendChild(list);
+          if (!result.entries.length) note(host, "这个目录是空的");
+          if (result.truncated) note(host, "条目较多，仅显示前 500 项，可输入更具体的目录。");
+        }).catch(function (err) { if (current() && request === revision) { failure(host, err); host.appendChild(button("重试读取目录", function () { load(path); })); } });
+      }
+      load(session.cwd || "");
+    }
+    document.addEventListener("keydown", function (event) { if (reading && event.key === "Escape" && !dialog) { event.preventDefault(); setReading(false); } });
+    return { menu: menu, newSession: newSession, reading: function () { return reading; }, reset: function () { close(); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
+  };
+})(window);

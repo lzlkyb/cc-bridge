@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 /*
  * 手机页（app.js）是不走构建、没有类型的普通脚本，tsc 帮不上忙。
- * 这里把它真正跑起来：按 Rust 侧 `web::page()` 的拼法把四个源文件拼成页面，
+ * 这里把它真正跑起来：按 Rust 侧 `web::page()` 的拼法把源文件拼成页面，
  * 放进一个独立的 jsdom 窗口（有自己的地址栏、存储、定时器），fetch 换成假的，
  * 然后像用户一样点按钮、看页面文字。页面脚本的任何一处异常都会让界面停在半路，
  * 所以每条用例最后都断言「没有脚本报错」。
@@ -17,11 +17,15 @@ const DESKTOP = existsSync(new URL("../package.json", import.meta.url))
 const read = (rel: string) => readFileSync(new URL(rel, DESKTOP), "utf8");
 const CORE = read("src-tauri/mobile/web/core.js");
 const APP = read("src-tauri/mobile/web/app.js");
-/** 页面骨架：与 Rust 侧一致，`index.html` 的占位符换成样式与两段脚本。 */
+const P1 = read("src-tauri/mobile/web/p1.js");
+const P2 = read("src-tauri/mobile/web/p2.js");
+/** 页面骨架：与 Rust 侧一致，`index.html` 的占位符换成样式与三段脚本。 */
 const PAGE = read("src-tauri/mobile/web/index.html")
   .replace("/*__CCB_CSS__*/", read("src-tauri/mobile/web/app.css"))
   .replace("/*__CCB_CORE__*/", CORE)
   .replace("/*__CCB_APP__*/", APP)
+  .replace("/*__CCB_P1__*/", P1)
+  .replace("/*__CCB_P2__*/", P2)
   .replace(/__CCB_ICON__/g, 'data:image/png;base64,' + readFileSync(new URL('public/icon.png', DESKTOP), 'base64'));
 const BODY = /<body>([\s\S]*?)<script>/.exec(PAGE)?.[1] ?? "";
 
@@ -39,8 +43,6 @@ virtualConsole.on("error", (...args: unknown[]) => errors.push(args.map(String).
 const navigated = () => errors.some((line) => line.includes("navigation"));
 /** 排除掉上面那条「跳转未实现」之后的报错：页面脚本自己的异常一条都不该有。 */
 const scriptErrors = () => errors.filter((line) => !line.includes("navigation"));
-// DIAG
-virtualConsole.on("error", (...args: unknown[]) => console.log("JSERR", args.map(String).join(" ")));
 
 interface Call {
   path: string;
@@ -83,6 +85,8 @@ interface Bridge {
   wheel: { status: number; body: unknown };
   /** 历史接口的回答：按会话 id 与 `before`（手机手里那一屏的编号）给。 */
   history: (id: string, before?: string) => { status: number; body: unknown };
+  /** 历史画面搜索接口的回答：按会话 id 与查询串给。 */
+  search: (id: string, query: string) => { status: number; body: unknown };
 }
 
 interface Session {
@@ -178,9 +182,11 @@ afterEach(() => {
 });
 
 /** 打开手机页。每个用例一个全新的窗口：地址栏、存储、定时器互不干扰。 */
-function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | "bar"; setup?: (bridge: Bridge) => void } = {}): {
+function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | "bar"; reduceMotion?: boolean; viewTransition?: boolean | 'deferred'; setup?: (bridge: Bridge) => void } = {}): {
   dom: JSDOM;
   bridge: Bridge;
+  viewTransitionCalls: string[];
+  finishViewTransitions: Array<() => void>;
 } {
   errors.length = 0;
   const dom = new JSDOM(PAGE, {
@@ -207,11 +213,35 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
     key: { status: 200, body: { status: "keyed" } },
     wheel: { status: 200, body: { status: "forwarded" } },
     // 默认没有历史：既覆盖「刚进会话还没攒」的真实状态，也让不关心历史的用例不受影响。
-    history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } })
+    history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } }),
+    search: () => ({ status: 200, body: { matches: [], truncated: false } })
   };
   // 页面脚本一执行就会发第一个请求：场景要先于它配好。
   options.setup?.(bridge);
   const win = dom.window;
+  const viewTransitionCalls: string[] = [];
+  const finishViewTransitions: Array<() => void> = [];
+  if (options.viewTransition) {
+    const transitionDocument = win.document as unknown as {
+      startViewTransition: (update: () => void) => { finished: Promise<void>; skipTransition: () => void };
+    };
+    transitionDocument.startViewTransition = (update: () => void) => {
+      viewTransitionCalls.push(win.document.documentElement.getAttribute("data-mobile-motion-direction") ?? "");
+      // 浏览器先捕获旧视图，再异步执行更新；同步 stub 会掩盖提交前更新列表的竞争。
+      const ready = options.viewTransition === 'deferred' ? Promise.resolve().then(update) : Promise.resolve(update());
+      let finish = () => {};
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      finishViewTransitions.push(finish);
+      return { finished, ready, skipTransition: finish };
+    };
+  }
+  if (options.reduceMotion) {
+    Object.defineProperty(win, "matchMedia", { configurable: true, value: (media: string) => ({
+      matches: media === "(prefers-reduced-motion: reduce)", media, onchange: null,
+      addListener: () => {}, removeListener: () => {}, addEventListener: () => {},
+      removeEventListener: () => {}, dispatchEvent: () => false
+    }) });
+  }
   win.fetch = vi.fn(async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
     bridge.calls.push({
       path,
@@ -269,9 +299,14 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
         if (key) return reply(bridge.key.status, bridge.key.body);
         const wheel = /^\/api\/sessions\/([^/?]+)\/wheel$/.exec(path);
         if (wheel) return reply(bridge.wheel.status, bridge.wheel.body);
-        const history = /^\/api\/sessions\/([^/?]+)\/history(?:\?before=(.*))?$/.exec(path);
+        const history = /^\/api\/sessions\/([^/?]+)\/history(?:\?(?:before|n)=(.*))?$/.exec(path);
         if (history) {
           const answer = bridge.history(decodeURIComponent(history[1]), history[2]);
+          return reply(answer.status, answer.body);
+        }
+        const search = /^\/api\/sessions\/([^/?]+)\/search\?q=(.*)$/.exec(path);
+        if (search) {
+          const answer = bridge.search(decodeURIComponent(search[1]), decodeURIComponent(search[2]));
           return reply(answer.status, answer.body);
         }
         const match = /^\/api\/sessions\/([^/?]+)\/transcript(?:\?known=(.*))?$/.exec(path);
@@ -292,8 +327,10 @@ function openPhone(options: { url?: string; token?: string; panMode?: "swipe" | 
   if (options.token) win.localStorage.setItem(KEY, options.token);
   if (options.panMode) win.localStorage.setItem("ccBridge.mobilePanMode", options.panMode);
   win.eval(CORE);
+  win.eval(P1);
+  win.eval(P2);
   win.eval(APP);
-  return { dom, bridge };
+  return { dom, bridge, viewTransitionCalls, finishViewTransitions };
 }
 
 const wait = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -322,9 +359,9 @@ async function click(dom: JSDOM, label: string) {
   await wait();
 }
 
-it("拼出来的页面与 Rust 侧一致：样式和两段脚本都内联，没有残留占位符", () => {
+it("拼出来的页面与 Rust 侧一致：样式和四段脚本都内联，没有残留占位符", () => {
   expect(PAGE).not.toContain("/*__CCB_");
-  expect(PAGE.match(/<script>/g)).toHaveLength(2);
+  expect(PAGE.match(/<script>/g)).toHaveLength(4);
   expect(BODY).toContain('id="app"');
 });
 
@@ -398,7 +435,7 @@ it('按对话名能搜到会话', async () => {
 
 /** 输入条在 `#app` 之外，`text(dom)` 取不到，单独查。 */
 const composeInput = (dom: JSDOM) =>
-  dom.window.document.querySelector<HTMLInputElement>('.compose-input');
+  dom.window.document.querySelector<HTMLTextAreaElement>('.compose-input');
 const hintOf = (dom: JSDOM) =>
   dom.window.document.querySelector('.compose-hint')?.textContent ?? '';
 /** 一个程序空闲、可以正常打字的会话。 */
@@ -419,21 +456,55 @@ const asking: Session = {
 const keyButton = (dom: JSDOM, key: string) =>
   dom.window.document.querySelector<HTMLButtonElement>(`[data-key="${key}"]`);
 
-it('点快捷短语只是填进输入框，一句都不发', async () => {
+it('常用命令可搜索别名；选择只填入草稿，不自动发送', async () => {
   // 🔴 这条守的是「整句缓冲、点发送才写」：`/clear` 误触的代价太高，
   // 而且用户得先看见即将执行的东西。把 onClick 改成直接 sendInput 就会红。
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
   await wait();
   await openSession(dom, '检查服务日志');
-  const chip = buttons(dom).find((b) => b.getAttribute('aria-label') === '填入「继续」');
-  expect(chip, '胶囊行该有「继续」').toBeDefined();
-  chip!.click();
+  await clickLabel(dom, '常用命令');
+  expect(dom.window.document.querySelector('.screen')?.classList.contains('motion-enter'), '切换命令视图应有入场反馈').toBe(true);
+  expect(dom.window.document.querySelector('.screen')?.getAttribute('data-motion-direction')).toBe('forward');
+  expect(dom.window.document.querySelectorAll('.command-option')).toHaveLength(16);
+  const search = dom.window.document.querySelector<HTMLInputElement>('.command-search')!;
+  expect(dom.window.document.activeElement?.id, '浏览命令不自动弹出软键盘').toBe('commands-title');
+  search.focus();
+  expect(dom.window.document.activeElement).toBe(search);
+  search.value = '/cost';
+  search.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const option = dom.window.document.querySelector<HTMLButtonElement>('.command-option')!;
+  expect(dom.window.document.querySelectorAll('.command-option')).toHaveLength(1);
+  expect(option.textContent).toContain('/usage');
+  expect(option.textContent).toContain('/cost');
+  option.click();
   await wait();
-  expect(composeInput(dom)?.value, '填的是正文，不带回车').toBe('继续');
+  expect(dom.window.document.querySelector('.screen')?.classList.contains('motion-enter'), '关闭命令视图应平滑回到会话').toBe(true);
+  expect(dom.window.document.querySelector('.screen')?.getAttribute('data-motion-direction')).toBe('back');
+  expect(composeInput(dom)?.value, '命令草稿不带回车').toBe('/usage');
+  expect(dom.window.document.activeElement).toBe(composeInput(dom));
   expect(
     bridge.calls.filter((c) => c.path.includes('/input')),
     '填入不是发送'
   ).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('命令替换草稿前先确认；取消保留原文，确认后仍不自动发送', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  await type(dom, '先保留这句草稿');
+  await clickLabel(dom, '常用命令');
+  dom.window.document.querySelector<HTMLButtonElement>('.command-option')!.click();
+  await wait();
+  expect(dom.window.document.querySelector('[role="alertdialog"]')).not.toBeNull();
+  await click(dom, '保留草稿');
+  expect(composeInput(dom)?.value).toBe('先保留这句草稿');
+  dom.window.document.querySelector<HTMLButtonElement>('.command-option')!.click();
+  await wait();
+  await click(dom, '替换草稿');
+  expect(composeInput(dom)?.value).toMatch(/^\//);
+  expect(bridge.calls.filter((call) => call.path.endsWith('/input'))).toHaveLength(0);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -464,7 +535,8 @@ it('在干活时 Esc 照样能按，而且它就是被高亮的那个', async ()
   const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [working]; } });
   await wait();
   await openSession(dom, '检查服务日志');
-  expect(composeInput(dom)?.disabled, '正文该被闸门挡住').toBe(true);
+  expect(composeInput(dom)?.disabled, '工作中仍可编辑供显式插入使用的草稿').toBe(false);
+  expect(composeSend(dom).disabled, '整句提交仍受状态闸门约束').toBe(true);
   await clickLabel(dom, '按键板');
   expect(keyButton(dom, 'esc')?.disabled, '键不受正文闸门影响').toBe(false);
   expect(keyButton(dom, 'esc')?.classList.contains('hot'), 'working 时 Esc 该高亮').toBe(true);
@@ -513,35 +585,52 @@ it('按键被拒时把电脑给的原因写在提示行', async () => {
   expect(scriptErrors()).toEqual([]);
 });
 
-it('正文被闸门挡住时胶囊跟着置灰；收起键区后胶囊行回来', async () => {
+it('工作中可以浏览命令但不能填入；按键板的收起按钮始终可见', async () => {
   const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [working]; } });
   await wait();
   await openSession(dom, '检查服务日志');
-  const chips = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('.chip'));
-  expect(chips).toHaveLength(6);
-  expect(chips.every((chip) => chip.disabled), '发不出去的预填没有意义').toBe(true);
+  await clickLabel(dom, '常用命令');
+  const options = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('.command-option'));
+  expect(options.length).toBeGreaterThan(0);
+  expect(options.every((option) => option.disabled)).toBe(true);
+  await clickLabel(dom, '关闭常用命令');
 
   await clickLabel(dom, '按键板');
-  await clickLabel(dom, '按键板');
-  expect(dom.window.document.querySelector<HTMLElement>('.keypad')?.hidden, '再点一次收起').toBe(true);
+  expect(dom.window.document.querySelector<HTMLButtonElement>('[aria-label="收起按键板"]')).not.toBeNull();
+  await clickLabel(dom, '收起按键板');
+  const keypad = dom.window.document.querySelector<HTMLElement>('.keypad')!;
+  expect(keypad.dataset.motionState, '先进入离场状态').toBe('leaving');
+  await wait(240);
+  expect(keypad.hidden, '离场动画结束后收起').toBe(true);
   expect(dom.window.document.querySelector<HTMLElement>('.compose-quick')?.hidden).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('系统开启减少动态效果时，按键板立即收起', async () => {
+  const { dom } = openPhone({ token: TOKEN, reduceMotion: true, setup: (b) => { b.sessions = [idle]; } });
+  await wait();
+  await openSession(dom, '检查服务日志');
+  await clickLabel(dom, '按键板');
+  await clickLabel(dom, '收起按键板');
+  expect(dom.window.document.querySelector<HTMLElement>('.keypad')?.hidden).toBe(true);
   expect(scriptErrors()).toEqual([]);
 });
 
 it('审批是独立视图，离线时无法提交，恢复后仍停在审批视图', async () => {
   const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
   await wait();await openSession(dom,'编译 NC 补丁');
-  expect(dom.window.document.querySelector('.message-list')).not.toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')).not.toBeNull();
   expect(dom.window.document.querySelector('.approval')).toBeNull();
   await clickLabel(dom,'查看待审批操作');
   expect(dom.window.document.querySelector('.approval')).not.toBeNull();
   bridge.offline=true;await wait(100);
-  expect(buttons(dom).find(b=>b.textContent==='允许一次')?.disabled).toBe(true);
+  expect(buttons(dom).find(b=>b.textContent==='确认当前选项')?.disabled).toBe(true);
   expect(buttons(dom).find(b=>b.textContent==='拒绝')?.disabled).toBe(true);
   expect(bridge.calls.filter(c=>c.path.endsWith('/approval'))).toHaveLength(0);
   bridge.offline=false;await wait(100);
   expect(dom.window.document.querySelector('.approval')).not.toBeNull();
-  expect(buttons(dom).find(b=>b.textContent==='允许一次')?.disabled).toBe(false);
+  expect(dom.window.document.querySelector('.connection-status')?.classList.contains('motion-state-enter'), '恢复连接应有一次明确反馈').toBe(true);
+  expect(buttons(dom).find(b=>b.textContent==='确认当前选项')?.disabled).toBe(false);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -564,7 +653,7 @@ it("扫码进入：核对电脑与权限 → 确认连接 → 进入会话页，
   await wait();
   expect(text(dom)).toContain("连接到这台电脑");
   expect(text(dom)).toContain("DESKTOP-7F3K2");
-  expect(text(dom)).toContain("允许或拒绝单次审批");
+  expect(text(dom)).toContain("输入、按键与确认操作");
 
   await click(dom, "确认连接");
   const pair = bridge.calls.find((call) => call.path === "/api/pair");
@@ -580,10 +669,10 @@ it("扫码进入：核对电脑与权限 → 确认连接 → 进入会话页，
   expect(errors).toEqual([]);
 });
 
-it("只读权限的配对页如实说「不允许提交审批」", async () => {
+it("只读权限的配对页如实说明仅可查看", async () => {
   const { dom } = openPhone({ url: `${LAN}pair/#code=c`, setup: (bridge) => { bridge.permission = "read"; } });
   await wait();
-  expect(text(dom)).toContain("不允许提交审批");
+  expect(text(dom)).toContain("仅查看，不允许操作");
   expect(errors).toEqual([]);
 });
 
@@ -881,6 +970,7 @@ it("点开一个会话：带着令牌读记录，画出目录、发言、回复�
   });
   await wait();
   await openSession(dom, "编译 NC 补丁");
+  await click(dom, "记录");
 
   const first = transcriptCalls(bridge)[0];
   expect(first).toMatchObject({ method: "GET", auth: `Bearer ${TOKEN}` });
@@ -921,6 +1011,7 @@ it("记录长了就往后接：新的一轮接在后面，看过的不挪位；�
   });
   await wait();
   await openSession(dom, "编译 NC 补丁");
+  await click(dom, "记录");
   expect(text(dom)).toContain(FIRST_TURN.reply);
 
   // 远端多了一轮：这一轮还没有文字回复、带着两张图片。
@@ -965,6 +1056,7 @@ it("远端换了新会话（比如在终端里 /clear 过）：不接着旧的�
   });
   await wait();
   await openSession(dom, "编译 NC 补丁");
+  await click(dom, "记录");
   expect(text(dom)).toContain(FIRST_TURN.prompt);
 
   rev = "11111111-2222-3333-4444-555555555555:120:9000";
@@ -985,6 +1077,7 @@ it("读不到记录时各说各的：还不知道目录、目录下没有记录�
   });
   await wait();
   await openSession(noCwd.dom, "新开的终端");
+  await click(noCwd.dom, "记录");
   expect(text(noCwd.dom)).toContain("还不知道这个终端的工作目录");
   expect(text(noCwd.dom)).not.toContain("正在读取会话记录");
 
@@ -997,6 +1090,7 @@ it("读不到记录时各说各的：还不知道目录、目录下没有记录�
   });
   await wait();
   await openSession(notFound.dom, "普通 shell");
+  await click(notFound.dom, "记录");
   expect(text(notFound.dom)).toContain("这个目录下还没有 Claude Code 的会话记录");
   // 没有状态可转述时不出状态卡。
   expect(notFound.dom.window.document.querySelector(".status")).toBeNull();
@@ -1011,6 +1105,7 @@ it("读不到记录时各说各的：还不知道目录、目录下没有记录�
   });
   await wait();
   await openSession(denied.dom, "服务账号终端");
+  await click(denied.dom, "记录");
   const deniedPage = text(denied.dom);
   expect(deniedPage).toContain("不允许读取");
   expect(deniedPage).not.toContain("稍后会自动重试");
@@ -1027,6 +1122,7 @@ it("读不到记录时各说各的：还不知道目录、目录下没有记录�
   });
   await wait();
   await openSession(unreachable.dom, "编译 NC 补丁");
+  await click(unreachable.dom, "记录");
   const page = text(unreachable.dom);
   expect(page).toContain("暂时读不到这台服务器上的会话记录");
   // 🔴 SFTP 错误原文不再回手机（可能含远端路径与用户名），页面上不该出现它。
@@ -1038,6 +1134,7 @@ it("返回列表后不再读记录；终端在电脑上被关掉后，会话页�
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
   await wait();
   await openSession(dom, "编译 NC 补丁");
+  await click(dom, "记录");
   expect(transcriptCalls(bridge).length).toBeGreaterThan(0);
   await clickLabel(dom, "返回会话列表");
   expect(text(dom)).toContain("会话");
@@ -1046,6 +1143,7 @@ it("返回列表后不再读记录；终端在电脑上被关掉后，会话页�
   expect(transcriptCalls(bridge).length).toBe(seen);
 
   await openSession(dom, "编译 NC 补丁");
+  await click(dom, "记录");
   expect(text(dom)).toContain(FIRST_TURN.prompt);
   bridge.sessions = [SESSIONS[1]];
   bridge.transcript = () => ({ status: 404, body: { error: "session-not-found", message: "这个会话已经不在了" } });
@@ -1054,6 +1152,48 @@ it("返回列表后不再读记录；终端在电脑上被关掉后，会话页�
   expect(page).toContain("会话");
   expect(page).not.toContain(FIRST_TURN.prompt);
   expect(page).toContain("检查服务日志");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("支持视图过渡时只保留一份可交互页面，并按方向播放进出场快照", async () => {
+  const { dom, viewTransitionCalls, finishViewTransitions } = openPhone({
+    token: TOKEN,
+    viewTransition: true,
+    setup: (bridge) => { bridge.sessions = SESSIONS; }
+  });
+  await wait();
+  viewTransitionCalls.length = 0;
+  await openSession(dom, "编译 NC 补丁");
+  expect(viewTransitionCalls).toEqual(["forward"]);
+  expect(dom.window.document.querySelectorAll("#app > .screen")).toHaveLength(1);
+  expect(dom.window.document.querySelector(".session-list")).toBeNull();
+
+  await clickLabel(dom, "返回会话列表");
+  expect(viewTransitionCalls).toEqual(["forward", "back"]);
+  expect(dom.window.document.querySelectorAll("#app > .screen")).toHaveLength(1);
+  expect(dom.window.document.querySelector(".message-list")).toBeNull();
+  expect(text(dom)).not.toContain(FIRST_TURN.prompt);
+  expect(scriptErrors()).toEqual([]);
+
+  finishViewTransitions[finishViewTransitions.length - 1]?.();
+  await wait(0);
+  expect(dom.window.document.getElementById("app")?.classList.contains("view-transition-active")).toBe(false);
+});
+
+it('异步视图过渡提交后填充初次会话列表，同指纹轮询和返回列表都不会留下空容器', async () => {
+  const { dom, bridge, viewTransitionCalls } = openPhone({
+    token: TOKEN, viewTransition: 'deferred', setup: b => { b.sessions = SESSIONS; }
+  });
+  await wait();
+  expect(viewTransitionCalls.length, '必须经过异步视图更新回调').toBeGreaterThan(0);
+  const list = dom.window.document.querySelector('.session-list');
+  expect(list?.querySelectorAll('button.session')).toHaveLength(2);
+  const polls = bridge.calls.filter(call => call.path === '/api/state').length;
+  await wait(100);
+  expect(bridge.calls.filter(call => call.path === '/api/state').length).toBeGreaterThan(polls);
+  expect(dom.window.document.querySelector('.session-list')?.querySelectorAll('button.session')).toHaveLength(2);
+  await openSession(dom, '编译 NC 补丁');await clickLabel(dom, '返回会话列表');
+  expect(dom.window.document.querySelector('.session-list')?.querySelectorAll('button.session')).toHaveLength(2);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -1073,7 +1213,7 @@ it("会话在等权限确认：显示要确认的事与两个按钮，点「允�
   // 只是打开页面不该提交任何东西。
   expect(bridge.calls.filter((call) => call.path.includes("/approval"))).toHaveLength(0);
 
-  await click(dom, "允许一次");
+  await click(dom, "确认当前选项");
   const sent = bridge.calls.filter((call) => call.path === "/api/sessions/t1/approval");
   expect(sent).toHaveLength(1);
   expect(sent[0]).toMatchObject({
@@ -1081,7 +1221,7 @@ it("会话在等权限确认：显示要确认的事与两个按钮，点「允�
     auth: `Bearer ${TOKEN}`,
     body: { action: "allow", approvalId: "approval-A" }
   });
-  expect(text(dom)).toContain("已允许本次操作");
+  expect(text(dom)).toContain("已确认当前选项");
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -1116,7 +1256,7 @@ it("只读权限：两个按钮都不可用，并说明要在电脑上处理", a
   await clickLabel(dom,"查看待审批操作");
 
   expect(text(dom)).toContain("只读设备，请在电脑上审批");
-  const allow = buttons(dom).find((button) => button.textContent === "允许一次") as
+  const allow = buttons(dom).find((button) => button.textContent === "确认当前选项") as
     | HTMLButtonElement
     | undefined;
   const deny = buttons(dom).find((button) => button.textContent === "拒绝") as
@@ -1141,7 +1281,7 @@ it("提交时电脑说「已经结束了」：把电脑给的原因显示在审�
   await wait();
   await openSession(dom, "编译 NC 补丁");
   await clickLabel(dom,"查看待审批操作");
-  await click(dom, "允许一次");
+  await click(dom, "确认当前选项");
 
   expect(text(dom)).toContain("这个终端已经断开，请在电脑上确认");
   expect(scriptErrors()).toEqual([]);
@@ -1150,14 +1290,14 @@ it("提交时电脑说「已经结束了」：把电脑给的原因显示在审�
 it('审批结果保留原操作，电脑恢复工作后出现的新请求可以继续审批', async () => {
   const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
   await wait();await openSession(dom,'编译 NC 补丁');await clickLabel(dom,'查看待审批操作');
-  await click(dom,'允许一次');
+  await click(dom,'确认当前选项');
   bridge.sessions=SESSIONS.map(session=>session.id==='t1' ? {...session,agent:{...session.agent!,state:'working',kind:null,msg:null}} : session);
   await wait(100);
-  expect(text(dom)).toContain('已允许本次操作');
+  expect(text(dom)).toContain('已确认当前选项');
   expect(dom.window.document.querySelector('.operation pre')?.textContent).toBe(SESSIONS[0].agent!.msg);
   bridge.sessions=SESSIONS.map(session=>session.id==='t1' ? {...session,agent:{...session.agent!,msg:'请确认另一项真实操作',approvalId:'approval-B'}} : session);
   await wait(100);
-  expect(text(dom)).not.toContain('已允许本次操作');
+  expect(text(dom)).not.toContain('已确认当前选项');
   expect(dom.window.document.querySelector('.operation pre')?.textContent).toBe('请确认另一项真实操作');
   await click(dom,'拒绝');
   expect(bridge.calls.filter(call=>call.path.endsWith('/approval')).map(call=>call.body)).toEqual([
@@ -1171,7 +1311,7 @@ it('停留在审批页时权限被改成只读，下一轮立即禁用提交', a
   const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
   await wait();await openSession(dom,'编译 NC 补丁');await clickLabel(dom,'查看待审批操作');
   bridge.permission='read';await wait(100);
-  expect(buttons(dom).find(button=>button.textContent==='允许一次')?.disabled).toBe(true);
+  expect(buttons(dom).find(button=>button.textContent==='确认当前选项')?.disabled).toBe(true);
   expect(buttons(dom).find(button=>button.textContent==='拒绝')?.disabled).toBe(true);
   expect(text(dom)).toContain('只读设备，请在电脑上审批');
   expect(bridge.calls.filter(call=>call.path.endsWith('/approval'))).toHaveLength(0);
@@ -1276,11 +1416,8 @@ it('画面：轮询只在「画面」这一页上跑', async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
   await wait();
   await openSession(dom, '编译 NC 补丁');
-  // 默认落在「记录」，不该有任何画面请求。
-  expect(bridge.calls.filter((call) => call.path.includes('/terminal'))).toHaveLength(0);
-  await click(dom, '画面');
+  // 进入会话直接看终端；切到记录后停止画面轮询。
   expect(bridge.calls.filter((call) => call.path.includes('/terminal'))).toHaveLength(1);
-  // 切回「记录」后请求不再增加（定时器已停）。
   await click(dom, '记录');
   const before = bridge.calls.filter((call) => call.path.includes('/terminal')).length;
   await wait(120);
@@ -1311,7 +1448,7 @@ const composeOf = (dom: JSDOM) => {
   return node;
 };
 const composeField = (dom: JSDOM) =>
-  composeOf(dom).querySelector<HTMLInputElement>(".compose-input")!;
+  composeOf(dom).querySelector<HTMLTextAreaElement>(".compose-input")!;
 // 按类名取，不按「第一个 button」：`#compose` 里的按钮已经有（并且还会继续有）好几个，
 // 位置一变就会点到旁边那个，而失败信息只会说「没发出请求」，很难看出来是选错了元素。
 const composeSend = (dom: JSDOM) =>
@@ -1323,6 +1460,214 @@ async function type(dom: JSDOM, value: string) {
   field.dispatchEvent(new dom.window.Event("input"));
   await wait();
 }
+
+/** jsdom 不模拟键盘默认编辑；用可取消事件核对转发与默认行为，正文通过 type 写入。 */
+function keyboard(dom: JSDOM, target: Element, key: string, modifiers: Record<string, boolean | number> = {}) {
+  const event = new dom.window.Event('keydown', { bubbles: true, cancelable: true });
+  Object.defineProperties(event, Object.fromEntries(Object.entries({ key, ...modifiers }).map(([name, value]) => [name, { value }])));
+  target.dispatchEvent(event);
+  return event;
+}
+
+it('多行草稿保留缩进；Enter 留给编辑，Ctrl+Enter 才提交，输入法确认不会误发', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait();await openSession(dom, '重构导出模块');
+  const field = composeField(dom);
+  expect(field.tagName).toBe('TEXTAREA');
+  await type(dom, '  第一行\n    第二行\n');
+  expect(keyboard(dom, field, 'Enter').defaultPrevented).toBe(false);
+  await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(0);
+  expect(keyboard(dom, field, 'Enter', { ctrlKey: true, isComposing: true }).defaultPrevented, '候选确认留给系统输入法').toBe(false);
+  await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(0);
+  expect(composeField(dom).value).toBe('  第一行\n    第二行\n');
+  keyboard(dom, field, 'Enter', { ctrlKey: true });
+  await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(1);
+  expect(bridge.calls.find(call => call.path.endsWith('/input'))?.body).toMatchObject({ text: '  第一行\n    第二行\n' });
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('显式插入文字保留空格且不请求提交；工作中仍可插入，收到拒绝保留草稿', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = [working]; } });
+  await wait();await openSession(dom, working.label);
+  await type(dom, '  ihello ');
+  expect(composeSend(dom).disabled).toBe(true);
+  await clickLabel(dom, '插入文字，不按回车');
+  const inserted = bridge.calls.filter(call => call.path.endsWith('/input'));
+  expect(inserted).toHaveLength(1);
+  expect(inserted[0].body).toMatchObject({ text: '  ihello ', action: 'insert' });
+  expect(bridge.calls.filter(call => call.path.endsWith('/key'))).toHaveLength(0);
+  expect(composeField(dom).value).toBe('');
+  bridge.input = { status: 409, body: { error: 'paste-unavailable', message: '当前程序没有开启多行粘贴，请改为单行输入' } };
+  await type(dom, '第一行\n  第二行');
+  await clickLabel(dom, '插入文字，不按回车');
+  expect(composeField(dom).value).toBe('第一行\n  第二行');
+  expect(hintOf(dom)).toContain('当前程序没有开启多行粘贴');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('画面聚焦时外接键盘按顺序转发，输入法和输入框编辑不泄漏为远端按键', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  await wait();await openSession(dom, '静默终端');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  frame.focus();
+  keyboard(dom, frame, 'i');
+  keyboard(dom, frame, 'Backspace');
+  keyboard(dom, frame, 'r', { ctrlKey: true });
+  keyboard(dom, frame, 'Process', { isComposing: true, keyCode: 229 });
+  const commit = new dom.window.Event('compositionend', { bubbles: true });
+  Object.defineProperty(commit, 'data', { value: '中文提交' });frame.dispatchEvent(commit);
+  await wait(100);
+  const writes = bridge.calls.filter(call => /\/(input|key)$/.test(call.path));
+  expect(writes.map(call => call.body)).toMatchObject([
+    { text: 'i', action: 'insert' }, { key: 'backspace' }, { key: 'ctrl-r' }, { text: '中文提交', action: 'insert' }
+  ]);
+  const before = writes.length;
+  composeField(dom).focus();
+  keyboard(dom, composeField(dom), 'x');
+  await wait();
+  expect(bridge.calls.filter(call => /\/(input|key)$/.test(call.path))).toHaveLength(before);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('终端聚焦后会话元数据更新仍保持键盘目标，后续按键不会静默丢失', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  await wait();await openSession(dom, '静默终端');
+  const doc = dom.window.document;doc.querySelector<HTMLElement>('.terminal-frame')!.focus();
+  bridge.sessions = [{ ...SILENT_SESSIONS[0], title: '命令更新后的标题', cwd: '/workspace/new' }];
+  await wait(100);
+  expect(doc.querySelector('.who b')?.textContent).toBe('命令更新后的标题');
+  expect(doc.activeElement).toBe(doc.querySelector('.terminal-frame'));
+  keyboard(dom, doc.activeElement!, 'x');await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input')).map(call => call.body)).toMatchObject([{ text: 'x', action: 'insert' }]);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('连续外接键盘输入合并画面请求，不按字符消耗读取预算', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  await wait();await openSession(dom, '静默终端');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;frame.focus();
+  const before = bridge.calls.filter(call => call.path.includes('/terminal')).length;
+  for (let i = 0; i < 40; i++) keyboard(dom, frame, 'x');
+  await wait(150);
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(40);
+  expect(bridge.calls.filter(call => call.path.includes('/terminal')).length - before).toBeLessThanOrEqual(1);
+  await wait(800);
+  expect(bridge.calls.filter(call => call.path.includes('/terminal')).length - before).toBeGreaterThanOrEqual(1);
+  expect(bridge.calls.filter(call => call.path.includes('/terminal')).length - before).toBeLessThanOrEqual(2);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('终端行数变化替换画面节点后恢复焦点，外接键盘能继续写入新画面', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  await wait();await openSession(dom, '静默终端');
+  const doc = dom.window.document;
+  const oldFrame = doc.querySelector<HTMLElement>('.terminal-frame')!;oldFrame.focus();
+  bridge.terminal = () => ({ status: 200, body: {
+    ...SCREEN, seq: 8, full: true, rows: 3, changed: [0, 1, 2],
+    lines: { ...SCREEN.lines, 2: [[0, '改变行数后的第三行', -1, -1, 0]] }
+  } });
+  keyboard(dom, oldFrame, 'x');await wait(850);
+  const newFrame = doc.querySelector<HTMLElement>('.terminal-frame')!;
+  expect(newFrame).not.toBe(oldFrame);
+  expect(newFrame.querySelectorAll('.term-line')).toHaveLength(3);
+  expect(newFrame.textContent).toContain('改变行数后的第三行');
+  expect(doc.activeElement).toBe(newFrame);
+  keyboard(dom, newFrame, 'y');await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input')).map(call => call.body)).toMatchObject([
+    { text: 'x', action: 'insert' }, { text: 'y', action: 'insert' }
+  ]);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('扩展按键可发送翻页、编辑和功能键；只读设备不能通过键盘或插入写入', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait();await openSession(dom, '重构导出模块');await clickLabel(dom, '按键板');
+  const extra = dom.window.document.querySelector<HTMLDetailsElement>('.keypad-extra')!;
+  expect(extra.querySelector('summary')?.textContent).toContain('更多按键');
+  extra.open = true;
+  for (const key of ['home', 'page-down', 'delete', 'ctrl-u', 'f10']) {
+    expect(keyButton(dom, key), key).not.toBeNull();
+    keyButton(dom, key)!.click();
+  }
+  await wait(100);
+  expect(bridge.calls.filter(call => call.path.endsWith('/key')).map(call => (call.body as {key: string}).key))
+    .toEqual(['home', 'page-down', 'delete', 'ctrl-u', 'f10']);
+  bridge.permission = 'read';await wait(100);
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  frame.focus();keyboard(dom, frame, 'x');keyboard(dom, frame, 'Enter');
+  expect(keyButton(dom, 'home')?.disabled).toBe(true);
+  await clickLabel(dom, '收起按键板');await type(dom, '不能发出');
+  expect(dom.window.document.querySelector<HTMLButtonElement>('[aria-label="插入文字，不按回车"]')?.disabled).toBe(true);
+  await wait();
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(0);
+  expect(bridge.calls.filter(call => call.path.endsWith('/key'))).toHaveLength(5);
+  expect(scriptErrors()).toEqual([]);
+});
+
+/** 用真正 DOM Range 验证刷新不会把系统选区正在引用的节点卸载。 */
+function selectContents(dom: JSDOM, node: Node) {
+  const doc = dom.window.document;
+  const range = doc.createRange();range.selectNodeContents(node);
+  const selection = doc.getSelection()!;selection.removeAllRanges();selection.addRange(range);
+  doc.dispatchEvent(new dom.window.Event('selectionchange'));
+  return selection;
+}
+
+it('终端选字期间延迟行更新和外层重建，结束选字后显示最新画面', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait();await openSession(dom, '重构导出模块');
+  const doc = dom.window.document;
+  const frame = doc.querySelector<HTMLElement>('.terminal-frame')!;
+  const line = frame.querySelectorAll('.term-line')[1];
+  const selection = selectContents(dom, line);
+  bridge.sessions = [{ ...IDLE_SESSIONS[0], title: '选字时到达的新标题' }];
+  bridge.terminal = () => ({ status: 200, body: { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, '最新终端内容', -1, -1, 0]] } } });
+  await type(dom, '触发读帧');composeSend(dom).click();await wait(120);
+  expect(doc.querySelector('.terminal-frame')).toBe(frame);
+  expect(frame.querySelectorAll('.term-line')[1]).toBe(line);
+  expect(selection.toString()).toContain('正在读取文件');
+  expect(line.textContent).not.toContain('最新终端内容');
+  selection.removeAllRanges();doc.dispatchEvent(new dom.window.Event('selectionchange'));await wait(100);
+  expect(doc.querySelector('.terminal-frame')?.textContent).toContain('最新终端内容');
+  expect(doc.querySelector('.who b')?.textContent).toBe('选字时到达的新标题');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('记录选字期间轮询保留被选节点，清除选区后补上新回复', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait();await openSession(dom, '重构导出模块');await clickLabel(dom, '查看会话记录');
+  const doc = dom.window.document;
+  const paragraph = doc.querySelector('.reply p')!;
+  const selection = selectContents(dom, paragraph);
+  bridge.transcript = () => ready(REV.replace(':300:', ':301:'), [{ ...FIRST_TURN, reply: '新版完整回复' }]);
+  await wait(120);
+  expect(doc.querySelector('.reply p')).toBe(paragraph);
+  expect(selection.toString()).toBe(FIRST_TURN.reply);
+  selection.removeAllRanges();doc.dispatchEvent(new dom.window.Event('selectionchange'));await wait(100);
+  expect(doc.querySelector('.reply p')?.textContent).toBe('新版完整回复');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('只读设备也能复制完整当前画面与单条记录，复制失败保留可长按的正文', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS;b.permission = 'read'; } });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(dom.window.document.defaultView!.navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await wait();await openSession(dom, '重构导出模块');
+  await clickLabel(dom, '复制当前画面');
+  expect(writeText).toHaveBeenLastCalledWith('$ claude\n> 正在读取文件');
+  await clickLabel(dom, '查看会话记录');
+  await clickLabel(dom, '复制这条记录');
+  expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(FIRST_TURN.prompt));
+  expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(FIRST_TURN.reply));
+  writeText.mockRejectedValueOnce(new Error('permission denied'));
+  await clickLabel(dom, '复制这条记录');
+  expect(text(dom)).toContain('请长按文字选择复制');
+  expect(text(dom)).toContain(FIRST_TURN.reply);
+  expect(scriptErrors()).toEqual([]);
+});
 
 it("空闲时能发一句话：整句提交、拿到回话后清空，并立刻拉一帧", async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = IDLE_SESSIONS; } });
@@ -1387,12 +1732,13 @@ it("🔴 帧更新只换行，画面节点与外层都不重建", async () => {
   expect(scriptErrors()).toEqual([]);
 });
 
-it("正在干活或卡在确认时输入条置灰，点了也不会发请求", async () => {
+it("正在干活或卡在确认时可以编辑草稿，但提交置灰，点了也不会发请求", async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
   await wait();
   // t2 = working
   await openSession(dom, "检查服务日志");
-  expect(composeField(dom).disabled).toBe(true);
+  expect(composeField(dom).disabled).toBe(false);
+  expect(composeSend(dom).disabled).toBe(true);
   expect(composeOf(dom).textContent).toContain("还在干活");
   composeSend(dom).click();
   await wait();
@@ -1401,7 +1747,8 @@ it("正在干活或卡在确认时输入条置灰，点了也不会发请求", a
   // t1 = blocked:permission
   await clickLabel(dom, "返回会话列表");
   await openSession(dom, "编译 NC 补丁");
-  expect(composeField(dom).disabled).toBe(true);
+  expect(composeField(dom).disabled).toBe(false);
+  expect(composeSend(dom).disabled).toBe(true);
   expect(composeOf(dom).textContent).toContain("确认权限");
   expect(scriptErrors()).toEqual([]);
 });
@@ -1462,7 +1809,7 @@ it("明确没执行时可以换号重试；改字后也生成新操作号", asyn
   expect(scriptErrors()).toEqual([]);
 });
 
-it("写入结果未知时重试必须沿用操作号，避免重复执行", async () => {
+it("写入结果未知时先核对再恢复，重试沿用操作号避免重复执行", async () => {
   const { dom, bridge } = openPhone({
     token: TOKEN,
     setup: (b) => {
@@ -1481,6 +1828,11 @@ it("写入结果未知时重试必须沿用操作号，避免重复执行", asyn
   const first = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
   const firstId = (first[0].body as { operationId?: string }).operationId;
 
+  expect(composeOf(dom).querySelector<HTMLButtonElement>(".compose-reconcile")?.hidden).toBe(false);
+  await click(dom, "核对画面并恢复操作");
+  expect(dom.window.document.querySelector('[role="alertdialog"]')).not.toBeNull();
+  expect(bridge.calls.filter((entry) => entry.path.endsWith("/input"))).toHaveLength(1);
+  await click(dom, "已核对，恢复操作");
   composeSend(dom).click();
   await wait();
   const again = bridge.calls.filter((entry) => entry.path.endsWith("/input"));
@@ -1525,17 +1877,112 @@ it("只读设备：输入条置灰并说明只有查看权限", async () => {
   expect(scriptErrors()).toEqual([]);
 });
 
-it("离开会话页就把输入条收起来；换会话时清掉没发出去的字", async () => {
-  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = IDLE_SESSIONS; } });
+it("离开会话页收起输入条，返回同一会话恢复草稿，其他会话各自独立", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [...IDLE_SESSIONS, idle]; } });
   await wait();
   await openSession(dom, "重构导出模块");
   await type(dom, "打了一半");
   await clickLabel(dom, "返回会话列表");
   expect(composeOf(dom).hidden).toBe(true);
   expect(dom.window.document.body.classList.contains("has-compose")).toBe(false);
-  await openSession(dom, "重构导出模块");
-  // 那一半字属于上一段对话，不该跟着进新会话。
+  await openSession(dom, "检查服务日志");
   expect(composeField(dom).value).toBe("");
+  await type(dom, "另一份草稿");
+  await clickLabel(dom, "返回会话列表");
+  await openSession(dom, "重构导出模块");
+  expect(composeField(dom).value).toBe("打了一半");
+  await clickLabel(dom, "返回会话列表");
+  await openSession(dom, "检查服务日志");
+  expect(composeField(dom).value).toBe("另一份草稿");
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(0);
+  expect(Array.from({ length: dom.window.localStorage.length }, (_, i) => dom.window.localStorage.getItem(dom.window.localStorage.key(i)!)).join('')).not.toContain('草稿');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each([200, 503])('发送回执 %i 在切走后返回时只结算原会话，切回来不会再次发送', async status => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = [...IDLE_SESSIONS, idle];
+    if (status !== 200) b.input = { status, body: { error: 'desktop-unavailable', message: '电脑端没有响应' } };
+  } });
+  await wait();await openSession(dom, '重构导出模块');await type(dom, '正在发送的草稿');
+  const fetch = dom.window.fetch as (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<unknown>;
+  let release!: () => void;
+  dom.window.fetch = async (...args: Parameters<typeof fetch>) => {
+    const response = await fetch(...args);
+    if (String(args[0]).endsWith('/input')) await new Promise<void>(resolve => { release = resolve; });
+    return response;
+  };
+  composeSend(dom).click();await wait();
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '检查服务日志');await type(dom, '另一个终端');
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '重构导出模块');
+  expect(composeField(dom).disabled).toBe(true);
+  expect(composeField(dom).value).toBe('正在发送的草稿');
+  composeSend(dom).click();
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '检查服务日志');
+  release();await wait();
+  expect(composeField(dom).value).toBe('另一个终端');
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '重构导出模块');
+  expect(composeField(dom).value).toBe(status === 200 ? '' : '正在发送的草稿');
+  if (status !== 200) expect(hintOf(dom)).toContain('电脑端没有响应');
+  expect(composeField(dom).disabled).toBe(false);
+  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('未知结果的草稿切走再回来仍保留操作号，核对后重试不会生成第二次执行', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = [...IDLE_SESSIONS, idle];
+    b.input = { status: 409, body: { error: 'execution-unknown', message: '请核对画面' } };
+  } });
+  await wait();await openSession(dom, '重构导出模块');await type(dom, '执行一次');
+  composeSend(dom).click();await wait();
+  const first = bridge.calls.find(call => call.path.endsWith('/input'))!;
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '检查服务日志');
+  await clickLabel(dom, '返回会话列表');await openSession(dom, '重构导出模块');
+  expect(composeField(dom).value).toBe('执行一次');
+  expect(composeSend(dom).disabled).toBe(true);
+  await click(dom, '核对画面并恢复操作');await click(dom, '已核对，恢复操作');
+  bridge.input = { status: 200, body: { status: 'sent' } };
+  composeSend(dom).click();await wait();
+  const calls = bridge.calls.filter(call => call.path.endsWith('/input'));
+  expect(calls).toHaveLength(2);
+  expect(calls[1].body).toEqual(first.body);
+  expect(composeField(dom).value).toBe('');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each(['logout', 'revoked'])('%s 后清除草稿，浏览器后退也不能恢复', async mode => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait();await openSession(dom, '重构导出模块');await type(dom, '连接私有草稿');
+  if (mode === 'logout') {
+    await clickLabel(dom, '查看当前连接');await click(dom, '退出此设备');await click(dom, '确认退出');
+  } else { bridge.stateStatus = 401;await wait(); }
+  expect(composeField(dom).value).toBe('');
+  dom.window.dispatchEvent(new dom.window.PopStateEvent('popstate', { state: { ccBridgeMobile: true, view: 'session', sessionId: 't3', pane: 'screen' } }));
+  await wait();
+  expect(composeField(dom).value).toBe('');
+  expect(composeOf(dom).hidden).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('待审批筛选直达审批，普通列表仍进实时；审批页仅保留可用按键入口', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
+  await wait();await openSession(dom, '编译 NC 补丁');
+  expect(dom.window.document.querySelector('.terminal-frame')).not.toBeNull();
+  await clickLabel(dom, '返回会话列表');await clickLabel(dom, '筛选待审批会话');
+  await openSession(dom, '编译 NC 补丁');
+  expect(dom.window.document.activeElement?.id).toBe('approval-title');
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-inner')?.hidden).toBe(true);
+  expect(dom.window.document.querySelector<HTMLElement>('.commands-trigger')?.hidden).toBe(true);
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-hint')?.hidden).toBe(true);
+  await clickLabel(dom, '按键板');
+  keyButton(dom, 'up')!.click();await wait();
+  expect(bridge.calls.some(call => call.path.endsWith('/key') && (call.body as {key?: string}).key === 'up')).toBe(true);
+  await clickLabel(dom, '收起按键板');
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-inner')?.hidden).toBe(true);
+  await clickLabel(dom, '查看终端画面');
+  expect(dom.window.document.querySelector<HTMLElement>('.compose-inner')?.hidden).toBe(false);
+  expect(dom.window.document.querySelector<HTMLElement>('.commands-trigger')?.hidden).toBe(false);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -1785,6 +2232,82 @@ function historySnap(n: number, tag: string) {
 const historyCalls = (bridge: Bridge) =>
   bridge.calls.filter((call) => call.path.includes("/history")).map((call) => call.path);
 
+async function searchPhone(dom: JSDOM, query: string, scope?: 'screen' | 'record') {
+  const doc = dom.window.document;
+  if (!doc.querySelector('.terminal-search')) await clickLabel(dom, '搜索终端与记录');
+  const range = doc.querySelector<HTMLSelectElement>('[aria-label="搜索范围"]')!;
+  if (scope) { range.value = scope;range.dispatchEvent(new dom.window.Event('change', { bubbles: true })); }
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="搜索内容"]')!;
+  input.value = query;input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  doc.querySelector('.terminal-search')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  await wait(100);
+}
+
+it('统一搜索可以查当前画面和已载入记录，切换范围与上下个结果不会发送远端输入', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS;b.permission = 'read';
+    b.transcript = () => ready(REV, [FIRST_TURN, { ...SECOND_TURN, prompt: '再核对一次补丁', reply: '第二处命中' }]);
+  } });
+  await wait();await openSession(dom, '重构导出模块');
+  await searchPhone(dom, '读取文件', 'screen');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toMatch(/1\s*[/／]\s*1/);
+  await searchPhone(dom, '补丁', 'record');
+  expect(dom.window.document.querySelector('.message-list')).not.toBeNull();
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toMatch(/1\s*[/／]\s*2/);
+  await clickLabel(dom, '下一个搜索结果');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toMatch(/2\s*[/／]\s*2/);
+  await clickLabel(dom, '上一个搜索结果');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toMatch(/1\s*[/／]\s*2/);
+  expect(bridge.calls.filter(call => /\/(input|key|approval|wheel)$/.test(call.path))).toHaveLength(0);
+  await clickLabel(dom, '关闭搜索');
+  expect(dom.window.document.querySelector('.terminal-search')).toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('历史搜索命中精确打开那一屏，已淘汰画面显示原因而不打开相邻屏', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS;
+    b.search = () => ({ status: 200, body: { matches: [{ n: 9, row: 0, text: '独有错误' }], truncated: false } });
+    b.history = (_id, number) => ({ status: 200, body: { snaps: [historySnap(Number(number), '独有错误')], more: true } });
+  } });
+  await wait();await openSession(dom, '重构导出模块');
+  await searchPhone(dom, '独有错误', 'screen');
+  expect(historyCalls(bridge)).toContain('/api/sessions/t3/history?n=9');
+  expect(dom.window.document.querySelector('.history-bar')).not.toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')?.textContent).toContain('独有错误');
+  expect(dom.window.document.querySelector('.terminal-search')).not.toBeNull();
+  bridge.history = () => ({ status: 404, body: { error: 'history-unavailable', message: '这屏历史已经淘汰' } });
+  await searchPhone(dom, '另一处错误', 'screen');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toContain('这屏历史');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toContain('重新搜索');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('旧查询迟到不能覆盖新查询的错误，关闭搜索后也不能重新打开历史', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS;
+    b.search = (_id, query) => query === '新查询'
+      ? { status: 503, body: { error: 'unreachable', message: '电脑暂时不可用' } }
+      : { status: 200, body: { matches: [{ n: 9, row: 0, text: '旧查询' }], truncated: false } };
+  } });
+  await wait();await openSession(dom, '重构导出模块');
+  const fetch = dom.window.fetch as (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<unknown>;
+  let release!: () => void;
+  dom.window.fetch = async (...args: Parameters<typeof fetch>) => {
+    const answer = await fetch(...args);
+    if (String(args[0]).includes('/search?q=' + encodeURIComponent('旧查询'))) await new Promise<void>(resolve => { release = resolve; });
+    return answer;
+  };
+  await searchPhone(dom, '旧查询', 'screen');
+  await searchPhone(dom, '新查询', 'screen');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toContain('历史搜索失败');
+  expect(dom.window.document.querySelector('.search-status')?.textContent).toContain('联系不上电脑');
+  await clickLabel(dom, '关闭搜索');release();await wait(100);
+  expect(dom.window.document.querySelector('.terminal-search')).toBeNull();
+  expect(historyCalls(bridge)).toEqual([]);
+  expect(scriptErrors()).toEqual([]);
+});
+
 /** 最后一次历史请求的路径。`Array.prototype.at` 不在本仓的 target lib 里。 */
 const lastHistory = (bridge: Bridge) => {
   const calls = historyCalls(bridge);
@@ -1825,12 +2348,21 @@ it("历史：先给最新一屏，「更早」带上一屏的编号，「更晚�
   expect(lastHistory(bridge)).toContain("before=3");
   expect(text(dom)).toContain("b0");
 
+  // 「最新历史」仍留在快照浏览，只有「返回实时」才恢复终端与轮询。
+  await click(dom, "最新历史");
+  expect(text(dom)).toContain("c0");
+  expect(dom.window.document.querySelector('.history-bar')).not.toBeNull();
+  await click(dom, "↑ 更早");
+
   // 「更晚」回到 3 号：走缓存，一个请求都不发。
   const sent = historyCalls(bridge).length;
   await click(dom, "↓ 更晚");
   await wait();
   expect(historyCalls(bridge).length).toBe(sent);
   expect(text(dom)).toContain("c0");
+  await clickLabel(dom, "返回实时画面");
+  expect(dom.window.document.querySelector('.history-bar')).toBeNull();
+  expect(dom.window.document.querySelector('.terminal-live')?.textContent).toBe('实时');
   expect(scriptErrors()).toEqual([]);
 });
 

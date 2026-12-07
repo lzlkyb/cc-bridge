@@ -9,8 +9,7 @@ import { runMobileAction, useMobileBridgeUi } from "./context";
 import { QrPairBlock } from "./QrPairBlock";
 import { StateBlock } from "./StateBlock";
 
-/** 浮层宽度。设计稿定的 320px：二维码 192px 加左右留白，再多就压到页面内容上了。 */
-const WIDTH = 320;
+const WIDTH = 336;
 
 /**
  * 快捷浮层：点侧栏底部的「手机连接」弹出，主要内容就是二维码。
@@ -22,15 +21,28 @@ const WIDTH = 320;
 export function MobileQuickPanel({
   anchorRef,
   onClose,
+  closing = false,
 }: {
   anchorRef: RefObject<HTMLElement>;
-  onClose: () => void;
+  onClose: (restoreFocus?: boolean) => void;
+  closing?: boolean;
 }) {
   const { status, error, refresh, setStatus, manage } = useMobileBridgeUi();
   const [working, setWorking] = useState<"enable" | "lan" | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const style = useSidebarPopover(anchorRef, true, WIDTH);
   const summary = summarizeMobile(status, error);
+  const paired = useRef<Set<string> | null>(status ? new Set(status.devices.map((device) => device.id)) : null);
+  const [connectedName, setConnectedName] = useState<string | null>(null);
+  useEffect(() => {
+    if (!status) return;
+    const next = status.devices;
+    const previous = paired.current;
+    const added = previous ? next.find((device) => !previous.has(device.id)) : undefined;
+    if (added) setConnectedName(added.name);
+    paired.current = new Set(next.map((device) => device.id));
+  }, [status]);
+  useLayoutEffect(() => { if (panel.current) panel.current.inert = closing; }, [closing]);
 
   // 打开时把焦点交给浮层里的第一个控件：键盘用户不用再去找。
   useLayoutEffect(() => {
@@ -39,19 +51,20 @@ export function MobileQuickPanel({
 
   // 点到浮层和入口按钮之外就收起。
   useEffect(() => {
+    if (closing) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!panel.current?.contains(target) && !anchorRef.current?.contains(target)) onClose();
+      if (!panel.current?.contains(target) && !anchorRef.current?.contains(target)) onClose(false);
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [anchorRef, onClose]);
+  }, [anchorRef, onClose, closing]);
 
   const dismiss = useCallback(() => {
     onClose();
     anchorRef.current?.focus();
   }, [onClose, anchorRef]);
-  useEscapeToClose(true, panel, dismiss);
+  useEscapeToClose(!closing, panel, dismiss);
 
   /** 开总开关，或在总开关已开的情况下补开同一网络直连。 */
   const start = async (kind: "enable" | "lan") => {
@@ -126,8 +139,9 @@ export function MobileQuickPanel({
     const blocked = qrTarget(status) === "lan" && status.lan?.firewall === "blocked";
     body = (
       <>
-        <p className="mb-quick-intro">使用手机相机扫码，无需安装 App</p>
-        <QrPairBlock status={status} compact />
+        {connectedName && <p className="mb-pair-success" role="status"><span className="mb-dot" />{connectedName} 已连接</p>}
+        <p className="mb-quick-intro">手机相机扫码，在浏览器中打开</p>
+        <QrPairBlock status={status} compact active={!closing} />
         {blocked ? (
           <p className="mb-quick-scope is-warn">
             <Icon name="alertTriangle" size={13} />
@@ -156,6 +170,8 @@ export function MobileQuickPanel({
       aria-modal="false"
       aria-labelledby="mobile-quick-title"
       className="mb-quick-panel"
+      data-state={closing ? "closing" : "open"}
+      aria-hidden={closing || undefined}
       style={style}
     >
       <div className="mb-quick-head">
@@ -171,11 +187,15 @@ export function MobileQuickPanel({
         </Button>
       </div>
       {body}
-      <button type="button" className="mb-quick-manage" onClick={() => manage("devices")}>
-        <Icon name="settings" size={15} />
-        管理设备与权限
-        <Icon name="chevronRight" size={15} />
-      </button>
+      <div className="mb-quick-footer">
+        <button type="button" className="mb-quick-manage" onClick={() => manage("devices")}>
+          <span>{summary.connected > 0 ? `已连接 ${summary.connected} 台手机` : "管理设备"}</span>
+          <span className="mb-quick-action">设备与权限<Icon name="chevronRight" size={14} /></span>
+        </button>
+        <button type="button" className="mb-quick-manage mb-quick-more" onClick={() => manage("options")}>
+          <span>连接选项</span><Icon name="settings" size={14} />
+        </button>
+      </div>
     </div>,
     document.body
   );

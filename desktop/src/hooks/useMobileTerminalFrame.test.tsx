@@ -11,6 +11,7 @@ import { getTerminal } from "../lib/terminalRegistry";
 import { FRAME_SAMPLE_MS, useMobileTerminalFrame } from "./useMobileTerminalFrame";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { FrameUpdate } from "../lib/terminalFrame";
+import { historyFor, peekHistory, type ScreenSnap } from "../lib/terminalScreenHistory";
 
 /* 🔴 这一组守的是「同步输出块里不采样」那三行闸门。
    xterm 6 对 DEC 2026 是只延后画、不延后解析：`CSI ? 2026 h` 期间 buffer 照写，
@@ -59,8 +60,8 @@ let root: Root;
 let host: HTMLDivElement;
 let term: FakeTerm;
 
-function Probe() {
-  useMobileTerminalFrame([SESSION]);
+function Probe({ targets = ["t1"], sessions = [SESSION] }: { targets?: string[]; sessions?: SshSessionRef[] }) {
+  useMobileTerminalFrame(sessions, targets);
   return null;
 }
 
@@ -180,4 +181,80 @@ it("终端还没挂上时不崩，也不占着 skip 计数", async () => {
   getTerminalMock.mockReturnValue(term as unknown as ReturnType<typeof getTerminal>);
   await tick();
   expect(frameReports()).toHaveLength(1);
+});
+
+it("无人订阅时没有定时器、探测 IPC 和屏幕采样", async () => {
+  await act(async () => root.render(<Probe targets={[]} />));
+  expect(vi.getTimerCount()).toBe(0);
+  await tick(60_000);
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(getTerminalMock).not.toHaveBeenCalled();
+});
+
+it("只读取被订阅的会话，取消后立即停采，重订阅发送完整首帧", async () => {
+  const other = { ...SESSION, tabId: "t2", sessionId: "s2" };
+  await act(async () => root.render(<Probe sessions={[SESSION, other]} />));
+  await tick();
+  await tick();
+  expect(getTerminalMock.mock.calls.every(([id]) => id === "s1")).toBe(true);
+  await act(async () => root.render(<Probe targets={[]} />));
+  const count = invokeMock.mock.calls.length;
+  await tick(60_000);
+  expect(invokeMock).toHaveBeenCalledTimes(count);
+  expect(vi.getTimerCount()).toBe(0);
+  await act(async () => root.render(<Probe />));
+  await tick();
+  await tick();
+  const reports = frameReports();
+  expect(reports[reports.length - 1]?.full).toBe(true);
+});
+
+it("慢 IPC 不累积每拍上报队列", async () => {
+  invokeMock.mockImplementation(() => new Promise(() => {}));
+  for (let i = 0; i < 20; i++) await tick();
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+});
+
+it("其他手机加入或离开，不清空仍在查看的会话历史", async () => {
+  const snap = { cols: 1, rows: 1, lines: {}, defaultFg: "#fff", defaultBg: "#000" } as ScreenSnap;
+  historyFor("s1").push(snap);
+  const other = { ...SESSION, tabId: "t2", sessionId: "s2" };
+  await act(async () => root.render(<Probe sessions={[SESSION, other]} targets={["t1", "t2"]} />));
+  expect(peekHistory("s1")?.screens).toEqual([snap]);
+  historyFor("s2").push(snap);
+  await act(async () => root.render(<Probe sessions={[SESSION, other]} />));
+  expect(peekHistory("s1")?.size).toBe(1);
+  expect(peekHistory("s2")).toBeUndefined();
+  await act(async () => root.render(<Probe targets={[]} />));
+  expect(peekHistory("s1")).toBeUndefined();
+});
+
+it("历史全量恢复在途时的新屏，成功后仍会作为增量发送", async () => {
+  const first = { cols: 1, rows: 1, lines: {}, defaultFg: "#fff", defaultBg: "#000" } as ScreenSnap;
+  historyFor("s1").push(first);
+  let release!: (v: boolean) => void;
+  invokeMock.mockImplementation((command) => {
+    if (command === "mobile_terminal_history_report") return new Promise<boolean>((r) => { release = r; });
+    return Promise.resolve({ active: true, resync: [], historyResync: ["t1"] });
+  });
+  await tick();
+  const second = { ...first, cols: 2 };
+  historyFor("s1").push(second);
+  await tick();
+  const historyCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "mobile_terminal_history_report");
+  expect(historyCalls()).toHaveLength(1);
+  await act(async () => release(true));
+  await tick();
+  expect(historyCalls()).toHaveLength(2);
+  expect(historyCalls()[1][1]).toEqual({ screens: [expect.objectContaining({ append: [second], replace: false })] });
+});
+
+it("首次探测前的新历史不被丢弃，后端无需全量恢复时也正常发送", async () => {
+  const screen = { cols: 1, rows: 1, lines: {}, defaultFg: "#fff", defaultBg: "#000" } as ScreenSnap;
+  historyFor("s1").push(screen);
+  invokeMock.mockResolvedValue({ active: true, resync: [], historyResync: [] });
+  await tick();
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "mobile_terminal_history_report")).toBe(false);
+  await tick();
+  expect(invokeMock).toHaveBeenCalledWith("mobile_terminal_history_report", { screens: [expect.objectContaining({ append: [screen] })] });
 });

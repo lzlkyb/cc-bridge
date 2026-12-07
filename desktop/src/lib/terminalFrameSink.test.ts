@@ -63,6 +63,27 @@ function fakeTerm(lines: string[], options: { sync?: boolean } = {}) {
 }
 
 const cleanups: Array<() => void> = [];
+
+it("滚轮补采遇到慢 IPC 只合并一个最新待采屏，不堆积旧增量", async () => {
+  vi.useFakeTimers();
+  const { term, lines } = fakeTerm(["initial"]);
+  mount("s1", term);
+  retainSessions(new Set(["s1"]));
+  let release!: (value: boolean) => void;
+  mocks.invoke.mockResolvedValue(true).mockImplementationOnce(() => new Promise<boolean>((r) => { release = r; }));
+  sampleBurst("s1", "t1");
+  await vi.advanceTimersByTimeAsync(100);
+  for (let i = 0; i < 10; i++) {
+    lines[0] = `round${i}`;
+    sampleBurst("s1", "t1");
+    await vi.advanceTimersByTimeAsync(400);
+  }
+  expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  release(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(mocks.invoke.mock.calls[1][1])).toContain("round9");
+});
 function mount(sessionId: string, term: Terminal) {
   cleanups.push(registerTerminal(sessionId, term));
 }
@@ -120,7 +141,9 @@ describe("retainSessions（对账）", () => {
     expect(sampleSession("s1")).toBeNull();
 
     retainSessions(new Set(["s2"]));
-    // 基线没了 ⇒ 下一次又当首帧。留着的话「关掉的标签」会在长开的工作区里越攒越多。
+    expect(sampleSession("s1")).toBeNull(); // 未订阅不能读屏。
+    retainSessions(new Set(["s1", "s2"]));
+    // 重新订阅时基线已释放，必须发送完整首帧。
     expect(sampleSession("s1")?.full).toBe(true);
   });
 
@@ -184,16 +207,17 @@ describe("sampleBurst（滚轮后补采）", () => {
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
   });
 
-  it("上报失败不抛（手机没开、窗口正在关都不该影响别的功能）", async () => {
+  it("上报失败会让后一拍重采整屏，并且不抛给其他功能", async () => {
     vi.useFakeTimers();
     mocks.invoke.mockRejectedValue(new Error("no such command"));
     const { term } = fakeTerm(["a"]);
     mount("s1", term);
 
     sampleBurst("s1", "tab-1");
-    // 定时器跑完不该冒出一个未处理的 rejection（样本已经采到、上报失败只是这一拍没送到）。
+    // 第一拍失败后，300ms 补采必须重建整屏基线。
     await vi.advanceTimersByTimeAsync(320);
-    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(mocks.invoke.mock.calls[1][1].frames[0].update.full).toBe(true);
   });
 });
 
@@ -202,5 +226,18 @@ describe("reportFrames", () => {
     mocks.invoke.mockResolvedValue(false);
     await expect(reportFrames([])).resolves.toBe(false);
     expect(mocks.invoke).toHaveBeenCalledWith("mobile_terminal_frames_report", { frames: [] });
+  });
+
+  it("缓存要求重同步后，下次采样重新发送整屏", async () => {
+    mocks.invoke.mockResolvedValue({ active: true, resync: ["tab-1"], historyResync: [] });
+    const { term } = fakeTerm(["a"]);
+    mount("s1", term);
+    const first = sampleSession("s1");
+    expect(first?.full).toBe(true);
+    await reportFrames(
+      [{ id: "tab-1", sshSessionId: "s1", update: first! }],
+      [{ id: "tab-1", sshSessionId: "s1" }],
+    );
+    expect(sampleSession("s1")?.full).toBe(true);
   });
 });

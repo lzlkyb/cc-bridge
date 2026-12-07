@@ -44,55 +44,62 @@
    * 失败一律抛带 `code` / `status` 的 Error，文案由界面按 code 决定。
    */
   function createApi(opts) {
-    function call(method, path, body, needsAuth) {
+    var pendingReads = [];
+    function call(method, path, body, needsAuth, binary, timeoutMs) {
       var headers = { Accept: "application/json" };
       var init = { method: method, headers: headers, credentials: "omit", cache: "no-store" };
-      if (body !== undefined) {
-        headers["Content-Type"] = "application/json";
-        init.body = JSON.stringify(body);
-      }
+      if (body !== undefined) { headers["Content-Type"] = binary ? "application/octet-stream" : "application/json"; init.body = binary ? body : JSON.stringify(body); }
       if (needsAuth) {
         var token = opts.getToken();
         if (!token) return Promise.reject(apiError("no-token", 401, "尚未配对"));
-        headers["Authorization"] = "Bearer " + token;
+        headers.Authorization = "Bearer " + token;
       }
-      return opts.fetchFn(path, init).then(
-        function (res) {
+      var read = method === "GET";
+      var controller = typeof AbortController === "function" ? new AbortController() : null;
+      if (controller) init.signal = controller.signal;
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        var cancel = function () { finish(apiError("aborted", 0, "页面已切换")); if (controller) controller.abort(); };
+        var timer = setTimeout(function () {
+          // A lost write acknowledgement is not proof that the terminal was untouched.
+          finish(apiError(read ? "timeout" : "execution-unknown", 0, read ? "电脑响应超时" : "写入结果未知，请核对终端"));
+          if (controller) controller.abort();
+        }, timeoutMs || (read ? opts.readTimeoutMs : opts.writeTimeoutMs) || (read ? 12000 : 15000));
+        function finish(error, value) {
+          if (settled) return;
+          settled = true; clearTimeout(timer);
+          var at = pendingReads.indexOf(cancel); if (at >= 0) pendingReads.splice(at, 1);
+          if (error) reject(error); else resolve(value);
+        }
+        if (read) pendingReads.push(cancel);
+        Promise.resolve().then(function () { return opts.fetchFn(path, init); }).then(function (res) {
+          if (binary && read && res.ok) {
+            return res.blob().then(function (blob) {
+              if (blob.size > 8 * 1024 * 1024) finish(apiError("file-too-large", 413, "文件超过 8 MB"));
+              else finish(null, blob);
+            });
+          }
           return res.text().then(function (text) {
             var data = null;
-            try {
-              data = text ? JSON.parse(text) : null;
-            } catch (err) {
-              data = null;
-            }
+            try { data = text ? JSON.parse(text) : null; } catch (error) { /* An upstream HTML error is not JSON. */ }
             if (!res.ok) {
-              // 对方没给我们的 JSON 错误体时，只能按状态码猜：
-              // 503 / 408 是入口自己的超时；其余 5xx 多半是隧道边缘在说「联系不上源站」。
-              var code = (data && data.error) || "http";
-              if (!data) {
-                if (res.status === 503 || res.status === 408) code = "timeout";
-                else if (res.status >= 500) code = "unreachable";
-              }
-              var err = apiError(
-                code,
-                res.status,
-                (data && data.message) || "请求失败（" + res.status + "）"
-              );
-              // 服务端随错误带给用户的补充说明（比如「为什么读不到会话记录」）。
-              err.detail = (data && data.detail) || "";
-              throw err;
-            }
-            return data;
+              var code = (data && data.error) || (res.status === 503 || res.status === 408 ? "timeout" : res.status >= 500 ? "unreachable" : "http");
+              var err = apiError(code, res.status, (data && data.message) || "请求失败（" + res.status + "）");
+              err.detail = (data && data.detail) || ""; err.recovery = data && data.recovery; finish(err);
+            } else finish(null, data);
           });
-        },
-        function () {
-          // 不透传底层错误：里面可能带网络细节，界面上也只需要一句人话。
-          throw apiError("network", 0, "联系不上电脑");
-        }
-      );
+        }).catch(function () { finish(apiError("network", 0, "联系不上电脑")); });
+      });
     }
 
     return {
+      cancelReads: function () { pendingReads.slice().forEach(function (cancel) { cancel(); }); },
+      connections: function () { return call("GET", "/api/connections", undefined, true); },
+      sessionAction: function (body) { return call("POST", "/api/session-actions", body, true, false, 19000); },
+      files: function (id, path) { return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/files?path=" + encodeURIComponent(path || ""), undefined, true); },
+      previewFile: function (id, path) { return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/file?preview=1&path=" + encodeURIComponent(path), undefined, true); },
+      downloadFile: function (id, path) { return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/file?path=" + encodeURIComponent(path), undefined, true, true, 65000); },
+      uploadFile: function (id, path, file) { return call("POST", "/api/sessions/" + encodeURIComponent(id) + "/file?path=" + encodeURIComponent(path), file, true, true, 65000); },
       pairInfo: function (code) {
         // 带上码：电脑只对「手里拿着当前那张码」的人报主机名（这个接口在鉴权之前）。
         var query = code ? "?code=" + encodeURIComponent(code) : "";
@@ -101,8 +108,9 @@
       pair: function (code) {
         return call("POST", "/api/pair", { code: code });
       },
-      state: function () {
-        return call("GET", "/api/state", undefined, true);
+      state: function (activity) {
+        var query = activity ? "?activityAfter=" + encodeURIComponent(activity.cursor) + "&activityEpoch=" + encodeURIComponent(activity.epoch) : "";
+        return call("GET", "/api/state" + query, undefined, true);
       },
       logout: function () {
         return call("POST", "/api/device/logout", {}, true);
@@ -144,8 +152,9 @@
        * 拉一个会话的**当前一屏**。`since` 是手里那一帧的 `seq`：一样就只回一句
        * `{seq, unchanged:true}`（几乎不占流量），落后一帧给增量，落后更多给整屏。
        */
-      terminal: function (id, since) {
+      terminal: function (id, since, epoch) {
         var query = since ? "?since=" + encodeURIComponent(since) : "";
+        if (epoch) query += (query ? "&" : "?") + "epoch=" + encodeURIComponent(epoch);
         return call(
           "GET",
           "/api/sessions/" + encodeURIComponent(id) + "/terminal" + query,
@@ -157,8 +166,8 @@
        * 往上翻一屏历史。`before` 是手里那一屏的编号，不传就是最新一屏。
        * 回包 `{ snaps: [...], more }`；`snaps` 空 = 到底了（不是错误）。
        */
-      history: function (id, before) {
-        var query = before ? "?before=" + encodeURIComponent(before) : "";
+      history: function (id, before, n) {
+        var query = n ? "?n=" + encodeURIComponent(n) : before ? "?before=" + encodeURIComponent(before) : "";
         return call(
           "GET",
           "/api/sessions/" + encodeURIComponent(id) + "/history" + query,
@@ -170,11 +179,16 @@
        * 往终端里发一句话。电脑端会用**实时的**程序状态核对「现在能不能打字」，
        * 通过之后才写进 PTY，最多等 3 秒。失败时原因说明为什么没发（见 errorText）。
        */
-      input: function (id, text, operationId) {
+      search: function (id, query) {
+        return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/search?q=" + encodeURIComponent(query), undefined, true);
+      },
+      input: function (id, text, operationId, action) {
+        var body = { text: text, operationId: operationId };
+        if (action === "insert") body.action = action;
         return call(
           "POST",
           "/api/sessions/" + encodeURIComponent(id) + "/input",
-          { text: text, operationId: operationId },
+          body,
           true
         );
       },
@@ -188,11 +202,11 @@
        * 所以**响应就是画面**，不必再单独拉一次 `/terminal`（那是最贵的一条往返）。
        * 不带 `since`（没画面时）就只发滚动、拿回最新整屏。
        */
-      wheel: function (id, direction, steps, since) {
+      wheel: function (id, direction, steps, since, epoch) {
         return call(
           "POST",
           "/api/sessions/" + encodeURIComponent(id) + "/wheel",
-          { direction: direction, steps: steps, since: since || undefined },
+          { direction: direction, steps: steps, since: since || undefined, epoch: epoch || undefined },
           true
         );
       },
@@ -282,7 +296,7 @@
    */
   function emptyTerminal() {
     return {
-      seq: 0,
+      seq: 0, epoch: "", retiredEpochs: [], lastRequest: 0, needsFull: false,
       cols: 0,
       rows: 0,
       lines: {},
@@ -303,24 +317,27 @@
    * - `full` 或尺寸变了必须**先清空**再写，否则缩窄后旧的长行会留着；
    * - `lines` 里显式给了空数组的行要写进去——「这行变空了」和「这行没变」是两件事。
    */
-  function applyFrame(view, frame) {
-    // `rows` 不是数字的响应不是帧：老版本的 `{"status":"forwarded"}`、错误体都长这样。
-    // 拿它当帧会算出「尺寸变了」并把整屏清空——画面直接变白。
-    if (!frame || frame.unchanged || !(frame.rows > 0)) return false;
+  function applyFrame(view, frame, request) {
+    if (!frame) return false;
+    var epoch = frame.epoch || "";
+    if (view.retiredEpochs.indexOf(epoch) >= 0) return false;
+    var reset = epoch !== view.epoch;
+    if (reset && request && request < view.lastRequest) return false;
+    if (frame.unchanged) { if (reset) view.needsFull = true; return false; }
+    if (!(frame.rows > 0) || !(frame.cols > 0)) return false;
+    if (!reset && epoch && view.seq && frame.seq <= view.seq) return false;
+    if (!frame.full && (reset || !view.seq || frame.seq !== view.seq + 1 || view.cols !== frame.cols || view.rows !== frame.rows)) {
+      view.needsFull = true; return false;
+    }
+    if (reset && view.epoch) { view.retiredEpochs.push(view.epoch); if (view.retiredEpochs.length > 8) view.retiredEpochs.shift(); }
     var resized = view.rows !== frame.rows || view.cols !== frame.cols;
     if (frame.full || resized) view.lines = {};
-    var changed = frame.changed || [];
-    var lines = frame.lines || {};
-    for (var i = 0; i < changed.length; i++) {
-      var y = changed[i];
-      view.lines[y] = lines[y] || [];
-    }
-    // 让画面页只换变了的行。`null` = 整屏（首帧、尺寸变化、或服务端标了 full）——
-    // 那种情况行数也会变，页面本来就该整块重来。
+    var changed = frame.changed || [], lines = frame.lines || {};
+    for (var i = 0; i < changed.length; i++) view.lines[changed[i]] = lines[changed[i]] || [];
     view.dirty = frame.full || resized ? null : changed.slice();
-    view.seq = frame.seq || 0;
-    view.cols = frame.cols || 0;
-    view.rows = frame.rows || 0;
+    view.seq = frame.seq || 0; view.epoch = epoch; view.needsFull = false;
+    view.lastRequest = Math.max(view.lastRequest || 0, request || 0);
+    view.cols = frame.cols; view.rows = frame.rows;
     if (frame.defaultFg) view.defaultFg = frame.defaultFg;
     if (frame.defaultBg) view.defaultBg = frame.defaultBg;
     if (frame.cursor) view.cursor = frame.cursor;
@@ -382,12 +399,13 @@
         break;
       }
     }
-    if (at < 0) return { turns: kept.concat(fresh), changed: true };
+    if (at < 0) { var joined = kept.concat(fresh); return joined.length > 200 ? { turns: joined.slice(-200), changed: true, pruned: true } : { turns: joined, changed: true }; }
     var same = kept.length - at === fresh.length;
     for (var j = 0; same && j < fresh.length; j++) {
       same = sameTurn(kept[at + j], fresh[j]);
     }
-    return { turns: kept.slice(0, at).concat(fresh), changed: !same };
+    var result = kept.slice(0, at).concat(fresh);
+    return result.length > 200 ? { turns: result.slice(-200), changed: !same, pruned: true } : { turns: result, changed: !same };
   }
 
   function permissionLabel(permission) {
@@ -467,7 +485,7 @@
       case "empty-input":
         return "没有内容可以发送。";
       case "control-chars":
-        return "只能发送纯文本：换行、Tab、方向键不能通过手机发送。";
+        return "内容含有不支持的控制字符，请使用按键板发送特殊按键。";
       case "input-too-long":
         return "这句话太长了，请分成几条发送。";
       case "unknown-key":
@@ -485,6 +503,8 @@
         return "尚未配对，请先扫码。";
       case "bad-request":
         return "请求格式不对，请刷新页面后重试。";
+      case "invalid-query":
+        return "搜索文字不能为空、包含控制字符或超过 128 字节。";
       case "internal":
         return "电脑端出了点问题，请稍后重试。";
       case "not-found":
@@ -540,7 +560,7 @@
       return {
         hot: ["esc", "ctrl-c"],
         tone: "warn",
-        notice: "它正在干活：Esc 打断这一步，Ctrl+C 直接杀掉"
+        notice: "它正在干活：Esc 打断这一步，Ctrl+C 发送中断"
       };
     }
     if (state === "blocked") {
@@ -566,10 +586,35 @@
     return { hot: [], tone: "", notice: "" };
   }
 
+  /** A failed move cancels its queued Enter; an uncertain write needs explicit reconciliation. */
+  function createWriteQueue() {
+    var tail = Promise.resolve(), generation = 0, blocked = false;
+    return {
+      run: function (task) {
+        var expected = generation;
+        var next = tail.then(function () {
+          if (blocked) throw apiError("execution-unknown", 0, "先核对终端，再恢复操作");
+          if (expected !== generation) throw apiError("sequence-cancelled", 0, "前序操作未完成，后续按键已取消");
+          return task();
+        });
+        tail = next.catch(function (error) {
+          if (error.code !== "sequence-cancelled") {
+            generation++;
+            if (["execution-unknown", "network", "timeout", "unreachable"].indexOf(error.code) >= 0) blocked = true;
+          }
+        });
+        return next;
+      },
+      blocked: function () { return blocked; },
+      resume: function () { generation++; blocked = false; }
+    };
+  }
+
   root.CCB = Object.freeze({
     STORAGE_KEY: STORAGE_KEY,
     parseHash: parseHash,
     createApi: createApi,
+    createWriteQueue: createWriteQueue,
     permissionLabel: permissionLabel,
     handoffUrl: handoffUrl,
     relativeTime: relativeTime,

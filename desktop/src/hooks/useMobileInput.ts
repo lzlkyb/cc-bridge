@@ -1,4 +1,6 @@
 import { useEffect, useRef } from "react";
+import { enqueueMobileWrite } from "../lib/mobileWriteQueue";
+import { getTerminal } from "../lib/terminalRegistry";
 import { invoke, listen } from "../lib/tauri";
 import {
   MOBILE_INPUT_EVENT,
@@ -34,8 +36,8 @@ export function useMobileInput(
     let alive = true;
     let unlisten: (() => void) | undefined;
 
-    const reply = (requestId: string, ok: boolean, message?: string) => {
-      void invoke<boolean>("mobile_input_result", { requestId, ok, message }).catch(() => {
+    const reply = (request: MobileInputRequest, ok: boolean, message?: string) => {
+      void invoke<boolean>("mobile_input_result", { requestId: request.requestId, ok, message, ...(request.action === "insert" ? { action: "insert" } : {}) }).catch(() => {
         /* 手机那头已经超时撤销：这里没有用户可做的事，不弹提示。 */
       });
     };
@@ -43,27 +45,32 @@ export function useMobileInput(
     const handle = async (request: MobileInputRequest) => {
       const resolution = resolveInput(request, live.current.sessions, live.current.metaBySession);
       if (!resolution.ok) {
-        reply(request.requestId, false, resolution.reason);
-        return;
+        reply(request, false, resolution.reason);
+        return false;
       }
       try {
-        await invoke("mobile_execute", {
-          kind: "input",
+        return await invoke<boolean>("mobile_execute", {
+          kind: request.action === "insert" ? "insert" : "input",
           requestId: request.requestId,
           sshSessionId: resolution.sshSessionId,
           approvalId: null,
+          ...(/[\r\n\t]/.test(request.text) ? { bracketedPaste: getTerminal(resolution.sshSessionId)?.modes.bracketedPasteMode === true } : {}),
         });
       } catch (error) {
         reply(
-          request.requestId,
+          request,
           false,
           error instanceof Error ? error.message : String(error)
         );
+        return false;
       }
     };
 
     void listen<MobileInputRequest>(MOBILE_INPUT_EVENT, (payload) => {
-      void handle(payload);
+      void enqueueMobileWrite(payload.sessionId, () => {
+        if (!alive) { reply(payload, false, "输入监听已结束，请重新操作"); return Promise.resolve(false); }
+        return handle(payload);
+      }, () => reply(payload, false, "前一个按键或文字未确认，后续操作已取消，请核对终端后重试"));
     })
       .then((off) => {
         if (alive) unlisten = off;

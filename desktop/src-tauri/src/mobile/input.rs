@@ -1,21 +1,18 @@
-//! 手机往终端里发一句话：正文的清理、上限，以及「按什么字节写进去」。
-//!
-//! 和审批一样绕桌面端一圈（见 `approval.rs` 文件头）：「现在能不能打字」只有前端手里的
-//! OSC 7501 实时状态能回答，Rust 手里的快照是前端 300 毫秒去抖才上报的。
-//!
-//! # 为什么正文必须清洗
-//!
-//! PTY 里每个字节都是按键。手机上能发 `\x1b` 就等于能按 Esc、能发方向键；能发 `\x03`
-//! 就等于能按 Ctrl-C 杀掉正在跑的进程；能发 `\n` 就等于能一次提交多行。这三样都會绕过
-//! 「`idle` 才放行」那道闸门再往外做一层——闸门只看状态，管不了正文里藏着什么。
-//!
-//! 所以规则是 **拒绝而不是悄悄剥掉**：用户粘贴了带 ANSI 的文本时，悄悄剥掉会发出去一句
-//! 残缺的话，比明确报错糟得多。手机端本来就是单行输入框（HTML 规范会丢掉换行），
-//! 正常路径根本碰不到这些字符。
-//!
-//! ⚠️ 审计日志只记长度，不记正文（那里可能是密钥、内部路径）。
+//! 手机终端输入：正文与特殊按键分开校验，写入仍经设备鉴权和单次执行登记。
+//! submit 整句提交，insert 只插入文字。换行/Tab 必须先在桌面确认 bracketed paste。
+//! 禁止正文携带 Esc、Ctrl-C 等控制字符；特殊按键只能使用固定白名单。
+//! 正文可能含凭据，不写入审计日志。
 
 use super::approval::Waits;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputAction {
+    #[default]
+    Submit,
+    Insert,
+}
 
 /// 一条消息最多这么长（UTF-8 字节）。约一千三百个汉字，够贴一段代码。
 pub const MAX_BYTES: usize = 4096;
@@ -28,7 +25,7 @@ pub const SUBMIT: &str = "\r";
 pub enum TextError {
     /// 全空白。
     Empty,
-    /// 含控制字符（换行、Tab、Esc、方向键序列……）。
+    /// 含不支持的控制字符（Esc、方向键序列等）；正文允许换行和 Tab。
     Control,
     /// 超过 [`MAX_BYTES`]。
     TooLong,
@@ -48,7 +45,7 @@ impl TextError {
     pub fn message(self) -> &'static str {
         match self {
             Self::Empty => "没有内容可以发送",
-            Self::Control => "只能发送纯文本：换行、Tab、方向键不能通过手机发送",
+            Self::Control => "内容含有不支持的控制字符，请使用按键板发送特殊按键",
             Self::TooLong => "这句话太长了，请分成几条发送",
         }
     }
@@ -56,24 +53,47 @@ impl TextError {
 
 /// 把手机提交的原始正文变成可以写进 PTY 的那句话。
 ///
-/// 首尾空白去掉（不然会打进输入框多几个空格），空的一律拒。
+/// 提交时拒绝全空白，其他内容保留；代码的缩进与尾部换行也是正文。
 pub fn clean(raw: &str) -> Result<String, TextError> {
-    let text = raw.trim();
+    if raw.trim().is_empty() {
+        return Err(TextError::Empty);
+    }
+    clean_text(raw)
+}
+
+/// 编辑文字保留缩进和尾随空格；只规范化换行，不能把代码悄悄 trim。
+pub fn clean_text(raw: &str) -> Result<String, TextError> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
     if text.is_empty() {
         return Err(TextError::Empty);
     }
-    if text.chars().any(char::is_control) {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
         return Err(TextError::Control);
     }
     if text.len() > MAX_BYTES {
         return Err(TextError::TooLong);
     }
-    Ok(text.to_string())
+    Ok(text)
 }
 
-/// 真正写给终端 writer 的字节：正文 + 回车。
-pub fn keystrokes(text: &str) -> String {
-    format!("{text}{SUBMIT}")
+/// 换行和 Tab 只能在桌面实时确认 bracketed paste 后写入，避免变成执行或补全。
+pub fn needs_bracketed_paste(text: &str) -> bool {
+    text.contains(['\n', '\t'])
+}
+
+pub fn text_keystrokes(text: &str, action: InputAction) -> String {
+    let mut data = if needs_bracketed_paste(text) {
+        format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r"))
+    } else {
+        text.to_string()
+    };
+    if action == InputAction::Submit {
+        data.push_str(SUBMIT);
+    }
+    data
 }
 
 /// 手机输入用的那张「登记 → 等桌面端回话」表。与审批各持一张（见 `approval::Waits`）。
@@ -81,22 +101,8 @@ pub type Inputs = Waits;
 
 /// 手机能按的键：符号名 → 固定字节。
 ///
-/// # 为什么键不能混进正文通道
-///
-/// [`clean`] 拒绝一切控制字符，这是「手机上发不出一句话之外的东西」的证明。放开它去收
-/// `\x1b` 就等于把 Esc / 方向键 / Ctrl-C 全放进正文里，那条不变量立刻失效。
-///
-/// 所以键走**另一条通道**：手机只能传**符号名**，字节由这张表在 Rust 里决定。前端无论
-/// 怎么改都构造不出表外的字节——键通道能写进 PTY 的字节集合，就是这个函数的返回值集合。
-///
-/// # 为什么是这些协议序列
-///
-/// 方向键与 Shift+Tab 一律用 **CSI**（`\x1b[A` 等）。SS3（`\x1bOA`）只在 application
-/// cursor mode 下被部分老程序接受；ink（Claude Code 的 TUI）、readline/bracketed paste
-/// 全都认 CSI。`\x1b[Z` 是 Shift+Tab 的固定序列（CSI Z，往后的 `A`/`B` 是方向，`Z` 没有被
-/// 占用作方向，就是反向 Tab）。
-///
-/// 回车用 `\r` 而不是 `\r\n`，理由同 [`SUBMIT`]。
+/// 正文拒绝 Esc 等控制字符；按键只能通过符号名查固定字节，不接受任意字节。
+/// 方向键默认 CSI，桌面读取实时 applicationCursorKeys 后可在执行点改为 SS3。
 pub fn key_bytes(key: &str) -> Option<&'static str> {
     let bytes = match key {
         "esc" => "\x1b",
@@ -104,6 +110,37 @@ pub fn key_bytes(key: &str) -> Option<&'static str> {
         "shift-tab" => "\x1b[Z",
         "enter" => SUBMIT,
         "ctrl-c" => "\x03",
+        "backspace" => "\x7f",
+        "delete" => "\x1b[3~",
+        "home" => "\x1b[H",
+        "end" => "\x1b[F",
+        "page-up" => "\x1b[5~",
+        "page-down" => "\x1b[6~",
+        "ctrl-a" => "\x01",
+        "ctrl-e" => "\x05",
+        "ctrl-u" => "\x15",
+        "ctrl-k" => "\x0b",
+        "ctrl-w" => "\x17",
+        "ctrl-d" => "\x04",
+        "ctrl-l" => "\x0c",
+        "ctrl-r" => "\x12",
+        "ctrl-z" => "\x1a",
+        "ctrl-b" => "\x02",
+        "ctrl-f" => "\x06",
+        "shift-enter" => "\n",
+        "alt-enter" => "\x1b\r",
+        "f1" => "\x1bOP",
+        "f2" => "\x1bOQ",
+        "f3" => "\x1bOR",
+        "f4" => "\x1bOS",
+        "f5" => "\x1b[15~",
+        "f6" => "\x1b[17~",
+        "f7" => "\x1b[18~",
+        "f8" => "\x1b[19~",
+        "f9" => "\x1b[20~",
+        "f10" => "\x1b[21~",
+        "f11" => "\x1b[23~",
+        "f12" => "\x1b[24~",
         "up" => "\x1b[A",
         "down" => "\x1b[B",
         "right" => "\x1b[C",
@@ -120,12 +157,43 @@ pub fn key_bytes(key: &str) -> Option<&'static str> {
 }
 
 /// 键通道的字节集合（给单测与文档用，顺序即白名单）。
-pub const KEY_NAMES: [&str; 13] = [
+pub const KEY_NAMES: [&str; 44] = [
     "esc",
     "tab",
     "shift-tab",
     "enter",
     "ctrl-c",
+    "backspace",
+    "delete",
+    "home",
+    "end",
+    "page-up",
+    "page-down",
+    "ctrl-a",
+    "ctrl-e",
+    "ctrl-u",
+    "ctrl-k",
+    "ctrl-w",
+    "ctrl-d",
+    "ctrl-l",
+    "ctrl-r",
+    "ctrl-z",
+    "ctrl-b",
+    "ctrl-f",
+    "shift-enter",
+    "alt-enter",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
     "up",
     "down",
     "left",
@@ -150,10 +218,10 @@ mod tests {
     }
 
     #[test]
-    fn surrounding_whitespace_is_trimmed() {
-        // 不 trim 的话会打进输入框：手机软键盘常常带一个尾随空格。
-        assert_eq!(clean("  hi  ").as_deref(), Ok("hi"));
-        assert_eq!(clean("\thi\t").as_deref(), Ok("hi"));
+    fn surrounding_whitespace_is_preserved() {
+        // 缩进和尾部空格是代码的一部分。
+        assert_eq!(clean("  hi  ").as_deref(), Ok("  hi  "));
+        assert_eq!(clean("\thi\t").as_deref(), Ok("\thi\t"));
     }
 
     #[test]
@@ -162,10 +230,10 @@ mod tests {
         assert_eq!(clean("   "), Err(TextError::Empty));
     }
 
-    /// 每个控制字符都是按键：Esc 取消、Ctrl-C 杀进程、换行提交。一条都不能过。
+    /// Esc、Ctrl-C 和 C1 控制字符仍不可混在正文中。
     #[test]
     fn control_characters_are_refused() {
-        for raw in ["a\nb", "a\rb", "a\tb", "run\x1b[A", "\x03", "\x1b"] {
+        for raw in ["run\x1b[A", "\x03", "\x1b", "a\u{85}b"] {
             assert_eq!(clean(raw), Err(TextError::Control), "{raw:?}");
         }
     }
@@ -185,9 +253,9 @@ mod tests {
 
     #[test]
     fn keystrokes_submit_with_carriage_return() {
-        assert_eq!(keystrokes("hi"), "hi\r");
+        assert_eq!(text_keystrokes("hi", InputAction::Submit), "hi\r");
         // 不能是 `\r\n`：PTY 输入侧只认 CR，多一个 LF 会多提交一次空行。
-        assert!(!keystrokes("hi").ends_with("\r\n"));
+        assert!(!text_keystrokes("hi", InputAction::Submit).ends_with("\r\n"));
     }
 
     #[test]
@@ -225,8 +293,8 @@ mod tests {
             "Esc",
             "shift_tab",
             "ctrl+z",
-            "f1",
-            "home",
+            "f13",
+            "ctrl+home",
             "\x1b",
             "aa",
         ] {
@@ -243,24 +311,28 @@ mod tests {
                 "{name} 在 KEY_NAMES 里却映射不出来"
             );
         }
-        assert_eq!(KEY_NAMES.len(), 13);
+        assert_eq!(KEY_NAMES.len(), 44);
     }
 
-    /// 🔴 红线守卫：键通道写的那几个字节，正文通道一个都不许收。
-    /// 这条断言红了，说明「手机上发不出一句话之外的东西」这个证明已经不成立。
-    ///
-    /// 断言写成 `is_err` 而不是 `Err(Control)`：`\t` 与 `\r` 先被 `trim` 成空串，
-    /// 报的是 `Empty`。两种拒法都对——这里要守的是「收不下」，不是「报哪个错」。
     #[test]
-    fn text_channel_still_refuses_every_key_byte() {
-        for name in KEY_NAMES {
-            let bytes = key_bytes(name).expect("白名单里的名字都有字节");
-            if bytes.chars().any(char::is_control) {
-                assert!(
-                    clean(bytes).is_err(),
-                    "{name} 的字节能通过正文通道，两条通道混在一起了"
-                );
-            }
-        }
+    fn insert_keeps_spaces_and_never_submits() {
+        assert_eq!(clean_text(" "), Ok(" ".into()));
+        assert_eq!(clean_text(""), Err(TextError::Empty));
+        assert_eq!(text_keystrokes("hello", InputAction::Insert), "hello");
+    }
+
+    #[test]
+    fn multiline_is_normalized_preserved_and_bracketed() {
+        let text = clean("  a\r\n\tb\r").unwrap();
+        assert_eq!(text, "  a\n\tb\n");
+        assert!(needs_bracketed_paste(&text));
+        assert_eq!(
+            text_keystrokes(&text, InputAction::Insert),
+            "\x1b[200~  a\r\tb\r\x1b[201~"
+        );
+        assert_eq!(
+            text_keystrokes(&text, InputAction::Submit),
+            "\x1b[200~  a\r\tb\r\x1b[201~\r"
+        );
     }
 }

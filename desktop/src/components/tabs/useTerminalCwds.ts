@@ -6,6 +6,7 @@ import { useMobileInput } from "../../hooks/useMobileInput";
 import { useMobileKeys } from "../../hooks/useMobileKeys";
 import { useMobileTerminalFrame } from "../../hooks/useMobileTerminalFrame";
 import { useMobileWheel } from "../../hooks/useMobileWheel";
+import { useMobileDemand } from "../../hooks/useMobileDemand";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 
 /**
@@ -42,7 +43,8 @@ export function useTerminalCwds(
   }, [sessions]);
 
   const activeCwd = activeId ? (cwdBySession[activeId] ?? null) : null;
-  useMobileBridgeSessions(sessions, metaBySession, cwdBySession);
+  const mobile = useMobileDemand();
+  useMobileBridgeSessions(sessions, metaBySession, cwdBySession, mobile.enabled && mobile.sessions);
   // 手机审批的执行器：收到事件后用上面的实时状态核对，再交 mobile_execute 唯一执行点写键。
   useMobileApproval(sessions, metaBySession);
   // 手机发来的那句话：同一套核对，同样交 mobile_execute —— 但写的是用户正文。
@@ -53,6 +55,6 @@ export function useTerminalCwds(
   // 「等人回答」的标签不转发，所以这里把状态表也传下去。
   useMobileWheel(sessions, metaBySession);
   // 手机端「屏幕镜像」的采样器：把每个终端的当前一屏折成帧推给 Rust 的帧缓存。
-  useMobileTerminalFrame(sessions);
+  useMobileTerminalFrame(sessions, mobile.enabled ? mobile.terminalIds : []);
   return { onCwd, activeCwd, cwdBySession };
 }

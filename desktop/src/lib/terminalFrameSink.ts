@@ -41,11 +41,30 @@ const states = new Map<string, FrameState>();
 const skips = new Map<string, number>();
 /** 在途的补采定时器：同一会话连续滚动时，新的把旧的顶掉。 */
 const bursts = new Map<string, Array<ReturnType<typeof setTimeout>>>();
+const generations = new Map<string, number>();
+const sampledBy = new WeakMap<FrameUpdate, { sessionId: string; generation: number }>();
+let reports: Promise<unknown> = Promise.resolve();
+let revision = 0;
+let retained: ReadonlySet<string> | null = null;
+let burstReporting = false;
+const pendingBursts = new Map<string, string>();
 
 /** 一条待上报的帧。`id` 是手机会话 id（= 标签的 `tabId`），不是 SSH `sessionId`。 */
 export interface FramePayload {
   id: string;
+  sshSessionId?: string;
   update: FrameUpdate;
+}
+
+export interface FrameSession {
+  id: string;
+  sshSessionId: string;
+  hasHistory?: boolean;
+}
+
+function invalidate(sessionId: string): void {
+  states.delete(sessionId);
+  generations.set(sessionId, (generations.get(sessionId) ?? 0) + 1);
 }
 
 /**
@@ -54,6 +73,7 @@ export interface FramePayload {
  * 无论有没有变化都会保存基线——不保存的话下一次会把整屏都算成「变了」。
  */
 export function sampleSession(sessionId: string): FrameUpdate | null {
+  if (retained && !retained.has(sessionId)) return null;
   const term = getTerminal(sessionId);
   if (!term) return null;
 
@@ -82,6 +102,7 @@ export function sampleSession(sessionId: string): FrameUpdate | null {
     states.get(sessionId) ?? null
   );
   states.set(sessionId, sampled.state);
+  if (sampled.update) sampledBy.set(sampled.update, { sessionId, generation: generations.get(sessionId) ?? 0 });
   return sampled.update;
 }
 
@@ -90,9 +111,61 @@ export function sampleSession(sessionId: string): FrameUpdate | null {
  *
  * 失败不在这里吞：调用方要区分「静默重试」与「该降频」，`catch` 交给它。
  */
-export function reportFrames(frames: FramePayload[]): Promise<boolean> {
-  // 手机用 `tabId` 指认会话（`/api/sessions/{id}` 用的是同一个 id），不是 sessionId。
-  return invoke<boolean>("mobile_terminal_frames_report", { frames });
+export function reportFrames(
+  frames: FramePayload[],
+  sessions: FrameSession[] = [],
+  onResync?: (sessionIds: string[], historySessionIds?: string[]) => void,
+): Promise<boolean> {
+  const started = revision;
+  const identityById = new Map(sessions.map((session) => [session.id, session]));
+  for (const frame of frames) {
+    const sshSessionId = frame.sshSessionId ?? sampledBy.get(frame.update)?.sessionId;
+    if (sshSessionId) identityById.set(frame.id, { ...identityById.get(frame.id), id: frame.id, sshSessionId });
+  }
+  const identities = [...identityById.values()];
+  const reset = (ids?: string[], notify = true) => {
+    const affected = identities.filter((session) => !ids || ids.includes(session.id));
+    for (const session of affected) invalidate(session.sshSessionId);
+    if (notify) onResync?.(affected.map((session) => session.sshSessionId), affected.filter((session) => session.hasHistory).map((session) => session.sshSessionId));
+  };
+  // 补采和固定拍点共用串行出口；前一帧失败后，排队中的旧增量必须重采整屏。
+  const send = async () => {
+    if (started !== revision) return false;
+    const outgoing: FramePayload[] = [];
+    for (const frame of frames) {
+      const meta = sampledBy.get(frame.update);
+      const sessionId = frame.sshSessionId ?? meta?.sessionId;
+      if (sessionId && retained && !retained.has(sessionId)) continue;
+      let update = frame.update;
+      if (meta && meta.generation !== (generations.get(meta.sessionId) ?? 0)) {
+        invalidate(meta.sessionId);
+        const fresh = sampleSession(meta.sessionId);
+        if (!fresh) continue;
+        update = fresh;
+      }
+      outgoing.push({ ...frame, ...(sessionId ? { sshSessionId: sessionId } : {}), update });
+    }
+    try {
+      const response = await invoke<boolean | { active: boolean; resync: string[]; historyResync?: string[] }>(
+        "mobile_terminal_frames_report",
+        { frames: outgoing, ...(sessions.length ? { sessions } : {}) },
+      );
+      if (started !== revision) return false;
+      const active = typeof response === "boolean" ? response : response.active;
+      if (!active) reset(undefined, false);
+      else if (typeof response !== "boolean") {
+        reset(response.resync);
+        onResync?.([], (response.historyResync ?? []).map((id) => identities.find((session) => session.id === id)?.sshSessionId).filter((id): id is string => !!id));
+      }
+      return active;
+    } catch (error) {
+      if (started === revision) reset();
+      throw error;
+    }
+  };
+  const result = reports.then(send);
+  reports = result.catch(() => {});
+  return result;
 }
 
 /**
@@ -102,17 +175,33 @@ export function reportFrames(frames: FramePayload[]): Promise<boolean> {
  */
 export function sampleBurst(sessionId: string, tabId: string): void {
   cancelBurst(sessionId);
-  const run = () => {
-    const update = sampleSession(sessionId);
-    if (!update) return;
-    void reportFrames([{ id: tabId, update }]).catch(() => {
-      /* 手机没开 / 窗口正在关：下一拍还会再试，不必打扰用户。 */
-    });
-  };
+  if (retained && !retained.has(sessionId)) return;
   bursts.set(
     sessionId,
-    WHEEL_BURST_MS.map((ms) => setTimeout(run, ms))
+    WHEEL_BURST_MS.map((ms) => setTimeout(() => sendBurst(sessionId, tabId), ms))
   );
+}
+
+function sendBurst(sessionId: string, tabId: string): void {
+  if (retained && !retained.has(sessionId)) return;
+  if (burstReporting) {
+    // 慢 IPC 时每个会话只记一次待补采，发送前再读最新屏幕。
+    pendingBursts.set(sessionId, tabId);
+    return;
+  }
+  const update = sampleSession(sessionId);
+  if (!update) return;
+  const started = revision;
+  burstReporting = true;
+  void reportFrames([{ id: tabId, sshSessionId: sessionId, update }])
+    .catch(() => { /* 下一拍重新采样，不打扰桌面用户。 */ })
+    .finally(() => {
+      if (started !== revision) return;
+      burstReporting = false;
+      const pending = [...pendingBursts];
+      pendingBursts.clear();
+      for (const [id, tab] of pending) sendBurst(id, tab);
+    });
 }
 
 /** 取消一个会话在途的补采（标签关掉、重连换 sessionId 时用）。 */
@@ -125,13 +214,15 @@ export function cancelBurst(sessionId: string): void {
 
 /** 丢掉一个会话的基线：标签关闭、重连换了 sessionId 时调用，避免长开的工作区攒成泄漏。 */
 function forgetSession(sessionId: string): void {
-  states.delete(sessionId);
+  invalidate(sessionId);
   skips.delete(sessionId);
   cancelBurst(sessionId);
+  pendingBursts.delete(sessionId);
 }
 
 /** 只保留这几个会话的基线（其余全丢）。每拍对账一次，标签关了不会留下悬空项。 */
 export function retainSessions(live: ReadonlySet<string>): void {
+  retained = live;
   for (const key of [...new Set([...states.keys(), ...skips.keys(), ...bursts.keys()])]) {
     if (!live.has(key)) forgetSession(key);
   }
@@ -139,7 +230,13 @@ export function retainSessions(live: ReadonlySet<string>): void {
 
 /** 全部清空（hook 卸载）。补采定时器一并收掉，否则卸载后还会去 invoke。 */
 export function clearFrameSink(): void {
+  revision += 1;
+  reports = Promise.resolve();
+  retained = null;
+  burstReporting = false;
+  pendingBursts.clear();
   for (const sessionId of [...bursts.keys()]) cancelBurst(sessionId);
   states.clear();
   skips.clear();
+  generations.clear();
 }

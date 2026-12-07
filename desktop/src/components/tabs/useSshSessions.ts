@@ -8,8 +8,6 @@ import type { SshOneTimeCredentials } from "../../lib/sshConnectionForm";
 import { sessionLimitMessage } from "../../lib/terminalWorkspace";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import { useTabCloseUndo } from "./useTabCloseUndo";
-
-
 /** 新建会话的初始 PTY 尺寸；终端挂载后会立即用真实尺寸 resize 一次。 */
 const INITIAL_ROWS = 30;
 const INITIAL_COLS = 100;
@@ -281,6 +279,7 @@ export function useSshSessions() {
   );
 
   return {
+    currentSessions: () => sessionsRef.current,
     sessions,
     retainedSessions,
     activeId,

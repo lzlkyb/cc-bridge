@@ -9,8 +9,8 @@ import { currentMobileStatus } from "./mobileExecutionState";
  * 手机 `POST /api/sessions/:id/approval` → Rust 登记并发下面这个事件 → 这里**用此刻的
  * 实时状态**核对（事件本身不携带可信状态，Rust 的快照可能是 300 毫秒前的）→ 交给 `mobile_execute` 写键并回话。
  *
- * 按键口径在真实 Claude Code 2.1.331 上验证过（见 `mobile/approval.rs` 文件头）：
- * 回车 = 选默认的 `1. Yes`（允许），Esc = 取消（拒绝）。
+ * 回车 = 确认当前高亮选项，Esc = 取消。当前协议无法声明「仅允许一次」；
+ * 高亮可能已被桌面或手机按键改变，不能把回车描述成固定选择默认项。
  */
 
 /** Rust 发来「手机点了审批」的事件名（`mobile::EVENT_APPROVAL`）。 */

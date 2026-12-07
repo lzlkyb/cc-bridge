@@ -33,6 +33,8 @@ const MAX_FRAMES: usize = 32;
 pub struct FrameReport {
     /// 标签 id（= 手机侧的会话 id），不是 SSH 的 sessionId。
     pub id: String,
+    #[serde(default)]
+    pub ssh_session_id: Option<String>,
     pub update: FrameUpdateIn,
 }
 
@@ -61,6 +63,7 @@ pub struct FrameUpdateIn {
 }
 
 struct Screen {
+    epoch: String,
     /// 已经积累到第几帧。每次上报 +1。
     seq: u64,
     cols: u16,
@@ -103,10 +106,28 @@ impl Frames {
     /// 返回 `true` 表示这是**这个标签的第一帧**（之前没有它的缓存）。调用方据此打一条日志：
     /// 每个标签只在第一次出现时记一笔，不会每 500 毫秒刷屏。
     pub fn apply(&self, report: FrameReport) -> bool {
-        let FrameReport { id, update } = report;
+        self.apply_checked(report).unwrap_or(false)
+    }
+
+    /// 没有整屏基线时拒绝局部增量，让生产者重新采整屏，不能把缺行的屏冒充完整屏。
+    pub fn apply_checked(&self, report: FrameReport) -> Option<bool> {
+        let FrameReport { id, update, .. } = report;
         let mut guard = self.lock();
         // 顺手清掉过期的：标签都关了还留着人家屏幕内容，既没用也不该留。
         guard.retain(|_, screen| screen.updated.elapsed() < STALE_AFTER);
+        let replaces = guard.get(&id).is_none_or(|screen| {
+            update.full
+                || (update.cols != 0
+                    && update.rows != 0
+                    && (screen.cols != update.cols || screen.rows != update.rows))
+        });
+        if replaces
+            && (update.cols == 0
+                || update.rows == 0
+                || (0..update.rows).any(|y| !update.lines.contains_key(&y)))
+        {
+            return None;
+        }
         if guard.len() >= MAX_FRAMES && !guard.contains_key(&id) {
             // 满了就丢掉最久没更新的那个，给新会话让位。
             if let Some(oldest) = guard
@@ -158,13 +179,14 @@ impl Frames {
                     screen.cursor = update.cursor;
                 }
                 screen.updated = Instant::now();
-                false
+                Some(false)
             }
             None => {
                 let rows = update.rows;
                 guard.insert(
                     id,
                     Screen {
+                        epoch: uuid::Uuid::new_v4().to_string(),
                         seq: 1,
                         cols: update.cols,
                         rows,
@@ -178,7 +200,7 @@ impl Frames {
                         updated: Instant::now(),
                     },
                 );
-                true
+                Some(true)
             }
         }
     }
@@ -189,6 +211,10 @@ impl Frames {
     /// - 只落后一帧且那一帧是增量 → 发增量；
     /// - 其余（落后更多、尺寸变过、第一次）→ 发整屏。
     pub fn read(&self, id: &str, since: Option<u64>) -> ReadResult {
+        self.read_with_epoch(id, since, None)
+    }
+
+    pub fn read_with_epoch(&self, id: &str, since: Option<u64>, epoch: Option<&str>) -> ReadResult {
         let mut guard = self.lock();
         let Some(screen) = guard.get(id) else {
             return ReadResult::NotFound;
@@ -197,10 +223,12 @@ impl Frames {
             guard.remove(id);
             return ReadResult::NotFound;
         }
-        if since == Some(screen.seq) {
+        let same_epoch = epoch.is_none_or(|epoch| epoch == screen.epoch);
+        if same_epoch && since == Some(screen.seq) {
             return ReadResult::Unchanged { seq: screen.seq };
         }
-        let delta = since.is_some_and(|s| s.wrapping_add(1) == screen.seq) && !screen.whole;
+        let delta =
+            same_epoch && since.is_some_and(|s| s.wrapping_add(1) == screen.seq) && !screen.whole;
         // 行数最多几十，线性查找比排序再二分简单，也不用依赖前端给的顺序。
         let lines: BTreeMap<u16, Value> = screen
             .lines
@@ -212,6 +240,7 @@ impl Frames {
             seq: screen.seq,
             body: json!({
                 "seq": screen.seq,
+                "epoch": screen.epoch,
                 "full": !delta,
                 "cols": screen.cols,
                 "rows": screen.rows,
@@ -227,6 +256,23 @@ impl Frames {
     /// 丢掉一个标签的帧（标签关掉时叫一下，不用等它自己过期）。
     pub fn forget(&self, id: &str) {
         self.lock().remove(id);
+    }
+
+    /// 心跳只延长尚未过期的基线；已过期的必须由整屏重新建立。
+    pub fn touch(&self, id: &str) -> bool {
+        let mut guard = self.lock();
+        if let Some(screen) = guard.get_mut(id) {
+            if screen.updated.elapsed() < STALE_AFTER {
+                screen.updated = Instant::now();
+                return true;
+            }
+        }
+        guard.remove(id);
+        false
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
     }
 
     /// 现在缓存了几个会话。单测与诊断用。
@@ -247,7 +293,7 @@ mod tests {
 
     /// 造一份前端上报。`lines` 是 `{ "行号": spans }`。
     fn report(id: &str, changed: &[u16], rows: u16, lines: Value, full: bool) -> FrameReport {
-        let parsed: FrameUpdateIn = serde_json::from_value(json!({
+        let mut parsed: FrameUpdateIn = serde_json::from_value(json!({
             "full": full,
             "cols": 10,
             "rows": rows,
@@ -258,8 +304,14 @@ mod tests {
             "cursor": { "x": 0, "y": 0, "visible": true },
         }))
         .expect("update");
+        if full {
+            for y in 0..rows {
+                parsed.lines.entry(y).or_insert_with(|| json!([]));
+            }
+        }
         FrameReport {
             id: id.to_string(),
+            ssh_session_id: None,
             update: parsed,
         }
     }
@@ -282,6 +334,49 @@ mod tests {
         assert_eq!(body["rows"], 2);
         // 第一帧即使前端说 `full: false`，对手机也必须是整屏：它手里什么都没有。
         assert_eq!(body["changed"], json!([0, 1]));
+    }
+
+    #[test]
+    fn expired_baseline_rejects_partial_delta_and_recovers_with_new_epoch() {
+        let frames = Frames::new();
+        frames.apply(report("t1", &[0], 2, json!({ "0": [["a"]] }), true));
+        let ReadResult::Frame { body: old, .. } = frames.read("t1", None) else {
+            panic!()
+        };
+        frames.lock().get_mut("t1").unwrap().updated = Instant::now() - STALE_AFTER;
+        assert_eq!(
+            frames.apply_checked(report("t1", &[1], 2, json!({"1": []}), false)),
+            None
+        );
+        assert_eq!(frames.read("t1", None), ReadResult::NotFound);
+        frames.apply(report("t1", &[0], 2, json!({"0": [["b"]]}), true));
+        let ReadResult::Frame { body, .. } =
+            frames.read_with_epoch("t1", Some(1), old["epoch"].as_str())
+        else {
+            panic!("旧代次不能返回 unchanged")
+        };
+        assert_ne!(body["epoch"], old["epoch"]);
+        assert_eq!(body["full"], true);
+        assert_eq!(body["lines"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn foreign_epoch_never_receives_delta_and_live_heartbeat_keeps_baseline() {
+        let frames = Frames::new();
+        frames.apply(report("t1", &[0], 1, json!({"0": []}), true));
+        frames.apply(report("t1", &[0], 1, json!({"0": [["new"]]}), false));
+        let ReadResult::Frame { body, .. } = frames.read_with_epoch("t1", Some(1), Some("old"))
+        else {
+            panic!()
+        };
+        assert_eq!(body["full"], true);
+        frames.lock().get_mut("t1").unwrap().updated =
+            Instant::now() - STALE_AFTER + Duration::from_secs(1);
+        assert!(frames.touch("t1"));
+        assert_eq!(
+            frames.read_with_epoch("t1", Some(2), body["epoch"].as_str()),
+            ReadResult::Unchanged { seq: 2 }
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //!
 //! 表有硬上限：换源扫描时（每次一个新 IP）没上限就会无界增长。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -15,7 +16,8 @@ const MAX_KEYS: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    hits: DashMap<String, Vec<Instant>>,
+    hits: DashMap<String, Vec<(Instant, u64)>>,
+    next_ticket: AtomicU64,
 }
 
 impl RateLimiter {
@@ -25,17 +27,29 @@ impl RateLimiter {
 
     /// 记一次命中并判定：窗口内已满 `limit` 次 → `false`（调用方回 429，这次不计数）。
     pub fn allow(&self, key: &str, limit: usize, window: Duration) -> bool {
+        self.reserve(key, limit, window).is_some()
+    }
+
+    /// 鉴权先占位再查库；有效的高频写入可退还自己这张票，失败尝试不能退款。
+    pub fn reserve(&self, key: &str, limit: usize, window: Duration) -> Option<u64> {
         let now = Instant::now();
         self.sweep_if_crowded(now, window);
         // entry API 持有的是分片锁：同一 key 的并发请求在这里串行化，
         // 「清理过期 → 计数 → 追加」是原子的，两个并发请求不会都看到 len == limit-1。
         let mut entry = self.hits.entry(key.to_owned()).or_default();
-        entry.retain(|t| now.duration_since(*t) < window);
+        entry.retain(|(t, _)| now.duration_since(*t) < window);
         if entry.len() >= limit {
-            return false;
+            return None;
         }
-        entry.push(now);
-        true
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        entry.push((now, ticket));
+        Some(ticket)
+    }
+
+    pub fn refund(&self, key: &str, ticket: u64) {
+        if let Some(mut entry) = self.hits.get_mut(key) {
+            entry.retain(|(_, id)| *id != ticket);
+        }
     }
 
     /// 两级清扫（写法同 `BanRegistry::gc`）：先丢本次窗口之外的过期条目——那是真垃圾；
@@ -46,8 +60,10 @@ impl RateLimiter {
         if self.hits.len() <= MAX_KEYS {
             return;
         }
-        self.hits
-            .retain(|_, v| v.last().is_some_and(|t| now.duration_since(*t) < window));
+        self.hits.retain(|_, v| {
+            v.last()
+                .is_some_and(|(t, _)| now.duration_since(*t) < window)
+        });
         if self.hits.len() > MAX_KEYS {
             log::warn!("[mobile] 限流表超过 {MAX_KEYS} 个来源且都仍在窗口内，已整表清空");
             self.hits.clear();
@@ -79,6 +95,20 @@ mod tests {
         assert!(!l.allow("api:a", 1, w));
         assert!(l.allow("api:b", 1, w), "另一个来源不受影响");
         assert!(l.allow("pair:a", 1, w), "同一来源的另一个用途不受影响");
+    }
+
+    #[test]
+    fn refund_only_removes_the_exact_reserved_request() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        let valid = limiter.reserve("auth:ip", 2, window).unwrap();
+        let invalid = limiter.reserve("auth:ip", 2, window).unwrap();
+        limiter.refund("auth:ip", valid);
+        assert_eq!(limiter.hits.get("auth:ip").unwrap()[0].1, invalid);
+        limiter.refund("auth:ip", valid);
+        assert_eq!(limiter.hits.get("auth:ip").unwrap().len(), 1);
+        assert!(limiter.allow("auth:ip", 2, window));
+        assert!(!limiter.allow("auth:ip", 2, window));
     }
 
     #[test]

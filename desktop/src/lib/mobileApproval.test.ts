@@ -30,7 +30,7 @@ const tab = (extra: Partial<SshSessionRef> = {}): SshSessionRef => ({
   ...extra,
 });
 
-it("允许发回车、拒绝发 Esc（真实 Claude Code 上验证过的口径）", () => {
+it("确认当前选项发回车、取消发 Esc，不猜测菜单位置", () => {
   expect(approvalKey("allow")).toBe("\r");
   expect(approvalKey("deny")).toBe("\x1b");
 });

@@ -47,9 +47,9 @@ function serveQr(args: { force: boolean; lanUrl?: string }): MobileQrInfo {
     expiresAtMs: Date.now() + 60_000,
   };
 }
-const render = (status: MobileStatus) =>
+const render = (status: MobileStatus, active = true) =>
   act(async () => {
-    root.render(<QrPairBlock status={status} />);
+    root.render(<QrPairBlock status={status} active={active} />);
   });
 const flush = () =>
   act(async () => {
@@ -64,6 +64,7 @@ const text = () => host.textContent ?? "";
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
   issued = [];
   failNext = false;
   h.invoke.mockReset();
@@ -78,6 +79,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -87,17 +89,17 @@ it("打开即出一张码，倒计时按服务端给的有效期走，到点自�
   await flush();
   expect(issued).toEqual([{ force: false, lanUrl: undefined }]);
   expect(host.querySelector("svg.mb-qr-svg path")?.getAttribute("d")).toContain("M4 4h7v1h-7z");
-  expect(text()).toContain("60 秒后过期");
+  expect(text()).toContain("60 秒后更新");
 
   await advance(10_000);
-  expect(text()).toContain("50 秒后过期");
+  expect(text()).toContain("50 秒后更新");
   expect(issued).toHaveLength(1);
 
   // 60 秒一到自己换一张，不用人点刷新。
   await advance(50_000);
   expect(issued).toHaveLength(2);
   expect(issued[1]).toEqual({ force: true, lanUrl: undefined });
-  expect(text()).toContain("60 秒后过期");
+  expect(text()).toContain("60 秒后更新");
 });
 
 it("有新设备配对成功时立刻换码——那张码已经用掉了", async () => {
@@ -176,5 +178,66 @@ it("出码失败时说明原因并可重试；重试成功后恢复倒计时", a
   });
   await flush();
   expect(issued).toHaveLength(2);
-  expect(text()).toContain("秒后过期");
+  expect(text()).toContain("秒后更新");
+});
+
+const visibility = async (hidden: boolean) => act(async () => {
+  vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+  document.dispatchEvent(new Event("visibilitychange"));
+});
+
+it("后台不计时续码，恢复时读取有效二维码", async () => {
+  await render(ready);
+  expect(issued).toHaveLength(1);
+  await visibility(true);
+  expect(vi.getTimerCount()).toBe(0);
+  await advance(120_000);
+  expect(issued).toHaveLength(1);
+  await visibility(false);
+  expect(issued).toHaveLength(2);
+  expect(text()).toContain("60 秒后更新");
+  expect(vi.getTimerCount()).toBe(1);
+});
+
+it("退出态立即停计时，关闭后不会继续自动续码", async () => {
+  await render(ready);
+  await render(ready, false);
+  expect(vi.getTimerCount()).toBe(0);
+  await advance(120_000);
+  expect(issued).toHaveLength(1);
+});
+
+it("可见时续码失败只请求一次，等待显式重试", async () => {
+  await render(ready);
+  failNext = true;
+  await advance(60_000);
+  expect(issued).toHaveLength(2);
+  expect(text()).toContain("手机连接没有开启");
+  await advance(120_000);
+  expect(issued).toHaveLength(2);
+});
+
+it("出码途中切换地址时不并发请求，也不会丢掉最后选中的网卡", async () => {
+  let finish: ((value: MobileQrInfo) => void) | undefined;
+  h.invoke.mockImplementationOnce(() => new Promise<MobileQrInfo>((resolve) => { finish = resolve; }));
+  await render({ ...ready, lan: { ...ready.lan!, urls: [LAN_A, LAN_B] } });
+  const select = host.querySelector<HTMLSelectElement>("label.mb-qr-address select")!;
+  await act(async () => { select.value = LAN_B; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(h.invoke).toHaveBeenCalledTimes(1);
+  await act(async () => { finish!({ url: LAN_A + '/pair/#code=old', kind: 'lan', expiresAtMs: Date.now() + 60_000 }); });
+  expect(h.invoke).toHaveBeenCalledTimes(2);
+  expect(issued).toEqual([{ force: true, lanUrl: LAN_B }]);
+  expect(text()).toContain("60 秒后更新");
+});
+
+it("出码尚未返回就卸载时，已排队的换码不会在后台继续执行", async () => {
+  let finish: ((value: MobileQrInfo) => void) | undefined;
+  h.invoke.mockImplementationOnce(() => new Promise<MobileQrInfo>((resolve) => { finish = resolve; }));
+  await render({ ...ready, lan: { ...ready.lan!, urls: [LAN_A, LAN_B] } });
+  const select = host.querySelector<HTMLSelectElement>("label.mb-qr-address select")!;
+  await act(async () => { select.value = LAN_B; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await act(async () => root.render(null));
+  await act(async () => { finish!({ url: LAN_A + '/pair/#code=old', kind: 'lan', expiresAtMs: Date.now() + 60_000 }); });
+  expect(h.invoke).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
 });
