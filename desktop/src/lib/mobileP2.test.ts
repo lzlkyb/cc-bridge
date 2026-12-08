@@ -184,6 +184,17 @@ describe("P2 activity navigation", () => {
     await p.receive(activity(0)); await p.receive(activity(1, [event(1, "approval", "已处理审批")])); p.tool.open(); p.row("已处理审批").click(); await flush();
     expect(p.env.openApproval).not.toHaveBeenCalled(); expect(p.env.openSession).toHaveBeenCalledWith("t1");
   });
+  it("waits for overlay dismissal before navigating and rechecks the target", async () => {
+    const p = phone(); let enter!: () => void;
+    Object.assign(p.env, { dismissOverlay: vi.fn((_all: boolean, after: () => void) => { enter = after; }) });
+    await p.receive(activity(0)); await p.receive(activity(1, [event(1, "approval", "延后导航")]));
+    p.tool.open(); p.row("延后导航").click(); await flush();
+    expect(p.env.openApproval).not.toHaveBeenCalled(); expect(p.document.querySelector("dialog")).toBeNull();
+    p.state.sessions[0].agent.state = "working"; enter();
+    expect(p.env.openApproval).not.toHaveBeenCalled(); expect(p.env.openSession).toHaveBeenCalledWith("t1");
+    p.env.openSession.mockClear(); p.state.token = ""; enter();
+    expect(p.env.openSession).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
   it("does not navigate offline or to a deleted session", async () => {
     const p = phone(); await p.receive(activity(0)); await p.receive(activity(1, [event(1, "completed", "会话入口")]));
     p.tool.open(); p.state.offline = true; p.row("会话入口").click(); await flush();
@@ -313,9 +324,10 @@ describe("P2 notification worker contract", () => {
     expect(foreign.focus).not.toHaveBeenCalled(); expect(unrelated.focus).not.toHaveBeenCalled(); expect(w.clients.openWindow).not.toHaveBeenCalled();
     expect(JSON.stringify(phone.postMessage.mock.calls)).not.toContain("secret");
   });
-  it("opens the plain phone root when no paired page exists", async () => {
+  it("preserves only the destination when no paired page exists", async () => {
     const w = worker(); w.clients.matchAll.mockResolvedValue([w.client("https://attacker.example/"), w.client("https://bridge.example/settings")]);
-    await w.click({ sessionId: "t1", token: "secret" }); expect(w.clients.openWindow).toHaveBeenCalledWith("/");
+    await w.click({ sessionId: "t1", token: "secret" }); expect(w.clients.openWindow).toHaveBeenCalledWith("/#session=t1");
+    expect(JSON.stringify(w.clients.openWindow.mock.calls)).not.toContain("secret");
   });
   it.each([undefined, {}, { sessionId: 12 }])("ignores notification navigation without a string session id: %j", async data => {
     const w = worker(), close = await w.click(data); expect(close).toHaveBeenCalledTimes(1);

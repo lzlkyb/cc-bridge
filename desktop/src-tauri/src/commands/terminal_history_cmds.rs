@@ -230,32 +230,6 @@ pub(crate) fn is_history_denied(err: &str) -> bool {
     err.contains(DENIED_MARKER)
 }
 
-/// 这台机器上最近在写的那份会话记录，不看工作目录。
-///
-/// 手机侧在**远端 shell 不发 OSC 7**（bash / zsh 默认都不发，实测公司那台就没有）时用它兜底：
-/// 那时前端拿不到工作目录，按目录定位就永远读不到东西。代价是同一台机器的多个终端会看到
-/// 同一份（最近写的那个）——比「什么都没有」好，而且只在这条路走不通时才用。
-pub(crate) async fn newest_remote_any(
-    sess: &RusshFileSession,
-) -> Result<Option<HistoryFile>, String> {
-    // discover_remote 已按修改时间倒序。
-    let (files, failed, capped) = discover_remote(sess).await?;
-    if let Some(file) = files.into_iter().next() {
-        return Ok(Some(file));
-    }
-    // 🔴 空结果有两种，以前被合成一种：真的没有记录，与「目录列得出来、里面读不进去」。
-    // 后者是 Claude Code 以服务账号运行、`projects/` 700 的机器（`group` 只有穿过权限）——
-    // 那时每个项目目录 `read_dir` 都失败，被 `discover_remote` 记进 `failed` 后丢掉，
-    // 上层只看到「最近修改的那份」为空，于是报成「没有会话记录」，用户以为功能坏了。
-    // 现在把这种情况说清楚，手机页才能提示「这台机器不允许读取」而不是「还没有记录」。
-    if failed > 0 && !capped {
-        return Err(format!(
-            "这台机器上的 Claude Code {DENIED_MARKER}（{failed} 个目录读不进去）"
-        ));
-    }
-    Ok(None)
-}
-
 /// 远端 `~/.claude/sessions` 的真实路径。老版本 Claude Code 不写这个目录，那时为 `None`。
 ///
 /// 这里是 Claude Code 自己的**活跃会话注册表**：进程在 ⇒ `<pid>.json` 在，进程退 ⇒ 文件被删。

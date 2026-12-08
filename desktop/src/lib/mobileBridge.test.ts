@@ -384,8 +384,8 @@ describe("手机页纯逻辑 core.js", () => {
 
   describe("给用户看的文字", () => {
     it("权限名", () => {
-      expect(CCB.permissionLabel("approve")).toBe("查看记录 + 审批");
-      expect(CCB.permissionLabel("read")).toBe("仅查看记录");
+      expect(CCB.permissionLabel("approve")).toBe("终端控制与文件上传");
+      expect(CCB.permissionLabel("read")).toBe("只读：终端、记录与文件");
     });
 
     it("相对时间：刚刚 / 分钟 / 小时 / 天；读不懂的时间返回空串", () => {
@@ -696,8 +696,8 @@ describe("手机连接的状态文案", () => {
     expect(relativeTime(now - 2 * 86_400_000, now)).toBe("2 天前活跃");
     expect(relativeTime(null, now)).toBe("从未使用");
     expect(relativeTime(NaN, now)).toBe("从未使用");
-    expect(permissionLabel("approve")).toBe("查看记录 + 审批");
-    expect(permissionLabel("read")).toBe("仅查看记录");
+    expect(permissionLabel("approve")).toBe("终端控制与文件上传");
+    expect(permissionLabel("read")).toBe("只读：终端、记录与文件");
     expect(permissionLabel("other")).toBe("other");
     expect(firewallLabel("blocked")).toContain("未放行");
     expect(firewallLabel("unknown")).toBe("无法确认");

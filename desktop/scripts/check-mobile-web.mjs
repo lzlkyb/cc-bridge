@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkTabletWeb } from './check-tablet-web.mjs';
+import { checkMobileRecovery } from './check-mobile-recovery.mjs';
 
 // Only this review harness supplies fixtures. The HTML/CSS/core/app under test are production sources.
 const desktop = fileURLToPath(new URL('../', import.meta.url));
@@ -170,7 +171,7 @@ if (process.argv.includes('--serve')) {
     await page.locator(scenario === 'pair' || scenario === 'expired' ? '.confirm-page' : ['revoked','unreachable'].includes(scenario) ? '.state-screen' : '.session-list').waitFor();
   };
   const click = name=>page.getByRole('button',{name,exact:true}).click();
-  const session = ()=>page.locator('button.session').first().click();
+  const session = async ()=>{await page.locator('button.session').first().click();await page.locator('.conversation').waitFor();};
   const approval = ()=>click('查看待审批操作');
   const capture = name=>page.screenshot({path:path.join(output,name+'.png')});
   const fit = async name=>{
@@ -197,6 +198,9 @@ if (process.argv.includes('--serve')) {
     if(result.outside.length || result.scroll.length || result.clipped.length || result.details.length || !result.body || !result.width || !result.content)fitIssues.push({name,viewport:page.viewportSize(),...result});
   };
   try {
+    if(process.argv.includes('--recovery-only')) {
+      await checkMobileRecovery({page,open,click,settle,fit,capture,checks});
+    } else {
     if(!process.argv.includes('--appearance-only') && !process.argv.includes('--tablet-only')) {
     await open('pair');
     assert.equal(await page.getByAltText('CC Bridge',{exact:true}).getAttribute('src'),icon);
@@ -494,7 +498,8 @@ if (process.argv.includes('--serve')) {
     await open('idle');await page.locator('button.session').nth(1).click();await draft.fill('cat');
     await click('更多会话操作');await click('查看文件');await click('目录：logs');
     assert.equal(await page.getByRole('textbox',{name:'远端目录',exact:true}).inputValue(),'/workspace/nc/logs');
-    await click('上级目录');await page.getByLabel('上传文件或图片',{exact:true}).setInputFiles({name:'phone.png',mimeType:'image/png',buffer:Buffer.from([0,255,7,42])});
+    await click('上级目录');await page.waitForFunction(()=>document.querySelector('[aria-label="远端目录"]').value==='/workspace/nc' && !document.querySelector('.p1-upload').disabled);
+    await page.getByLabel('上传文件或图片',{exact:true}).setInputFiles({name:'phone.png',mimeType:'image/png',buffer:Buffer.from([0,255,7,42])});
     await page.waitForFunction(()=>window.ccbFixture.uploads.length===1);
     assert.deepEqual(await page.evaluate(()=>window.ccbFixture.uploads[0]),{path:'/workspace/nc/phone.png',type:'image/png',bytes:[0,255,7,42]});
     await click("文件：a' b.txt");await click('预览文本');await page.getByLabel('文本文件预览',{exact:true}).waitFor();
@@ -684,6 +689,8 @@ if (process.argv.includes('--serve')) {
     });
     assert.equal(workerState.scriptURL,base+'mobile-notifications-sw.js');assert.equal(workerState.scope,base);await workerPage.close();
     checks.push('P2真实service worker在生产CSP与JS路由下注册并激活，无系统通知权限申请');
+    }
+    await checkMobileRecovery({page,open,click,settle,fit,capture,checks});
     }
     assert.deepEqual(errors,[],'browser script errors');assert.deepEqual(requests,[],'unexpected external requests');
     assert.deepEqual(fitIssues,[],'layout bounds or scroll ownership errors');

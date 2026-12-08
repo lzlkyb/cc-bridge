@@ -265,8 +265,8 @@ export function deviceActivity(device: MobileDevice, now: number): string {
 }
 
 export function permissionLabel(permission: string): string {
-  if (permission === "approve") return "查看记录 + 审批";
-  if (permission === "read") return "仅查看记录";
+  if (permission === "approve") return "终端控制与文件上传";
+  if (permission === "read") return "只读：终端、记录与文件";
   return permission;
 }
 

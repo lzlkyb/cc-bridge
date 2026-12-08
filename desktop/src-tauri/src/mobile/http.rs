@@ -44,8 +44,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const HEALTH_PER_SEC: usize = 10;
 /// 每个来源每分钟的配对相关请求数（查信息 + 提交配对共用一个桶）。
 const PAIR_PER_MIN: usize = 20;
-/// 每个来源每分钟带令牌的请求数；手机 5 秒一轮状态，余量给页面切换。
-const API_PER_MIN: usize = 120;
+/// 已验证设备的非键盘请求预算：容纳双标签页轮询与滚轮，设备之间不争额度。
+const API_PER_MIN: usize = 600;
+/// 来源总包络在查库前生效；有效令牌也不能绕过来源的滥用上限。
+const TRAFFIC_PER_MIN: usize = 6000;
 /// 每个来源每分钟的鉴权尝试数——在查库**之前**限，别让人拿乱造的令牌刷数据库。
 const AUTH_PER_MIN: usize = 240;
 /// 每台设备每分钟能往终端里发几句话。人打字一条条发，30 已经是「不太可能是手打」的量；
@@ -90,8 +92,8 @@ fn pair_key(ip: IpAddr) -> String {
     format!("pair:{ip}")
 }
 
-fn api_key(ip: IpAddr) -> String {
-    format!("api:{ip}")
+fn api_key(device_id: &str) -> String {
+    format!("api:{device_id}")
 }
 
 fn entry_name(entry: Entry) -> &'static str {
@@ -303,6 +305,13 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
                 return Err(unauthorized());
             }
             let limiter = state.mobile.limiter();
+            if !limiter.allow(
+                &format!("traffic:{}", ctx.ip),
+                TRAFFIC_PER_MIN,
+                Duration::from_secs(60),
+            ) {
+                return Err(too_many());
+            }
             let auth_key = format!("auth:{}", ctx.ip);
             let Some(auth_ticket) =
                 limiter.reserve(&auth_key, AUTH_PER_MIN, Duration::from_secs(60))
@@ -327,8 +336,7 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
             }
             // 令牌有效：记一笔「这台设备此刻在」。桌面端的「N 台手机已连接」读的是它。
             state.mobile.note_seen(&authed.device_id, Instant::now());
-            // 只对已验证且有写权限的高频通道退还自己的鉴权票据。无效令牌和只读写入
-            // 仍受查库前的来源预算约束；写通道另有设备包络和处理器各自的速率预算。
+            // 有效读取退还鉴权票据，改用设备预算；无效令牌和只读写入仍占来源鉴权预算。
             let path = parts.uri.path();
             let write_channel = path.ends_with("/key") || path.ends_with("/input");
             if write_channel && authed.permission == store::PERMISSION_APPROVE {
@@ -341,10 +349,15 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
                     return Err(too_many());
                 }
                 limiter.refund(&auth_key, auth_ticket);
-            } else if !write_channel
-                && !limiter.allow(&api_key(ctx.ip), API_PER_MIN, Duration::from_secs(60))
-            {
-                return Err(too_many());
+            } else if !write_channel {
+                limiter.refund(&auth_key, auth_ticket);
+                if !limiter.allow(
+                    &api_key(&authed.device_id),
+                    API_PER_MIN,
+                    Duration::from_secs(60),
+                ) {
+                    return Err(too_many());
+                }
             }
             {
                 let conn = state.db.lock().await;
@@ -839,6 +852,7 @@ fn trace_transcript(
                     "[mobile] 会话「{}」读不出记录：{}（cwd={:?}）",
                     session.label,
                     match reason {
+                        Unavailable::Ambiguous => "无法确认记录与当前终端的归属关系",
                         Unavailable::NoCwd => "还不知道工作目录（远端没有上报 OSC 7）",
                         Unavailable::NotFound => "这个目录下没有 Claude Code 的会话记录",
                         Unavailable::Denied => {
@@ -1277,10 +1291,10 @@ mod tests {
 
     #[test]
     fn limits_are_ordered_so_cheaper_checks_come_first() {
-        // 每分钟的总量不会超过鉴权尝试的上限：否则限流表里「已鉴权」的桶永远用不满。
-        // 几个都是常量，编译期就定死：改了其中一个而破坏这条关系，测试目标直接编不过。
+        // 有效设备会退还鉴权票据，设备额度与失败鉴权额度独立，但都必须受来源总量约束。
         const {
-            assert!(API_PER_MIN <= AUTH_PER_MIN);
+            assert!(API_PER_MIN < TRAFFIC_PER_MIN);
+            assert!(AUTH_PER_MIN < TRAFFIC_PER_MIN);
         }
         const {
             assert!(PAIR_PER_MIN <= AUTH_PER_MIN);
@@ -1719,6 +1733,147 @@ mod wire_tests {
                 .expect("state");
             assert_eq!(res.status(), StatusCode::OK, "第 {i} 次状态请求被限流了");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paired_devices_behind_one_ip_have_separate_read_budgets() {
+        let server = serve(Entry::Loopback).await;
+        let (first, first_device) = paired(&server).await;
+        let (second, _) = paired(&server).await;
+        let http = client();
+        // 超过旧的来源 API(120) 与鉴权(240)预算，两台合法设备均仍可读取。
+        for i in 0..160 {
+            for token in [&first, &second] {
+                let response = http
+                    .get(format!("{}/api/state", server.base))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "paired read {i}");
+            }
+        }
+        // 同一设备的不同标签共享限额，不得通过建立更多标签绕过设备桶。
+        let limiter = server.state.mobile.limiter();
+        while limiter.allow(
+            &api_key(&first_device),
+            API_PER_MIN,
+            Duration::from_secs(60),
+        ) {}
+        let another_tab = client();
+        assert_eq!(
+            another_tab
+                .get(format!("{}/api/state", server.base))
+                .bearer_auth(&first)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            http.get(format!("{}/api/state", server.base))
+                .bearer_auth(&second)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_tabs_and_wheel_traffic_fit_one_device_without_using_failed_auth_budget() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        server.state.mobile.frames().apply(
+            serde_json::from_value(serde_json::json!({
+                "id":"t1", "sshSessionId":"ssh-t1",
+                "update":{"full":true,"cols":1,"rows":1,"changed":[0],"lines":{"0":[]}}
+            }))
+            .unwrap(),
+        );
+        let tabs = [client(), client()];
+        for _ in 0..100 {
+            for http in &tabs {
+                assert_eq!(
+                    http.get(format!("{}/api/state", server.base))
+                        .bearer_auth(&token)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+            }
+            assert_eq!(
+                tabs[0]
+                    .post(format!("{}/api/sessions/t1/wheel", server.base))
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({"direction":-1,"steps":1}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        // 失败鉴权不退款；预填剩余预算以避免触发独立的猜令牌封禁规则。
+        for _ in 0..AUTH_PER_MIN - 1 {
+            assert!(server.state.mobile.limiter().allow(
+                "auth:127.0.0.1",
+                AUTH_PER_MIN,
+                Duration::from_secs(60)
+            ));
+        }
+        assert_eq!(
+            tabs[0]
+                .get(format!("{}/api/state", server.base))
+                .bearer_auth("invalid-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            tabs[1]
+                .get(format!("{}/api/state", server.base))
+                .bearer_auth("another-invalid-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validated_devices_still_obey_the_pre_database_source_envelope() {
+        let server = serve(Entry::Loopback).await;
+        let (token, _) = paired(&server).await;
+        for _ in 0..TRAFFIC_PER_MIN {
+            assert!(server.state.mobile.limiter().allow(
+                "traffic:127.0.0.1",
+                TRAFFIC_PER_MIN,
+                Duration::from_secs(60)
+            ));
+        }
+        assert_eq!(
+            client()
+                .get(format!("{}/api/state", server.base))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

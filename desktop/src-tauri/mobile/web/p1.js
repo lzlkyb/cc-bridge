@@ -18,11 +18,17 @@
       if (openedAt && openedAt.isConnected) openedAt.focus({ preventScroll: true });
       openedAt = null;
     }
-    function open(title) {
+    function dismiss() { if (env.dismissOverlay) env.dismissOverlay(true); else close(); }
+    function finish(action) {
+      close();
+      if (env.dismissOverlay) env.dismissOverlay(true, action); else action();
+    }
+    function open(title, reopen) {
       close(); openedAt = document.activeElement;
+      if (env.openOverlay) env.openOverlay(reopen);
       body = el("div", { class: "p1-body" });
-      dialog = el("dialog", { class: "p1-dialog", "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); close(); } }, [
-        el("header", { class: "p1-header" }, [el("h2", { id: "p1-title", text: title }), button("关闭工具面板", close)]), body
+      dialog = el("dialog", { class: "p1-dialog", "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+        el("header", { class: "p1-header" }, [el("h2", { id: "p1-title", text: title }), button("关闭工具面板", dismiss)]), body
       ]);
       document.body.appendChild(dialog);
       if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
@@ -49,10 +55,14 @@
         if (active) close();
         var epoch = state.sessionEpoch, id = state.sessionId;
         return env.refreshSessions().then(function () {
-          if (state.token !== token || !active || state.sessionEpoch !== epoch || state.sessionId !== id) return;
-          if (payload.action === "close" || result.stateReady === false) env.closeSession();
-          else if (result.sessionId) env.openSession(result.sessionId);
-          else env.render();
+          var closed = payload.action === "close" && !state.sessionId;
+          if (state.token !== token || !active || state.sessionEpoch !== epoch || state.sessionId !== id && !closed) return;
+          finish(function () {
+            if (state.token !== token) return;
+            if (payload.action === "close" || result.stateReady === false) env.closeSession();
+            else if (result.sessionId && result.sessionId !== state.sessionId) env.openSession(result.sessionId);
+            else env.render();
+          });
         });
       }).catch(function (err) {
         // Keep the same operation number after a lost response; never create a second terminal.
@@ -81,7 +91,7 @@
     function newSession(event) {
       // Safari does not focus a button on pointer activation; retain the real opener.
       if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
-      var host = open("新建终端会话"), token = state.token; note(host, "正在读取电脑保存的连接…");
+      var host = open("新建终端会话", newSession), token = state.token; note(host, "正在读取电脑保存的连接…");
       api.connections().then(function (result) {
         if (!host.isConnected || state.token !== token) return;
         host.replaceChildren();
@@ -106,7 +116,7 @@
       }).catch(function (err) { failure(host, err); });
     }
     function rename(session) {
-      var host = open("重命名会话");
+      var host = open("重命名会话", function () { rename(env.currentSession()); });
       var input = el("input", { class: "p1-input", maxlength: 64, value: session.label, "aria-label": "会话名称" });
       var save = button("保存名称", function () {
         var label = input.value.trim();
@@ -117,10 +127,10 @@
       host.appendChild(el("label", { text: "会话名称" }, [input])); host.appendChild(save); input.focus();
     }
     function confirmClose(session) {
-      var host = open("关闭终端会话");
+      var host = open("关闭终端会话", function () { confirmClose(env.currentSession()); });
       host.appendChild(el("p", { text: "关闭“" + session.label + "”也会关闭电脑上的对应终端，可能中断正在运行的程序。" }));
       var confirm = button("确认关闭会话", function () { act({ action: "close", sessionId: session.id }, host, confirm); }, !canWrite(), "bad");
-      host.appendChild(button("保留会话", close)); host.appendChild(confirm);
+      host.appendChild(button("保留会话", dismiss)); host.appendChild(confirm);
     }
     function setReading(value) {
       reading = !!value; document.body.classList.toggle("mobile-reading", reading);
@@ -138,7 +148,7 @@
       try { localStorage.setItem("ccBridge.mobileFontSize", String(font)); } catch (e) { /* Keep the session preference in memory. */ }
     }
     function fontPanel() {
-      var host = open("阅读字号"), size = el("output", { text: font + " px", "aria-live": "polite" });
+      var host = open("阅读字号", fontPanel), size = el("output", { text: font + " px", "aria-live": "polite" });
       function update(delta) { changeFont(delta === 0 ? 11 : font + delta); size.textContent = font + " px"; less.disabled = font <= 10; more.disabled = font >= 22; }
       var less = button("减小字号", function () { update(-1); }, font <= 10);
       var more = button("增大字号", function () { update(1); }, font >= 22);
@@ -149,9 +159,9 @@
     function menu(event) {
       if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
       var session = env.currentSession(); if (!session) return;
-      var host = open("会话工具"), writable = canWrite();
+      var host = open("会话工具", menu), writable = canWrite();
       host.appendChild(button("查看文件", files, !session.connected || state.offline));
-      host.appendChild(button("全屏阅读", function () { setReading(true); }));
+      host.appendChild(button("全屏阅读", function () { finish(function () { setReading(true); }); }));
       host.appendChild(button("调整字号", fontPanel));
       host.appendChild(button("重命名会话", function () { rename(session); }, !writable));
       if (!session.connected) {
@@ -160,20 +170,27 @@
       host.appendChild(button("关闭会话", function () { confirmClose(session); }, !writable, "bad"));
     }
     function join(dir, name) { return (dir === "/" ? "" : dir.replace(/\/$/, "")) + "/" + name; }
-    function files() {
+    function files(initialPath, selectedFile) {
       var session = env.currentSession(); if (!session || !session.connected) return;
-      var id = session.id, epoch = state.sessionEpoch, token = state.token, host = open("会话文件");
-      var revision = 0, directory = "", busyUpload = false;
+      var directory = typeof initialPath === "string" ? initialPath : session.cwd || "";
+      var id = session.id, epoch = state.sessionEpoch, token = state.token, host = open("会话文件", function () { files(directory); });
+      var revision = 0, busyUpload = false, directoryReady = false, lastSuccess = "";
       function current() { return host.isConnected && live(id, epoch, token); }
       function fileActions(path, entry) {
-        var target = open("文件操作"), name = entry.name; host = target; revision++;
+        var target = open("文件操作", function () { files(directory, { path: path, entry: entry }); }), name = entry.name; host = target; revision++;
         target.appendChild(el("code", { class: "p1-file-path", text: path }));
-        target.appendChild(button("返回目录", function () { load(directory); }));
+        target.appendChild(button("返回目录", function () { if (env.dismissOverlay) env.dismissOverlay(false); else load(directory); }));
+        if (entry.isSymlink) {
+          target.appendChild(el("p", { class: "note", text: "符号链接：目标类型尚未确认，可尝试按目录打开。" }));
+          target.appendChild(button("按目录打开", function () { files(path); }));
+        }
         target.appendChild(button("复制文件路径", function (event) { env.copy(path, event.currentTarget); }));
         target.appendChild(button("填入输入框", function () {
           if (!current() || !canWrite()) return;
-          if (env.fillPath(path) === false) { note(target, "输入尚未就绪，请先核对终端状态", true); return; }
-          close();
+          if (env.fillPath(path) === false) { note(target, "输入尚未就绪，请稍后重试。", true); return; }
+          finish(function () {
+            if (state.sessionId === id && state.sessionEpoch === epoch && state.token === token && canWrite() && env.focusCompose) env.focusCompose();
+          });
         }, !canWrite()));
         var preview = el("pre", { class: "p1-preview", tabindex: 0, "aria-label": "文本文件预览", hidden: true });
         var previewButton = button("预览文本", function () {
@@ -198,19 +215,31 @@
         target.appendChild(download); target.appendChild(preview);
         if (entry.size > 8 * 1024 * 1024) note(target, "文件超过 8 MB，请在电脑端下载。");
       }
+      function directoryNavigation(path) {
+        var route = el("input", { class: "p1-input", value: path, "aria-label": "远端目录", autocapitalize: "off", spellcheck: "false" });
+        host.appendChild(el("form", { class: "p1-directory-form", onSubmit: function (event) { event.preventDefault(); load(route.value); } }, [route, el("button", { type: "submit", text: "前往", "aria-label": "前往目录" })]));
+        host.appendChild(button("上级目录", function () {
+          var parent = route.value.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
+          load(parent);
+        }, path === "/"));
+      }
       function load(path) {
         if (!current() || busyUpload) return;
-        var request = ++revision; host.replaceChildren(); note(host, "正在读取目录…");
+        var request = ++revision;
+        directoryReady = false;
+        if (!host.querySelector(".p1-directory-form")) { host.replaceChildren(); directoryNavigation(path); }
+        host.querySelector('[aria-label="远端目录"]').value = path;
+        host.querySelector('[aria-label="上级目录"]').disabled = path === "/";
+        Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload'), function (node) { node.disabled = true; });
+        Array.prototype.forEach.call(host.querySelectorAll(".p1-retry"), function (node) { node.remove(); });
+        note(host, "正在读取目录…");
         api.files(id, path).then(function (result) {
           if (!current() || request !== revision) return;
-          directory = result.path; host.replaceChildren();
-          var route = el("input", { class: "p1-input", value: directory, "aria-label": "远端目录", autocapitalize: "off", spellcheck: "false" });
-          host.appendChild(el("form", { class: "p1-directory-form", onSubmit: function (event) { event.preventDefault(); load(route.value); } }, [route, el("button", { type: "submit", text: "前往", "aria-label": "前往目录" })]));
-          var parent = directory.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
-          host.appendChild(button("上级目录", function () { load(parent); }, directory === "/"));
+          directoryReady = true;
+          directory = result.path; lastSuccess = directory; host.replaceChildren(); directoryNavigation(directory);
           var picker = el("input", { type: "file", class: "p1-upload", "aria-label": "上传文件或图片", disabled: !canWrite() });
           picker.addEventListener("change", function () {
-            var file = picker.files && picker.files[0]; if (!file || !current() || !canWrite() || busyUpload) return;
+            var file = picker.files && picker.files[0]; if (!file || !current() || !canWrite() || busyUpload || !directoryReady) return;
             if (!file.size || file.size > 8 * 1024 * 1024) { note(host, file.size ? "文件超过 8 MB，请在电脑端上传。" : "请选择有内容的文件", true); picker.value = ""; return; }
             busyUpload = true; var uploadHost = host, destination = directory;
             Array.prototype.forEach.call(host.querySelectorAll("button,input"), function (control) { control.disabled = true; });
@@ -226,17 +255,31 @@
           var list = el("div", { class: "p1-file-list", role: "list", "aria-label": "远端文件列表" });
           (result.entries || []).forEach(function (entry) {
             var isDir = entry.isDir || entry.linkTargetIsDir, full = join(directory, entry.name);
-            var trigger = button((isDir ? "目录：" : "文件：") + entry.name, function () { if (isDir) load(full); else fileActions(full, entry); });
-            trigger.appendChild(el("small", { text: isDir ? "目录" : Math.ceil(entry.size / 1024) + " KB" })); list.appendChild(trigger);
+            var trigger = button((entry.isSymlink ? "链接：" : isDir ? "目录：" : "文件：") + entry.name, function () { if (isDir) load(full); else fileActions(full, entry); });
+            trigger.appendChild(el("small", { text: entry.isSymlink ? "符号链接" : isDir ? "目录" : Math.ceil(entry.size / 1024) + " KB" })); list.appendChild(trigger);
           });
           host.appendChild(list);
           if (!result.entries.length) note(host, "这个目录是空的");
           if (result.truncated) note(host, "条目较多，仅显示前 500 项，可输入更具体的目录。");
-        }).catch(function (err) { if (current() && request === revision) { failure(host, err); host.appendChild(button("重试读取目录", function () { load(path); })); } });
+        }).catch(function (err) {
+          if (!current() || request !== revision) return;
+          // A failed destination must not leave an upload targeting the old directory.
+          Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload'), function (node) { node.disabled = node.classList.contains('p1-upload'); });
+          failure(host, err);
+          if (!host.isConnected) return;
+          host.appendChild(button("重试读取目录", function () { load(path); }, false, "p1-retry"));
+          if (lastSuccess) {
+            host.appendChild(el("p", { class: "p1-retry note", text: "保留上次成功目录：" + lastSuccess }));
+            host.appendChild(button("返回上次目录", function () { load(lastSuccess); }, false, "p1-retry"));
+          }
+          var list = host.querySelector('.p1-upload-label,.p1-file-list');
+          Array.prototype.forEach.call(host.querySelectorAll('.p1-status,.p1-retry'), function (node) { host.insertBefore(node, list); });
+        });
       }
-      load(session.cwd || "");
+      if (selectedFile) fileActions(selectedFile.path, selectedFile.entry);
+      else load(directory);
     }
     document.addEventListener("keydown", function (event) { if (reading && event.key === "Escape" && !dialog) { event.preventDefault(); setReading(false); } });
-    return { menu: menu, newSession: newSession, reading: function () { return reading; }, reset: function () { close(); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
+    return { menu: menu, newSession: newSession, close: close, reading: function () { return reading; }, reset: function () { close(); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
   };
 })(window);

@@ -129,6 +129,7 @@ export function DevicesTab() {
           </div>
         ))
       )}
+      <p className="mb-caption">只读可查看终端、记录及浏览、预览、下载 SSH 账号可访问的文件；控制权限还可输入、按键、审批、管理会话和上传文件。</p>
       <p className="mb-caption mb-device-help">7 天内有活动会自动续期。撤销设备不会停止远端任务。</p>
     </>
   );

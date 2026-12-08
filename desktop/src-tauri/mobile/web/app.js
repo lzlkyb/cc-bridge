@@ -140,6 +140,13 @@
   var tabletSidebar = null;
   var tabletSidebarCollapsed = false;
   var tabletWindowKnown = false;
+  var sessionRowsHost = null, sessionRowsPrint = "";
+  var routeDepth = 0, restoringRoute = false, overlaySequence = 0, activeOverlay = "";
+  var overlayRoutes = Object.create(null);
+  var afterOverlayDismiss = null;
+  var notificationTarget = new URLSearchParams(window.location.hash.slice(1)).get("session") || "";
+  var notificationNotice = "";
+  var notificationStateReady = false;
 
   function freshInput() {
     return { text: "", revision: 0, sending: false, error: "", sent: "", operationId: "", action: "" };
@@ -155,6 +162,7 @@
       turns: [],
       /** 更早的记录没有带来。 */
       truncated: false,
+      source: "",
       loading: true,
       /** 这个终端暂时给不出记录的原因（`no-cwd` / `not-found`）。 */
       missing: "",
@@ -174,9 +182,11 @@
   });
   var p1 = window.CCBP1({
     state: state, el: el, api: api, operationId: newOperationId, errorText: C.errorText,
-    currentSession: currentSession, render: paint, openSession: openSession, closeSession: closeSession,
+    currentSession: currentSession, render: paint, openSession: openSession, closeSession: backToSessions,
     disconnected: disconnected, syncCompose: syncCompose, measureCompose: measureCompose, copy: copyOperation,
     refreshSessions: refreshSessions,
+    openOverlay: openOverlay, dismissOverlay: dismissOverlay,
+    focusCompose: function () { if (compose) compose.input.focus(); },
     fillPath: function (path) {
       if (writeReason(false) || state.input.sending) return false;
       var quoted = "'" + path.replace(/'/g, "'\"'\"'") + "'";
@@ -188,7 +198,8 @@
   });
   var p2 = window.CCBP2({
     state: state, el: el, icon: icon, refreshSessions: refreshSessions, disconnected: disconnected, openSession: openSession,
-    openApproval: function (id) { openSession(id, false, true); }
+    openOverlay: openOverlay, dismissOverlay: dismissOverlay,
+    openApproval: function (id) { openSession(id, false, true); }, openNotification: queueNotification
   });
   var stateReadSequence = 0, stateAppliedSequence = 0;
   function readState() {
@@ -203,6 +214,19 @@
   }
   function refreshSessions() {
     return readState().then(function (data) { applyState(data); paint(); });
+  }
+  function queueNotification(id) {
+    if (typeof id !== "string" || !id || id.length > 128 || /[\x00-\x1f\x7f]/.test(id)) return;
+    notificationTarget = id;
+    if (state.token) refreshSessions().catch(function (error) { if (error.status === 401) disconnected(); });
+  }
+  function consumeNotification() {
+    if (!notificationTarget || !notificationStateReady || !state.token || !state.device) return;
+    var id = notificationTarget; notificationTarget = "";
+    var hash = new URLSearchParams(window.location.hash.slice(1)); hash.delete("session");
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search + (hash.size ? "#" + hash.toString() : ""));
+    if (id.length <= 128 && state.sessions.some(function (session) { return session.id === id; })) openSession(id);
+    else { notificationNotice = "通知关联的会话已关闭或不可访问，请从列表选择其他会话。"; viewApp(); }
   }
 
   function sessionQueue(id) {
@@ -237,13 +261,38 @@
     try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(state.appearance)); } catch (err) { /* only this tab */ }
     paint();
   }
-  function rememberRoute(push) {
+  function rememberRoute(push, view) {
+    if (restoringRoute) return;
     if (!window.history || typeof window.history.replaceState !== "function") return;
     var route = {
-      ccBridgeMobile: true, view: state.view === "device" ? "device" : state.sessionId ? "session" : "app", sessionId: state.sessionId || "", pane: state.pane,
+      ccBridgeMobile: true, view: view || (state.view === "device" ? "device" : state.sessionId ? "session" : "app"), sessionId: state.sessionId || "", pane: state.pane,
+      depth: push ? routeDepth + 1 : routeDepth, overlay: activeOverlay,
       panel: state.commandsOpen ? "commands" : state.keys.open ? "keys" : state.history.active ? "history" : ""
     };
-    try { window.history[push ? "pushState" : "replaceState"](route, "", window.location.href); } catch (err) { /* sandboxed webview may block history state */ }
+    try { window.history[push ? "pushState" : "replaceState"](route, "", window.location.href); routeDepth = route.depth; } catch (err) { /* sandboxed webview may block history state */ }
+  }
+  function openOverlay(reopen) {
+    if (restoringRoute || !state.token) return;
+    rememberRoute(false);
+    var baseDepth = activeOverlay && overlayRoutes[activeOverlay] ? overlayRoutes[activeOverlay].baseDepth : routeDepth;
+    activeOverlay = String(++overlaySequence);
+    overlayRoutes[activeOverlay] = { reopen: reopen, token: state.token, sessionId: state.sessionId, baseDepth: baseDepth };
+    // Keep forward navigation useful without retaining unbounded detached dialog closures.
+    delete overlayRoutes[String(overlaySequence - 64)];
+    rememberRoute(true);
+  }
+  function dismissOverlay(all, after) {
+    if (activeOverlay && routeDepth > 0) {
+      var overlay = overlayRoutes[activeOverlay];
+      if (typeof after === "function") afterOverlayDismiss = { token: state.token, run: after };
+      window.history.go(all === true && overlay ? overlay.baseDepth - routeDepth : -1); return;
+    }
+    p1.close(); p2.close(); closeExit(); activeOverlay = ""; rememberRoute(false);
+    if (typeof after === "function") after();
+  }
+  function backToSessions() {
+    if (routeDepth > 0) window.history.go(-routeDepth);
+    else closeSession();
   }
 
   // ── 令牌存储 ─────────────────────────────────────────────
@@ -264,6 +313,10 @@
     }
   }
   function forgetToken() {
+    sessionRowsHost = null; sessionRowsPrint = "";
+    notificationStateReady = false;
+    afterOverlayDismiss = null;
+    activeOverlay = ""; overlayRoutes = Object.create(null);
     if (p1) p1.clear();
     if (p2) p2.clear();
     state.token = "";
@@ -514,7 +567,7 @@
     var computerName = info.computerName || "这台电脑";
     show(screen([top({ status: false }), el("div", { class: "confirm-page" }, [
       el("div", { class: "confirm-intro" }, [symbol("monitor"), el("h1", { text: "连接到这台电脑" }), el("div", { class: "computer" }, [el("b", { title: computerName, text: computerName }), el("small", { text: "CC Bridge" })])]),
-      el("div", { class: "permissions" }, [el("h2", { text: "手机访问权限" }), el("span", {}, [icon("check"), "查看会话与记录"]), el("span", {}, [icon(approve ? "check" : "lock"), approve ? "输入、按键与确认操作" : "仅查看，不允许操作"]), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"])]),
+      el("div", { class: "permissions" }, [el("h2", { text: "手机访问权限" }), el("span", {}, [icon("check"), "浏览、预览与下载 SSH 账号可访问的文件"]), el("span", {}, [icon("check"), "查看终端画面与会话记录"]), el("span", {}, [icon(approve ? "check" : "lock"), approve ? "输入、按键、审批、管理会话与上传文件" : "只读，不允许写入或管理会话"]), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"])]),
       el("div", { class: "confirm-actions" }, [errorMessage ? el("p", { class: "msg bad", role: "alert", text: errorMessage }) : null, el("button", { type: "button", class: "btn primary", text: "确认连接", onClick: function (event) { confirmPair(code, event.currentTarget); } })])
     ])]), "confirm");
   }
@@ -550,11 +603,13 @@
 
   // ── 已配对 ──────────────────────────────────────────────
   function applyState(data) {
+    notificationStateReady = true;
     var previous = currentSession();
     state.computer = data.computerName || state.computer;
     state.device = data.device; state.sessions = data.sessions || []; state.entry = data.entry || state.entry;
     state.lan = state.entry === "tunnel" && Array.isArray(data.lan) ? data.lan : null;
     p2.receive(data.activity);
+    if (notificationTarget && ["app", "session", "device"].indexOf(state.view) >= 0) consumeNotification();
     var current = currentSession();
     if (current && awaitingPermission(current)) {
       var id = (current.agent || {}).approvalId || "";
@@ -610,15 +665,20 @@
     var host = sessionListHost();
     var list = host && host.querySelector(".session-list");
     if (!list) return;
-    var focused = document.activeElement;
-    var focusKey = list.contains(focused) ? focused.getAttribute("data-focus") : "";
-    var top = list.scrollTop;
-    var rows = visibleSessions().map(sessionRow);
-    if (!rows.length) rows.push(el("div", { class: "empty" }, [symbol(state.sessions.length ? "search" : "terminal"), el("h2", { text: state.sessions.length ? "没有匹配的会话" : "暂无会话" }), el("p", { text: state.sessions.length ? "换个搜索词或筛选条件试试。" : "在电脑端打开终端会话后，即可在此查看。" })]));
-    list.replaceChildren.apply(list, rows); list.scrollTop = top;
-    if (focusKey) {
-      var targets = list.querySelectorAll("[data-focus]");
-      for (var j = 0; j < targets.length; j++) if (targets[j].getAttribute("data-focus") === focusKey) targets[j].focus({ preventScroll: true });
+    var visible = visibleSessions(), fingerprint = JSON.stringify([visible, state.sessionId, !!state.sessions.length]);
+    // Replacing a pressed button between pointerdown and click cancels activation.
+    if (sessionRowsHost !== list || sessionRowsPrint !== fingerprint) {
+      var focused = document.activeElement;
+      var focusKey = list.contains(focused) ? focused.getAttribute("data-focus") : "";
+      var top = list.scrollTop;
+      var rows = visible.map(sessionRow);
+      if (!rows.length) rows.push(el("div", { class: "empty" }, [symbol(state.sessions.length ? "search" : "terminal"), el("h2", { text: state.sessions.length ? "没有匹配的会话" : "暂无会话" }), el("p", { text: state.sessions.length ? "换个搜索词或筛选条件试试。" : "在电脑端打开终端会话后，即可在此查看。" })]));
+      list.replaceChildren.apply(list, rows); list.scrollTop = top;
+      sessionRowsHost = list; sessionRowsPrint = fingerprint;
+      if (focusKey) {
+        var targets = list.querySelectorAll("[data-focus]");
+        for (var j = 0; j < targets.length; j++) if (targets[j].getAttribute("data-focus") === focusKey) targets[j].focus({ preventScroll: true });
+      }
     }
     var count = host.querySelector(".session-count");
     count.textContent = (state.computer || "我的电脑") + " · " + state.sessions.length + " 个";
@@ -756,7 +816,7 @@
   }
 
   function viewApp() {
-    var fingerprint = JSON.stringify([state.offline, state.entry, state.computer, (state.device || {}).permission, state.sessions]);
+    var fingerprint = JSON.stringify([state.offline, state.entry, state.computer, (state.device || {}).permission, state.sessions, notificationNotice]);
     // A poll must not recreate the focused search input or dismiss the phone keyboard.
     if (state.view === "app" && sessionListHost()) {
       if (state.painted === fingerprint) return;
@@ -766,11 +826,17 @@
       header.replaceWith(top());
       if (headerFocused) root.querySelector(".connection-status").focus({ preventScroll: true });
       sessionListHost().querySelector(".offline-banner").hidden = !state.offline;
-      updateSessionList(); return;
+      updateSessionList(); updateNotificationNotice(); consumeNotification(); return;
     }
     show(screen([top(), sessionsPanel()]), "app", fingerprint);
+    updateNotificationNotice();
     updateSessionList();
     rememberRoute(false);
+    consumeNotification();
+  }
+  function updateNotificationNotice() {
+    var previous = root.querySelector(".notification-notice"); if (previous) previous.remove();
+    if (notificationNotice) root.querySelector(".content").appendChild(el("p", { class: "notice notification-notice", role: "status", text: notificationNotice }));
   }
 
 
@@ -783,7 +849,10 @@
   }
 
   function openSession(id, restoring, pendingEntry) {
+    activeOverlay = "";
     if (p1) p1.reset();
+    if (p2) p2.close();
+    closeExit();
     abandonReads();
     state.commandsOpen = false; state.commandPending = null;
     searchState = freshSearch(); searchRevision++;
@@ -804,12 +873,13 @@
     // 这个会话的问题；展开状态留着则会让人一进来就少一截画面。
     clearTimeout(state.keys.errorTimer);
     state.keys = { open: false, error: "", errorTimer: 0 };
+    rememberRoute(!restoring, "session");
     viewSession();
-    rememberRoute(!restoring);
     startTerminalPoll();
   }
 
   function closeSession() {
+    activeOverlay = "";
     if (p1) p1.reset();
     abandonReads(); state.commandsOpen = false; state.commandPending = null;
     stopTerminalPoll();
@@ -932,6 +1002,7 @@
 
 
   function missingText(reason) {
+    if (reason === "ambiguous") return "无法确认记录属于哪个终端。请在“画面”查看当前任务；不会用其他终端的最近记录替代。";
     if (reason === "no-cwd") {
       return "还不知道这个终端的工作目录，暂时读不到会话记录；稍后会自动重试。";
     }
@@ -1535,10 +1606,17 @@
     var job = api.terminal(id, full ? 0 : state.terminal.seq, full ? "" : state.terminal.epoch).then(function (res) {
       if (!liveRequest(id, epoch)) return;
       if (!C.applyFrame(state.terminal, res, request)) {
-        if (res && res.unchanged) state.quietPolls++;
+        if (res && !state.terminal.needsFull && (res.epoch || "") === state.terminal.epoch &&
+            request >= state.terminal.lastRequest && res.seq >= state.terminal.seq &&
+            (res.unchanged || res.full && res.rows > 0 && res.cols > 0)) {
+          state.quietPolls++;
+          if (state.terminal.error) { state.terminal.error = ""; paint(); }
+        }
         return;
       }
-      state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0; paintTerminal();
+      var recovered = !!state.terminal.error;
+      state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0;
+      if (recovered) paint(); else paintTerminal();
       if (!state.touching && !state.wheelInFlight) settleLead(false);
     }, function (err) {
       if (!liveRequest(id, epoch) || err.code === "aborted") return;
@@ -2511,6 +2589,7 @@
     else {
       var rows = [
         el("div", { class: "meta" }, [session.cwd ? el("code", { text: session.cwd }) : null, !session.connected ? el("span", { text: "终端已断开，显示上次记录。" }) : null]),
+        record.turns.length ? el("p", { class: "notice", text: record.source === "live-candidate" ? "参考记录：来自远端唯一活跃的 Claude 会话，尚未绑定当前终端。核对当前任务请查看“画面”。" : "项目参考记录：来自该目录最近修改的 Claude 会话，可能属于其他终端。核对当前任务请查看“画面”。" }) : null,
         record.truncated && record.turns.length ? el("p", { class: "notice", text: "仅显示最近记录，完整内容请在电脑上查看。" }) : null,
         record.loading ? el("p", { class: "muted", role: "status", text: "正在读取会话记录…" }) : null
       ].concat(record.turns.map(turnNode), [
@@ -2533,7 +2612,7 @@
       screenPrint = ["screen", state.terminal.error];
     }
     // 顶栏只放对话名：那里横向只剩不到 200px，再排两段两边都会被截断。
-    var header = top({ back: closeSession, backLabel: "返回会话列表", title: session.title || session.label });
+    var header = top({ back: backToSessions, backLabel: "返回会话列表", title: session.title || session.label });
     header.appendChild(el("button", { type: "button", class: "p1-more", "aria-label": "更多会话操作", "data-focus": "session-more", onClick: p1.menu }, ["更多"]));
     var terminalSequence = state.terminal.seq;
     show(screen([header, el("div", { class: "conversation" }, [offlineBanner(), tabs, searchState.open ? searchBar() : null, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, state.commandsOpen, searchState, screenPrint]), function () {
@@ -2551,7 +2630,9 @@
   function loadTranscript() {
     var id = state.sessionId, epoch = state.sessionEpoch;
     if (!id || state.pane !== "record" || state.view !== "session") return Promise.resolve();
-    return api.transcript(id, state.transcript.rev).then(
+    // 搜索与轮询共享同一个在途读取，避免同一终端的旧回包覆盖新记录。
+    if (state.readBusy.transcript) return state.readBusy.transcript;
+    var job = api.transcript(id, state.transcript.rev).then(
       function (res) {
         // 等回包的这几秒里用户可能已经离开或者换了一个会话：过期的回包直接丢。
         if (!liveRequest(id, epoch) || !res) return;
@@ -2566,16 +2647,19 @@
           if (record.sessionKey !== key) state.unread = false;
           record.sessionKey = key;
           record.rev = res.rev;
+          record.source = res.source || "project-latest";
           record.turns = merged.turns;
           record.truncated = !!res.truncated || !!merged.pruned;
           record.missing = "";
           record.error = "";
           record.detail = "";
         } else if (res.status === "unavailable") {
+          record.rev = ""; record.sessionKey = ""; record.turns = []; record.source = ""; state.unread = false;
           record.missing = res.reason || "not-found";
         } else if (res.status === "unchanged") {
-          /* 手里那份就是最新的 */
+          record.missing = "";
         }
+        record.error = ""; record.detail = "";
         record.loading = false;
         paint();
       },
@@ -2600,11 +2684,13 @@
         paint();
       }
     );
+    state.readBusy.transcript = job;
+    return job.then(function () { if (liveRequest(id, epoch) && state.readBusy.transcript === job) delete state.readBusy.transcript; });
   }
 
   var exitDialog = null, logoutAttempt = null;
-  function openDevice() { if (p1) p1.reset(); rememberRoute(true); viewDevice(); }
-  function backFromDevice() { if (state.sessionId) viewSession(); else viewApp(); }
+  function openDevice() { if (p1) p1.reset(); activeOverlay = ""; rememberRoute(true, "device"); viewDevice(); }
+  function backFromDevice() { if (routeDepth > 0) window.history.back(); else if (state.sessionId) viewSession(); else viewApp(); }
   function viewDevice() {
     var device = state.device || {};
     show(screen([top({ back: backFromDevice, backLabel: state.sessionId ? "返回会话" : "返回会话列表", title: "当前连接" }), el("div", { class: "device-page" }, [
@@ -2665,15 +2751,16 @@
   }
   function confirmLogout() {
     if (exitDialog) return;
-    var cancel = el("button", { type: "button", class: "btn outline", text: "保留连接", onClick: closeExit });
+    openOverlay(confirmLogout);
+    var cancel = el("button", { type: "button", class: "btn outline", text: "保留连接", onClick: dismissOverlay });
     var confirm = el("button", { type: "button", class: "btn primary", text: "确认退出", onClick: logout });
-    exitDialog = el("dialog", { class: "exit-dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "exit-title", "aria-describedby": "exit-description", onCancel: function (event) { event.preventDefault(); if (!logoutAttempt) closeExit(); }, onKeyDown: function (event) {
-      if (event.key === "Escape") { event.preventDefault(); if (!logoutAttempt) closeExit(); }
+    exitDialog = el("dialog", { class: "exit-dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "exit-title", "aria-describedby": "exit-description", onCancel: function (event) { event.preventDefault(); if (!logoutAttempt) dismissOverlay(); }, onKeyDown: function (event) {
+      if (event.key === "Escape") { event.preventDefault(); if (!logoutAttempt) dismissOverlay(); }
       if (event.key === "Tab" && !logoutAttempt && document.activeElement === (event.shiftKey ? cancel : confirm)) { event.preventDefault(); (event.shiftKey ? confirm : cancel).focus(); }
     }, onClick: function (event) {
       if (event.target !== exitDialog || logoutAttempt) return;
       var rect = exitDialog.getBoundingClientRect();
-      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeExit();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dismissOverlay();
     } }, [el("h2", { id: "exit-title", text: "退出当前设备？" }), el("p", { id: "exit-description", text: "电脑任务继续运行。此手机再次访问需重新扫码。" }), el("p", { class: "logout-feedback", role: "status", hidden: true }), el("div", { class: "dialog-actions" }, [cancel, confirm])]);
     document.body.appendChild(exitDialog);
     if (typeof exitDialog.showModal === "function") exitDialog.showModal();
@@ -2776,10 +2863,10 @@
       return;
     }
     if (route.sessionId && state.sessionId !== route.sessionId) {
-      if (!state.sessions.some(function (session) { return session.id === route.sessionId; })) { viewApp(); return; }
+      if (!state.sessions.some(function (session) { return session.id === route.sessionId; })) { closeSession(); return; }
       openSession(route.sessionId, true);
     }
-    if (route.view === "device") { viewDevice(); return; }
+    if (route.view === "device") { p1.reset(); viewDevice(); return; }
     if (route.view !== "session" || !currentSession()) { closeSession(); return; }
     var panel = route.panel || "";
     var wasHistory = state.history.active;
@@ -2794,7 +2881,20 @@
     if (state.history.active && !wasHistory) loadHistory(null);
   }
 
-  window.addEventListener("popstate", function (event) { restoreRoute(event.state); });
+  window.addEventListener("popstate", function (event) {
+    if (!state.token) return;
+    var route = event.state, overlay = route && overlayRoutes[route.overlay];
+    p1.close(); p2.close(); closeExit(); activeOverlay = "";
+    routeDepth = route && route.ccBridgeMobile === true && Number.isSafeInteger(route.depth) ? route.depth : 0;
+    restoringRoute = true;
+    try {
+      restoreRoute(route);
+      if (overlay && overlay.token === state.token && (!overlay.sessionId || overlay.sessionId === state.sessionId && currentSession())) { activeOverlay = route.overlay; overlay.reopen(); }
+    } finally { restoringRoute = false; }
+    rememberRoute(false);
+    var after = afterOverlayDismiss; afterOverlayDismiss = null;
+    if (after && after.token === state.token) after.run();
+  });
 
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") {
@@ -2863,13 +2963,16 @@
   if (window.visualViewport) {
     var viewport = window.visualViewport;
     var fitViewport = function () {
-      document.documentElement.style.setProperty("--app-height", Math.round(viewport.height) + "px");
+      // 把缩放后的 CSS 高度还原为布局尺度；平移偏移不等于键盘遮挡。
+      var scale = viewport.scale || 1, height = viewport.height * scale;
+      var offset = Math.abs(scale - 1) > 0.01 ? 0 : viewport.offsetTop;
+      document.documentElement.style.setProperty("--app-height", Math.round(height) + "px");
       // 软键盘弹出时 iOS 只缩视觉视口、布局视口不动 ⇒ `position:fixed;bottom:0` 的元素
       // 会被键盘盖住。两者之差就是键盘占掉的高度，把输入条按它顶上去。
       // Android（键盘会让布局视口一起缩）算出来是 0，不影响。
       var covered = Math.max(
         0,
-        Math.round(document.documentElement.clientHeight - viewport.height - viewport.offsetTop)
+        Math.round(document.documentElement.clientHeight - height - offset)
       );
       document.documentElement.style.setProperty("--compose-bottom", covered + "px");
       // 键盘一开一合，输入条的可视高度也变了，留白跟着重量一次。

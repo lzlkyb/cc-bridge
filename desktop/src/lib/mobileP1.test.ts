@@ -32,7 +32,7 @@ function api(fetchFn: typeof fetch): Api {
   return root.CCB!.createApi({ fetchFn, getToken: () => "private-token" });
 }
 type Toolkit = { menu(): void; newSession(): void; reset(): void; clear(): void; reading(): boolean };
-type Entry = { name: string; isDir: boolean; size: number };
+type Entry = { name: string; isDir: boolean; isSymlink?: boolean; size: number };
 function phone(permission = "approve", connected = true) {
   const errors: string[] = [];
   const virtualConsole = new VirtualConsole();
@@ -126,6 +126,55 @@ describe("P1 API transport", () => {
 });
 
 describe("P1 phone tools", () => {
+  it("disables stale file operations and uploads while changing directories", async () => {
+    const p = phone(); await p.files();
+    const pending = deferred<{ path: string; entries: Entry[]; truncated: boolean }>();
+    p.api.files.mockReturnValueOnce(pending.promise);
+    const route = p.document.querySelector<HTMLInputElement>('[aria-label="远端目录"]')!;
+    route.value = "/other"; await p.click("前往目录");
+    expect(p.button("目录：logs").disabled).toBe(true);
+    expect(p.document.querySelector<HTMLInputElement>('.p1-upload')!.disabled).toBe(true);
+    await p.pick(new p.win.File(["content"], "test.txt"));
+    expect(p.api.uploadFile).not.toHaveBeenCalled();
+    pending.resolve({ path: "/other", entries: [], truncated: false }); await flush();
+    expect(p.document.querySelector<HTMLInputElement>('.p1-upload')!.disabled).toBe(false);
+    expect(p.document.querySelector<HTMLInputElement>('[aria-label="远端目录"]')!.value).toBe("/other");
+  });
+  it("keeps the path, last successful directory and recovery controls after failed directory navigation", async () => {
+    const p = phone(); await p.files();
+    p.api.files.mockRejectedValueOnce(failure("directory-not-found", 404));
+    const input = p.document.querySelector<HTMLInputElement>('[aria-label="远端目录"]')!;
+    input.value = "/missing"; await p.click("前往目录");
+    expect(p.document.querySelector<HTMLInputElement>('[aria-label="远端目录"]')!.value).toBe("/missing");
+    expect(p.button("上级目录").disabled).toBe(false);
+    expect(p.button("目录：logs")).toBeDefined();
+    expect(p.document.querySelector<HTMLInputElement>('.p1-upload')!.disabled).toBe(true);
+    await p.pick(new p.win.File(["content"], "test.txt")); expect(p.api.uploadFile).not.toHaveBeenCalled();
+    const controls = Array.from(p.document.querySelector('.p1-body')!.children);
+    expect(controls.indexOf(p.document.querySelector('.p1-status')!)).toBeLessThan(controls.indexOf(p.document.querySelector('.p1-file-list')!));
+    await p.click("返回上次目录");
+    expect(p.api.files).toHaveBeenLastCalledWith("t1", "/srv/app");
+    expect(p.document.querySelector(".p1-status.bad")).toBeNull();
+    expect(p.document.querySelector<HTMLInputElement>('.p1-upload')!.disabled).toBe(false);
+    expect(p.errors).toEqual([]);
+  });
+  it("keeps directory navigation editable when even the initial read fails", async () => {
+    const p = phone(); p.api.files.mockRejectedValueOnce(failure("directory-not-found", 404));
+    await p.files();
+    const input = p.document.querySelector<HTMLInputElement>('[aria-label="远端目录"]')!;
+    input.value = "/valid"; await p.click("前往目录");
+    expect(p.api.files).toHaveBeenLastCalledWith("t1", "/valid");
+    expect(p.document.querySelector(".p1-status.bad")).toBeNull();
+  });
+  it("labels symbolic links and lets the user open a target as a directory without extra remote stats", async () => {
+    const p = phone(); p.api.files.mockResolvedValueOnce({ path: "/srv/app", entries: [{ name: "linked-dir", isDir: false, isSymlink: true, size: 8 }], truncated: false });
+    await p.files(); await p.click("链接：linked-dir");
+    expect(p.document.body.textContent).toContain("符号链接");
+    expect(p.api.previewFile).not.toHaveBeenCalled();
+    await p.click("按目录打开");
+    expect(p.api.files).toHaveBeenLastCalledWith("t1", "/srv/app/linked-dir");
+    expect(p.errors).toEqual([]);
+  });
   it("copies a file path through the real app clipboard feedback without requiring a span", async () => {
     const errors: string[] = [], virtualConsole = new VirtualConsole();
     virtualConsole.on("jsdomError", (error: Error) => errors.push(error.message));
@@ -178,6 +227,7 @@ describe("P1 phone tools", () => {
     input.value = "   "; await p.click("保存名称"); expect(p.api.sessionAction).not.toHaveBeenCalled();
     input.value = "  新名称  "; await p.click("保存名称");
     expect(p.api.sessionAction).toHaveBeenLastCalledWith({ action: "rename", sessionId: "t1", label: "新名称", operationId: "operation-1" });
+    expect(p.env.openSession).not.toHaveBeenCalled(); expect(p.env.render).toHaveBeenCalledTimes(1);
     p.tool.menu(); await p.click("关闭会话"); expect(p.api.sessionAction).toHaveBeenCalledTimes(1);
     await p.click("确认关闭会话"); expect(p.env.closeSession).toHaveBeenCalledTimes(1); expect(p.errors).toEqual([]);
   });
@@ -291,6 +341,12 @@ describe("P1 phone tools", () => {
     expect(p.document.querySelector(".p1-preview")?.textContent).toBe("<img src=x onerror=alert(1)>");
     expect(p.document.querySelector("img")).toBeNull(); await p.click("填入输入框");
     expect(p.env.fillPath).toHaveBeenCalledWith("/srv/app/a' b.txt"); expect(p.document.querySelector("dialog")).toBeNull(); expect(p.errors).toEqual([]);
+  });
+  it("keeps file actions open with feedback when the input is not ready", async () => {
+    const p = phone(); p.env.fillPath.mockReturnValue(false);
+    await p.files(); await p.click("文件：a' b.txt"); await p.click("填入输入框");
+    expect(p.document.querySelector("dialog")).not.toBeNull();
+    expect(p.document.body.textContent).toContain("输入尚未就绪"); expect(p.errors).toEqual([]);
   });
   it("ignores a late directory response after closing the panel or changing session epoch", async () => {
     const p = phone(), pending = deferred<{ path: string; entries: Entry[]; truncated: boolean }>();
