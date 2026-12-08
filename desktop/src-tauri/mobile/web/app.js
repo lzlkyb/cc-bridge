@@ -2725,8 +2725,8 @@
   };
   window.addEventListener("resize", function () { syncTabletWorkspace(); measureCompose(); });
   if (viewport) {
-    viewport.addEventListener("resize", scheduleViewportFit, { passive: true });
-    viewport.addEventListener("scroll", scheduleViewportFit, { passive: true });
+    viewport.addEventListener("resize", fitViewport, { passive: true });
+    viewport.addEventListener("scroll", fitViewport, { passive: true });
   }
   window.addEventListener("resize", scheduleViewportFit, { passive: true });
   window.addEventListener("orientationchange", scheduleViewportFit);

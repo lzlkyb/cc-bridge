@@ -295,6 +295,6 @@
       else load(directory);
     }
     document.addEventListener("keydown", function (event) { if (reading && event.key === "Escape" && !dialog) { event.preventDefault(); setReading(false); } });
-    return { fullscreen: function () { setReading(true); }, menu: menu, newSession: newSession, close: close, reading: function () { return reading; }, reset: function () { close(); document.body.classList.remove("mobile-fit"); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
+    return { fullscreen: function () { finish(function () { setReading(true); }); }, menu: menu, newSession: newSession, close: close, reading: function () { return reading; }, reset: function () { close(); document.body.classList.remove("mobile-fit"); if (reading) setReading(false); }, clear: function () { close(); attempts = Object.create(null); if (reading) setReading(false); } };
   };
 })(window);
