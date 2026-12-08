@@ -28,6 +28,7 @@
       if (opener && opener.isConnected) opener.focus({ preventScroll: true });
       opener = null;
     }
+    function dismiss() { if (env.dismissOverlay) env.dismissOverlay(); else close(); }
     function removeToast() { clearTimeout(toastTimer); toastTimer = 0; if (toast) toast.remove(); toast = null; }
     function announce(events) {
       removeToast();
@@ -106,9 +107,15 @@
         var session = state.sessions.filter(function (row) { return row.id === item.sessionId; })[0];
         if (!session) { detail = "这个会话已关闭，提醒保留供核对。"; render(); return; }
         item.read = true; saveJournal(); sync(); close(); removeToast();
-        var agent = session.agent || {};
-        if (item.kind === "approval" && session.connected && agent.state === "blocked" && agent.kind === "permission") env.openApproval(session.id);
-        else env.openSession(session.id);
+        function enter() {
+          if (generation !== revision || auth !== state.token || state.offline) return;
+          var target = state.sessions.filter(function (row) { return row.id === item.sessionId; })[0];
+          if (!target) return;
+          var agent = target.agent || {};
+          if (item.kind === "approval" && target.connected && agent.state === "blocked" && agent.kind === "permission") env.openApproval(target.id);
+          else env.openSession(target.id);
+        }
+        if (env.dismissOverlay) env.dismissOverlay(true, enter); else enter();
       }).catch(function (error) {
         if (generation !== revision || auth !== state.token || journey !== navigation || dialog !== host) return;
         if (error.code === "aborted") return;
@@ -141,13 +148,14 @@
     function open() {
       if (!state.token || dialog) return;
       removeToast(); opener = document.activeElement;
+      if (env.openOverlay) env.openOverlay(open);
       body = el("div", { class: "p2-body" });
-      var dismiss = button("关闭提醒", close);
-      dialog = el("dialog", { class: "p1-dialog p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); close(); } }, [
-        el("header", { class: "p1-header" }, [el("h2", { id: "p2-title", text: "任务提醒" }), dismiss]), body
+      var dismissButton = button("关闭提醒", dismiss);
+      dialog = el("dialog", { class: "p1-dialog p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+        el("header", { class: "p1-header" }, [el("h2", { id: "p2-title", text: "任务提醒" }), dismissButton]), body
       ]); document.body.appendChild(dialog); render();
       if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
-      dismiss.focus({ preventScroll: true });
+      dismissButton.focus({ preventScroll: true });
     }
     function validReminder(item, upper) {
       return item && Number.isSafeInteger(item.id) && item.id > 0 && item.id <= upper &&
@@ -200,9 +208,11 @@
     }
     if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", function (event) {
       if (!event.source || !event.source.scriptURL || new URL(event.source.scriptURL, location.href).origin !== location.origin || new URL(event.source.scriptURL, location.href).pathname !== "/mobile-notifications-sw.js") return;
-      if (!state.token || !event.data || event.data.type !== "ccb:activity" || typeof event.data.sessionId !== "string") return;
+      if (!event.data || event.data.type !== "ccb:activity" || typeof event.data.sessionId !== "string") return;
+      if (env.openNotification) { env.openNotification(event.data.sessionId); return; }
+      if (!state.token) return;
       var item = rows.slice().reverse().filter(function (row) { return row.sessionId === event.data.sessionId; })[0];
-      if (item) { open(); navigate(item); }
+      open(); navigate(item || { sessionId: event.data.sessionId, kind: "completed" });
     });
     return { cursor: function () { return token === state.token ? position : null; }, receive: receive, trigger: trigger, open: open, close: close, clear: clear };
   };

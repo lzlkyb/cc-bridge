@@ -8,6 +8,7 @@ import type { TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import {
   REPORT_THROTTLE_MS,
+  REPORT_RETRY_MAX_MS,
   mobileSessionsOf,
   useMobileBridgeSessions,
   type MobileSessionReport,
@@ -243,7 +244,70 @@ it("上报被拒时留一条界面异常，不打扰用户；下一次变化照�
   expect(h.uiError, "失败必须留痕：不然「手机没状态」只能靠猜").toHaveBeenCalledTimes(1);
   expect(h.uiError).toHaveBeenCalledWith("mobile-sessions-report", expect.any(Error));
   await render([[tab({ label: "改名了" })], {}, {}]);
-  await advance(REPORT_THROTTLE_MS);
+  await advance(REPORT_THROTTLE_MS * 2);
   expect(sent(), "一次失败不能让后续上报停摆").toHaveLength(2);
   expect(sent()[1][1]).toEqual({ sessions: [expect.objectContaining({ label: "改名了" })] });
+});
+
+it("上报失败且内容不变时自动补发，成功后停止重试", async () => {
+  h.invoke.mockRejectedValueOnce(new Error("临时 IPC 失败"));
+  await render([[tab()], {}, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(1);
+  await advance(REPORT_THROTTLE_MS * 2);
+  expect(sent()).toHaveLength(2);
+  expect(sent()[1][1]).toEqual(sent()[0][1]);
+  await advance(60_000);
+  expect(sent()).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("慢上报串行执行，只补最新快照，不让旧确认覆盖新状态", async () => {
+  let complete!: () => void;
+  h.invoke.mockReturnValueOnce(new Promise<void>(resolve => { complete = resolve; }));
+  await render([[tab({ label: "旧任务" })], {}, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  await render([[tab({ label: "中间任务" })], {}, {}]);
+  await render([[tab({ label: "最新任务" })], {}, {}]);
+  await advance(10_000);
+  expect(sent()).toHaveLength(1);
+  await act(async () => complete());
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(2);
+  expect(sent()[1][1]).toEqual({ sessions: [expect.objectContaining({ label: "最新任务" })] });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("持续失败的退避不超过上限，需求停止和卸载取消补发", async () => {
+  h.invoke.mockRejectedValue(new Error("IPC 离线"));
+  await render([[tab()], {}, {}]);
+  await advance(REPORT_RETRY_MAX_MS * 5);
+  const count = sent().length;
+  expect(count).toBeGreaterThan(5);
+  expect(count).toBeLessThan(15);
+  await advance(REPORT_RETRY_MAX_MS);
+  expect(sent().length).toBeGreaterThan(count);
+  await render([[tab()], {}, {}, false]);
+  await advance(60_000);
+  expect(vi.getTimerCount()).toBe(0);
+  await render([[tab()], {}, {}, true]);
+  await advance(REPORT_THROTTLE_MS);
+  await act(async () => root.unmount());
+  await advance(60_000);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("需求切换后忽略旧在途请求的确认和失败", async () => {
+  let fail!: (error: Error) => void;
+  h.invoke.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+  await render([[tab()], {}, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  await render([[tab()], {}, {}, false]);
+  await render([[tab({ label: "新需求" })], {}, {}, true]);
+  await advance(REPORT_THROTTLE_MS);
+  await act(async () => fail(new Error("过期失败")));
+  await advance(60_000);
+  expect(sent()).toHaveLength(2);
+  expect(h.uiError).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
 });

@@ -37,7 +37,9 @@
   var POLL_CHANGE_WINDOW_MS = 2000;
   var POLL_CHANGE_MS = 750;
   var APPEARANCE_KEY = "ccBridge.mobileAppearance";
-  /** 一个显式远端翻页请求最多合并八格。 */
+  /** 轻触不滚动，横滑留给宽行；每 28px 竖滑对应一格电脑滚轮。 */
+  var SWIPE_STEP = 28, SWIPE_SLOP = 10, SWIPE_RATIO = 1.2;
+  /** 一个远端翻页请求最多合并八格。 */
   var WHEEL_MAX_STEPS = 8;
 
   var state = {
@@ -106,6 +108,16 @@
   var activeViewTransition = null;
   var motionRevision = 0;
   var terminalTabNavigation = false;
+  var tabletSidebar = null;
+  var tabletSidebarCollapsed = false;
+  var tabletWindowKnown = false;
+  var sessionRowsHost = null, sessionRowsPrint = "";
+  var routeDepth = 0, restoringRoute = false, overlaySequence = 0, activeOverlay = "";
+  var overlayRoutes = Object.create(null);
+  var afterOverlayDismiss = null;
+  var notificationTarget = new URLSearchParams(window.location.hash.slice(1)).get("session") || "";
+  var notificationNotice = "";
+  var notificationStateReady = false;
 
   function freshHistory() {
     return { active: false, view: C.emptyTerminal(), n: 0, stack: [], more: true, loading: false, error: "", empty: false, pending: 0, fetched: false, cacheVersion: "" };
@@ -125,6 +137,7 @@
       turns: [],
       /** 更早的记录没有带来。 */
       truncated: false,
+      source: "",
       loading: true,
       /** 这个终端暂时给不出记录的原因（`no-cwd` / `not-found`）。 */
       missing: "",
@@ -144,13 +157,15 @@
   });
   var p1 = window.CCBP1({
     state: state, el: el, api: api, operationId: newOperationId, errorText: C.errorText,
-    currentSession: currentSession, render: paint, openSession: openSession, closeSession: closeSession,
+    currentSession: currentSession, render: paint, openSession: openSession, closeSession: backToSessions,
     disconnected: disconnected, syncCompose: syncCompose, measureCompose: measureCompose, copy: copyOperation,
     refreshSessions: refreshSessions,
     notifications: function () { p2.open(); },
     readerLayout: syncReaderControls,
     remoteScroll: function (direction) { closeHistory(); queueWheel(direction, 3); },
     openKeys: function () { state.keys.open = true; state.inputExpanded = true; rememberRoute(true); syncCompose(); },
+    openOverlay: openOverlay, dismissOverlay: dismissOverlay,
+    focusCompose: function () { if (compose) compose.input.focus(); },
     fillPath: function (path) {
       if (writeReason(false) || state.input.sending) return false;
       var quoted = "'" + path.replace(/'/g, "'\"'\"'") + "'";
@@ -162,7 +177,8 @@
   });
   var p2 = window.CCBP2({
     state: state, el: el, icon: icon, refreshSessions: refreshSessions, disconnected: disconnected, openSession: openSession,
-    openApproval: function (id) { openSession(id, false, true); }
+    openOverlay: openOverlay, dismissOverlay: dismissOverlay,
+    openApproval: function (id) { openSession(id, false, true); }, openNotification: queueNotification
   });
   var stateReadSequence = 0, stateAppliedSequence = 0;
   function readState() {
@@ -177,6 +193,19 @@
   }
   function refreshSessions() {
     return readState().then(function (data) { applyState(data); paint(); });
+  }
+  function queueNotification(id) {
+    if (typeof id !== "string" || !id || id.length > 128 || /[\x00-\x1f\x7f]/.test(id)) return;
+    notificationTarget = id;
+    if (state.token) refreshSessions().catch(function (error) { if (error.status === 401) disconnected(); });
+  }
+  function consumeNotification() {
+    if (!notificationTarget || !notificationStateReady || !state.token || !state.device) return;
+    var id = notificationTarget; notificationTarget = "";
+    var hash = new URLSearchParams(window.location.hash.slice(1)); hash.delete("session");
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search + (hash.size ? "#" + hash.toString() : ""));
+    if (id.length <= 128 && state.sessions.some(function (session) { return session.id === id; })) openSession(id);
+    else { notificationNotice = "通知关联的会话已关闭或不可访问，请从列表选择其他会话。"; viewApp(); }
   }
 
   function sessionQueue(id) {
@@ -211,13 +240,38 @@
     try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(state.appearance)); } catch (err) { /* only this tab */ }
     paint();
   }
-  function rememberRoute(push) {
+  function rememberRoute(push, view) {
+    if (restoringRoute) return;
     if (!window.history || typeof window.history.replaceState !== "function") return;
     var route = {
-      ccBridgeMobile: true, view: state.view === "device" ? "device" : state.sessionId ? "session" : "app", sessionId: state.sessionId || "", pane: state.pane,
-      panel: state.commandsOpen ? "commands" : state.keys.open ? "keys" : ""
+      ccBridgeMobile: true, view: view || (state.view === "device" ? "device" : state.sessionId ? "session" : "app"), sessionId: state.sessionId || "", pane: state.pane,
+      depth: push ? routeDepth + 1 : routeDepth, overlay: activeOverlay,
+      panel: state.commandsOpen ? "commands" : state.keys.open ? "keys" : state.history.active ? "history" : ""
     };
-    try { window.history[push ? "pushState" : "replaceState"](route, "", window.location.href); } catch (err) { /* sandboxed webview may block history state */ }
+    try { window.history[push ? "pushState" : "replaceState"](route, "", window.location.href); routeDepth = route.depth; } catch (err) { /* sandboxed webview may block history state */ }
+  }
+  function openOverlay(reopen) {
+    if (restoringRoute || !state.token) return;
+    rememberRoute(false);
+    var baseDepth = activeOverlay && overlayRoutes[activeOverlay] ? overlayRoutes[activeOverlay].baseDepth : routeDepth;
+    activeOverlay = String(++overlaySequence);
+    overlayRoutes[activeOverlay] = { reopen: reopen, token: state.token, sessionId: state.sessionId, baseDepth: baseDepth };
+    // Keep forward navigation useful without retaining unbounded detached dialog closures.
+    delete overlayRoutes[String(overlaySequence - 64)];
+    rememberRoute(true);
+  }
+  function dismissOverlay(all, after) {
+    if (activeOverlay && routeDepth > 0) {
+      var overlay = overlayRoutes[activeOverlay];
+      if (typeof after === "function") afterOverlayDismiss = { token: state.token, run: after };
+      window.history.go(all === true && overlay ? overlay.baseDepth - routeDepth : -1); return;
+    }
+    p1.close(); p2.close(); closeExit(); activeOverlay = ""; rememberRoute(false);
+    if (typeof after === "function") after();
+  }
+  function backToSessions() {
+    if (routeDepth > 0) window.history.go(-routeDepth);
+    else closeSession();
   }
 
   // ── 令牌存储 ─────────────────────────────────────────────
@@ -238,6 +292,10 @@
     }
   }
   function forgetToken() {
+    sessionRowsHost = null; sessionRowsPrint = "";
+    notificationStateReady = false;
+    afterOverlayDismiss = null;
+    activeOverlay = ""; overlayRoutes = Object.create(null);
     if (p1) p1.clear();
     if (p2) p2.clear();
     state.token = "";
@@ -418,6 +476,9 @@
     options = options || {};
     return el("header", { class: "top" }, [
       el("div", { class: "who" }, [
+        el("button", { type: "button", class: "tablet-toggle", "aria-label": "切换会话侧栏", "aria-expanded": tabletSidebarCollapsed ? "false" : "true", "aria-controls": "tablet-sessions", onClick: function () {
+          tabletSidebarCollapsed = !tabletSidebarCollapsed; syncTabletWorkspace(); measureCompose();
+        } }, [icon("terminal", 20)]),
         options.back ? el("button", { type: "button", class: "back", "aria-label": options.backLabel || "返回", "data-focus": "back", onClick: options.back }, [icon("chevronLeft", 22)]) : null,
         el("img", { class: "brand", src: document.querySelector('link[rel="icon"]').getAttribute("href"), width: 32, height: 32, alt: "CC Bridge" }),
         el("b", { title: options.title || "CC Bridge", text: options.title || "CC Bridge" })
@@ -466,7 +527,7 @@
     var computerName = info.computerName || "这台电脑";
     show(screen([top({ status: false }), el("div", { class: "confirm-page" }, [
       el("div", { class: "confirm-intro" }, [symbol("monitor"), el("h1", { text: "连接到这台电脑" }), el("div", { class: "computer" }, [el("b", { title: computerName, text: computerName }), el("small", { text: "CC Bridge" })])]),
-      el("div", { class: "permissions" }, [el("h2", { text: "手机访问权限" }), el("span", {}, [icon("check"), "查看会话与记录"]), el("span", {}, [icon(approve ? "check" : "lock"), approve ? "输入、按键与确认操作" : "仅查看，不允许操作"]), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"])]),
+      el("div", { class: "permissions" }, [el("h2", { text: "手机访问权限" }), el("span", {}, [icon("check"), "浏览、预览与下载 SSH 账号可访问的文件"]), el("span", {}, [icon("check"), "查看终端画面与会话记录"]), el("span", {}, [icon(approve ? "check" : "lock"), approve ? "输入、按键、审批、管理会话与上传文件" : "只读，不允许写入或管理会话"]), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"])]),
       el("div", { class: "confirm-actions" }, [errorMessage ? el("p", { class: "msg bad", role: "alert", text: errorMessage }) : null, el("button", { type: "button", class: "btn primary", text: "确认连接", onClick: function (event) { confirmPair(code, event.currentTarget); } })])
     ])]), "confirm");
   }
@@ -502,11 +563,13 @@
 
   // ── 已配对 ──────────────────────────────────────────────
   function applyState(data) {
+    notificationStateReady = true;
     var previous = currentSession();
     state.computer = data.computerName || state.computer;
     state.device = data.device; state.sessions = data.sessions || []; state.entry = data.entry || state.entry;
     state.lan = state.entry === "tunnel" && Array.isArray(data.lan) ? data.lan : null;
     p2.receive(data.activity);
+    if (notificationTarget && ["app", "session", "device"].indexOf(state.view) >= 0) consumeNotification();
     var current = currentSession();
     if (current && awaitingPermission(current)) {
       var id = (current.agent || {}).approvalId || "";
@@ -542,7 +605,7 @@
     var info = C.sessionState(session);
     // 标签名通常就是机器名（同机多开时才是「公司 2」），再写一遍机器名只剩噪音。
     var machine = session.server && session.label.indexOf(session.server) !== 0 ? el("small", { text: session.server }) : null;
-    return el("button", { type: "button", class: "session", "data-focus": "session:" + session.id, onClick: function () { openSession(session.id, false, state.filter === "pending"); } }, [
+    return el("button", { type: "button", class: "session", "aria-current": session.id === state.sessionId ? "true" : null, "data-focus": "session:" + session.id, onClick: function () { openSession(session.id, false, state.filter === "pending"); } }, [
       el("span", { class: "session-symbol" }, [icon("terminal", 21)]), el("span", { class: "grow" }, [
         sessionHeading(session), machine, session.cwd ? el("code", { text: session.cwd }) : null,
         info.text ? el("span", { class: "state " + info.tone, text: info.text }) : null
@@ -559,23 +622,29 @@
     });
   }
   function updateSessionList() {
-    var list = root.querySelector(".session-list");
+    var host = sessionListHost();
+    var list = host && host.querySelector(".session-list");
     if (!list) return;
-    var focused = document.activeElement;
-    var focusKey = list.contains(focused) ? focused.getAttribute("data-focus") : "";
-    var top = list.scrollTop;
-    var rows = visibleSessions().map(sessionRow);
-    if (!rows.length) rows.push(el("div", { class: "empty" }, [symbol(state.sessions.length ? "search" : "terminal"), el("h2", { text: state.sessions.length ? "没有匹配的会话" : "暂无会话" }), el("p", { text: state.sessions.length ? "换个搜索词或筛选条件试试。" : "在电脑端打开终端会话后，即可在此查看。" })]));
-    list.replaceChildren.apply(list, rows); list.scrollTop = top;
-    if (focusKey) {
-      var targets = list.querySelectorAll("[data-focus]");
-      for (var j = 0; j < targets.length; j++) if (targets[j].getAttribute("data-focus") === focusKey) targets[j].focus({ preventScroll: true });
+    var visible = visibleSessions(), fingerprint = JSON.stringify([visible, state.sessionId, !!state.sessions.length]);
+    // Replacing a pressed button between pointerdown and click cancels activation.
+    if (sessionRowsHost !== list || sessionRowsPrint !== fingerprint) {
+      var focused = document.activeElement;
+      var focusKey = list.contains(focused) ? focused.getAttribute("data-focus") : "";
+      var top = list.scrollTop;
+      var rows = visible.map(sessionRow);
+      if (!rows.length) rows.push(el("div", { class: "empty" }, [symbol(state.sessions.length ? "search" : "terminal"), el("h2", { text: state.sessions.length ? "没有匹配的会话" : "暂无会话" }), el("p", { text: state.sessions.length ? "换个搜索词或筛选条件试试。" : "在电脑端打开终端会话后，即可在此查看。" })]));
+      list.replaceChildren.apply(list, rows); list.scrollTop = top;
+      sessionRowsHost = list; sessionRowsPrint = fingerprint;
+      if (focusKey) {
+        var targets = list.querySelectorAll("[data-focus]");
+        for (var j = 0; j < targets.length; j++) if (targets[j].getAttribute("data-focus") === focusKey) targets[j].focus({ preventScroll: true });
+      }
     }
-    var count = root.querySelector(".session-count");
+    var count = host.querySelector(".session-count");
     count.textContent = (state.computer || "我的电脑") + " · " + state.sessions.length + " 个";
-    var create = root.querySelector(".p1-create");
+    var create = host.querySelector(".p1-create");
     if (create) create.disabled = state.offline || (state.device || {}).permission !== "approve";
-    var filters = root.querySelectorAll(".session-filters button");
+    var filters = host.querySelectorAll(".session-filters button");
     var totals = [state.sessions.length, state.sessions.filter(awaitingPermission).length, state.sessions.filter(function (session) { return session.connected && session.agent && session.agent.state === "working"; }).length];
     for (var i = 0; i < filters.length; i++) {
       filters[i].setAttribute("aria-pressed", filters[i].dataset.filter === state.filter ? "true" : "false");
@@ -650,27 +719,84 @@
     );
   }
 
+  function sessionListHost() {
+    return root.querySelector(".sessions-page") || (tabletSidebar && tabletSidebar.querySelector(".sessions-page"));
+  }
+
+  function sessionsPanel() {
+    var input = el("input", { type: "search", placeholder: "搜索对话名、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
+    input.value = state.search;
+    var filters = [{ value: "all", label: "全部", aria: "筛选全部会话" }, { value: "pending", label: "待审批", aria: "筛选待审批会话" }, { value: "running", label: "进行中", aria: "筛选进行中会话" }].map(function (item) {
+      return el("button", { type: "button", "data-filter": item.value, "data-focus": "filter:" + item.value, "aria-label": item.aria, "aria-pressed": state.filter === item.value ? "true" : "false", onClick: function () { state.filter = item.value; updateSessionList(); } }, [item.label, el("span", { text: "0" })]);
+    });
+    return el("div", { class: "sessions-page" }, [offlineBanner(), el("div", { class: "section" }, [el("h1", { text: "会话" }), el("small", { class: "session-count" }), el("button", { type: "button", class: "p1-create", "aria-label": "新建终端会话", text: "新建", disabled: state.offline || (state.device || {}).permission !== "approve", onClick: p1.newSession })]), el("label", { class: "search" }, [icon("search", 19), input]), el("div", { class: "session-filters", role: "group", "aria-label": "筛选会话" }, filters), el("div", { class: "session-list", "aria-label": "会话列表", tabindex: 0 })]);
+  }
+
+  // Keep the sidebar outside the polled screen: rebuilding it would interrupt search/IME.
+  function moveSessionsPanel(parent, panel) {
+    var focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    parent.replaceChildren(panel);
+    // Reparenting a connected input can blur it on Safari during split-view changes.
+    if (focused) focused.focus({ preventScroll: true });
+  }
+
+  function syncTabletWorkspace() {
+    var width = document.documentElement.clientWidth;
+    // A landscape phone can be 844px wide. Remember a full tablet viewport so
+    // widening a narrow split while the keyboard is open still restores tablet UI.
+    tabletWindowKnown = tabletWindowKnown || width >= 768 && Math.max(document.documentElement.clientHeight, window.innerHeight) > 500;
+    var tabletLayout = width >= 768 && tabletWindowKnown;
+    document.body.classList.toggle("tablet-layout", tabletLayout);
+    var wide = tabletLayout && width >= 1024;
+    var active = !!state.token && (state.view === "app" || state.view === "session");
+    var reading = document.body.classList.contains("mobile-reading");
+    var panel = root.querySelector(".sessions-page");
+    if (wide && active) {
+      if (!tabletSidebar) {
+        tabletSidebar = el("aside", { id: "tablet-sessions", class: "tablet-sidebar", "aria-label": "会话导航" });
+        document.body.appendChild(tabletSidebar);
+      }
+      if (panel) {
+        moveSessionsPanel(tabletSidebar, panel);
+        root.querySelector(".content").appendChild(el("div", { class: "state-screen tablet-welcome" }, [symbol("terminal"), el("h1", { text: "选择一个会话" }), el("p", { text: "从会话列表打开终端、查看记录或处理审批。" })]));
+      } else if (!tabletSidebar.firstChild) tabletSidebar.appendChild(sessionsPanel());
+    } else if (tabletSidebar) {
+      if (active && state.view === "app" && !panel) moveSessionsPanel(root.querySelector(".content"), tabletSidebar.firstChild);
+      tabletSidebar.remove(); tabletSidebar = null;
+    }
+    document.body.classList.toggle("tablet-workspace", wide && active);
+    document.body.classList.toggle("tablet-sidebar-collapsed", tabletSidebarCollapsed);
+    if (tabletSidebar) tabletSidebar.hidden = tabletSidebarCollapsed || reading;
+    var toggle = root.querySelector(".tablet-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", String(!tabletSidebarCollapsed));
+    if (tabletSidebar) {
+      tabletSidebar.querySelector(".offline-banner").hidden = !state.offline;
+      updateSessionList();
+    }
+  }
+
   function viewApp() {
-    var fingerprint = JSON.stringify([state.offline, state.entry, state.computer, (state.device || {}).permission, state.sessions]);
+    var fingerprint = JSON.stringify([state.offline, state.entry, state.computer, (state.device || {}).permission, state.sessions, notificationNotice]);
     // A poll must not recreate the focused search input or dismiss the phone keyboard.
-    if (state.view === "app" && root.querySelector(".session-list")) {
+    if (state.view === "app" && sessionListHost()) {
       if (state.painted === fingerprint) return;
       state.painted = fingerprint;
       var header = root.querySelector(".top");
       var headerFocused = header.contains(document.activeElement);
       header.replaceWith(top());
       if (headerFocused) root.querySelector(".connection-status").focus({ preventScroll: true });
-      var banner = root.querySelector(".offline-banner"); banner.hidden = !state.offline;
-      updateSessionList(); return;
+      sessionListHost().querySelector(".offline-banner").hidden = !state.offline;
+      updateSessionList(); updateNotificationNotice(); consumeNotification(); return;
     }
-    var input = el("input", { type: "search", placeholder: "搜索对话名、服务器或目录", "aria-label": "搜索手机会话", autocomplete: "off", onInput: function (event) { state.search = event.target.value; updateSessionList(); } });
-    input.value = state.search;
-    var filters = [{ value: "all", label: "全部", aria: "筛选全部会话" }, { value: "pending", label: "待审批", aria: "筛选待审批会话" }, { value: "running", label: "进行中", aria: "筛选进行中会话" }].map(function (item) {
-      return el("button", { type: "button", "data-filter": item.value, "data-focus": "filter:" + item.value, "aria-label": item.aria, "aria-pressed": state.filter === item.value ? "true" : "false", onClick: function () { state.filter = item.value; updateSessionList(); } }, [item.label, el("span", { text: "0" })]);
-    });
-    show(screen([top(), el("div", { class: "sessions-page" }, [offlineBanner(), el("div", { class: "section" }, [el("h1", { text: "会话" }), el("small", { class: "session-count" }), el("button", { type: "button", class: "p1-create", "aria-label": "新建终端会话", text: "新建", disabled: state.offline || (state.device || {}).permission !== "approve", onClick: p1.newSession })]), el("label", { class: "search" }, [icon("search", 19), input]), el("div", { class: "session-filters", role: "group", "aria-label": "筛选会话" }, filters), el("div", { class: "session-list", "aria-label": "会话列表", tabindex: 0 })])]), "app", fingerprint);
+    show(screen([top(), sessionsPanel()]), "app", fingerprint);
+    updateNotificationNotice();
     updateSessionList();
     rememberRoute(false);
+    consumeNotification();
+  }
+  function updateNotificationNotice() {
+    var previous = root.querySelector(".notification-notice"); if (previous) previous.remove();
+    if (notificationNotice) root.querySelector(".content").appendChild(el("p", { class: "notice notification-notice", role: "status", text: notificationNotice }));
   }
 
 
@@ -683,7 +809,10 @@
   }
 
   function openSession(id, restoring, pendingEntry) {
+    activeOverlay = "";
     if (p1) p1.reset();
+    if (p2) p2.close();
+    closeExit();
     abandonReads();
     state.commandsOpen = false; state.commandPending = null;
     searchState = freshSearch(); searchRevision++;
@@ -704,12 +833,13 @@
     // 这个会话的问题；展开状态留着则会让人一进来就少一截画面。
     clearTimeout(state.keys.errorTimer);
     state.keys = { open: false, error: "", errorTimer: 0 };
+    rememberRoute(!restoring, "session");
     viewSession();
-    rememberRoute(!restoring);
     startTerminalPoll();
   }
 
   function closeSession() {
+    activeOverlay = "";
     if (p1) p1.reset();
     abandonReads(); state.commandsOpen = false; state.commandPending = null;
     stopTerminalPoll();
@@ -829,6 +959,7 @@
 
 
   function missingText(reason) {
+    if (reason === "ambiguous") return "无法确认记录属于哪个终端。请在“画面”查看当前任务；不会用其他终端的最近记录替代。";
     if (reason === "no-cwd") {
       return "还不知道这个终端的工作目录，暂时读不到会话记录；稍后会自动重试。";
     }
@@ -906,11 +1037,10 @@
       term.rows ? terminalLines(term) : el("p", { class: "muted", role: "status", text: state.offline ? "离线，画面暂停。" : "正在获取画面…" })
     ]));
     frame.addEventListener("scroll", function () {
-      if (!frame.clientHeight || frame.__restoring) return;
+      if (!frame.clientHeight || frame.__restoring || !state.history.active) return;
       var top = frame.scrollTop, previous = frame.__top || 0;
       frame.__top = top;
       var bottom = frame.scrollHeight - top - frame.clientHeight < 20;
-      if (!bottom) pauseReader();
       if (bottom && state.history.active && !state.touching) closeHistory();
       // Load only after an upward user scroll, never because an incoming frame changed the height.
       if (top < 36 && top < previous && state.history.more && !state.history.loading && !contentSelection()) loadHistory(state.history.n || null);
@@ -1032,6 +1162,10 @@
   }
   function syncReaderControls() {
     var h = state.history, panel = root.querySelector(".live-panel"); if (!panel) return;
+    var frame = panel.querySelector(".terminal-frame");
+    // 浏览器须在手势开始前知道竖向滚动的归属；历史/只读模式保留原生阅读。
+    frame.classList.toggle("terminal-remote-swipe", !h.active && !writeReason(false));
+    frame.querySelectorAll(".reader-snapshot,.reader-error").forEach(function (node) { node.hidden = !h.active; });
     var latest = panel.querySelector(".reader-latest");
     latest.hidden = !h.active;
     latest.textContent = h.pending ? "回到实时 · 有新画面" : "回到实时";
@@ -1164,14 +1298,40 @@
   }
 
   function attachTerminalSwipe(container) {
+    var gesture = null;
     container.addEventListener("touchstart", function (event) {
-      if (!event.target.closest || !event.target.closest(".terminal-frame")) return;
+      gesture = null;
+      if (event.touches.length !== 1 || state.view !== "session" || state.pane !== "screen" ||
+          state.history.active || writeReason(false) || contentSelection()) return;
+      var frame = event.target.closest && event.target.closest(".terminal-frame");
+      if (!frame || !container.contains(frame)) return;
+      var touch = event.touches[0];
+      gesture = { x: touch.clientX, y: touch.clientY, lastY: touch.clientY,
+        axis: "", id: state.sessionId, epoch: state.sessionEpoch, frame: frame };
       state.touching = true;
     }, { passive: true });
+    container.addEventListener("touchmove", function (event) {
+      if (!gesture) return;
+      // 多指、换会话、节点重建或权限变化均终止这次手势，不能落到另一条终端上。
+      if (event.touches.length !== 1 || !state.touching || !liveRequest(gesture.id, gesture.epoch) ||
+          state.history.active || state.pane !== "screen" || !container.contains(gesture.frame) ||
+          writeReason(false) || contentSelection()) { end(); return; }
+      var touch = event.touches[0], dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
+      if (!gesture.axis) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_SLOP) return;
+        gesture.axis = Math.abs(dy) >= Math.abs(dx) * SWIPE_RATIO ? "y" : "x";
+      }
+      if (gesture.axis !== "y") return;
+      // 实时画面竖滑始终走电脑滚轮，不能因手机本地滚动空间而切成历史阅读。
+      event.preventDefault();
+      var delta = touch.clientY - gesture.lastY, steps = Math.floor(Math.abs(delta) / SWIPE_STEP);
+      if (!steps) return;
+      queueWheel(delta > 0 ? -1 : 1, steps);
+      gesture.lastY += (delta > 0 ? 1 : -1) * steps * SWIPE_STEP;
+    }, { passive: false });
     function end() {
+      gesture = null;
       state.touching = false;
-      var frame = root.querySelector(".terminal-frame");
-      if (state.history.active && frame && frame.clientHeight && frame.scrollHeight - frame.scrollTop - frame.clientHeight < 20 && !contentSelection()) closeHistory();
     }
     container.addEventListener("touchend", end, { passive: true });
     container.addEventListener("touchcancel", end, { passive: true });
@@ -1187,11 +1347,17 @@
     var job = api.terminal(id, full ? 0 : state.terminal.seq, full ? "" : state.terminal.epoch).then(function (res) {
       if (!liveRequest(id, epoch)) return;
       if (!C.applyFrame(state.terminal, res, request)) {
-        if (res && res.unchanged) state.quietPolls++;
+        if (res && !state.terminal.needsFull && (res.epoch || "") === state.terminal.epoch &&
+            request >= state.terminal.lastRequest && res.seq >= state.terminal.seq &&
+            (res.unchanged || res.full && res.rows > 0 && res.cols > 0)) {
+          state.quietPolls++;
+          if (state.terminal.error) { state.terminal.error = ""; paint(); }
+        }
         return;
       }
-      state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0; paintTerminal();
-
+      var recovered = !!state.terminal.error;
+      state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0;
+      if (recovered) paint(); else paintTerminal();
     }, function (err) {
       if (!liveRequest(id, epoch) || err.code === "aborted") return;
       if (err.status === 401) { disconnected(); return; }
@@ -1498,6 +1664,7 @@
    * 只在内容真的变了才碰 DOM：每次打字都重设 value 会把光标顶到末尾。
    */
   function syncCompose() {
+    syncTabletWorkspace();
     var session = currentSession();
     var visible = !!session && state.view === "session" && !!state.token && !(p1 && p1.reading());
     if (composeRoot.hidden === visible) composeRoot.hidden = !visible;
@@ -1669,6 +1836,12 @@
 
   /** 量一次输入条高度，给 `.screen` 留出物理空间。键盘弹出/收起时高度会变，所以不写死。 */
   function measureCompose() {
+    var workspace = root.querySelector(".screen");
+    if (workspace) {
+      var bounds = workspace.getBoundingClientRect();
+      document.documentElement.style.setProperty("--workspace-left", bounds.left + "px");
+      document.documentElement.style.setProperty("--workspace-width", bounds.width + "px");
+    }
     if (!composeRoot || composeRoot.hidden) return;
     var height = Math.round(composeRoot.offsetHeight);
     // 上面再留一点空隙，否则最后一行内容贴着边框。
@@ -2172,6 +2345,7 @@
     else {
       var rows = [
         el("div", { class: "meta" }, [session.cwd ? el("code", { text: session.cwd }) : null, !session.connected ? el("span", { text: "终端已断开，显示上次记录。" }) : null]),
+        record.turns.length ? el("p", { class: "notice", text: record.source === "live-candidate" ? "参考记录：来自远端唯一活跃的 Claude 会话，尚未绑定当前终端。核对当前任务请查看“画面”。" : "项目参考记录：来自该目录最近修改的 Claude 会话，可能属于其他终端。核对当前任务请查看“画面”。" }) : null,
         record.truncated && record.turns.length ? el("p", { class: "notice", text: "仅显示最近记录，完整内容请在电脑上查看。" }) : null,
         record.loading ? el("p", { class: "muted", role: "status", text: "正在读取会话记录…" }) : null
       ].concat(record.turns.map(turnNode), [
@@ -2214,7 +2388,9 @@
   function loadTranscript() {
     var id = state.sessionId, epoch = state.sessionEpoch;
     if (!id || state.pane !== "record" || state.view !== "session") return Promise.resolve();
-    return api.transcript(id, state.transcript.rev).then(
+    // 搜索与轮询共享同一个在途读取，避免同一终端的旧回包覆盖新记录。
+    if (state.readBusy.transcript) return state.readBusy.transcript;
+    var job = api.transcript(id, state.transcript.rev).then(
       function (res) {
         // 等回包的这几秒里用户可能已经离开或者换了一个会话：过期的回包直接丢。
         if (!liveRequest(id, epoch) || !res) return;
@@ -2229,16 +2405,19 @@
           if (record.sessionKey !== key) state.unread = false;
           record.sessionKey = key;
           record.rev = res.rev;
+          record.source = res.source || "project-latest";
           record.turns = merged.turns;
           record.truncated = !!res.truncated || !!merged.pruned;
           record.missing = "";
           record.error = "";
           record.detail = "";
         } else if (res.status === "unavailable") {
+          record.rev = ""; record.sessionKey = ""; record.turns = []; record.source = ""; state.unread = false;
           record.missing = res.reason || "not-found";
         } else if (res.status === "unchanged") {
-          /* 手里那份就是最新的 */
+          record.missing = "";
         }
+        record.error = ""; record.detail = "";
         record.loading = false;
         paint();
       },
@@ -2263,11 +2442,13 @@
         paint();
       }
     );
+    state.readBusy.transcript = job;
+    return job.then(function () { if (liveRequest(id, epoch) && state.readBusy.transcript === job) delete state.readBusy.transcript; });
   }
 
   var exitDialog = null, logoutAttempt = null;
-  function openDevice() { if (p1) p1.reset(); rememberRoute(true); viewDevice(); }
-  function backFromDevice() { if (state.sessionId) viewSession(); else viewApp(); }
+  function openDevice() { if (p1) p1.reset(); activeOverlay = ""; rememberRoute(true, "device"); viewDevice(); }
+  function backFromDevice() { if (routeDepth > 0) window.history.back(); else if (state.sessionId) viewSession(); else viewApp(); }
   function viewDevice() {
     var device = state.device || {};
     show(screen([top({ back: backFromDevice, backLabel: state.sessionId ? "返回会话" : "返回会话列表", title: "当前连接" }), el("div", { class: "device-page" }, [
@@ -2306,15 +2487,16 @@
   }
   function confirmLogout() {
     if (exitDialog) return;
-    var cancel = el("button", { type: "button", class: "btn outline", text: "保留连接", onClick: closeExit });
+    openOverlay(confirmLogout);
+    var cancel = el("button", { type: "button", class: "btn outline", text: "保留连接", onClick: dismissOverlay });
     var confirm = el("button", { type: "button", class: "btn primary", text: "确认退出", onClick: logout });
-    exitDialog = el("dialog", { class: "exit-dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "exit-title", "aria-describedby": "exit-description", onCancel: function (event) { event.preventDefault(); if (!logoutAttempt) closeExit(); }, onKeyDown: function (event) {
-      if (event.key === "Escape") { event.preventDefault(); if (!logoutAttempt) closeExit(); }
+    exitDialog = el("dialog", { class: "exit-dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "exit-title", "aria-describedby": "exit-description", onCancel: function (event) { event.preventDefault(); if (!logoutAttempt) dismissOverlay(); }, onKeyDown: function (event) {
+      if (event.key === "Escape") { event.preventDefault(); if (!logoutAttempt) dismissOverlay(); }
       if (event.key === "Tab" && !logoutAttempt && document.activeElement === (event.shiftKey ? cancel : confirm)) { event.preventDefault(); (event.shiftKey ? confirm : cancel).focus(); }
     }, onClick: function (event) {
       if (event.target !== exitDialog || logoutAttempt) return;
       var rect = exitDialog.getBoundingClientRect();
-      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeExit();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dismissOverlay();
     } }, [el("h2", { id: "exit-title", text: "退出当前设备？" }), el("p", { id: "exit-description", text: "电脑任务继续运行。此手机再次访问需重新扫码。" }), el("p", { class: "logout-feedback", role: "status", hidden: true }), el("div", { class: "dialog-actions" }, [cancel, confirm])]);
     document.body.appendChild(exitDialog);
     if (typeof exitDialog.showModal === "function") exitDialog.showModal();
@@ -2352,6 +2534,7 @@
 
   /** 重画当前页面；内容没变时 show() 会直接跳过。 */
   function paint() {
+    if (tabletSidebar) updateSessionList();
     if (state.view === "app") viewApp();
     else if (state.view === "session") viewSession();
     else if (state.view === "device") viewDevice();
@@ -2416,10 +2599,10 @@
       return;
     }
     if (route.sessionId && state.sessionId !== route.sessionId) {
-      if (!state.sessions.some(function (session) { return session.id === route.sessionId; })) { viewApp(); return; }
+      if (!state.sessions.some(function (session) { return session.id === route.sessionId; })) { closeSession(); return; }
       openSession(route.sessionId, true);
     }
-    if (route.view === "device") { viewDevice(); return; }
+    if (route.view === "device") { p1.reset(); viewDevice(); return; }
     if (route.view !== "session" || !currentSession()) { closeSession(); return; }
     var panel = route.panel || "";
     var wasHistory = state.history.active;
@@ -2435,7 +2618,20 @@
     if (state.history.active && !wasHistory) loadHistory(state.history.n || null);
   }
 
-  window.addEventListener("popstate", function (event) { restoreRoute(event.state); });
+  window.addEventListener("popstate", function (event) {
+    if (!state.token) return;
+    var route = event.state, overlay = route && overlayRoutes[route.overlay];
+    p1.close(); p2.close(); closeExit(); activeOverlay = "";
+    routeDepth = route && route.ccBridgeMobile === true && Number.isSafeInteger(route.depth) ? route.depth : 0;
+    restoringRoute = true;
+    try {
+      restoreRoute(route);
+      if (overlay && overlay.token === state.token && (!overlay.sessionId || overlay.sessionId === state.sessionId && currentSession())) { activeOverlay = route.overlay; overlay.reopen(); }
+    } finally { restoringRoute = false; }
+    rememberRoute(false);
+    var after = afterOverlayDismiss; afterOverlayDismiss = null;
+    if (after && after.token === state.token) after.run();
+  });
 
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") {
@@ -2504,14 +2700,17 @@
   var viewportFitFrame = 0;
   var viewportFitTimer = 0;
   var fitViewport = function () {
-    var height = viewport ? viewport.height : window.innerHeight;
+    // 缩放后的 CSS 高度要还原成布局尺度；平移偏移不等于键盘遮挡。
+    var scale = viewport ? viewport.scale || 1 : 1;
+    var height = viewport ? viewport.height * scale : window.innerHeight;
+    var offset = viewport && Math.abs(scale - 1) <= 0.01 ? viewport.offsetTop : 0;
     if (height > 0) document.documentElement.style.setProperty("--app-height", Math.round(height) + "px");
     // 软键盘弹出时 iOS 只缩视觉视口、布局视口不动 ⇒ `position:fixed;bottom:0` 的元素
     // 会被键盘盖住。两者之差就是键盘占掉的高度，把输入条按它顶上去。
     // Android（键盘会让布局视口一起缩）算出来是 0，不影响。
     var covered = viewport ? Math.max(
       0,
-      Math.round(document.documentElement.clientHeight - viewport.height - viewport.offsetTop)
+      Math.round(document.documentElement.clientHeight - height - offset)
     ) : 0;
     document.documentElement.style.setProperty("--compose-bottom", covered + "px");
     // Keyboard transitions can settle after blur; remeasure the composer with the final viewport.
@@ -2524,6 +2723,7 @@
       fitViewport();
     });
   };
+  window.addEventListener("resize", function () { syncTabletWorkspace(); measureCompose(); });
   if (viewport) {
     viewport.addEventListener("resize", scheduleViewportFit, { passive: true });
     viewport.addEventListener("scroll", scheduleViewportFit, { passive: true });

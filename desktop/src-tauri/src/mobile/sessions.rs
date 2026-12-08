@@ -11,7 +11,7 @@
 //! 读取与解析都是转录抽屉那一套（`commands::terminal_history_cmds`），这里不复制 SFTP 逻辑。
 //!
 //! 按「连接 + 工作目录」只能定位到**那个目录下最近的一份**记录：同一台机器、同一个目录里
-//! 同时开两个 Claude Code 时，两个标签看到的是同一份（最近写的那个）。
+//! 同时开两个 Claude Code 时不能证明归属，手机必须将其标为项目参考记录。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -22,9 +22,8 @@ use serde::Serialize;
 use super::engine::BoxFuture;
 use crate::cc_history::terminal::{HistoryFile, HistoryRead};
 use crate::commands::terminal_history_cmds::{
-    is_history_denied, live_sessions, newest_remote_any, project_history_exact,
-    project_history_remote, projects_root_probe, read_remote_tail, remote_file_session,
-    LiveSession,
+    is_history_denied, live_sessions, project_history_exact, project_history_remote,
+    projects_root_probe, read_remote_tail, remote_file_session, LiveSession,
 };
 use crate::commands::RusshFileSession;
 use crate::state::AppState;
@@ -64,6 +63,15 @@ pub struct Transcript {
     pub turns: Vec<Turn>,
     /// 更早的记录没有带来（只读了文件末尾一段，或者轮数超过上限）。
     pub truncated: bool,
+    /// 定位范围不等于终端绑定；手机必须明确显示参考来源。
+    pub source: TranscriptSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptSource {
+    ProjectLatest,
+    LiveCandidate,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -93,10 +101,9 @@ pub enum TranscriptReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Unavailable {
-    /// 还不知道这个终端的工作目录（没收到过 OSC 7）。
-    ///
-    /// 现在不再产生：`transcript()` 在 cwd 未知时先读远端的活跃会话注册表（D1），读不到
-    /// 才退成「整机最近修改的那份」。留着是为了手机页那份文案与旧接口的向后兼容。
+    /// 缺少终端与 Claude 会话的绑定，不能用任意最近记录冒充。
+    Ambiguous,
+    /// 旧接口兼容：还不知道终端工作目录。
     NoCwd,
     /// 这个目录下（或这台机器上）还没有 Claude Code 的会话记录。
     NotFound,
@@ -213,6 +220,7 @@ fn transcript_from(read: HistoryRead, rev: String) -> Transcript {
         rev,
         turns,
         truncated: read.truncated || total > MAX_TURNS,
+        source: TranscriptSource::ProjectLatest,
     }
 }
 
@@ -227,8 +235,6 @@ trait HistorySource: Send + Sync {
         root: &'a str,
         cwd: &'a str,
     ) -> BoxFuture<'a, Result<Option<HistoryFile>, String>>;
-    /// 工作目录未知时的退路：这台机器上最近在写的那份（不按目录定位）。
-    fn newest_any(&self) -> BoxFuture<'_, Result<Option<HistoryFile>, String>>;
     /// 远端活跃会话注册表（`~/.claude/sessions/*.json`）。老版本 Claude Code 返回空表。
     fn live(&self) -> BoxFuture<'_, Result<Vec<LiveSession>, String>>;
     /// 按会话编号精确取那一个转录文件（注册表给了 cwd 与编号时用）。
@@ -238,7 +244,7 @@ trait HistorySource: Send + Sync {
         cwd: &'a str,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<HistoryFile>, String>>;
-    /// `cwd` 为 `None` = 走的是 `newest_any`，让解析器自己从文件头取 cwd。
+    /// 有界读取，工作目录提示供解析器使用。
     fn tail<'a>(
         &'a self,
         file: &'a HistoryFile,
@@ -259,10 +265,6 @@ impl HistorySource for SftpHistory<'_> {
         cwd: &'a str,
     ) -> BoxFuture<'a, Result<Option<HistoryFile>, String>> {
         Box::pin(project_history_remote(self.0, root, cwd))
-    }
-
-    fn newest_any(&self) -> BoxFuture<'_, Result<Option<HistoryFile>, String>> {
-        Box::pin(newest_remote_any(self.0))
     }
 
     fn live(&self) -> BoxFuture<'_, Result<Vec<LiveSession>, String>> {
@@ -292,12 +294,12 @@ impl HistorySource for SftpHistory<'_> {
     }
 }
 
-/// 注册表读不到不该让整条路失败：还有「整机最近修改」兜底，记一行日志就够。
+/// 注册表不可用时只返回空候选，由调用方明确报告无法确认归属。
 async fn live_or_empty(source: &impl HistorySource) -> Vec<LiveSession> {
     match source.live().await {
         Ok(live) => live,
         Err(err) => {
-            log::info!("[mobile] 读不到活跃会话注册表，退回最近修改的那份：{err}");
+            log::info!("[mobile] 读不到活跃会话注册表，无法确认记录归属：{err}");
             Vec::new()
         }
     }
@@ -443,9 +445,7 @@ impl Sessions {
         session: &SessionReport,
         known: Option<&str>,
     ) -> Result<TranscriptReply, String> {
-        // 远端 shell 不发 OSC 7 时（bash / zsh 默认都不发）前端上报的 `cwd` 是 `None`：
-        // 退成「这台机器上最近写的那份」，用空串当哨兵往下传（`read` 据此换定位方式）。
-        // 早退成 `NoCwd` 会让这类机器**永远**读不到记录——12-05 实测公司那台就是这样。
+        // 缺少目录时仅查活跃候选；候选不唯一就明确返回不可确认。
         let cwd = session.cwd.as_deref().unwrap_or("");
         let sess = remote_file_session(state, &session.connection_id).await?;
         self.read(&SftpHistory(&sess), &session.connection_id, cwd, known)
@@ -508,69 +508,43 @@ impl Sessions {
                 root
             }
         };
-        // 空 cwd = 前端没拿到工作目录（远端 shell 不发 OSC 7，bash/zsh 默认都不发）。
-        // 先问远端的活跃会话注册表：只有**一个**交互式会话时它就是答案，精确到会话编号；
-        // 多于一个则分不清哪个属于这个标签，退回「整机最近修改」——同一台机器的几个标签
-        // 会看到同一份，但总比读不到强。注册表读不到也走这条路，不报错。
-        let (key_suffix, newest, cwd_hint): (String, Option<HistoryFile>, Option<String>) = if cwd
-            .is_empty()
-        {
+        // 注册表只给候选，不证明它属于这个 SSH 终端。多候选时绝不取整机最近记录。
+        let (key_suffix, newest, cwd_hint, attribution) = if cwd.is_empty() {
             let live = live_or_empty(source).await;
-            let mut candidates: Vec<&LiveSession> = live
+            let candidates: Vec<&LiveSession> = live
                 .iter()
                 .filter(|one| one.kind == "interactive" && one.cwd.is_some())
                 .collect();
-            // 只在手机第一次问这个会话时记一条：后续轮询会带 `known`，不然每几秒刷一行。
-            let first = known.is_none();
-            if candidates.len() == 1 {
-                let one = candidates.remove(0);
-                let live_cwd = one.cwd.clone().unwrap_or_default();
-                // 文件没生成（刚启动、还没说话）时就是「没有记录」，不能拿别的会话顶上。
-                let file = source
-                    .exact(&root, live_cwd.as_str(), &one.session_id)
-                    .await?;
-                if first {
-                    log::info!(
-                        "[mobile] 工作目录未知，按远端注册表定位到会话 {}（{}）",
-                        one.session_id,
-                        live_cwd
-                    );
-                }
-                (format!("live:{}", one.session_id), file, Some(live_cwd))
-            } else {
-                if first {
-                    if candidates.is_empty() {
-                        log::info!(
-                            "[mobile] 工作目录未知，远端注册表里没有可用的交互式会话（共 {} 条），退回最近修改",
-                            live.len()
-                        );
-                    } else {
-                        log::info!(
-                            "[mobile] 工作目录未知，远端有 {} 个活跃的 Claude Code 会话，分不清属于哪个终端，退回最近修改",
-                            candidates.len()
-                        );
-                    }
-                }
-                // 「整机最近修改」失败时唯一可区分的情形是「目录一个都读不进去」（权限）。
-                // 那种情况不该塌成 `NotFound`：它重试一万次也不会好，手机页要给能行动的说法。
-                let newest = match source.newest_any().await {
-                    Ok(found) => found,
-                    Err(err) if is_history_denied(&err) => {
-                        log::info!("[mobile] 记录目录读不进去：{err}");
-                        return Ok(TranscriptReply::Unavailable {
-                            reason: Unavailable::Denied,
-                        });
-                    }
-                    Err(err) => return Err(err),
-                };
-                ("any".to_owned(), newest, None)
+            if candidates.len() != 1 {
+                return Ok(TranscriptReply::Unavailable {
+                    reason: Unavailable::Ambiguous,
+                });
             }
+            let one = candidates[0];
+            let live_cwd = one.cwd.clone().unwrap_or_default();
+            let file = source.exact(&root, &live_cwd, &one.session_id).await;
+            (
+                format!("live:{}", one.session_id),
+                file,
+                live_cwd,
+                TranscriptSource::LiveCandidate,
+            )
         } else {
             (
                 cwd.to_owned(),
-                source.newest(&root, cwd).await?,
-                Some(cwd.to_owned()),
+                source.newest(&root, cwd).await,
+                cwd.to_owned(),
+                TranscriptSource::ProjectLatest,
             )
+        };
+        let newest = match newest {
+            Ok(found) => found,
+            Err(err) if is_history_denied(&err) => {
+                return Ok(TranscriptReply::Unavailable {
+                    reason: Unavailable::Denied,
+                })
+            }
+            Err(err) => return Err(err),
         };
         let key = (connection.to_owned(), key_suffix);
         let cached = self.lock_cache().entries.get(&key).cloned();
@@ -585,8 +559,10 @@ impl Sessions {
             Plan::Cached(transcript) => Ok(TranscriptReply::Ready((*transcript).clone())),
             Plan::Read(file) => {
                 let rev = rev_of(&file);
-                let read = source.tail(&file, cwd_hint.as_deref()).await?;
-                let transcript = Arc::new(transcript_from(read, rev));
+                let read = source.tail(&file, Some(&cwd_hint)).await?;
+                let mut transcript = transcript_from(read, rev);
+                transcript.source = attribution;
+                let transcript = Arc::new(transcript);
                 self.put(
                     key,
                     Cached {
@@ -749,19 +725,18 @@ mod tests {
     struct Fake {
         /// `root()` 的回答：外层 `None` = 远端没有会话目录。
         root: Mutex<Option<String>>,
-        /// `newest()` 与 `newest_any()` 的回答。
+        /// 有界读取，工作目录提示供解析器使用。
         files: Mutex<Option<HistoryFile>>,
         /// `live()` 的回答：远端活跃会话注册表。
         live: Mutex<Vec<LiveSession>>,
         /// `exact()` 的回答：按会话编号找到的转录文件。
         exact: Mutex<Option<HistoryFile>>,
         live_broken: bool,
-        /// `newest_any()` 报「记录目录读不进去」（权限）。真实实现里这是 Err。
+        /// 有界读取，工作目录提示供解析器使用。
         any_denied: bool,
         turns: usize,
         broken: bool,
         root_calls: AtomicUsize,
-        any_calls: AtomicUsize,
         live_calls: AtomicUsize,
         exact_calls: AtomicUsize,
         tails: AtomicUsize,
@@ -779,7 +754,6 @@ mod tests {
                 turns: 2,
                 broken: false,
                 root_calls: AtomicUsize::new(0),
-                any_calls: AtomicUsize::new(0),
                 live_calls: AtomicUsize::new(0),
                 exact_calls: AtomicUsize::new(0),
                 tails: AtomicUsize::new(0),
@@ -808,10 +782,6 @@ mod tests {
 
         fn root_probes(&self) -> usize {
             self.root_calls.load(Ordering::SeqCst)
-        }
-
-        fn any_calls(&self) -> usize {
-            self.any_calls.load(Ordering::SeqCst)
         }
 
         fn live_calls(&self) -> usize {
@@ -845,22 +815,9 @@ mod tests {
             _root: &'a str,
             _cwd: &'a str,
         ) -> BoxFuture<'a, Result<Option<HistoryFile>, String>> {
-            let answer = self
-                .files
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone();
-            Box::pin(async move { Ok(answer) })
-        }
-
-        fn newest_any(&self) -> BoxFuture<'_, Result<Option<HistoryFile>, String>> {
-            self.any_calls.fetch_add(1, Ordering::SeqCst);
             if self.any_denied {
-                return Box::pin(async move {
-                    Err(format!(
-                        "这台机器上的 Claude Code {}（3 个目录读不进去）",
-                        crate::commands::terminal_history_cmds::DENIED_MARKER
-                    ))
+                return Box::pin(async {
+                    Err(crate::commands::terminal_history_cmds::DENIED_MARKER.to_owned())
                 });
             }
             let answer = self
@@ -1123,6 +1080,7 @@ mod tests {
             serde_json::json!({
                 "status": "ready",
                 "rev": "rev",
+                "source": "project-latest",
                 "truncated": false,
                 "turns": [{
                     "prompt": "问题 0",
@@ -1330,62 +1288,44 @@ mod tests {
         );
     }
 
-    /// 远端 shell 不发 OSC 7 时，前端上报的 cwd 是 `None`，`transcript()` 把它转成空串。
-    /// 空串这条路必须**换定位方式**：不按目录找，取整机最近修改的那份。
-    /// 否则那类机器会永远停在「还不知道工作目录」上（12-05 公司那台实测）。
     #[tokio::test]
-    async fn unknown_cwd_falls_back_to_the_newest_record_on_the_machine() {
+    async fn unknown_cwd_never_substitutes_an_unbound_machine_record() {
         let sessions = Sessions::default();
         let fake = Fake::new();
         fake.set(Some(remote_file(SESSION, 300, 1000)));
-        let rev = format!("{SESSION}:300:1000");
-
         sessions
             .read(&fake, "c1", "", None)
             .await
             .unwrap()
-            .assert_ready(&rev, 2);
-        assert_eq!(fake.live_calls(), 1, "空 cwd 先问活跃会话注册表");
-        assert_eq!(
-            fake.any_calls(),
-            1,
-            "注册表里没有活跃会话，退回整机最近修改"
-        );
-        assert_eq!(fake.tails(), 1);
+            .assert_reason(Unavailable::Ambiguous);
+        assert_eq!(fake.tails(), 0);
+        let reply = sessions
+            .read(&fake, "c1", "/workspace/nc", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            TranscriptReply::Ready(Transcript {
+                source: TranscriptSource::ProjectLatest,
+                ..
+            })
+        ));
+        assert_eq!(fake.live_calls(), 1);
+    }
 
-        // 知道目录时不能退化：仍按目录定位，不走整机扫描、也不读注册表。
+    #[tokio::test]
+    async fn unreadable_record_directory_is_not_reported_as_no_records() {
+        let sessions = Sessions::default();
+        let fake = Fake {
+            any_denied: true,
+            ..Fake::new()
+        };
         sessions
             .read(&fake, "c1", "/workspace/nc", None)
             .await
             .unwrap()
-            .assert_ready(&rev, 2);
-        assert_eq!(fake.any_calls(), 1, "有 cwd 就不该整机扫描");
-        assert_eq!(fake.live_calls(), 1, "有 cwd 就不该读注册表");
-    }
-
-    /// 「记录目录读不进去」不能报成「没有记录」。
-    ///
-    /// 这台机器的真实形态：Claude Code 以 `claude-svc` 运行，`~/.claude/projects` 是 700，
-    /// `group` 只有穿过权限。以前这种情形被 `discover_remote` 的 `failed` 计数吞掉，
-    /// 上层只看到「最近修改的那份」为空 ⇒ 报 `NotFound` ⇒ 手机显示「还没有会话记录」，
-    /// 用户会一直等一个永远不会来的结果。现在必须是 `Denied`。
-    #[tokio::test]
-    async fn unreadable_record_directory_is_not_reported_as_no_records() {
-        let sessions = Sessions::default();
-        let mut fake = Fake::new();
-        fake.any_denied = true;
-
-        let reply = sessions.read(&fake, "c1", "", None).await.unwrap();
-        assert!(
-            matches!(
-                reply,
-                TranscriptReply::Unavailable {
-                    reason: Unavailable::Denied
-                }
-            ),
-            "权限不足必须是 Denied，实际 {reply:?}"
-        );
-        assert_eq!(fake.tails(), 0, "读不进去就别再去读文件末尾");
+            .assert_reason(Unavailable::Denied);
+        assert_eq!(fake.tails(), 0);
     }
 
     fn live_row(pid: u32, session_id: &str, cwd: &str, kind: &str) -> LiveSession {
@@ -1418,13 +1358,12 @@ mod tests {
             .unwrap()
             .assert_ready(&format!("{SESSION}:320:2000"), 2);
         assert_eq!(fake.exact_calls(), 1, "唯一的活跃会话必须精确命中");
-        assert_eq!(fake.any_calls(), 0, "能精确命中就不该退回整机扫描");
         assert_eq!(fake.tails(), 1);
     }
 
     #[tokio::test]
-    async fn several_live_sessions_fall_back_to_the_newest_record() {
-        // 分不清哪个会话属于这个标签：退回整机最近修改，不猜。
+    async fn several_live_sessions_are_unavailable_instead_of_misattributed() {
+        // 无法唯一定位时不读取别的会话。
         let sessions = Sessions::default();
         let fake = Fake::new();
         fake.set_live(vec![
@@ -1437,14 +1376,14 @@ mod tests {
             .read(&fake, "c1", "", None)
             .await
             .unwrap()
-            .assert_ready("bbbb:300:1000", 2);
-        assert_eq!(fake.any_calls(), 1);
+            .assert_reason(Unavailable::Ambiguous);
+        assert_eq!(fake.tails(), 0);
         assert_eq!(fake.exact_calls(), 0, "多会话时不猜是哪一个");
     }
 
     #[tokio::test]
-    async fn background_sessions_do_not_count_and_a_broken_registry_falls_back() {
-        // 后台会话不占终端，不算候选；注册表读不到也不能让整条路失败。
+    async fn background_sessions_do_not_count_and_a_broken_registry_is_ambiguous() {
+        // 后台会话不占终端；注册表不可用时明确报告歧义。
         let sessions = Sessions::default();
         let fake = Fake::new();
         fake.set_live(vec![
@@ -1469,8 +1408,8 @@ mod tests {
             .read(&broken, "c2", "", None)
             .await
             .unwrap()
-            .assert_ready(&format!("{SESSION}:300:1000"), 2);
-        assert_eq!(broken.any_calls(), 1, "注册表坏了要退回整机扫描");
+            .assert_reason(Unavailable::Ambiguous);
+        assert_eq!(broken.tails(), 0);
     }
 
     #[tokio::test]
@@ -1487,7 +1426,6 @@ mod tests {
             .await
             .unwrap()
             .assert_reason(Unavailable::NotFound);
-        assert_eq!(fake.any_calls(), 0, "不能用别人的记录冒充这个会话");
         assert_eq!(fake.tails(), 0);
     }
 

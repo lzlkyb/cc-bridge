@@ -5,8 +5,8 @@ import { mobileApi, qrTarget, type MobilePermission } from "../../lib/mobileBrid
 import { runMobileAction, useMobileBridgeUi } from "./context";
 
 export const PERMISSION_OPTIONS: ReadonlyArray<readonly [MobilePermission, string]> = [
-  ["approve", "查看记录 + 审批"],
-  ["read", "仅查看记录"],
+  ["approve", "终端控制与文件上传"],
+  ["read", "只读：终端、记录与文件"],
 ];
 
 /** 连接选项只承载配置；二维码始终留在快捷浮层，避免两处续码互相作废。 */
@@ -37,6 +37,7 @@ export function PairTab() {
           {PERMISSION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </div>
+      <p className="mb-caption">只读权限包含终端画面、记录和 SSH 账号可访问的文件浏览、预览与下载。控制权限还可输入、按键、审批、创建/关闭/重命名/重连会话及上传文件。</p>
       <div className="mb-security-note">
         <Icon name="shield" size={16} />
         <span>手机不会获得 SSH 私钥或 VPN 配置。已有设备的访问权限可在设备列表中单独调整。</span>

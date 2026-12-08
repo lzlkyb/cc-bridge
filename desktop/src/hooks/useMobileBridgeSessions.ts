@@ -29,6 +29,7 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
 /** 上报节流窗口：内容变化后最多延迟这么久就发一次，发的是当时最新的那份。 */
 export const REPORT_THROTTLE_MS = 300;
+export const REPORT_RETRY_MAX_MS = 10_000;
 
 export interface MobileSessionAgent {
   state: string;
@@ -108,7 +109,7 @@ export function useMobileBridgeSessions(
   cwdBySession: Readonly<Record<string, string | null>>,
   active = true
 ): void {
-  /** 上一次真正发出去的内容。一个字没变就不发——`metaBySession` 每次都是新对象，不能拿引用比。 */
+  /** 上一次得到成功确认的内容。一个字没变就不发——`metaBySession` 每次都是新对象，不能拿引用比。 */
   const sent = useRef("");
   /**
    * 最新想发的内容。计时器到点时发的是**它**，而不是「设计时器那一刻」的那份——
@@ -120,30 +121,42 @@ export function useMobileBridgeSessions(
    * 旧实现在每次依赖变化时都 `clearTimeout` 重排，等于把计时器交给了变化频率。
    */
   const timer = useRef<number | null>(null);
+  const inFlight = useRef(false);
+  const generation = useRef(0);
+  const retryDelay = useRef(REPORT_THROTTLE_MS);
   /** 指向最近一次渲染的函数，计时器回调靠它读到最新的 `latest`（同 `onMetaRef` 的套路）。 */
   const flush = useRef<() => void>(() => undefined);
 
   flush.current = () => {
     timer.current = null;
     const payload = latest.current;
-    if (payload === sent.current) return;
-    // 先记「已发」再 invoke：IPC 失败时下一次变化照样会重发（见最后一个用例），
-    // 但成功路径不必等 Promise 落地才允许发下一份。
-    sent.current = payload;
-    void invoke("mobile_sessions_report", { sessions: JSON.parse(payload) }).catch((err: unknown) => {
-      // 🔴 以前这里是 `.catch(() => {})`：上报失败完全无声，日志里一个字都没有，
-      // 「手机上看不到状态」就只能靠猜（12-06 排查踩到）。落一条到 ui.log 成本可忽略。
+    if (!payload || payload === sent.current || inFlight.current) return;
+    const epoch = generation.current;
+    inFlight.current = true;
+    // 串行确认，防止旧快照覆盖新版；失败时即使内容不变也补发最新值。
+    void invoke("mobile_sessions_report", { sessions: JSON.parse(payload) }).then(() => {
+      if (generation.current !== epoch) return;
+      sent.current = payload;
+      retryDelay.current = REPORT_THROTTLE_MS;
+    }, (err: unknown) => {
+      if (generation.current !== epoch) return;
+      sent.current = "";
       reportUiError("mobile-sessions-report", err);
+      retryDelay.current = Math.min(retryDelay.current * 2, REPORT_RETRY_MAX_MS);
+    }).then(() => {
+      if (generation.current !== epoch) return;
+      inFlight.current = false;
+      if (latest.current !== sent.current) {
+        timer.current = window.setTimeout(() => flush.current(), retryDelay.current);
+      }
     });
-    // 发的这一瞬间又攒了新值：再排一轮。保证「最后一次变化最终一定会发到」——
-    // 这是去抖本来的承诺，节流版必须自己补上。
-    if (latest.current !== sent.current) {
-      timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
-    }
   };
 
   useEffect(() => {
     if (!active) {
+      generation.current++;
+      inFlight.current = false;
+      retryDelay.current = REPORT_THROTTLE_MS;
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = null;
       sent.current = "";
@@ -152,7 +165,7 @@ export function useMobileBridgeSessions(
     }
     latest.current = JSON.stringify(mobileSessionsOf(sessions, metaBySession, cwdBySession));
     if (latest.current === sent.current) return;
-    if (timer.current !== null) return; // 已排队：让那一次去发最新的，别重置
+    if (timer.current !== null || inFlight.current) return; // 已排队：让那一次去发最新的，别重置
     timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
     // ⚠️ 这里**刻意不返回 clearTimeout**：一清就等于退回旧实现，高频变化下永远轮不到它触发。
     // 组件卸载时的清理在下面单独一个 effect 里（语义和以前一致：还没发的就作废）。
@@ -160,6 +173,7 @@ export function useMobileBridgeSessions(
 
   useEffect(
     () => () => {
+      generation.current++;
       if (timer.current !== null) {
         window.clearTimeout(timer.current);
         timer.current = null;

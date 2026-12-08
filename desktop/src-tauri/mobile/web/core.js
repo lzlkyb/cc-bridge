@@ -421,7 +421,7 @@
   }
 
   function permissionLabel(permission) {
-    return permission === "approve" ? "查看记录 + 审批" : "仅查看记录";
+    return permission === "approve" ? "终端控制与文件上传" : "只读：终端、记录与文件";
   }
 
   /** 局域网那一侧的入口地址：`<lanUrl>/pair/#handoff=<票>`。票放在片段里，不随页面请求上行。 */
