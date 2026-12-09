@@ -25,7 +25,6 @@ Thumbs.db
 /cc-bridge-publish.sh
 
 # Internal dev docs / design drafts (kept local, not published)
-/CLAUDE.md
 /功能优化清单.md
 /功能优化清单.md.bak
 /cc-bridge开发*.md
