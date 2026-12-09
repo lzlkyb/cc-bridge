@@ -34,6 +34,20 @@ export function useTerminalShortcuts({
 }: Args): void {
   // 复制后选区会消失，但同一次按住触发的重复按键仍不能成为远端中断。
   const copiedInHoldRef = useRef(false);
+  /**
+   * 这一轮 Shift 是「打大写/符号」的修饰键，还是「Shift+Enter 换行」的组合键？
+   *
+   * 🔴 用户报障（2026-12-09）：中文输入法下按住 Shift 打大写字母，接着按回车，
+   * 输入的内容直接消失、要重新打。根因是下面 Enter 分支只看 `e.shiftKey` 就当成
+   * Shift+Enter 换行，除了改发 `\n` 还会 `preventDefault()`——而输入法确认候选
+   * 靠的正是这个默认动作，被取消后组合中的字符整个丢掉。
+   *
+   * 判据：Shift 按下后只要还按过别的键，这次 Shift 就是在打字符，不是要换行。
+   * 单独按住 Shift 直接 Enter 的用法不受影响（标记仍是 false）。
+   * 必须在 `isImeComposing` 早退**之前**维护：IME 组合期间字母的 key 是 `Process`，
+   * 漏记就会让「打完大写再回车」重新落回换行分支。
+   */
+  const shiftTypedRef = useRef(false);
 
   useEffect(() => {
     const send = (data: string) => {
@@ -42,6 +56,11 @@ export function useTerminalShortcuts({
     };
     const onKey = (e: KeyboardEvent) => {
       if (!focusedRef.current) return;
+      // 先记 Shift 的用途，再让下面的 IME 早退——顺序见 shiftTypedRef 的注释。
+      // `!e.repeat` 是防御：万一某平台对按住不放的 Shift 发重复 keydown，
+      // 不能把「已经打过字」重置掉，否则回车又跳回换行分支。
+      if (e.key === "Shift") { if (!e.repeat) shiftTypedRef.current = false; }
+      else if (e.shiftKey && e.key !== "Enter") shiftTypedRef.current = true;
       const ctrl = e.ctrlKey || e.metaKey;
       const composing = isImeComposing(e);
       const copyKey = ctrl && !e.shiftKey && !e.altKey
@@ -94,8 +113,12 @@ export function useTerminalShortcuts({
         return;
       }
       // 沿用已有换行键位，不要求为每个终端额外启用兼容。
+      // 🔴 Shift 按住期间打过别的键 ⇒ 这次 Enter 是「提交」，不拦：让 xterm 走正常
+      // 路径（组合中的候选由输入法的默认动作确认，随后发 `\r`）。拦下来改发 `\n`
+      // 不仅不提交，`preventDefault()` 还会让输入法丢掉未确认的候选。
       if (e.key === "Enter" && !ctrl) {
-        const seq = e.shiftKey && !e.altKey ? "\n" : e.altKey && !e.shiftKey ? "\x1b\r" : null;
+        const newline = e.shiftKey && !e.altKey && !shiftTypedRef.current;
+        const seq = newline ? "\n" : e.altKey && !e.shiftKey ? "\x1b\r" : null;
         if (seq !== null) {
           e.preventDefault();
           e.stopPropagation();

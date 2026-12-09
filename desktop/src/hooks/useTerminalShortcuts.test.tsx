@@ -120,6 +120,31 @@ it("沿用 Shift/Alt+Enter 换行，无需勾选且重挂后仍可用", () => {
   expect(sendInput).not.toHaveBeenCalled();
 });
 
+it("Shift 按住期间打过字符后，Enter 走普通回车，不再被改成换行", () => {
+  keydown({ key: "Shift", shiftKey: true, ctrlKey: false });
+  keydown({ key: "A", shiftKey: true, ctrlKey: false });
+  const enter = keydown({ key: "Enter", shiftKey: true, ctrlKey: false });
+  // 不拦：既不 preventDefault（输入法要它确认候选），也不改发 \n。
+  expect(enter.defaultPrevented).toBe(false);
+  expect(sendInput).not.toHaveBeenCalled();
+});
+
+it("IME 组合中的 Shift 字母同样算「打过字」", () => {
+  keydown({ key: "Shift", shiftKey: true, ctrlKey: false });
+  // 组合期间字母的 key 是 Process，不带字符——漏判就会重新落回换行分支。
+  keydown({ key: "Process", shiftKey: true, ctrlKey: false, isComposing: true });
+  const enter = keydown({ key: "Enter", shiftKey: true, ctrlKey: false });
+  expect(enter.defaultPrevented).toBe(false);
+  expect(sendInput).not.toHaveBeenCalled();
+});
+
+it("单独按 Shift 再 Enter 仍是换行", () => {
+  keydown({ key: "Shift", shiftKey: true, ctrlKey: false });
+  const enter = keydown({ key: "Enter", shiftKey: true, ctrlKey: false });
+  expect(enter.defaultPrevented).toBe(true);
+  expect(sendInput).toHaveBeenLastCalledWith("shortcuts", "\n");
+});
+
 it.each(["normal", "alternate"])("%s 下旧清空快捷键不泄漏为 Ctrl+U，也不发送批量删除", type => {
   Object.assign(args.termRef.current.buffer.active, { type });
   expect(keydown({ key: "U", shiftKey: true }).defaultPrevented).toBe(true);
