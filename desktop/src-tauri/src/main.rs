@@ -483,6 +483,88 @@ where
     });
 }
 
+/// 把 WebView2 的用户数据目录钉到本应用自己的路径。
+///
+/// 🔴 **机器级的 `WEBVIEW2_USER_DATA_FOLDER` 会劫持所有 WebView2 应用的数据目录。**
+/// 实测（2026-12-09）装了 GameViewer 的机器上它被写成 `C:\ProgramData\GameViewer\EBWebView`，
+/// 于是 cc-bridge 与 GameViewer 共用同一个 Chromium profile：单例锁互相抢、`Local State`
+/// 的版本对不上。症状不是启动报错，而是最难归因的那一类：
+///
+/// - 创建 webview 时 `HRESULT 0x8007139F`（「组或资源的状态不是执行请求操作的正确状态」）；
+/// - 或页面渲染进程直接崩成 Edge 的「此页存在问题 / Out of Memory」错误页；
+/// - 或点「刷新」后页面能出来，但整个窗口点不动。
+///
+/// 环境变量优先级**高于** WebView2 的默认目录，而 tauri 按 `tauri.conf.json` 建窗口时
+/// 不会传 `data_directory`（`WebviewWindowBuilder::data_directory` 只有代码建窗才用得上），
+/// 所以唯一能拨正的入口就是**在 `Builder::build()` 之前**改写进程内的这个变量——
+/// 它对之后创建的每个 WebView2 环境都生效，包括 `show_or_create_main_window` 重建的主窗口。
+///
+/// 副作用（已接受）：此前被劫持期间写在 GameViewer 目录里的 `localStorage`（主题、
+/// 折叠状态这类轻量偏好）会回到默认值；业务配置在 `cc-bridge.db`，不受影响。
+#[cfg(target_os = "windows")]
+fn pin_webview_data_dir(identifier: &str) {
+    if let Some(dir) = webview_data_dir_from(std::env::var_os("LOCALAPPDATA"), identifier) {
+        // edition 2021 下 `set_var` 是安全函数。WebView2 的 loader 在创建环境时才读它。
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pin_webview_data_dir(_identifier: &str) {}
+
+/// 纯函数：由 `%LOCALAPPDATA%` 与 bundle identifier 推出 WebView2 数据目录。
+///
+/// 与 tauri 的 `app_local_data_dir()` 是同一条规则（`%LOCALAPPDATA%\<identifier>\EBWebView`），
+/// 这里手动推导是因为 `main()` 里还拿不到 `AppHandle`。抽成纯函数是为了能断言路径拼装，
+/// 而不是靠「启动一次看看」——这条路径一旦拼错，表现就是上面注释里那三种崩溃。
+#[cfg(target_os = "windows")]
+fn webview_data_dir_from(
+    local_app_data: Option<std::ffi::OsString>,
+    identifier: &str,
+) -> Option<std::path::PathBuf> {
+    let base = local_app_data?;
+    if base.is_empty() || identifier.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(base)
+            .join(identifier)
+            .join("EBWebView"),
+    )
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod webview_data_dir_tests {
+    use super::webview_data_dir_from;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn joins_identifier_and_ebwebview_under_local_app_data() {
+        let got = webview_data_dir_from(
+            Some(OsString::from(r"C:\Users\x\AppData\Local")),
+            "com.ccbridge.desktop",
+        );
+        let want = PathBuf::from(r"C:\Users\x\AppData\Local")
+            .join("com.ccbridge.desktop")
+            .join("EBWebView");
+        assert_eq!(got, Some(want));
+    }
+
+    #[test]
+    fn returns_none_without_local_app_data_or_identifier() {
+        assert_eq!(webview_data_dir_from(None, "com.ccbridge.desktop"), None);
+        assert_eq!(
+            webview_data_dir_from(Some(OsString::from(r"C:\x")), ""),
+            None
+        );
+        assert_eq!(
+            webview_data_dir_from(Some(OsString::new()), "com.ccbridge.desktop"),
+            None
+        );
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 日志必须**最先**就绪：release 版没有控制台，白屏、启动失败这类问题全靠这份文件。
     // 目录在这里只能按平台规则自己推导（拿不到 AppHandle），`setup` 里会用真实的
@@ -490,6 +572,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = tauri::generate_context!();
     let log_hint = logging::default_app_data_dir(context.config().identifier.as_str());
     logging::init(&log_hint);
+
+    // 必须在 `Builder::build()`（它按 tauri.conf.json 创建主窗口）之前。
+    pin_webview_data_dir(context.config().identifier.as_str());
 
     // macOS：从 Finder / Dock / 启动台启动时，进程是 launchd 拉起来的，`PATH` 只有
     // `/usr/bin:/bin:/usr/sbin:/sbin`。用户装的 claude（`~/.local/bin`）、Homebrew、
