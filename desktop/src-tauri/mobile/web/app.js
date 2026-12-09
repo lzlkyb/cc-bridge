@@ -807,7 +807,7 @@
         el("button", { type: "button", class: "btn outline", text: state.handoffPending ? "正在切换…" : state.handoffError ? "重试直连" : "切换为同一网络直连", disabled: state.offline || !!state.handoffPending, "data-focus": "handoff", onClick: startHandoff }),
         state.handoffError ? el("button", { type: "button", class: "btn outline", text: "继续使用外网", onClick: function () { state.handoffError = ""; viewDevice(); } }) : null
       ]),
-      !state.handoffError ? el("p", { class: "note", text: "手机与电脑需在同一 Wi-Fi。" }) : null
+      !state.handoffError ? el("p", { class: "note", text: state.offline ? "当前连接中断，恢复后才能切换。" : "手机与电脑需在同一 Wi-Fi。" }) : null
     ]);
   }
 
@@ -826,6 +826,16 @@
         if (!currentAttempt()) return;
         // 用跳转而不是替换：电脑有多个网卡时地址可能挑错、页面打不开，「后退」还能回到这一页。
         window.location.assign(C.handoffUrl(res.lanUrl, res.ticket));
+        // 跳转被接受后这份文档随即卸载，定时器不会执行；留在原地就说明导航被拦了
+        //（HTTPS 外页跳 HTTP 直连地址、PWA 独立窗口）或地址压根没打开。必须自己解除 pending：
+        // 留着一个永不清空的 pending，按钮会永久 disabled，之后每次点击都在 `startHandoff`
+        // 开头静默 return——用户看到的就是「点了没反应」，且只能靠刷新恢复。
+        setTimeout(function () {
+          if (!currentAttempt()) return;
+          state.handoffPending = null;
+          state.handoffError = "没能打开直连地址。请确认手机和电脑连在同一个 Wi-Fi，再试一次。";
+          paint();
+        }, 1200);
       },
       function (err) {
         if (!currentAttempt()) return;
@@ -3312,6 +3322,15 @@
     var after = afterOverlayDismiss; afterOverlayDismiss = null;
     if (after && after.token === state.token) after.run();
     if (afterCommand && afterCommand.token === state.token && afterCommand.sessionId === state.sessionId) afterCommand.run();
+  });
+
+  // 从 bfcache 回到这一页（跳到直连地址打不开、按了返回）：`show()` 不会重跑，
+  // 跳转前挂上的「正在切换」会原样留着，把按钮永久锁死。回来就作废它。
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted || !state.handoffPending) return;
+    state.handoffPending = null;
+    state.handoffError = "";
+    paint();
   });
 
   document.addEventListener("visibilitychange", function () {

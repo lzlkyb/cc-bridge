@@ -1307,6 +1307,62 @@ it("经外网入口连着、电脑开了直连：给出「切换到直连」；�
   expect(scriptErrors()).toEqual([]);
 });
 
+it("点了「切换为同一网络直连」但导航没发生：按钮不能就此永久卡在「正在切换」", async () => {
+  // jsdom 不实现页面跳转，点完之后页面留在原地——这正是真机上「assign 被浏览器拦掉」的等价现场
+  // （HTTPS 外网页跳 HTTP 直连地址、PWA 独立窗口、或直连地址根本打不开时按了返回）。
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+    }
+  });
+  await wait();
+  await clickLabel(dom, "查看当前连接");
+  const handoff = () => dom.window.document.querySelector<HTMLButtonElement>('[data-focus="handoff"]')!;
+  const requests = () => bridge.calls.filter((call) => call.path === "/api/handoff").length;
+  expect(handoff().disabled).toBe(false);
+
+  await click(dom, "切换为同一网络直连");
+  expect(navigated()).toBe(true);
+  expect(requests()).toBe(1);
+  await wait(1600);
+
+  // 跳转没发生就必须自己收尾：留着一个永不清空的 pending，按钮会永久 disabled，
+  // 之后每次点击都在 `startHandoff` 开头静默 return——用户只能刷新页面才好。
+  expect(handoff().disabled).toBe(false);
+  await click(dom, "重试直连");
+  expect(requests()).toBe(2);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("从 bfcache 回到页面时，跳转前留下的「正在切换」不能把按钮锁死", async () => {
+  // 真机最常见的一种：跳到直连地址打不开（不在同一 Wi-Fi / 网卡挑错），用户按返回，
+  // 浏览器从 bfcache 恢复这一页——不重跑 boot、不重跑 show，pending 还挂在原处。
+  const { dom, bridge } = openPhone({
+    token: TOKEN,
+    url: TUNNEL,
+    setup: (b) => {
+      b.entry = "tunnel";
+    }
+  });
+  await wait();
+  await clickLabel(dom, "查看当前连接");
+  const handoff = () => dom.window.document.querySelector<HTMLButtonElement>('[data-focus="handoff"]')!;
+  await click(dom, "切换为同一网络直连");
+  expect(handoff().disabled).toBe(true);
+
+  const pageShow = new dom.window.Event("pageshow");
+  Object.defineProperty(pageShow, "persisted", { value: true });
+  dom.window.dispatchEvent(pageShow);
+  await wait();
+
+  expect(handoff().disabled).toBe(false);
+  await click(dom, "切换为同一网络直连");
+  expect(bridge.calls.filter((call) => call.path === "/api/handoff").length).toBe(2);
+  expect(scriptErrors()).toEqual([]);
+});
+
 it("电脑没开直连、或手机本来就在直连上：不画切换卡片", async () => {
   const off = openPhone({
     token: TOKEN,

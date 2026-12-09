@@ -50,7 +50,10 @@ try {
       });
       await page.locator('button.session').nth(1).tap(); await page.locator('.terminal-frame').waitFor();
       assert.equal(await page.locator('.terminal-touch-grid').count(), 0);
-      assert.equal(await page.getByRole('button', { name: '开启触控点按', exact: true }).count(), 1);
+      // 会话页刚挂载时可访问性树比 DOM 落后一拍，`count()` 立刻查会稳定误报 0。
+      // 等入口真正可见（`waitFor` 默认 state: visible）再断言唯一，比加固定延时可证。
+      await page.getByRole('button', { name: '开启触控点按', exact: true }).waitFor();
+      assert.equal(await page.locator('.screen-touch').count(), 1);
       await enable(page);
       await page.locator('.terminal-frame').evaluate(node => { node.scrollTop = 0; });
       const metrics = await page.locator('.terminal-touch-grid').evaluate(node => {
@@ -133,7 +136,9 @@ try {
       assert.equal(await page.locator('.terminal-touch-grid').count(), 0);
       assert.equal(await page.locator('.live-panel').evaluate(node => node.clientHeight), panelHeight);
       assert(await page.locator('.terminal-frame').evaluate(node => node.classList.contains('terminal-remote-swipe')));
-      assert.equal(await page.getByRole('button', { name: '开启触控点按', exact: true }).count(), 1);
+      // 同上：关闭触控后这一拍也会重绘，等入口回到可见再断言。
+      await page.getByRole('button', { name: '开启触控点按', exact: true }).waitFor();
+      assert.equal(await page.locator('.screen-touch').count(), 1);
       await page.getByRole('button', { name: '开启触控点按', exact: true }).tap();
       await page.locator('.terminal-touch-grid').waitFor();
       await page.getByRole('button', { name: '关闭触控点按', exact: true }).tap();
