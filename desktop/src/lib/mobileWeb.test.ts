@@ -352,6 +352,11 @@ async function openSession(dom: JSDOM, label: string) {
   if (!row) throw new Error(`找不到会话「${label}」`);
   row.click();
   await wait();
+  // 终端首帧是进入「画面」后异步拉的。固定 60ms 在 CI 满负载下不够，之后所有断言
+  // （请求体带 since、行内容、轮询次数）都会假红。这里统一等首帧落下来再交还；
+  // 等不到也不报错——有的会话本来就没有画面（断开/未连接），交给用例自己判定。
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !dom.window.document.querySelector(".terminal-frame .term-line")) await wait(20);
 }
 const text = (dom: JSDOM) => dom.window.document.getElementById("app")?.textContent ?? "";
 const buttons = (dom: JSDOM) => Array.from(dom.window.document.querySelectorAll("button"));
@@ -1976,8 +1981,8 @@ it('画面：轮询只在「画面」这一页上跑', async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
   await wait();
   await openSession(dom, '编译 NC 补丁');
-  // 进入会话直接看终端；切到记录后停止画面轮询。
-  expect(bridge.calls.filter((call) => call.path.includes('/terminal')).length).toBeGreaterThanOrEqual(1);
+  // 进入会话直接看终端；首帧请求是异步发出的，先等它出现再量基线。
+  await until(() => bridge.calls.some((call) => call.path.includes('/terminal')));
   await click(dom, '记录');
   const before = bridge.calls.filter((call) => call.path.includes('/terminal')).length;
   await wait(120);
