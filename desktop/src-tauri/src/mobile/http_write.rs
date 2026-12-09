@@ -126,6 +126,8 @@ pub(super) async fn submit(
     };
     let mut event = submission.event;
     let waits = submission.channel.waits(&state);
+    // `replayed`：同一操作号的重试拿到的是上次的回执，不再记审计（否则看起来像执行了两次）。
+    let mut replayed = false;
     let (outcome, timed_out) = match waits.enqueue(submission.key, execution) {
         Ok((id, rx)) => {
             event["requestId"] = id.clone().into();
@@ -141,7 +143,10 @@ pub(super) async fn submit(
                 _ => (waits.timeout(&id), true),
             }
         }
-        Err(RegisterError::Replay(outcome)) => (outcome, false),
+        Err(RegisterError::Replay(outcome)) => {
+            replayed = true;
+            (outcome, false)
+        }
         Err(RegisterError::Busy | RegisterError::Full) => {
             if submission.channel == Channel::Mouse {
                 return json_error(
@@ -183,20 +188,22 @@ pub(super) async fn submit(
         &session.label,
         submission.audit_key.as_deref(),
     );
-    audit(
-        &state,
-        submission.channel.audit(),
-        audit_params,
-        success,
-        // 点按审计只记固定动作；桌面拒绝原因仍回给手机，但不能把屏幕信息带入审计。
-        if submission.channel == Channel::Mouse {
-            error.map(|_| "点按未确认".to_string())
-        } else {
-            error
-        },
-        Some(ctx.ip),
-    )
-    .await;
+    if !replayed {
+        audit(
+            &state,
+            submission.channel.audit(),
+            audit_params,
+            success,
+            // 点按审计只记固定动作；桌面拒绝原因仍回给手机，但不能把屏幕信息带入审计。
+            if submission.channel == Channel::Mouse {
+                error.map(|_| "点按未确认".to_string())
+            } else {
+                error
+            },
+            Some(ctx.ip),
+        )
+        .await;
+    }
     if matches!(outcome, Outcome::Sent) && submission.feedback.since.is_some() {
         let read = settle_frame(
             state.mobile.frames(),

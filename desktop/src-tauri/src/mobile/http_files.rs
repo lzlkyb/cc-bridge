@@ -44,7 +44,7 @@ struct Entry {
 fn slots() -> &'static Semaphore {
     FILE_SLOTS.get_or_init(|| Semaphore::new(4))
 }
-fn acquire() -> Result<SemaphorePermit<'static>, Box<Response>> {
+pub(super) fn acquire() -> Result<SemaphorePermit<'static>, Box<Response>> {
     slots().try_acquire().map_err(|_| {
         Box::new(json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -54,7 +54,7 @@ fn acquire() -> Result<SemaphorePermit<'static>, Box<Response>> {
     })
 }
 
-fn invalid_path() -> Response {
+pub(super) fn invalid_path() -> Response {
     json_error(
         StatusCode::BAD_REQUEST,
         "invalid-path",
@@ -70,7 +70,7 @@ fn valid_path(path: &str) -> bool {
         && !path.contains(char::from(92))
         && !path.split('/').any(|part| part == "." || part == "..")
 }
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -94,7 +94,7 @@ fn requested_path(
         None => Ok(None),
     }
 }
-fn session(state: &AppState, id: &str) -> Result<SessionReport, Box<Response>> {
+pub(super) fn session(state: &AppState, id: &str) -> Result<SessionReport, Box<Response>> {
     state
         .mobile
         .sessions()
@@ -110,7 +110,7 @@ fn session(state: &AppState, id: &str) -> Result<SessionReport, Box<Response>> {
 }
 
 /// SFTP 建连/传输存在 await；使用前和返回内容前重新核对令牌与 SSH 实例。
-async fn recheck(
+pub(super) async fn recheck(
     state: &AppState,
     device: &DeviceAuth,
     session: &SessionReport,
@@ -159,14 +159,14 @@ async fn recheck(
     }
     Ok(())
 }
-fn remote_error() -> Response {
+pub(super) fn remote_error() -> Response {
     json_error(
         StatusCode::BAD_GATEWAY,
         "files-unavailable",
         "无法访问远端文件，请检查连接、路径和读取权限",
     )
 }
-async fn path_or_home(
+pub(super) async fn path_or_home(
     remote: &RusshFileSession,
     path: Option<String>,
 ) -> Result<String, Box<Response>> {
@@ -379,7 +379,7 @@ impl Drop for Staging {
         });
     }
 }
-fn upload_target(path: &str) -> Result<(&str, &str), Box<Response>> {
+pub(super) fn upload_target(path: &str) -> Result<(&str, &str), Box<Response>> {
     if !valid_path(path) {
         return Err(Box::new(invalid_path()));
     }
@@ -492,6 +492,16 @@ pub(super) async fn upload_file(
             Err(_) => remote_error(),
         };
     }
+    // 与新建 / 改名 / 删除一致：往远端写文件也要留审计（只记路径与大小，不记内容）。
+    super::http::audit(
+        &state,
+        "mobile_file_upload",
+        serde_json::json!({"device": device.authed.name, "session": session.label, "path": target, "size": bytes.len()}),
+        true,
+        None,
+        Some(device.ip),
+    )
+    .await;
     Json(serde_json::json!({"status": "uploaded", "path": target, "size": bytes.len()}))
         .into_response()
 }

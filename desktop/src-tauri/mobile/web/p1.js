@@ -67,7 +67,9 @@
         var active = host.isConnected;
         if (active) close();
         var epoch = state.sessionEpoch, id = state.sessionId;
-        return env.refreshSessions().then(function () {
+        // 操作已成功，刷新失败不影响下一步：更晚发出的轮询先到时 refreshSessions 会以 aborted 拒绝（状态已由
+        // 轮询应用），若落进下面的 catch，面板已关、什么提示都没有，也不会进入新建的会话。
+        return env.refreshSessions().catch(function () {}).then(function () {
           var closed = payload.action === "close" && !state.sessionId;
           if (state.token !== token || !active || state.sessionEpoch !== epoch || state.sessionId !== id && !closed) return;
           finish(function () {
@@ -237,6 +239,50 @@
       var id = session.id, epoch = state.sessionEpoch, token = state.token, host = open("会话文件", function () { files(directory); });
       var revision = 0, busyUpload = false, directoryReady = false, lastSuccess = "";
       function current() { return host.isConnected && live(id, epoch, token); }
+      function fillInto(where, path) {
+        if (!current() || !canWrite()) return;
+        if (env.fillPath(path) === false) { note(where, "输入尚未就绪，请稍后重试。", true); return; }
+        finish(function () {
+          if (state.sessionId === id && state.sessionEpoch === epoch && state.token === token && canWrite() && env.focusCompose) env.focusCompose();
+        });
+      }
+      function badName(name) { return !name || name === "." || name === ".." || /[\/\\]/.test(name); }
+      // 同目录改名：只换名字不挪位置，撞名由电脑端拒绝（不覆盖）。
+      function renameForm(where, path, name, after) {
+        var input = el("input", { class: "p1-input", value: name, "aria-label": "新名字", autocapitalize: "off", spellcheck: "false", "data-write": "1" });
+        var submit = el("button", { type: "submit", text: "确认改名", "aria-label": "确认改名", disabled: !canWrite(), "data-write": "1" });
+        return el("form", { class: "p1-directory-form", onSubmit: function (event) {
+          event.preventDefault();
+          var next = input.value.trim();
+          if (next === name) return;
+          if (badName(next)) { note(where, "请输入新的名字，不能含 / 或 \\", true); return; }
+          submit.disabled = true; note(where, "正在改名…");
+          api.renameEntry(id, path, next).then(function (result) { if (current()) after(result.path); })
+            .catch(function (err) { if (current()) failure(where, err); })
+            .then(function () { if (submit.isConnected) submit.disabled = !canWrite(); });
+        } }, [input, submit]);
+      }
+      // 删除要点两次：手机上误触太容易，而远端删除撤不回来。目录只删空的。
+      function deleteControls(where, path, label, isDir, after) {
+        var confirmRow = el("div", { class: "p1-confirm", hidden: true });
+        var ask = button(isDir ? "删除此目录" : "删除文件", function () {
+          ask.hidden = true; confirmRow.hidden = false;
+          note(where, isDir ? "只能删除空目录，删除后不能恢复。" : "删除后不能恢复。", true);
+        }, !canWrite(), "bad");
+        var yes = button("确认删除“" + label + "”", function () {
+          yes.disabled = true; note(where, "正在删除…");
+          api.deleteEntry(id, path).then(function () { if (current()) after(); })
+            .catch(function (err) { if (current()) { failure(where, err); if (yes.isConnected) yes.disabled = !canWrite(); } });
+        }, !canWrite(), "bad");
+        ask.setAttribute("data-write", "1"); yes.setAttribute("data-write", "1");
+        var no = button("取消删除", function () {
+          confirmRow.hidden = true; ask.hidden = false;
+          var status = where.querySelector(".p1-status"); if (status) status.remove();
+        });
+        confirmRow.appendChild(no); confirmRow.appendChild(yes);
+        return [ask, confirmRow];
+      }
+      function parentOf(path) { return path.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/"; }
       function fileActions(path, entry) {
         var target = open("文件操作", function () { files(directory, { path: path, entry: entry }); }), name = entry.name; host = target; revision++;
         target.appendChild(el("code", { class: "p1-file-path", text: path }));
@@ -246,13 +292,7 @@
           target.appendChild(button("按目录打开", function () { files(path); }));
         }
         target.appendChild(button("复制文件路径", function (event) { env.copy(path, event.currentTarget); }));
-        target.appendChild(button("填入输入框", function () {
-          if (!current() || !canWrite()) return;
-          if (env.fillPath(path) === false) { note(target, "输入尚未就绪，请稍后重试。", true); return; }
-          finish(function () {
-            if (state.sessionId === id && state.sessionEpoch === epoch && state.token === token && canWrite() && env.focusCompose) env.focusCompose();
-          });
-        }, !canWrite()));
+        target.appendChild(button("填入输入框", function () { fillInto(target, path); }, !canWrite()));
         var preview = el("pre", { class: "p1-preview", tabindex: 0, "aria-label": "文本文件预览", hidden: true });
         var previewButton = button("预览文本", function () {
           previewButton.disabled = true; note(target, "正在读取文本…"); var readRevision = ++revision;
@@ -274,31 +314,70 @@
           }).catch(function (err) { if (current()) failure(target, err); }).then(function () { if (download.isConnected) download.disabled = false; });
         }, entry.size > 8 * 1024 * 1024);
         target.appendChild(download); target.appendChild(preview);
+        // 改名与删除收在折叠区里：低频，而且不该和「填入」「下载」挤在一起被误点。
+        var tools = el("details", { class: "p1-dir-tools" }, [el("summary", { text: "改名或删除" })]);
+        // 成功后沿返回路由回到目录（重新读取），不再压一层：否则按返回会回到已删或已改名的文件。
+        // 期间用户若已离开这个面板，就不再动导航。
+        function backToDirectory() {
+          if (host !== target) return;
+          if (env.dismissOverlay) env.dismissOverlay(false); else files(directory);
+        }
+        tools.appendChild(renameForm(target, path, name, backToDirectory));
+        deleteControls(target, path, name, false, backToDirectory).forEach(function (node) { tools.appendChild(node); });
+        target.appendChild(tools);
         if (entry.size > 8 * 1024 * 1024) note(target, "文件超过 8 MB，请在电脑端下载。");
+      }
+      // 当前目录的操作：新建子目录；非根目录还能改名、删除（仅空目录）。折叠起来不占列表的位置。
+      function directoryTools(path) {
+        var tools = el("details", { class: "p1-dir-tools" }, [el("summary", { text: "目录操作" })]);
+        // 异步回调返回时，用户可能已点开某个文件（host 换成了文件操作面板）：那时不再刷新目录。
+        var panel = host;
+        function stillHere() { return current() && host === panel; }
+        var input = el("input", { class: "p1-input", "aria-label": "新文件夹名字", placeholder: "新文件夹名字", autocapitalize: "off", spellcheck: "false", disabled: !canWrite(), "data-write": "1" });
+        var create = el("button", { type: "submit", text: "新建", "aria-label": "新建文件夹", disabled: !canWrite(), "data-write": "1" });
+        tools.appendChild(el("form", { class: "p1-directory-form", onSubmit: function (event) {
+          event.preventDefault();
+          var name = input.value.trim();
+          if (badName(name)) { note(host, "请输入文件夹名字，不能含 / 或 \\", true); return; }
+          create.disabled = true; note(host, "正在新建文件夹…");
+          api.makeDir(id, join(path, name)).then(function () { if (stillHere()) load(path); })
+            .catch(function (err) { if (stillHere()) failure(host, err); })
+            .then(function () { if (create.isConnected) create.disabled = !canWrite(); });
+        } }, [input, create]));
+        if (path !== "/") {
+          var label = path.replace(/\/+$/, "").split("/").pop();
+          tools.appendChild(renameForm(host, path, label, function (renamed) { if (stillHere()) load(renamed); }));
+          deleteControls(host, path, label, true, function () { if (stillHere()) load(parentOf(path)); }).forEach(function (node) { tools.appendChild(node); });
+        }
+        return tools;
       }
       function directoryNavigation(path) {
         var route = el("input", { class: "p1-input", value: path, "aria-label": "远端目录", autocapitalize: "off", spellcheck: "false" });
         host.appendChild(el("form", { class: "p1-directory-form", onSubmit: function (event) { event.preventDefault(); load(route.value); } }, [route, el("button", { type: "submit", text: "前往", "aria-label": "前往目录" })]));
-        host.appendChild(button("上级目录", function () {
-          var parent = route.value.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
-          load(parent);
-        }, path === "/"));
+        host.appendChild(button("上级目录", function () { load(parentOf(route.value)); }, path === "/"));
       }
-      function load(path) {
+      // `uploaded`：刚上传完的文件路径。目录刷新后在顶部给一个「填入输入框」，不用再在列表里找它。
+      function load(path, uploaded) {
         if (!current() || busyUpload) return;
         var request = ++revision;
         directoryReady = false;
         if (!host.querySelector(".p1-directory-form")) { host.replaceChildren(); directoryNavigation(path); }
         host.querySelector('[aria-label="远端目录"]').value = path;
         host.querySelector('[aria-label="上级目录"]').disabled = path === "/";
-        Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload'), function (node) { node.disabled = true; });
+        Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload,.p1-dir-tools button,.p1-dir-tools input'), function (node) { node.disabled = true; });
         Array.prototype.forEach.call(host.querySelectorAll(".p1-retry"), function (node) { node.remove(); });
         note(host, "正在读取目录…");
         api.files(id, path).then(function (result) {
           if (!current() || request !== revision) return;
           directoryReady = true;
           directory = result.path; lastSuccess = directory; host.replaceChildren(); directoryNavigation(directory);
-          var picker = el("input", { type: "file", class: "p1-upload", "aria-label": "上传文件或图片", disabled: !canWrite() });
+          if (uploaded) {
+            var name = uploaded.split("/").pop();
+            host.appendChild(el("p", { class: "note", role: "status", text: "已上传“" + name + "”，可以把路径填入输入框交给 AI。" }));
+            var fill = button("填入输入框：" + name, function () { fillInto(host, uploaded); }, !canWrite());
+            fill.setAttribute("data-write", "1"); host.appendChild(fill);
+          }
+          var picker = el("input", { type: "file", class: "p1-upload", "aria-label": "上传文件或图片", disabled: !canWrite(), "data-write": "1" });
           picker.addEventListener("change", function () {
             var file = picker.files && picker.files[0]; if (!file || !current() || !canWrite() || busyUpload || !directoryReady) return;
             if (!file.size || file.size > 8 * 1024 * 1024) { note(host, file.size ? "文件超过 8 MB，请在电脑端上传。" : "请选择有内容的文件", true); picker.value = ""; return; }
@@ -307,12 +386,20 @@
             note(host, "正在上传“" + file.name + "”…");
             api.uploadFile(id, join(destination, file.name), file).then(function (result) {
               if (!current()) return; busyUpload = false;
-              load(destination);
+              load(destination, (result && result.path) || join(destination, file.name));
             }).catch(function (err) {
-              if (current()) { failure(uploadHost, err); Array.prototype.forEach.call(host.querySelectorAll("button,input"), function (control) { control.disabled = control === picker && !canWrite(); }); picker.value = ""; }
+              // 恢复按钮：写类看当前权限（上传期间可能已断网或被降为只读），根目录的「上级目录」保持禁用。
+              if (current()) {
+                failure(uploadHost, err);
+                Array.prototype.forEach.call(host.querySelectorAll("button,input"), function (control) {
+                  control.disabled = control.hasAttribute("data-write") ? !canWrite() : control.getAttribute("aria-label") === "上级目录" && directory === "/";
+                });
+                picker.value = "";
+              }
             }).then(function () { busyUpload = false; });
           });
           host.appendChild(el("label", { class: "p1-upload-label", text: "上传文件或图片（最多 8 MB）" }, [picker]));
+          host.appendChild(directoryTools(directory));
           var list = el("div", { class: "p1-file-list", role: "list", "aria-label": "远端文件列表" });
           (result.entries || []).forEach(function (entry) {
             var isDir = entry.isDir || entry.linkTargetIsDir, full = join(directory, entry.name);
@@ -325,7 +412,8 @@
         }).catch(function (err) {
           if (!current() || request !== revision) return;
           // A failed destination must not leave an upload targeting the old directory.
-          Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload'), function (node) { node.disabled = node.classList.contains('p1-upload'); });
+          // 目录操作同理：不能对着旧目录新建、改名或删除。
+          Array.prototype.forEach.call(host.querySelectorAll('.p1-file-list button,.p1-upload,.p1-dir-tools button,.p1-dir-tools input'), function (node) { node.disabled = node.classList.contains('p1-upload') || !!node.closest('.p1-dir-tools'); });
           failure(host, err);
           if (!host.isConnected) return;
           host.appendChild(button("重试读取目录", function () { load(path); }, false, "p1-retry"));

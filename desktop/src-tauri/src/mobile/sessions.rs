@@ -145,6 +145,9 @@ struct TranscriptCache {
     /// 读不到记录时手机手里永远没有 `rev` ⇒ 它每次请求都不带 `known`，
     /// 所以「有没有带 `known`」判断不出「是不是首次」，只能比结论。
     reasons: HashMap<String, Unavailable>,
+    /// 每个会话上一次「连接层面读不到」的原文（连不上服务器、没存凭据……）。
+    /// 与 `reasons` 同理：手机每 5 秒重试一次，原文没变就不再记日志。
+    failures: HashMap<String, String>,
 }
 
 /// 一次「远端有没有 `.claude/projects`」的探测结论。
@@ -391,7 +394,11 @@ impl Sessions {
         // Bump while holding the snapshot lock so `/api/state` returns a coherent revision.
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         // 已经不存在的会话不该留着上次的结论（`reasons` 否则会随标签来来去去无界增长）。
-        self.lock_cache().reasons.retain(|id, _| live.contains(id));
+        {
+            let mut cache = self.lock_cache();
+            cache.reasons.retain(|id, _| live.contains(id));
+            cache.failures.retain(|id, _| live.contains(id));
+        }
         Some(revision)
     }
 
@@ -409,6 +416,19 @@ impl Sessions {
         // 负结果留着会让新机器在前 45 秒里一律显示「没有记录」。
         cache.roots.clear();
         cache.reasons.clear();
+        cache.failures.clear();
+    }
+
+    /// 这个会话「连接层面读不到」的原因变了没有。**变了才值得记一条日志。**
+    pub fn note_failure(&self, session_id: &str, error: &str) -> bool {
+        let mut cache = self.lock_cache();
+        if cache.failures.get(session_id).is_some_and(|last| last == error) {
+            return false;
+        }
+        cache
+            .failures
+            .insert(session_id.to_owned(), error.to_owned());
+        true
     }
 
     /// 这个会话「读不出记录」的原因变了没有。**变了才值得记一条日志。**
@@ -428,7 +448,9 @@ impl Sessions {
 
     /// 这个会话读到记录了：下次再进入「读不出」要重新记一条。
     pub fn note_available(&self, session_id: &str) {
-        self.lock_cache().reasons.remove(session_id);
+        let mut cache = self.lock_cache();
+        cache.reasons.remove(session_id);
+        cache.failures.remove(session_id);
     }
 
     pub fn views(&self) -> Vec<SessionView> {

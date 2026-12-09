@@ -107,6 +107,10 @@
       previewFile: function (id, path) { return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/file?preview=1&path=" + encodeURIComponent(path), undefined, true); },
       downloadFile: function (id, path) { return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/file?path=" + encodeURIComponent(path), undefined, true, true, 65000); },
       uploadFile: function (id, path, file) { return call("POST", "/api/sessions/" + encodeURIComponent(id) + "/file?path=" + encodeURIComponent(path), file, true, true, 65000); },
+      // 文件写操作：不覆盖、不递归（删目录只删空的），见 Rust `http_files_ops`。
+      makeDir: function (id, path) { return call("POST", "/api/sessions/" + encodeURIComponent(id) + "/dir?path=" + encodeURIComponent(path), {}, true); },
+      renameEntry: function (id, path, name) { return call("POST", "/api/sessions/" + encodeURIComponent(id) + "/rename?path=" + encodeURIComponent(path) + "&name=" + encodeURIComponent(name), {}, true); },
+      deleteEntry: function (id, path) { return call("DELETE", "/api/sessions/" + encodeURIComponent(id) + "/entry?path=" + encodeURIComponent(path), undefined, true); },
       pairInfo: function (code) {
         // 带上码：电脑只对「手里拿着当前那张码」的人报主机名（这个接口在鉴权之前）。
         var query = code ? "?code=" + encodeURIComponent(code) : "";
@@ -503,6 +507,10 @@
         return "这个会话还没有可回翻的历史（电脑上的程序重绘一屏之后就会出现）。";
       case "remote-unavailable":
         return "暂时读不到这台服务器上的会话记录，稍后会自动重试。";
+      case "session-disconnected":
+        return "这个终端已断开，在电脑上重连后才能读取会话记录。";
+      case "entry-closed":
+        return "这个入口已在电脑上关闭，请到电脑上重新打开手机连接。";
       case "read-only":
         // 审批与发消息共用这一个码，文案要说清「两件都做不了」，别只说审批。
         return "此设备仅有查看权限，请在电脑上处理审批或发消息。";
@@ -703,8 +711,12 @@
   function createLiveTransport(opts) {
     var socket = null, ready = false, wanted = null, retry = 0, failures = 0, serial = 0;
     var pending = Object.create(null), waiting = null, heartbeat = 0, deadline = 0, ping = null;
+    // 主动关闭时若还有在途写入，先留着连接等回执（closing = 原目标），收齐再断。
+    var closing = null;
+    // 连上后稳定一段时间才清零退避：服务端若每次 ready 后立刻断开，ready 即清零会变成每秒重连。
+    var stable = 0;
     function drop() {
-      ready = false; clearTimeout(deadline); clearInterval(heartbeat); deadline = heartbeat = 0; ping = null;
+      ready = false; closing = null; clearTimeout(stable); stable = 0; clearTimeout(deadline); clearInterval(heartbeat); deadline = heartbeat = 0; ping = null;
       var old = socket; socket = null; if (old) { old.onopen = old.onmessage = old.onclose = old.onerror = null; old.close(); }
       Object.keys(pending).forEach(function (key) { var item = pending[key]; clearTimeout(item.timer); item.reject(apiError("execution-unknown", 0, "写入结果未知，请核对终端")); });
       pending = Object.create(null);
@@ -744,10 +756,11 @@
         current.send(JSON.stringify({ token: target.token, since: frame.needsFull ? 0 : frame.seq, epoch: frame.needsFull ? "" : frame.epoch }));
       };
       current.onmessage = function (event) {
-        if (socket !== current || wanted !== target) return;
+        if (socket !== current || wanted !== target && closing !== target) return;
         var data; try { data = JSON.parse(event.data); } catch (error) { failed(); return; }
         if (data.type === "ready") {
-          clearTimeout(deadline); ready = true; failures = 0;
+          clearTimeout(deadline); ready = true;
+          clearTimeout(stable); stable = setTimeout(function () { stable = 0; failures = 0; }, 10000);
           heartbeat = setInterval(sendPing, 5000); sendPing();
           if (opts.onState) opts.onState(true);
         } else if (data.type === "pong" && ping && data.id === ping.id) {
@@ -762,6 +775,7 @@
             var body = data.body || {}; item.reject(apiError(body.error || "http", data.status, body.message || "操作未完成"));
             if (data.status === 401 || data.status === 403) failed(); else flush();
           } else { item.resolve(data.body); flush(); }
+          if (closing === target && !Object.keys(pending).length) drop();
         }
       };
       current.onerror = current.onclose = failed;
@@ -769,9 +783,28 @@
     return {
       open: function (path, token) {
         if (wanted && wanted.path === path && wanted.token === token) return;
+        // 刚切走又切回同一会话（如从后台回来）：等回执的旧连接还在就直接接着用，在途写入照常拿回执。
+        if (closing && socket && closing.path === path && closing.token === token) {
+          wanted = closing; closing = null; ready = true;
+          heartbeat = setInterval(sendPing, 5000); sendPing();
+          if (opts.onState) opts.onState(true);
+          return;
+        }
         this.close(); wanted = { path: path, token: token }; failures = 0; connect();
       },
-      close: function () { wanted = null; clearTimeout(retry); retry = 0; drop(); },
+      close: function () {
+        var target = wanted; wanted = null; clearTimeout(retry); retry = 0;
+        // 切后台 / 锁屏 / 切「记录」/ 换会话都会走到这里。已发出的写入很可能马上就有回执，
+        // 直接断开会把它们一律判成「结果未知」、锁住写队列。新请求此时已改走 HTTP（ready=false），
+        // 每条在途写入仍受自己的超时约束，等不到回执才算未知。
+        if (ready && target && socket && Object.keys(pending).length) {
+          ready = false; closing = target;
+          clearInterval(heartbeat); heartbeat = 0; ping = null;
+          if (waiting) { waiting.reject(apiError("sequence-cancelled", 0, "连接已变化，后续按键已取消")); waiting = null; }
+          return;
+        }
+        drop();
+      },
       ready: function () { return ready; },
       request: function (path, body) {
         if (!ready || !wanted || path.slice(0, path.lastIndexOf("/")) !== wanted.path.replace(/\/terminal$/, "")) return null;

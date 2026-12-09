@@ -585,3 +585,4 @@ body.mobile-wrap .term-prose{overflow-wrap:break-word;word-break:normal}
 .p1-dialog.p1-sheet.sheet-ultra.command-sheet .command-search{height:40px}
 .p1-dialog.p1-sheet.sheet-ultra.command-sheet .command-option{min-height:40px;padding-block:2px}
 .connection-label{font-variant-numeric:tabular-nums}.connection-status{white-space:nowrap}
+.p1-dir-tools{padding-block:4px}.p1-dir-tools>summary{display:flex;align-items:center;min-height:44px;color:var(--muted);font-size:13px;cursor:pointer}.p1-dir-tools>:not(summary){margin-top:8px}.p1-dir-tools [hidden]{display:none!important}.p1-confirm{display:grid;gap:8px}

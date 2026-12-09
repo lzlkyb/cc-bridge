@@ -75,8 +75,6 @@ struct Snap {
 }
 
 struct Tab {
-    /// 下一屏的编号。单调递增，不因淘汰而回退。
-    next_n: u64,
     items: VecDeque<Snap>,
     updated: Instant,
 }
@@ -102,11 +100,22 @@ pub enum Page {
 #[derive(Default)]
 pub struct History {
     inner: StdMutex<HashMap<String, Tab>>,
+    /// 屏号发号器：所有标签共用、只增不减。
+    ///
+    /// 曾经每个标签各自从 1 编号，重连（replace）或被挤掉后重建会从 1 重排：手机手里的
+    /// 搜索命中「第 5 屏」会打开另一屏内容。全局单调后一个屏号永远只指一屏，旧号只会「已不再保留」。
+    serial: std::sync::atomic::AtomicU64,
 }
 
 impl History {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn next_number(&self) -> u64 {
+        self.serial
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     /// 收下前端的一次批量上报。
@@ -140,7 +149,6 @@ impl History {
             guard.insert(
                 id.clone(),
                 Tab {
-                    next_n: 0,
                     items: VecDeque::new(),
                     updated: Instant::now(),
                 },
@@ -155,8 +163,7 @@ impl History {
             if snap.cols == 0 || snap.rows == 0 {
                 continue;
             }
-            tab.next_n = tab.next_n.wrapping_add(1);
-            let n = tab.next_n;
+            let n = self.next_number();
             tab.items.push_back(Snap {
                 n,
                 cols: snap.cols,
@@ -181,9 +188,9 @@ impl History {
                     last.default_bg = snap.default_bg;
                 } else {
                     // 缓存重建后可能先收到 tail：它本身是完整快照，不能静默丢掉。
-                    tab.next_n = tab.next_n.wrapping_add(1);
+                    let n = self.next_number();
                     tab.items.push_back(Snap {
-                        n: tab.next_n,
+                        n,
                         cols: snap.cols,
                         rows: snap.rows,
                         lines: snap.lines,
@@ -448,8 +455,13 @@ mod tests {
         recovered.replace = true;
         history.apply(recovered.clone());
         history.apply(recovered);
-        assert_eq!(n_of(history.read("t1", None)), Some(2));
-        assert_eq!(n_of(history.read("t1", Some(2))), Some(1));
+        // 只留最后一次恢复的两屏（不叠加），且屏号不重排：1~5 号已用过，这两屏是 4、5。
+        assert_eq!(n_of(history.read("t1", None)), Some(5));
+        assert_eq!(n_of(history.read("t1", Some(5))), Some(4));
+        assert_eq!(n_of(history.read("t1", Some(4))), None);
+        // 重连前的旧号（如手机手里的搜索命中 1 号）不能打开新内容。
+        assert_eq!(history.read_exact("t1", 1), Page::NotFound);
+        assert_eq!(n_of(history.read_exact("t1", 5)), Some(5));
     }
 
     #[test]
@@ -555,7 +567,8 @@ mod tests {
             found["matches"].as_array().unwrap().len(),
             MAX_SEARCH_MATCHES
         );
-        assert_eq!(found["matches"][0]["n"], MAX_SNAPS);
+        // 屏号全局单调："other" 先用掉了 1 号，所以 t1 最新一屏是 MAX_SNAPS + 1。
+        assert_eq!(found["matches"][0]["n"], MAX_SNAPS + 1);
         assert_eq!(found["matches"][0]["row"], 0);
         assert_eq!(found["matches"][1]["row"], 1);
         assert_eq!(found["truncated"], true);

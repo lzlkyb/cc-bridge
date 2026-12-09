@@ -726,6 +726,9 @@
         state.approval = { status: "", action: "", error: "", sessionId: current.id, approvalId: id };
       }
     }
+    // 电脑端关掉了手机正看着的会话：走完整清理（停轮询/实时通道、弃掉在途读取、关浮层），
+    // 不能只清 sessionId——否则轮询会一直重连不存在的会话，在途读取还可能回写旧画面。
+    if (!current && previous && state.sessionId === previous.id) { closeSession(); return; }
     if (current && previous && previous.connected !== current.connected) {
       if (!current.connected) {
         stopTerminalPoll(); abandonReads(); resetWheelState();
@@ -1816,7 +1819,8 @@
   function flushWheel() {
     // 🔴 同一时刻只放一条。经隧道每条请求 0.9–3.1 秒，并发几条会让**每一条**都排在
     // 后面：远端收到的滚动成了一串迟到的跳变，手指停下之后画面还在动。
-    if (state.wheelInFlight || writeReason(false)) return;
+    if (state.wheelInFlight) return;
+    if (writeReason(false)) { pendingWheel.steps = 0; return; }
     var total = pendingWheel.steps;
     if (!total) return;
     var dir = total > 0 ? 1 : -1;
@@ -1865,6 +1869,8 @@
 
   /** 显式翻页累进待发格数，没有在途就当场发。 */
   function queueWheel(dir, steps) {
+    // 不能写（离线 / 只读 / 结果未知）时直接丢弃，不累积：否则恢复后会把离线期间的翻页一次性补发。
+    if (writeReason(false)) { pendingWheel.steps = 0; return; }
     var next = pendingWheel.steps + dir * (steps || 1);
     pendingWheel.steps = Math.max(-WHEEL_PENDING_MAX, Math.min(WHEEL_PENDING_MAX, next));
     if (!state.wheelInFlight) flushWheel();
@@ -2326,10 +2332,14 @@
     compose.insert.disabled = !!writeReason(false) || sending || !text.length;
     compose.insert.hidden = state.pane === "approval";
     compose.send.disabled = !!reason || sending || !text.trim();
-    // 焦点在框里时绝不回写 value：那会把光标顶到末尾，正在打的字中间再也插不进。
-    if (document.activeElement !== compose.input && compose.input.value !== text) {
+    // 焦点在框里时不回写 value：那会把光标顶到末尾，正在打的字中间再也插不进。
+    // 例外：框里显示的是另一个会话的草稿（点系统通知等程序性切换，焦点没离开输入框）。
+    // 不强制换掉，就会显示 A 的字却发出 B 的草稿，或把 A 的字写进 B。
+    var owner = state.sessionId;
+    if (compose.input.value !== text && (document.activeElement !== compose.input || compose.owner !== owner)) {
       compose.input.value = text;
     }
+    compose.owner = owner;
 
     compose.input.style.height = "auto";
     compose.input.style.height = Math.min(112, Math.max(44, compose.input.scrollHeight)) + "px";
@@ -2593,7 +2603,9 @@
         }
         // 明确没执行（忙 / 只读 / 电脑超时取消）就放掉操作号，状态变了可以原样重试；
         // 网络失败和「已经开始、结果未知」必须保留，重试只能拿到上次那次的回执。
-        if (err.code !== "execution-unknown" && err.code !== "network" && err.code !== "timeout") {
+        // unreachable（网关 5xx）同样保留：请求可能已转给电脑。这组码必须与 core.js 写队列
+        // 「锁住等核对」的那组一致，否则核对后原样重发会换新操作号、电脑无法去重。
+        if (["execution-unknown", "network", "timeout", "unreachable"].indexOf(err.code) < 0) {
           input.operationId = "";
         }
         input.error = C.errorText(err);
@@ -2813,7 +2825,12 @@
     }, function (err) {
       if (!liveRequest(id, epoch)) return;
       if (err.status === 401) { disconnected(); return; }
-      state.keys.error = C.errorText(err); syncCompose();
+      // 与按键板报错一致：5 秒后自动消失，只清自己这条（期间换成别的错就不动）。
+      var shown = state.keys.error = C.errorText(err); syncCompose();
+      clearTimeout(state.keys.errorTimer);
+      state.keys.errorTimer = setTimeout(function () {
+        if (state.keys.error === shown) { state.keys.error = ""; syncCompose(); }
+      }, 5000);
     });
   }
 
@@ -2979,7 +2996,7 @@
 
   function viewSession() {
     var session = currentSession();
-    if (!session) { state.sessionId = ""; viewApp(); return; }
+    if (!session) { closeSession(); return; }
     var record = state.transcript;
     var hasApproval = awaitingPermission(session) || !!state.approval.status;
     // 审批处理完就回到画面：那是用户回到这个页面最想看到的东西。
@@ -3250,7 +3267,11 @@
     ];
     // 停在会话页上时，每一轮顺带把记录也续上（读不成不拖累状态那一半）。
     if (state.view === "session" && state.pane === "record") jobs.push(loadTranscript());
-    Promise.all(jobs).then(scheduleNextPoll);
+    // 渲染抛异常也要续上下一轮：否则一次意外就让列表与状态永久停更。
+    Promise.all(jobs).then(scheduleNextPoll, function (err) {
+      if (window.console) console.error("[poll]", err);
+      scheduleNextPoll();
+    });
   }
 
   /** 令牌已失效（过期 / 被撤销 / 换了入口）：没有东西可以再续，停下来告诉他。 */

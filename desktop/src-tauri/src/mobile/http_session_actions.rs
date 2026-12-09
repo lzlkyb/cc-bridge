@@ -46,6 +46,29 @@ pub struct Body {
     reconcile: bool,
 }
 
+async fn audit_outcome(
+    state: &AppState,
+    device: &str,
+    kind: ActionKind,
+    outcome: &Outcome,
+    ip: std::net::IpAddr,
+) {
+    let (success, error) = match outcome {
+        Outcome::Done(_) => (true, None),
+        Outcome::Refused(message) => (false, Some(message.clone())),
+        Outcome::Unknown => (false, Some("会话操作结果未知".into())),
+    };
+    audit(
+        state,
+        "mobile_session_action",
+        serde_json::json!({"device":device,"action":kind}),
+        success,
+        error,
+        Some(ip),
+    )
+    .await;
+}
+
 pub async fn session_action(
     State(state): State<Arc<AppState>>,
     device: DeviceAuth,
@@ -105,11 +128,23 @@ pub async fn session_action(
     let outcome = match actions.enqueue(operation_key.clone(), descriptor.clone()) {
         Ok((request_id, rx)) => {
             super::emit_session_action(serde_json::json!({"requestId":request_id}));
-            match tokio::time::timeout(ACTION_TIMEOUT, rx).await {
-                Ok(Ok(outcome)) => outcome,
-                _ => actions.timeout(&request_id),
-            }
+            // 等回执与写审计放进独立任务：手机切页或隔道断开会取消这个处理器，但桌面照样
+            // 新建 / 重连 / 关闭会话——审计不能跟着丢。
+            let state = Arc::clone(&state);
+            let device_name = device.authed.name.clone();
+            let ip = device.ip;
+            let kind = body.action;
+            let task = tauri::async_runtime::spawn(async move {
+                let outcome = match tokio::time::timeout(ACTION_TIMEOUT, rx).await {
+                    Ok(Ok(outcome)) => outcome,
+                    _ => state.mobile.session_actions().timeout(&request_id),
+                };
+                audit_outcome(&state, &device_name, kind, &outcome, ip).await;
+                outcome
+            });
+            task.await.unwrap_or(Outcome::Unknown)
         }
+        // 幂等回放不再记审计：真正执行的那一次已经记过，再记一条看起来像执行了两次。
         Err(RegisterError::Replay(outcome)) => outcome,
         Err(RegisterError::Conflict) => {
             return json_error(
@@ -137,20 +172,6 @@ pub async fn session_action(
             );
         }
     };
-    let (success, error) = match &outcome {
-        Outcome::Done(_) => (true, None),
-        Outcome::Refused(message) => (false, Some(message.clone())),
-        Outcome::Unknown => (false, Some("会话操作结果未知".into())),
-    };
-    audit(
-        &state,
-        "mobile_session_action",
-        serde_json::json!({"device":device.authed.name,"action":body.action}),
-        success,
-        error,
-        Some(device.ip),
-    )
-    .await;
     match outcome {
         Outcome::Done(id) => {
             // A desktop acknowledgement can arrive before its throttled session report. Replays

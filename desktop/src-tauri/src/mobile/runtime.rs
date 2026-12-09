@@ -94,6 +94,8 @@ struct Inner {
     lan_firewall: FirewallState,
     last_error: Option<String>,
     tunnel: Option<tunnel::TunnelTask>,
+    /// 当前隧道转发到的回环端口。重起监听后端口变了（原端口被占、顺延到下一个）就要重建隧道。
+    tunnel_port: Option<u16>,
 }
 
 pub struct MobileRuntime {
@@ -309,7 +311,12 @@ impl MobileRuntime {
         lan_port: u16,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
-        self.stop_listeners_locked(&mut inner);
+        let stopped = self.stop_listeners_locked(&mut inner);
+        // abort 不是同步的：立刻重绑可能还撑着旧端口，会顺延到下一个端口。
+        // 先等旧监听真正退出（它们已被 abort，很快返回），端口才稳定，外网隧道也不会无谓重建。
+        for task in stopped {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        }
         inner.last_error = None;
 
         let loopback = match http::listen(state.clone(), Entry::Loopback, loopback_port).await {
@@ -325,7 +332,14 @@ impl MobileRuntime {
         inner.loopback_port = Some(loopback_port);
         inner.listeners.push(loopback);
 
+        // 隧道在跑但指向旧端口：外网会显示「就绪」却一个请求都转不进来。只有这种情况才换外网地址，
+        // 端口没变（如只改局域网开关）仍保留原隧道。
+        if inner.tunnel.is_some() && inner.tunnel_port != Some(loopback_port) {
+            log::info!("[mobile] 回环端口变为 {loopback_port}，重建外网隧道");
+            self.stop_tunnel_locked(&mut inner);
+        }
         if inner.tunnel.is_none() {
+            inner.tunnel_port = Some(loopback_port);
             let task = tunnel::spawn(
                 state.clone(),
                 Arc::clone(&self.engine),
@@ -357,19 +371,23 @@ impl MobileRuntime {
     }
 
     /// 只停监听。隧道留着：改局域网开关不该把外网地址换掉。
-    fn stop_listeners_locked(&self, inner: &mut Inner) {
+    fn stop_listeners_locked(&self, inner: &mut Inner) -> Vec<tauri::async_runtime::JoinHandle<()>> {
         self.demand.set_enabled(false);
+        let mut stopped = Vec::new();
         for listener in inner.listeners.drain(..) {
             listener.task.abort();
+            stopped.push(listener.task);
         }
         inner.lan_port = None;
         inner.loopback_port = None;
         // 监听一重起，端口可能变了：编码着旧地址的二维码不能再扫。
         self.pairing.clear();
+        stopped
     }
 
     /// 停隧道并立刻撤下它的地址。监督任务收到信号后自己退出，这里不等它。
     fn stop_tunnel_locked(&self, inner: &mut Inner) {
+        inner.tunnel_port = None;
         if let Some(task) = inner.tunnel.take() {
             task.stop();
         }
@@ -377,7 +395,7 @@ impl MobileRuntime {
     }
 
     fn stop_locked(&self, inner: &mut Inner) {
-        self.stop_listeners_locked(inner);
+        drop(self.stop_listeners_locked(inner));
         self.stop_tunnel_locked(inner);
         self.handoffs.clear();
         self.approvals.cancel_pending();
@@ -805,7 +823,9 @@ mod tests {
         let before = runtime.issue_code(&state, false, None).await.unwrap();
 
         // 关掉「允许同一网络直连」：走的是同一个 start。
-        runtime.start_on(&state, false, 0, 0).await.unwrap();
+        // 端口传 0 时系统每次挑不同的端口，那会（按设计）触发隧道重建；这里要模拟「端口没变」，就把刚才的回环端口原样传回去。
+        let same_port = runtime.inner.lock().await.loopback_port.expect("回环已启");
+        runtime.start_on(&state, false, same_port, 0).await.unwrap();
         assert_eq!(engine.starts(), 1, "改局域网开关不另起隧道");
         assert_eq!(
             runtime.tunnel_host().as_deref(),

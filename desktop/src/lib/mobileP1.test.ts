@@ -31,6 +31,9 @@ interface Api {
   previewFile(id: string, path: string): Promise<unknown>;
   downloadFile(id: string, path: string): Promise<Blob>;
   uploadFile(id: string, path: string, file: Blob): Promise<unknown>;
+  makeDir(id: string, path: string): Promise<unknown>;
+  renameEntry(id: string, path: string, name: string): Promise<unknown>;
+  deleteEntry(id: string, path: string): Promise<unknown>;
   cancelReads(): void;
 }
 function api(fetchFn: typeof fetch): Api {
@@ -60,7 +63,10 @@ function phone(permission = "approve", connected = true, seed: Record<string, st
     files: vi.fn<(id: string, path: string) => Promise<{ path: string; entries: Entry[]; truncated: boolean }>>(async () => ({ path: "/srv/app", entries: [{ name: "logs", isDir: true, size: 0 }, { name: "a' b.txt", isDir: false, size: 5 }], truncated: false })),
     previewFile: vi.fn(async () => ({ text: "<img src=x onerror=alert(1)>", truncated: false })),
     downloadFile: vi.fn(async () => new Blob(["hello"])),
-    uploadFile: vi.fn<(id: string, path: string, file: File) => Promise<unknown>>(async () => ({ status: "uploaded" }))
+    uploadFile: vi.fn<(id: string, path: string, file: File) => Promise<unknown>>(async () => ({ status: "uploaded" })),
+    makeDir: vi.fn<(id: string, path: string) => Promise<unknown>>(async () => ({ status: "created" })),
+    renameEntry: vi.fn<(id: string, path: string, name: string) => Promise<unknown>>(async () => ({ status: "renamed", path: "/srv/app/new" })),
+    deleteEntry: vi.fn<(id: string, path: string) => Promise<unknown>>(async () => ({ status: "deleted" }))
   };
   function el(tag: string, attributes: Record<string, unknown>, children: HTMLElement[] = []): HTMLElement {
     const node = document.createElement(tag);
@@ -114,6 +120,19 @@ describe("P1 API transport", () => {
     expect(calls[3][1]?.headers).toMatchObject({ "Content-Type": "application/octet-stream", Authorization: "Bearer private-token" });
     expect(calls[4][1]?.body).toBe(JSON.stringify({ action: "create", connectionId: "c1", operationId: "op" }));
     calls.forEach(([url, options]) => { expect(String(url)).not.toContain("private-token"); expect(options).toMatchObject({ credentials: "omit", cache: "no-store" }); });
+  });
+  it("sends file writes with escaped paths and the right methods", async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => json({}));
+    const client = api(fetchFn);
+    const path = "/目录/a &?#", id = "id/../other";
+    await client.makeDir(id, path); await client.renameEntry(id, path, "b &?#"); await client.deleteEntry(id, path);
+    const [mkdir, rename, remove] = fetchFn.mock.calls;
+    expect(mkdir[0]).toBe("/api/sessions/" + encodeURIComponent(id) + "/dir?path=" + encodeURIComponent(path));
+    expect(mkdir[1]?.method).toBe("POST");
+    expect(rename[0]).toBe("/api/sessions/" + encodeURIComponent(id) + "/rename?path=" + encodeURIComponent(path) + "&name=" + encodeURIComponent("b &?#"));
+    expect(remove[0]).toBe("/api/sessions/" + encodeURIComponent(id) + "/entry?path=" + encodeURIComponent(path));
+    expect(remove[1]?.method).toBe("DELETE");
+    fetchFn.mock.calls.forEach(([url]) => expect(String(url)).not.toContain("private-token"));
   });
   it("returns binary downloads and preserves server errors and size limits", async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(new Uint8Array([0, 255])))
@@ -419,6 +438,48 @@ describe("P1 phone tools", () => {
     expect(p.api.uploadFile).toHaveBeenCalledWith("t1", "/srv/app/a.png", file);
     expect(p.document.body.textContent).toContain("file-exists"); expect(p.document.querySelector<HTMLInputElement>('input[type="file"]')?.disabled).toBe(false);
     await p.pick(file); expect(p.api.uploadFile).toHaveBeenCalledTimes(2); expect(p.api.files).toHaveBeenCalledTimes(2); expect(p.errors).toEqual([]);
+  });
+  it("offers to fill the path of a just-uploaded file into the input", async () => {
+    const p = phone(); p.api.uploadFile.mockResolvedValueOnce({ status: "uploaded", path: "/srv/app/shot.png" });
+    await p.files(); await p.pick(new p.win.File(["png"], "shot.png", { type: "image/png" }));
+    expect(p.document.body.textContent).toContain("已上传“shot.png”");
+    await p.click("填入输入框：shot.png");
+    expect(p.env.fillPath).toHaveBeenCalledWith("/srv/app/shot.png"); expect(p.document.querySelector("dialog")).toBeNull(); expect(p.errors).toEqual([]);
+  });
+  it("deletes a file only after a second explicit tap and can cancel", async () => {
+    const p = phone(); await p.files(); await p.click("文件：a' b.txt");
+    await p.click("删除文件"); expect(p.api.deleteEntry).not.toHaveBeenCalled();
+    expect(p.document.body.textContent).toContain("删除后不能恢复");
+    await p.click("取消删除"); expect(p.button("确认删除“a' b.txt”").closest("[hidden]")).not.toBeNull();
+    await p.click("删除文件"); await p.click("确认删除“a' b.txt”");
+    expect(p.api.deleteEntry).toHaveBeenCalledTimes(1); expect(p.api.deleteEntry).toHaveBeenCalledWith("t1", "/srv/app/a' b.txt");
+    expect(p.api.files).toHaveBeenCalledTimes(2); expect(p.errors).toEqual([]);
+  });
+  it("renames within the same directory and rejects names with a slash before calling the desktop", async () => {
+    const p = phone(); await p.files(); await p.click("文件：a' b.txt");
+    const input = p.document.querySelector<HTMLInputElement>('input[aria-label="新名字"]')!;
+    expect(input.value).toBe("a' b.txt");
+    input.value = "../x"; await p.click("确认改名"); expect(p.api.renameEntry).not.toHaveBeenCalled();
+    expect(p.document.body.textContent).toContain("不能含 /");
+    input.value = "b.txt"; await p.click("确认改名");
+    expect(p.api.renameEntry).toHaveBeenCalledWith("t1", "/srv/app/a' b.txt", "b.txt"); expect(p.errors).toEqual([]);
+  });
+  it("creates a folder, renames or deletes the current directory, and keeps a non-empty directory error visible", async () => {
+    const p = phone(); await p.files();
+    p.document.querySelector<HTMLInputElement>('input[aria-label="新文件夹名字"]')!.value = "build";
+    await p.click("新建文件夹");
+    expect(p.api.makeDir).toHaveBeenCalledWith("t1", "/srv/app/build"); expect(p.api.files).toHaveBeenLastCalledWith("t1", "/srv/app");
+    p.api.deleteEntry.mockRejectedValueOnce(failure("只能删除空目录", 409));
+    await p.click("删除此目录"); await p.click("确认删除“app”");
+    expect(p.api.deleteEntry).toHaveBeenCalledWith("t1", "/srv/app"); expect(p.document.body.textContent).toContain("只能删除空目录");
+    await p.click("确认删除“app”"); expect(p.api.files).toHaveBeenLastCalledWith("t1", "/srv");
+    expect(p.errors).toEqual([]);
+  });
+  it("keeps folder, rename and delete controls disabled for a read-only device", async () => {
+    const p = phone("read"); await p.files();
+    expect(p.button("新建文件夹").disabled).toBe(true); expect(p.button("删除此目录").disabled).toBe(true); expect(p.button("确认改名").disabled).toBe(true);
+    await p.click("文件：a' b.txt"); expect(p.button("删除文件").disabled).toBe(true);
+    expect(p.api.makeDir).not.toHaveBeenCalled(); expect(p.api.deleteEntry).not.toHaveBeenCalled();
   });
   it("changes only local font size, bounds and persists it, and exits reading with Escape", async () => {
     const p = phone(); p.tool.menu(); await p.click("全屏阅读");

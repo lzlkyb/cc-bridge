@@ -127,6 +127,37 @@ describe("mobile mouse frame and delivery", () => {
     await click; await enter; expect(order).toEqual(["enter"]); live.close();
   });
 
+  // 切后台 / 切页 / 换会话是主动关闭：已发出的写入要等回执，不能一律判「结果未知」。
+  it("keeps a deliberately closed socket until in-flight writes are acknowledged", async () => {
+    const c = core(), socket = new FakeSocket();
+    const live = c.createLiveTransport({ createSocket: () => socket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    live.open("/api/sessions/t1/terminal", "token"); socket.open(); await tick();
+    const write = live.request("/api/sessions/t1/input", { text: "hi", operationId: "op-1" })!;
+    await tick();
+    const packet = JSON.parse(socket.sent.find(s => JSON.parse(s).type === "write")!);
+    live.close();
+    expect(live.ready()).toBe(false);
+    expect(live.request("/api/sessions/t1/input", { text: "x" })).toBeNull();
+    socket.onmessage?.({ data: JSON.stringify({ type: "result", id: packet.id, status: 200, body: { status: "sent" } }) });
+    await expect(write).resolves.toEqual({ status: "sent" });
+  });
+
+  it("reuses the draining socket when the same session is reopened", async () => {
+    const c = core(), socket = new FakeSocket();
+    const createSocket = vi.fn(() => socket);
+    const live = c.createLiveTransport({ createSocket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    live.open("/api/sessions/t1/terminal", "token"); socket.open(); await tick();
+    const write = live.request("/api/sessions/t1/key", { key: "enter", operationId: "op-2" })!;
+    await tick();
+    const packet = JSON.parse(socket.sent.find(s => JSON.parse(s).type === "write")!);
+    live.close();
+    live.open("/api/sessions/t1/terminal", "token");
+    expect(live.ready()).toBe(true); expect(createSocket).toHaveBeenCalledOnce();
+    socket.onmessage?.({ data: JSON.stringify({ type: "result", id: packet.id, status: 200, body: { status: "keyed" } }) });
+    await expect(write).resolves.toEqual({ status: "keyed" });
+    live.close();
+  });
+
   it("does not replay a timed-out click and blocks later Enter until explicitly resumed", async () => {
     vi.useFakeTimers();
     const c = core(), fetchFn = vi.fn<typeof fetch>().mockImplementation(() => new Promise<Response>(() => {}));

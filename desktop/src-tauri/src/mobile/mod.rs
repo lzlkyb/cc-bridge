@@ -27,6 +27,7 @@ pub mod handoff;
 pub mod history;
 pub mod http;
 pub(super) mod http_files;
+mod http_files_ops;
 mod http_live;
 pub mod http_session_actions;
 mod http_write;

@@ -187,7 +187,7 @@ async fn authenticated(state: &Arc<AppState>, ctx: ReqCtx, token: &str) -> bool 
     DeviceAuth::from_request_parts(&mut parts, state)
         .await
         .is_ok()
-        && state.config.read().await.mobile_enabled
+        && super::http::entry_open(state, ctx.entry).await
 }
 
 async fn dispatch(
@@ -276,13 +276,15 @@ async fn run(mut socket: WebSocket, state: Arc<AppState>, ctx: ReqCtx, id: Strin
     // Epochs are generated UUIDs. Do not interpolate arbitrary query text.
     let (mut since, mut epoch) = sanitize_resume(hello.since, hello.epoch);
     let mut last_check = Instant::now() - Duration::from_secs(5);
+    let mut hold_until = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if reader.is_finished() {
             break;
         }
-        if !state.config.read().await.mobile_enabled
+        // 关掉「同一网络直连」也要断：停止监听不会关掉已经升级的 WebSocket。
+        if !super::http::entry_open(&state, ctx.entry).await
             || !state
                 .mobile
                 .sessions()
@@ -307,6 +309,7 @@ async fn run(mut socket: WebSocket, state: Arc<AppState>, ctx: ReqCtx, id: Strin
                 }
             }
             _ = tick.tick() => {
+                if Instant::now() < hold_until { continue; }
                 let read = state.mobile.frames().read_with_epoch(&id, since, Some(&epoch));
                 let changed = match read {
                     super::frame::ReadResult::Unchanged { .. } => false,
@@ -319,7 +322,9 @@ async fn run(mut socket: WebSocket, state: Arc<AppState>, ctx: ReqCtx, id: Strin
                 let (status, body) = dispatch(&router, ctx, &hello.token, &path, None).await;
                 last_check = Instant::now();
                 if status == 401 || status == 403 { break; }
-                if status == 429 { break; }
+                // 限流只是「这一拍先别拉」：滚轮 / 审批 / 拉帧共用同一个桶，因为拉帧拿到 429 就断开
+                // 整条实时通道，会把正在等回执的写入一起判成「结果未知」。歇 1 秒再试。
+                if status == 429 { hold_until = Instant::now() + Duration::from_secs(1); continue; }
                 if status == 200 {
                     since = body["seq"].as_u64();
                     if let Some(value) = body["epoch"].as_str() { epoch = value.to_string(); }

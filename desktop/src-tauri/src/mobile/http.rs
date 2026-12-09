@@ -202,7 +202,24 @@ struct Gate {
     tls: bool,
 }
 
+/// 这个入口此刻是否仍然开放。
+///
+/// 停止监听只是 abort 了接受新连接的循环；axum 给每条连接单独 spawn，已建立的
+/// keep-alive / h2 / WebSocket 连接不会随之断开。所以每个请求（以及实时通道的每一轮）
+/// 都要复查开关：关掉「同一网络直连」或整体关闭手机连接后，旧连接上的请求一律拒绝。
+pub(crate) async fn entry_open(state: &AppState, entry: Entry) -> bool {
+    let config = state.config.read().await;
+    config.mobile_enabled && (entry != Entry::Lan || config.mobile_lan_enabled)
+}
+
 async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Response {
+    if !entry_open(&gate.state, gate.entry).await {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "entry-closed",
+            "这个入口已在电脑上关闭",
+        );
+    }
     let headers = req.headers().clone();
     let lan_ips = gate.state.cached_lan_ips();
     let tunnel_host = gate.state.mobile.tunnel_host();
@@ -816,6 +833,14 @@ async fn session_transcript(
             "这个会话已经不在了，请回到列表重新进入",
         );
     };
+    // 断开的标签不去建 SFTP：手机停在「记录」页每 5 秒一问，每次都会重新连远端。
+    if !session.connected {
+        return json_error(
+            StatusCode::CONFLICT,
+            "session-disconnected",
+            "终端已断开，重连后才能读取会话记录",
+        );
+    }
     let known = query
         .ok()
         .and_then(|Query(query)| query.known)
@@ -834,7 +859,10 @@ async fn session_transcript(
             // 连不上远端、没存凭据、走跳板机……
             // 🔴 原文只进自己的日志：`e` 里可能有远端绝对路径、登录用户名、SFTP 状态码，
             // 手机页拿它也没用（那边只有一句人话的展示位）。
-            log::info!("[mobile] 读不到「{}」的会话记录：{e}", session.label);
+            // 只在原因变化时记：同一句错每 5 秒一行会把滚动日志刷穿（与 trace_transcript 同理）。
+            if state.mobile.sessions().note_failure(&session.id, &e) {
+                log::info!("[mobile] 读不到「{}」的会话记录：{e}", session.label);
+            }
             json_error(
                 StatusCode::BAD_GATEWAY,
                 "remote-unavailable",
@@ -966,8 +994,8 @@ async fn handoff_redeem(
         .redeem(&body.ticket, now.max(0) as u64)
     {
         Ok(device_id) => device_id,
+        // 过期说明票是真的（只是来晚了），不是猜票：不计入封禁，免得手机切入口慢一步就把自己封掉。
         Err(HandoffError::Expired) => {
-            state.mobile.ban().record_failure(ctx.ip);
             return json_error(
                 StatusCode::GONE,
                 "handoff-expired",
@@ -1109,6 +1137,19 @@ pub fn build_router_tls(
         .route("/api/sessions/{id}/mouse", post(session_mouse))
         // 滚轮：手机把「上翻 / 下翻」的意图交给桌面，由桌面按自己的 xterm 状态决定发不发。
         .route("/api/sessions/{id}/wheel", post(session_wheel))
+        // 文件写操作：新建目录、同目录改名、删除（不覆盖、不递归，见 http_files_ops）。
+        .route(
+            "/api/sessions/{id}/dir",
+            post(super::http_files_ops::make_dir),
+        )
+        .route(
+            "/api/sessions/{id}/rename",
+            post(super::http_files_ops::rename),
+        )
+        .route(
+            "/api/sessions/{id}/entry",
+            axum::routing::delete(super::http_files_ops::delete),
+        )
         .route("/api/handoff", post(handoff_issue))
         .route("/api/lan-handoff", post(handoff_redeem))
         .route("/api/device/logout", post(logout))
@@ -1357,8 +1398,10 @@ mod wire_tests {
             std::env::temp_dir().join(format!("cc-bridge-mobile-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("temp root");
+        // 守卫会逐请求复查入口开关（`entry_open`），测试里的入口必须是「已开启」。
         let config = BridgeConfig {
             audit_enabled: false,
+            mobile_enabled: true,
             ..Default::default()
         };
         let state = Arc::new(AppState::new(conn, config, root));
@@ -1374,6 +1417,34 @@ mod wire_tests {
 
     fn client() -> reqwest::Client {
         reqwest::Client::builder().build().expect("client")
+    }
+
+    /// 停止监听不会断开已建立的连接：同一个客户端（复用 keep-alive）在关闭后发的请求必须被拒。
+    #[tokio::test]
+    async fn closed_entries_refuse_requests_on_connections_opened_before() {
+        let server = serve(Entry::Loopback).await;
+        let http = client();
+        let url = format!("{}/api/state", server.base);
+        assert_eq!(
+            http.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        server.state.config.write().await.mobile_enabled = false;
+        let res = http.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            res.json::<serde_json::Value>().await.unwrap()["error"],
+            "entry-closed"
+        );
+
+        // 只关「同一网络直连」：局域网入口关、外网（回环）入口照常。
+        {
+            let mut config = server.state.config.write().await;
+            config.mobile_enabled = true;
+            config.mobile_lan_enabled = false;
+        }
+        assert!(!entry_open(&server.state, Entry::Lan).await);
+        assert!(entry_open(&server.state, Entry::Loopback).await);
     }
 
     fn code_of(url: &str) -> &str {
@@ -2641,6 +2712,8 @@ mod wire_tests {
             super::super::testing::state_with(tag, Arc::new(MobileRuntime::with_engine(engine)));
         // 固定一份局域网地址：交接要告诉手机跳到哪，不该依赖测试机的网卡。
         *state.lan_ips.lock().unwrap() = vec!["192.0.2.10".to_string()];
+        // 守卫逐请求复查入口开关：测试里的手机连接必须是「已开启」。
+        state.config.write().await.mobile_enabled = true;
         state
             .mobile
             .start_on(&state, lan_enabled, 0, 0)
@@ -2952,15 +3025,14 @@ mod wire_tests {
             "连接 ID 是电脑内部的事：{sessions:?}"
         );
 
-        // 工作目录未知（远端 shell 不发 OSC 7）：不再直接回「读不到」，而是退成
-        // 「这台机器上最近修改的那份」——所以这里会真的去连远端；连接是假的，连不上就是 502。
-        // 兜底定位本身在 `mobile::sessions` 的 `unknown_cwd_falls_back_...` 里测。
+        // t2 已断开：不再为它建 SFTP（手机每 5 秒一问，每次都会重连远端），直接回 409。
+        // 工作目录未知时退成「最近修改的那份」的兜底在 `mobile::sessions` 的 `unknown_cwd_falls_back_...` 里测。
         let res = get("/api/sessions/t2/transcript")
             .await
             .expect("transcript");
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         let body = res.json::<serde_json::Value>().await.expect("json");
-        assert_eq!(body["error"], "remote-unavailable");
+        assert_eq!(body["error"], "session-disconnected");
 
         // 连不上远端：502，只带一句给人看的话。
         // 🔴 具体原因（SftpError 原文）留在电脑日志里：它可能含远端绝对路径与用户名。

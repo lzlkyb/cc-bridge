@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { MAX_WHEEL_STEPS, resolveWheel } from "./mobileWheel";
+import { observeMobileStatus } from "./mobileExecutionState";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
 /*
@@ -55,8 +56,9 @@ it("格数夹在 1..8：0 抬到 1，超限压到上限，小数取整，NaN 当
  * 权限框开着的时候，滚一格会把对话框的选中项挪走（甚至挪到「否」）。所以这一档
  * 只在没人等回答时才转发。判据用 OSC 7501 报上来的 `agent.state`。
  */
+// 状态表的键是 SSH 会话编号。曾经误写成标签编号 "t1"，与生产代码错得一致，这道闸因此从未生效。
 const metaWith = (state: "blocked" | "working" | "idle") =>
-  ({ t1: { agent: { state, kind: state === "blocked" ? "permission" : null } } }) as never;
+  ({ "ssh-1": { agent: { state, kind: state === "blocked" ? "permission" : null } } }) as never;
 
 it("🔴 正在等回答（blocked）：不发，哪怕会话在、方向格数都合法", () => {
   const result = resolveWheel(
@@ -83,7 +85,19 @@ it("状态表缺这个标签、或整张表没传：不拦（未知不等于正�
     ok: true
   });
   // 别的标签在等回答，不影响这一条
-  const meta = { t2: { agent: { state: "blocked" } } } as never;
+  const meta = { "ssh-2": { agent: { state: "blocked" } } } as never;
   expect(resolveWheel({ sessionId: "t1", direction: -1, steps: 1 }, sessions, meta).ok).toBe(true);
+  // 按标签编号建的表不算数：不能靠键碰巧相同来「拦住」。
+  const byTab = { t1: { agent: { state: "idle" } }, "ssh-1": { agent: { state: "blocked" } } } as never;
+  expect(resolveWheel({ sessionId: "t1", direction: -1, steps: 1 }, sessions, byTab).ok).toBe(false);
+});
+
+it("🔴 实时状态已是 blocked、渲染快照还是 idle：以实时为准，不发", () => {
+  const live = [{ tabId: "t3", sessionId: "ssh-3" }] as unknown as SshSessionRef[];
+  const stale = { "ssh-3": { agent: { state: "idle" } } } as never;
+  observeMobileStatus("ssh-3", { state: "blocked", kind: "permission", app: "claude-code", title: null, msg: "请确认", progress: null } as never);
+  expect(resolveWheel({ sessionId: "t3", direction: -1, steps: 1 }, live, stale).ok).toBe(false);
+  observeMobileStatus("ssh-3", { state: "idle", kind: null, app: "claude-code", title: null, msg: null, progress: null } as never);
+  expect(resolveWheel({ sessionId: "t3", direction: -1, steps: 1 }, live, stale).ok).toBe(true);
 });
 

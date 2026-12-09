@@ -1,5 +1,6 @@
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { TermTabMeta } from "./terminalTabMeta";
+import { currentMobileStatus } from "./mobileExecutionState";
 
 /**
  * 手机要「上翻 / 下翻」画面：桌面端这一侧的契约。
@@ -64,7 +65,10 @@ export function resolveWheel(
   if (!session || session.closedReason) return { ok: false };
   // 正在等回答（权限框 / 提问框 / 认证框）：不发。理由见文件头最后一条——
   // 那一档的滚轮是「按坐标命中」的，会把对话框的选中项挪走。
-  if (meta[request.sessionId]?.agent?.state === "blocked") return { ok: false };
+  // 状态表按 SSH 会话编号建索引（不是标签编号），并优先读 OSC 解析器同步更新的实时值：
+  // 渲染快照可能晚一拍，权限框刚弹出的那一下正是最危险的时刻。与发话、审批同一判据。
+  const agent = currentMobileStatus(session.sessionId, meta[session.sessionId]?.agent ?? null);
+  if (agent?.state === "blocked") return { ok: false };
   const raw = Number(request.steps);
   const steps = Math.min(Math.max(Number.isFinite(raw) ? Math.round(raw) : 1, 1), MAX_WHEEL_STEPS);
   return { ok: true, sshSessionId: session.sessionId, direction: request.direction, steps };
