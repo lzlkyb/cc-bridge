@@ -86,6 +86,9 @@ async function checkTabletKeyboard({page,open,click,fit,checks,resize}) {
 async function checkTabletTouch({page,open,checks,settle}) {
   if(page.context().browser().browserType().name()!=='chromium')return;
   await page.evaluate(()=>localStorage.setItem('ccBridge.mobilePanMode','swipe'));await open('many');
+  // 触摸用例要真实的轮询节奏：fixture 默认把 5 秒压成 180ms，列表每拍整块重画，
+  // `tap()` 内部的 `scrollIntoViewIfNeeded` 之后派发常撞上重画、节点被替换就点空了。
+  await page.evaluate(()=>{window.ccbFixture.slowPoll=true;});
   const cdp=await page.context().newCDPSession(page);
   async function swipe(locator) {
     const box=await locator.boundingBox(),x=Math.round(box.x+box.width/2),y=Math.round(box.y+box.height*.75);
@@ -96,10 +99,22 @@ async function checkTabletTouch({page,open,checks,settle}) {
     }
     await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await settle();
   }
+  // 🔴 惯性滚动中 tap 只会「停住列表」，不会点开会话——Chromium 的触摸模拟同样如此。
+  // 25 个会话的列表惯性长短随负载变化，`settle()` 的 230ms 不够（全流程跑完 CPU 更忙时
+  // 就红在 `.terminal-frame` 等不到）。等 scrollTop 连续两帧不变再点，别加固定 sleep。
+  const scrollSettled = async locator => {
+    const handle = await locator.elementHandle();
+    await page.waitForFunction(el => {
+      if (el.__lastScrollTop === el.scrollTop) return true;
+      el.__lastScrollTop = el.scrollTop;
+      return false;
+    }, handle, {polling:'raf',timeout:3000});
+  };
   try {
     await swipe(page.locator('.session-list'));
     assert(await page.locator('.session-list').evaluate(e=>e.scrollTop>0),'native touch scrolling works in the sidebar');
     assert.equal(await page.evaluate(()=>window.ccbFixture.wheelCalls.length),0,'sidebar scrolling never sends remote wheel actions');
+    await scrollSettled(page.locator('.session-list'));
     await page.locator('button.session').first().tap();await page.locator('.terminal-frame').waitFor();await settle();
     await swipe(page.locator('.terminal-frame'));
     await page.waitForFunction(()=>window.ccbFixture.wheelCalls.length>0);
@@ -118,15 +133,33 @@ async function checkTabletPanels({page,open,click,fit,capture,checks,settle,resi
   await click('更多会话操作');await click('查看文件');await page.locator('.p1-file-list').waitFor();
   await fit('tablet-files');await capture('tablet-files');await click('关闭工具面板');
   assert.equal(await page.getByRole('button',{name:'更多会话操作',exact:true}).evaluate(e=>e===document.activeElement),true);
-  await page.locator('.p2-trigger').click();await fit('tablet-reminders');await click('关闭提醒');
+  await click('更多会话操作');await click('任务提醒');await fit('tablet-reminders');await click('关闭提醒');
   await page.evaluate(()=>{window.ccbFixture.stateStatus=401;});await settle();
   assert.equal(await page.locator('.tablet-sidebar').count(),0);assert(await page.locator('#compose').isHidden());
   checks.push('平板全屏阅读旋转与恢复、文件和提醒弹层、关闭恢复焦点、撤权清理双栏及输入');
 }
 
 export async function checkTabletWeb(env) {
-  // Viewport APIs resolve before resize/visualViewport events have necessarily run.
-  const resize = async size => { await env.page.setViewportSize(size); await env.settle(); };
+  // 与手机整站共用同一条视口稳定判据：只等固定 230ms 不够，`--app-height` 仍可能滞后一帧。
+  // 平板切换分屏/横竖屏时同样会先触发 viewport，再由 app.js 在 rAF 中写入它；不等落定，
+  // 后面的几何断言和触摸坐标就会拿到旧高度。
+  const resize = async size => {
+    // 只跑 `--tablet-only` 时页面还是 about:blank，`--app-height` 根本没写进来，
+    // 2 秒等待必超时。先落到整站（`idle` 场景最轻）再改视口。
+    if (env.page.url() === 'about:blank') await env.open('idle');
+    await env.page.setViewportSize(size);
+    await env.page.waitForFunction(
+      height => {
+        const px = Number.parseFloat(
+          document.defaultView.getComputedStyle(document.documentElement).getPropertyValue('--app-height'),
+        );
+        return Number.isFinite(px) && Math.abs(px - height) <= 1;
+      },
+      size.height,
+      { timeout: 2000 },
+    );
+    await env.settle();
+  };
   const context = {...env,resize};
   await checkTabletLayouts(context);
   await checkTabletState(context);

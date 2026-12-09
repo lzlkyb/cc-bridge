@@ -28,6 +28,8 @@ function fixtureBoot() {
     handoffStatus:409, handoffHold:false, handoffResolvers:[], approvalStatus:200, approvalDelay:0, version:1,
     connections:[{id:'dev',name:'开发服务器',host:'dev.example',group:'研发'},{id:'prod',name:'生产服务器',host:'prod.example',group:'线上'}],
     uploads:[],sessionActionStatus:200,reconcileStatus:200,activity:{epoch:'fixture-activity',cursor:0,events:[],truncated:false},
+    // 置真则不再把 5 秒轮询压成 180ms（见下面 setTimeout 补丁：触摸用例要真实节奏）。
+    slowPoll:false,
     // 滚轮竞态守卫：wheelHold 时每条 /wheel 都挂起，逐条放行才能构造「在途期间又滑」。
     wheelHold:false, wheelCalls:[], wheelResolvers:[],
     sessions:[session('t1','编译 NC 补丁','blocked','permission','查看本次变更的文件摘要'),session('t2','检查服务日志','working',null,null)],
@@ -59,7 +61,11 @@ function fixtureBoot() {
   else localStorage.setItem(key, token);
   const realSetTimeout = window.setTimeout.bind(window);
   let remindersQueued = false;
-  window.setTimeout = (fn,ms,...args)=>realSetTimeout(fn, ms === 5000 ? 180 : ms, ...args);
+  // 5 秒轮询压成 180ms 是为了让「等状态变化」的用例快，但代价是列表每 180ms 整块重画。
+  // 触摸用例不能开这个：`tap()` 会先 `scrollIntoViewIfNeeded` 把按钮滚回视口，
+  // 那次滚动之后的派发常撞上重画，节点被替换就点空了（表现为 `.terminal-frame` 等不到）。
+  // 需要真实节奏时把 `slowPoll` 置真，恢复原始 5 秒。
+  window.setTimeout = (fn,ms,...args)=>realSetTimeout(fn, ms === 5000 && !f.slowPoll ? 180 : ms, ...args);
   window.fetch = async (url, init = {}) => {
     const u = new URL(url,location.href);
     const binary = init.headers?.['Content-Type'] === 'application/octet-stream';
@@ -129,6 +135,11 @@ function fixtureBoot() {
       return response(200,{snaps:[{n,cols:10,rows:2,lines:{'0':[[0,'历史 '+n,-1,-1,0]],'1':[]},defaultFg:'#ffffff',defaultBg:'#000000'}],more:n>2});
     }
     if (u.pathname.endsWith('/search')) return response(200,{matches:[{n:3,row:0,text:'历史 3'}],truncated:false});
+    if (u.pathname.endsWith('/mouse')) {
+      if (f.permission !== 'approve') return response(403,{error:'read-only',message:'此设备只可查看'});
+      if (f.mouseHold) return new Promise(resolve=>{ (f.mouseResolvers ||= []).push(()=>resolve(response(f.mouseStatus || 200,f.mouseStatus ? {error:'execution-unknown',message:'点按结果未知，请核对终端'} : {status:'clicked'}))); });
+      return response(f.mouseStatus || 200,f.mouseStatus ? {error:'mouse-stale',message:'画面已变化，点按未发送'} : {status:'clicked'});
+    }
     if (u.pathname.endsWith('/key')) return response(200,{status:'keyed'});
     if (u.pathname.endsWith('/wheel')) {
       f.wheelCalls.push({path:u.pathname, method:init.method || 'GET', body});
@@ -142,6 +153,9 @@ function fixtureBoot() {
 
 const html = production.replace('<script>', '<script>(' + fixtureBoot.toString() + ')();</script><script>');
 const server = createServer((req,res)=>{
+  // 存活探针：带上父进程给的 nonce。只判「有进程在 200」会把**上一版**还占着端口的
+  // 服务当成自己起的那一个，于是整套用例对着旧源码全绿（2026-12-09 审查 §3.13）。
+  if(req.url==='/__ccb_ping') {res.writeHead(200,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end(process.env.CCB_REVIEW_NONCE || 'no-nonce');return;}
   if(req.url==='/mobile-notifications-sw.js') {res.writeHead(200,{'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'no-store'});res.end(notificationWorker);return;}
   res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; worker-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"});
   res.end(html);
@@ -166,6 +180,44 @@ if (process.argv.includes('--serve')) {
   const output = path.join(desktop,'../.impeccable/review/mobile-production'+(engine==='chromium'?'':'-'+engine));
   await mkdir(output,{recursive:true});
   const settle = ()=>page.waitForTimeout(230);
+  // 🔴 改视口后必须等 `--app-height` 落定，别只 `setViewportSize` 就往下走。
+  // 这个变量由 app.js 在 rAF 里按 `visualViewport` 写，而底部面板（`.p1-sheet`）的
+  // `max-height` / `inset` 全依赖它：不等的话面板还按**旧视口**算高度（900 → 844 时高出 32px、
+  // 顶部溢到 -32），脚本量到的 header 位置在下一帧就失效——触摸点落到 backdrop 上，
+  // `pointerdown` 找不到 `.p1-header`（手势没建立），touchend 合成的 click 被判成「点外部」
+  // 直接把面板关掉。2026-12-08 的「短距下滑」偶发红就是这么来的（3 次里 1 次）。
+  const resize = async (width,height)=>{
+    // `--tablet-only` / `--appearance-only` 跳过首次导航，此时页面还是 about:blank：
+    // 没有 `--app-height` 可等，2 秒等待必然超时。先落到整站再改视口。
+    if (page.url() === 'about:blank') await open('idle');
+    await page.setViewportSize({width,height});
+    await page.waitForFunction(
+      h=>{
+        const px=Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-height'));
+        return Number.isFinite(px) && Math.abs(px-h)<=1;
+      },
+      height,
+      {timeout:2000},
+    );
+  };
+  /**
+   * 等元素连续两帧几何不变，再返回它的 box。
+   *
+   * 用于「先量坐标、再派发触摸」的场景：`boundingBox()` 只保证取数那一刻的稳定，
+   * 取完到派发之间若还有一次重排（面板重建、字体落位），坐标就已经错了。
+   * `polling:'raf'` 比 `settle()` 快，且不靠猜时长。
+   */
+  const stableBox = async locator=>{
+    const handle = await locator.elementHandle();
+    await page.waitForFunction(el=>{
+      const r=el.getBoundingClientRect();
+      const sig=[r.x,r.y,r.width,r.height].map(v=>Math.round(v)).join(',');
+      if(el.__stableSig===sig) return true;
+      el.__stableSig=sig;
+      return false;
+    }, handle, {polling:'raf',timeout:2000});
+    return handle.boundingBox();
+  };
   const open = async (scenario='connected')=>{
     await page.goto(base+'?scenario='+scenario);
     await page.locator(scenario === 'pair' || scenario === 'expired' ? '.confirm-page' : ['revoked','unreachable'].includes(scenario) ? '.state-screen' : '.session-list').waitFor();
@@ -224,8 +276,8 @@ if (process.argv.includes('--serve')) {
     await page.evaluate(()=>{window.ccbFixture.sessions.push({...window.ccbFixture.sessions[1],id:'t3'});});await settle();
     assert(await search.evaluate(e=>e===window.fixtureSearch && e===document.activeElement));
     assert.equal(await page.locator('button.session').count(),3);
-    await page.setViewportSize({width:390,height:420});await fit('keyboard-resized');
-    await page.setViewportSize({width:390,height:844});await search.fill('not-a-session');
+    await resize(390,420);await fit('keyboard-resized');
+    await resize(390,844);await search.fill('not-a-session');
     await page.getByRole('heading',{name:'没有匹配的会话',exact:true}).waitFor();
     await search.fill('');await search.blur();
     checks.push('筛选、目录搜索、无结果，以及轮询与键盘视口变化时保留输入焦点');
@@ -239,9 +291,9 @@ if (process.argv.includes('--serve')) {
     assert.equal(await page.locator('.reader-snapshot').count(),2);
     await fit('history-inline');await capture('phone-history');
     for (const [width,height] of [[320,568],[390,420],[667,375]]) {
-      await page.setViewportSize({width,height});await settle();await fit('history-'+width);
+      await resize(width,height);await settle();await fit('history-'+width);
     }
-    await page.setViewportSize({width:390,height:844});
+    await resize(390,844);
     await click('返回实时画面');assert(await page.locator('.reader-latest').isHidden());
     checks.push('历史保留边界并接入同一本地滚动；返回实时后保留已读快照');
     await approval();
@@ -251,11 +303,11 @@ if (process.argv.includes('--serve')) {
     await click('按键板');await page.locator('[data-key=up]').click();
     await page.waitForFunction(()=>window.ccbFixture.calls.some(c=>c.path.endsWith('/key')));
     for (const [width,height] of [[320,568],[390,420],[667,375]]) {
-      await page.setViewportSize({width,height});await settle();await fit('approval-keypad-'+width);
+      await resize(width,height);await settle();await fit('approval-keypad-'+width);
       if (width===390) assert(await page.locator('.approval-detail-list').evaluate(e=>e.clientHeight>=44),'短屏打开按键板后仍须留出可读的操作内容');
     }
     await click('收起按键板');
-    await page.setViewportSize({width:390,height:844});
+    await resize(390,844);
     // 收起按键板会归还按钮焦点，重新点审批入口核验标题焦点。
     await approval();
     assert(await page.locator('#approval-title').evaluate(e=>e===document.activeElement));
@@ -291,6 +343,13 @@ if (process.argv.includes('--serve')) {
     await fit('compose-idle');await capture('phone-compose');
     const composeField = page.locator('#compose textarea');
     await click('常用命令');
+    const commandSheet=page.locator('.command-sheet[open]');await commandSheet.waitFor();
+    assert(await page.locator('.terminal-frame').isVisible(),'the terminal remains visible behind the command sheet');
+    // 面板刚 showModal 时高度/位置还要一帧才落定（列表渲染 + `--app-height`），先等稳定再量。
+    await stableBox(commandSheet);
+    const commandGeometry=await commandSheet.evaluate(node=>{const r=node.getBoundingClientRect(),list=node.querySelector('.commands-list');return{x:r.x,y:r.y,width:r.width,bottom:r.bottom,height:innerHeight,scroll:getComputedStyle(list).overflowY,headerY:node.querySelector('.commands-heading').getBoundingClientRect().y};});
+    assert(commandGeometry.x>=0&&commandGeometry.y>=0&&commandGeometry.bottom<=commandGeometry.height+1,JSON.stringify(commandGeometry));
+    assert.equal(commandGeometry.x,0);assert.equal(commandGeometry.width,390);assert.equal(commandGeometry.bottom,commandGeometry.height);assert.equal(commandGeometry.scroll,'auto');
     const commandSearch=page.getByRole('searchbox',{name:'搜索常用命令'});
     assert.equal(await page.evaluate(()=>document.activeElement.id),'commands-title');
     await commandSearch.fill('/cost');
@@ -298,6 +357,58 @@ if (process.argv.includes('--serve')) {
     const commandText=await page.locator('.command-option').innerText();
     assert(commandText.includes('/usage')&&commandText.includes('/cost'));
     await fit('commands-search');await capture('phone-commands');
+    const commandDepth=await page.evaluate(()=>history.state.depth);
+    await commandSearch.evaluate(input=>input.addEventListener('keydown',event=>window.commandEscapePrevented=event.defaultPrevented));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>!document.querySelector('.command-sheet'));assert.equal(await page.evaluate(()=>history.state.depth),commandDepth-1);
+    assert.equal(await page.evaluate(()=>window.commandEscapePrevented),true,'Escape closes the sheet before the search box can clear its value');
+    assert(await page.locator('.terminal-frame').isVisible(),'back closes the command sheet without leaving the session');
+    await page.goForward();await page.locator('.command-sheet[open]').waitFor();
+    await commandSearch.fill('');
+    const assertCommandGeometry=async (width,height,side)=>{
+      await stableBox(commandSheet);
+      const rect=await commandSheet.evaluate(node=>{const r=node.getBoundingClientRect(),list=node.querySelector('.commands-list'),option=list.querySelector('.command-option'),lr=list.getBoundingClientRect(),or=option.getBoundingClientRect(),root=getComputedStyle(document.documentElement);return{x:r.x,y:r.y,width:r.width,sheetHeight:r.height,bottom:r.bottom,right:r.right,height:innerHeight,scroll:getComputedStyle(list).overflowY,listOverflows:list.scrollHeight>list.clientHeight,listHeight:lr.height,firstFullyVisible:or.top>=lr.top-1&&or.bottom<=lr.bottom+1,compact:node.classList.contains('sheet-compact'),ultra:node.classList.contains('sheet-ultra'),halfHeight:parseFloat(root.getPropertyValue('--sheet-half-height')),compactBelow:parseFloat(root.getPropertyValue('--sheet-compact-height')),ultraBelow:parseFloat(root.getPropertyValue('--sheet-ultra-height'))};});
+      assert(rect.x>=0&&rect.y>=0&&rect.bottom<=height+1&&rect.right<=width+1,JSON.stringify(rect));
+      assert.equal(rect.scroll,'auto');assert(rect.listOverflows,'only the command list scrolls when the sheet is constrained');
+      assert(rect.listHeight>=40&&rect.firstFullyVisible,'compact sheets keep at least one full command row: '+JSON.stringify(rect));
+      if(side){assert.equal(rect.width,420);assert(rect.right<=width-11,JSON.stringify(rect));}
+      else{const expectedWidth=Math.min(width,600);assert.equal(rect.x,(width-expectedWidth)/2);assert.equal(rect.width,expectedWidth);assert.equal(rect.bottom,height);assert(Math.abs(rect.sheetHeight-rect.halfHeight)<1,'the command sheet keeps the live half-visible height: '+JSON.stringify(rect));assert.equal(rect.compact,rect.halfHeight<rect.compactBelow,'compact follows the shared breakpoint: '+JSON.stringify(rect));assert.equal(rect.ultra,rect.halfHeight<rect.ultraBelow,'ultra follows the shared breakpoint: '+JSON.stringify(rect));}
+    };
+    await resize(320,568);await assertCommandGeometry(320,568,false);
+    await resize(568,320);await assertCommandGeometry(568,320,false);
+    await resize(640,360);await assertCommandGeometry(640,360,false);
+    await resize(667,375);await assertCommandGeometry(667,375,false);
+    await resize(820,900);await assertCommandGeometry(820,900,true);
+    await resize(390,420);
+    await commandSearch.fill('/cost');
+    await page.waitForFunction(()=>document.querySelector('.command-sheet').classList.contains('sheet-compact'));
+    assert.equal(await page.locator('.command-option .command-alias').evaluate(node=>getComputedStyle(node).display),'block','compact search keeps the matched alias visible');
+    assert((await page.locator('.command-option').getAttribute('aria-label')).includes('别名'),'the command accessible name includes its aliases');
+    await resize(390,844);
+    await page.waitForFunction(()=>!document.querySelector('.command-sheet').classList.contains('sheet-compact'));
+    await commandSearch.fill('');
+    // Width-only changes (phone -> tablet side panel) must also leave compact mode.
+    await resize(700,600);
+    await page.waitForFunction(()=>document.querySelector('.command-sheet').classList.contains('sheet-compact'));
+    await page.setViewportSize({width:900,height:600});
+    await page.waitForFunction(()=>!document.querySelector('.command-sheet').classList.contains('sheet-compact'));
+    await resize(390,844);
+    const commandCdp=await page.context().newCDPSession(page);
+    async function dragCommandSheet(delta){
+      // 🔴 起点必须在派发前最后一刻取，且取到的是「连续两帧不变」的 box。
+      // 面板刚被 `goForward` 重建 / 刚改过视口时，header 还会再挪一帧；拿旧坐标去按，
+      // 触摸点会落在 backdrop 上：手势不建立，touchend 的合成 click 判成「点外部」→ 面板被关，
+      // 表现就是「短距下滑却关闭了」（2026-12-08 偶发红）。
+      const header=await stableBox(page.locator('.command-sheet .commands-heading')),x=Math.round(header.x+45),y=Math.round(header.y+18);
+      const points=y=>[{x,y,id:1}];
+      await commandCdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:points(y)});
+      for(let step=1;step<=6;step++)await commandCdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:points(y+delta*step/6)});
+      await commandCdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    }
+    await dragCommandSheet(12);assert(await commandSheet.isVisible(),'short downward drag keeps the command sheet open');
+    await dragCommandSheet(125);await page.waitForFunction(()=>!document.querySelector('.command-sheet'));
+    assert(await page.locator('.terminal-frame').isVisible(),'drag dismissal preserves the terminal');
+    await page.goForward();await page.locator('.command-sheet[open]').waitFor();await commandSearch.fill('/cost');
     await page.locator('.command-option').click();
     assert.equal(await composeField.inputValue(),'/usage');
     assert(await composeField.evaluate(e=>e===document.activeElement));
@@ -306,7 +417,7 @@ if (process.argv.includes('--serve')) {
     await composeField.fill('长输入内容'.repeat(30));
     assert(Number.parseFloat(await composeField.evaluate(e=>e.style.height))>44,'long drafts expand the composer');
     await composeField.fill('看下 lint 报错');
-    await page.setViewportSize({width:390,height:420});
+    await resize(390,420);
     await page.waitForFunction(()=>getComputedStyle(document.documentElement).getPropertyValue('--app-height').trim()==='420px');
     assert(await page.locator('#compose').evaluate(e=>Math.abs(e.getBoundingClientRect().bottom-window.innerHeight)<1),'composer stays above the resized viewport');
     await fit('compose-keyboard-open');
@@ -324,7 +435,7 @@ if (process.argv.includes('--serve')) {
     assert(Number.parseFloat(await composeField.evaluate(e=>e.style.height))<=48,'clearing a long draft collapses the composer');
     await page.locator('#compose .compose-hint').getByText('已发送').waitFor();
     // 软键盘关闭后视觉视口恢复，输入条和页面也要重新使用完整高度。
-    await page.setViewportSize({width:390,height:844});
+    await resize(390,844);
     await page.waitForFunction(()=>getComputedStyle(document.documentElement).getPropertyValue('--app-height').trim()==='844px');
     assert(await page.locator('#compose').evaluate(e=>Math.abs(e.getBoundingClientRect().bottom-window.innerHeight)<1),'composer returns to the restored viewport');
     await fit('compose-keyboard-restored');
@@ -344,10 +455,10 @@ if (process.argv.includes('--serve')) {
     await open('idle');await page.locator('button.session').nth(1).click();
     await click('按键板');await page.locator('.keypad:not([hidden])').waitFor();
     for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){
-      await page.setViewportSize({width,height});await fit('expanded-keypad-'+width);
+      await resize(width,height);await fit('expanded-keypad-'+width);
       assert(await page.locator('.keypad-close').isVisible(),'每个视口都保留按键板关闭入口');
     }
-    await page.locator('.keypad-close').click();await page.setViewportSize({width:390,height:844});
+    await page.locator('.keypad-close').click();await resize(390,844);
     checks.push('按键板展开和收起适配小屏、键盘缩小视口及横屏');
     await open('messages');await session();await click('查看会话记录');
     await page.locator('.turn').nth(17).waitFor();
@@ -394,7 +505,7 @@ if (process.argv.includes('--serve')) {
     for(const colorScheme of ['light','dark']) {
       await page.emulateMedia({colorScheme});
       for(const [width,height] of sizes) {
-        await page.setViewportSize({width,height});
+        await resize(width,height);
         await open('pair');await fit('pair-'+colorScheme);
         await open('long');await fit('sessions-'+colorScheme);
         await session();await fit('messages-'+colorScheme);await approval();await fit('long-approval-'+colorScheme);
@@ -424,7 +535,7 @@ if (process.argv.includes('--serve')) {
       }
     }
     checks.push('8 种屏幕尺寸 × 深浅色，配对/会话/消息/长审批/长错误/连接/退出/离线布局边界');
-    await page.setViewportSize({width:320,height:568});
+    await resize(320,568);
     for(const scenario of ['empty','revoked','unreachable','expired']) {
       await open(scenario);if(scenario==='expired') {await click('确认连接');await page.getByRole('heading',{name:'无法配对',exact:true}).waitFor();}
       await fit(scenario);
@@ -450,7 +561,7 @@ if (process.argv.includes('--serve')) {
     }
     if(!process.argv.includes('--tablet-only')) {
     // The terminal tools run against production sources; only transport and SSH output are simulated.
-    await page.setViewportSize({width:390,height:844});await open('idle');
+    await resize(390,844);await open('idle');
     await page.evaluate(()=>{window.ccbFixture.screen={seq:9,full:true,cols:40,rows:3,changed:[0,1,2],lines:{0:[[0,'$ service status',-1,-1,0]],1:[[0,'error: database unavailable',-1,-1,0]],2:[[0,'check logs',-1,-1,0]]},defaultFg:'#edf1f9',defaultBg:'#111722'};});
     await page.locator('button.session').nth(1).click();await page.locator('.term-line').nth(2).waitFor();
     const draft=page.locator('.compose-input');
@@ -470,8 +581,8 @@ if (process.argv.includes('--serve')) {
     await settle();
     assert.equal(await page.locator('.term-line.search-hit').count(),1,'轮询后保留终端搜索高亮');
     assert((await page.locator('.search-hit').textContent()).includes('error'));
-    for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){await page.setViewportSize({width,height});await fit('terminal-search-'+width);}
-    await page.setViewportSize({width:390,height:844});await capture('phone-tui-search');
+    for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){await resize(width,height);await fit('terminal-search-'+width);}
+    await resize(390,844);await capture('phone-tui-search');
     await page.getByLabel('搜索范围',{exact:true}).selectOption('record');
     await page.getByRole('searchbox',{name:'搜索内容'}).fill('SQL');await click('搜索');
     await page.locator('.turn.search-hit').waitFor();await page.locator('.record-copy').first().click();
@@ -484,12 +595,12 @@ if (process.argv.includes('--serve')) {
     await capture('phone-tui-history-search');await click('关闭搜索');await click('返回实时画面');
     await click('按键板');await page.locator('.keypad-extra summary').click();await page.locator('[data-key=f10]').click();
     await page.waitForFunction(()=>window.ccbFixture.calls.some(c=>c.body?.key==='f10'));
-    for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){await page.setViewportSize({width,height});await fit('terminal-extra-keys-'+width);}
-    await page.setViewportSize({width:390,height:844});await capture('phone-tui-keys');
+    for(const [width,height] of [[320,568],[390,420],[667,375],[844,390]]){await resize(width,height);await fit('terminal-extra-keys-'+width);}
+    await resize(390,844);await capture('phone-tui-keys');
     checks.push('历史命中精确打开对应快照，更多按键可滚动且支持F键');
 
     // P1 exercises native dialogs, raw file bytes and local-only reading against the shipped scripts.
-    await page.setViewportSize({width:390,height:844});await open('idle');
+    await resize(390,844);await open('idle');
     await click('新建终端会话');await page.getByRole('searchbox',{name:'搜索已保存连接'}).fill('dev.example');
     assert.equal(await page.locator('.p1-connection-list button').count(),1);await click('新建：开发服务器');
     await page.locator('.session-tabs').waitFor();
@@ -501,6 +612,7 @@ if (process.argv.includes('--serve')) {
     await page.evaluate(()=>{window.ccbFixture.sessions[1].connected=false;});await settle();await page.locator('button.session').nth(1).click();
     await click('更多会话操作');await click('重新连接会话');
     await page.waitForFunction(()=>window.ccbFixture.calls.some(c=>c.body?.action==='reconnect'));
+    await page.waitForFunction(()=>!document.querySelector('.p1-dialog') && !history.state?.overlay);
     checks.push('P1保存连接筛选新建、改名、明确关闭和原会话重连');
     await open('idle');await page.evaluate(()=>{window.ccbFixture.sessionActionStatus=409;});
     await click('新建终端会话');await click('新建：开发服务器');await page.getByRole('button',{name:'已核对，恢复操作',exact:true}).waitFor();
@@ -552,7 +664,7 @@ if (process.argv.includes('--serve')) {
     checks.push('P1全屏收起输入、字号仅本地持久化且不修改远端行列，文字/方向键/触摸/Esc不转发远端');
 
     for(const colorScheme of ['light','dark'])for(const [width,height] of [[320,568],[390,420],[667,375]]) {
-      await page.emulateMedia({colorScheme});await page.setViewportSize({width,height});await open('long');await session();
+      await page.emulateMedia({colorScheme});await resize(width,height);await open('long');await session();
       await fit('p1-long-header-'+colorScheme+'-'+width);await click('更多会话操作');await fit('p1-menu-'+colorScheme+'-'+width);
       const header=await page.locator('.p1-header').boundingBox();
       await page.locator('.p1-body').evaluate(e=>{e.scrollTop=e.scrollHeight;});
@@ -566,7 +678,7 @@ if (process.argv.includes('--serve')) {
       await click('恢复默认字号');await click('关闭工具面板');await click('更多会话操作');await click('全屏阅读');await fit('p1-reading-'+colorScheme+'-'+width);
       if(width===320&&colorScheme==='dark')await capture('phone-p1-reading');await click('退出全屏阅读');
     }
-    await page.setViewportSize({width:390,height:844});await open('readonly');
+    await resize(390,844);await open('readonly');
     assert(await page.getByRole('button',{name:'新建终端会话',exact:true}).isDisabled());await session();await click('更多会话操作');
     assert(await page.getByRole('button',{name:'重命名会话',exact:true}).isDisabled());assert(await page.getByRole('button',{name:'关闭会话',exact:true}).isDisabled());
     await click('查看文件');assert(await page.getByLabel('上传文件或图片',{exact:true}).isDisabled());await click("文件：a' b.txt");
@@ -587,7 +699,7 @@ if (process.argv.includes('--serve')) {
       await settle();
     };
     const sampleActivity=[{sessionId:'t1',kind:'approval',label:'等待审批的部署任务'},{sessionId:'t2',kind:'completed',label:'服务检查已完成'},{sessionId:'t2',kind:'disconnected',label:'开发终端已断开'}];
-    await page.setViewportSize({width:390,height:844});await open('activity');
+    await resize(390,844);await open('activity');
     assert.equal(await page.getByRole('button',{name:'任务提醒，0条未读',exact:true}).count(),1);
     await emitActivities(sampleActivity);await page.getByRole('button',{name:'任务提醒，3条未读',exact:true}).waitFor();
     assert(await page.getByLabel('新任务提醒',{exact:true}).isVisible());await fit('p2-toast');
@@ -625,7 +737,7 @@ if (process.argv.includes('--serve')) {
     checks.push('P2仅主动请求系统通知，SW通知只携会话ID且不泄露label/命令/token，生产worker静态路由类型与缓存正确');
 
     for(const colorScheme of ['light','dark'])for(const [width,height] of [[320,568],[390,420],[667,375]]) {
-      await page.emulateMedia({colorScheme});await page.setViewportSize({width,height});await open('activity');
+      await page.emulateMedia({colorScheme});await resize(width,height);await open('activity');
       await emitActivities(Array.from({length:15},(_,i)=>({sessionId:i%2?'t1':'t2',kind:i%3===0?'approval':i%3===1?'completed':'disconnected',label:'核对本次服务部署与数据库迁移结果 '+(i+1)})));
       await page.getByRole('button',{name:'任务提醒，15条未读',exact:true}).waitFor();await fit('p2-toast-'+colorScheme+'-'+width);
       await click('任务提醒，15条未读');await fit('p2-dialog-'+colorScheme+'-'+width);
@@ -641,7 +753,7 @@ if (process.argv.includes('--serve')) {
     if(!process.argv.includes('--appearance-only')) await checkTabletWeb({page,open,session,click,fit,capture,checks,settle});
     if(!process.argv.includes('--tablet-only')) {
     // Exercise the real settings rather than injecting root attributes: persistence and CSS must agree.
-    await page.setViewportSize({width:390,height:844});await page.emulateMedia({colorScheme:'light'});
+    await resize(390,844);await page.emulateMedia({colorScheme:'light'});
     const appearances=[];
     for(const material of ['柔光玻璃','经典'])for(const mode of ['浅色','深色']) {
       await open();await click('查看当前连接');

@@ -90,8 +90,14 @@ async function completedToolNavigation({page,open,click,settle,checks}) {
     await click('更多会话操作');await click('重命名会话');await page.getByRole('textbox',{name:'会话名称'}).fill('回归会话');await click('保存名称');await settle();
     assert.equal(await page.locator('dialog').count(),0);assert.equal(await page.evaluate(()=>history.state.depth),1);
     await page.evaluate(()=>{const f=window.ccbFixture;f.activity.events.push({id:++f.activity.cursor,at:Date.now(),sessionId:'t1',kind:'approval',label:'回归审批提醒'});});
-    await page.getByRole('button',{name:'任务提醒，1条未读',exact:true}).first().waitFor();
-    await page.locator('.p2-trigger').first().click();await page.locator('.p2-event').filter({hasText:'回归审批提醒'}).click();await page.locator('#approval-title').waitFor();
+    await page.locator('.p2-toast').waitFor();
+    await click('更多会话操作');await click('任务提醒');await page.locator('#p2-title').waitFor();
+    assert.equal(await page.evaluate(()=>history.state.depth),2,'switching from session tools to reminders keeps only one overlay history layer');
+    await click('关闭提醒');await settle();
+    assert.equal(await page.locator('.p1-dialog').count(),0,'closing reminders must not reopen the replaced session-tools panel');
+    assert.equal(await page.evaluate(()=>history.state.depth),1);
+    await click('更多会话操作');await click('任务提醒');await page.locator('#p2-title').waitFor();
+    await page.locator('.p2-event').filter({hasText:'回归审批提醒'}).click();await page.locator('#approval-title').waitFor();
     await page.goBack();await settle();assert.equal(await page.evaluate(()=>history.state.sessionId),'t2');assert.equal(await page.locator('dialog').count(),0);
     await click('更多会话操作');await click('关闭会话');await click('确认关闭会话');
     await page.waitForFunction(()=>history.state.depth===0);assert.equal(await page.locator('.conversation').count(),0);assert.equal(await page.locator('dialog').count(),0);
