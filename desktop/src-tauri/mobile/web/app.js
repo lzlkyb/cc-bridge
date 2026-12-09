@@ -1151,7 +1151,11 @@
   /** 一行的 DOM。`y` 决定光标画不画在这一行。 */
   function termLine(spans, term, y) {
     var row = el("div", { class: "term-line" }, spans.map(function (span) { return termSpan(span, term); }));
-    if (term.cursor && term.cursor.visible && term.cursor.y === y) {
+    // 折行开启时源行会被拆成多个视觉行，`left: cursor.x ch` 是按一整行算的绝对定位：
+    // x 一旦超过一屏能容纳的列数，left 直接越过容器被 `overflow-x:hidden` 裁掉，
+    // 光标会贴在行尾或干脆消失。位置算不准就不画——错位的光标比没有光标更误导。
+    // 点按网格（`touchGrid`）不走这里：它是等宽绝对定位，且折行已被 CSS 显式排除。
+    if (!wrapLines() && term.cursor && term.cursor.visible && term.cursor.y === y) {
       var caret = el("i", { class: "term-caret", "aria-hidden": "true" });
       caret.style.left = term.cursor.x + "ch";
       row.appendChild(caret);
@@ -1259,6 +1263,12 @@
     }
   }
 
+  /**
+   * 手机端「长行折行」偏好（默认开）：由 `p1` 的阅读显示面板切换，落在 `body` 上。
+   * 开着时宽度够仍是一行，只有超出可用宽度才折——大屏/平板多数行都不受影响。
+   */
+  function wrapLines() { return document.body.classList.contains("mobile-wrap"); }
+
   /** Consecutive grid rows get their own horizontal scroller; prose uses the phone width. */
   function terminalLines(term) {
     if (touchMode && !state.history.active && term.mouse && term.mouse.supported) return touchGrid(term);
@@ -1274,7 +1284,7 @@
           // 恢复，没有它焦点会掉到 `body`，之后按键就不再进终端了。
           wide = el("div", {
             class: "term-wide", "data-row": String(y), "data-focus": "term-wide:" + y,
-            tabindex: 0, role: "region", "aria-label": "横向查看宽内容"
+            tabindex: 0, role: "region", "aria-label": wrapLines() ? "宽内容行" : "横向查看宽内容"
           });
           shift.appendChild(wide);
         }

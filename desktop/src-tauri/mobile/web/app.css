@@ -423,8 +423,8 @@ body.has-keypad .screen-note{display:none}
 .screen-touch-label{display:none}
 @media(min-width:420px){.session-tabs>.screen-touch{flex-basis:auto;padding-inline:9px;gap:4px}.screen-touch-label{display:inline}}
 .session-tabs>.session-tabs-spacer{order:1;margin:0;flex:1}.session-search-trigger,.screen-copy,.screen-full{order:2}.session-tabs>.warn{font-size:12px}
-.terminal-frame{overflow-x:hidden;overflow-y:auto;overflow-anchor:none;touch-action:pan-x pan-y pinch-zoom;line-height:1.75;font-size:var(--mobile-terminal-font,12px);padding:8px 12px 20px}
-.term-shift{transition:none;transform:none}.term-line{min-height:1.75em;line-height:1.75}.term-prose{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
+.terminal-frame{overflow-x:hidden;overflow-y:auto;overflow-anchor:none;touch-action:pan-x pan-y pinch-zoom;line-height:1.5;font-size:var(--mobile-terminal-font,12px);padding:8px 12px 20px}
+.term-shift{transition:none;transform:none}.term-line{min-height:1.5em;line-height:1.5}.term-prose{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .term-wide{overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#7d7d7d transparent;max-width:100%;touch-action:pan-x pan-y pinch-zoom}
 .terminal-frame.terminal-remote-swipe{touch-action:pan-x pinch-zoom}
 .mobile-reading .terminal-frame.terminal-remote-swipe{touch-action:pan-x pan-y pinch-zoom}
@@ -434,7 +434,7 @@ body.has-keypad .screen-note{display:none}
 .terminal-touch-grid{font-variant-ligatures:none;max-width:none;min-width:0}
 .terminal-touch-grid:focus{outline:none}
 .terminal-touch-grid:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
-.terminal-touch-grid .touch-grid-row{position:relative;width:100%;height:1.75em;min-height:1.75em;white-space:pre}
+.terminal-touch-grid .touch-grid-row{position:relative;width:100%;height:1.5em;min-height:1.5em;white-space:pre}
 .touch-grid-cell{position:absolute;top:0;height:100%;white-space:pre;overflow:hidden}
 .touch-grid-cell:focus{outline:none}
 .touch-grid-cell:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;background:color-mix(in srgb,var(--accent) 22%,transparent);z-index:1}
@@ -444,10 +444,17 @@ body.has-keypad .screen-note{display:none}
 .touch-status>button[aria-pressed="true"]{background:var(--soft);color:var(--accent)}
 :root[data-mobile-material="glass"] .touch-status{background:var(--m-float);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
 @media(forced-colors:active){.touch-status{border-color:ButtonText;box-shadow:none}.terminal-touch-grid:focus-visible,.touch-grid-cell:focus-visible{outline-color:Highlight}}
-.term-wide .term-line{width:max-content;min-width:100%;white-space:pre}.term-caret{height:1.75em}
+.term-wide .term-line{width:max-content;min-width:100%;white-space:pre}.term-caret{height:1.5em}
+/* 长行折行（默认开，`body.mobile-wrap`）：可用宽度够就照旧一行不折，超出屏幕才在行内折。
+   关掉后回到每块横向滚动。触控网格是绝对定位的等宽格，坐标靠列宽换算，绝不能被这里折行。 */
+body.mobile-wrap .terminal-frame:not(.terminal-touch-frame) .term-wide{overflow-x:hidden}
+body.mobile-wrap .terminal-frame:not(.terminal-touch-frame) .term-wide .term-line{width:auto;min-width:0;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}
+body.mobile-wrap .term-prose{overflow-wrap:break-word;word-break:normal}
 .reader-boundary{display:flex;align-items:center;gap:9px;font:11px/1.5 system-ui,sans-serif;opacity:1;padding:10px 0 12px;white-space:normal}
 .reader-boundary:before,.reader-boundary:after{content:"";flex:1;border-top:1px solid currentColor;opacity:.25}.reader-current>.reader-boundary{display:none}.reader-history:has(.reader-snapshot)+.reader-current>.reader-boundary{display:flex}
-.reader-snapshot{margin-block:8px 20px}.reader-older{display:block;width:100%;min-height:36px;padding:4px 8px;margin-bottom:6px;border:0;background:transparent;color:inherit;opacity:1;font:11px/1.5 system-ui,sans-serif;white-space:normal}.reader-older:disabled{opacity:.55}
+/* 历史最多 20 屏，每屏 40 行全量挂在 DOM 上；滚动时让浏览器跳过屏外渲染。
+   `auto` 关键字让浏览器记住实测高度，滚回时滚动条不会因为估算值而跳。 */
+.reader-snapshot{margin-block:8px 20px;content-visibility:auto;contain-intrinsic-size:auto 800px}.reader-older{display:block;width:100%;min-height:36px;padding:4px 8px;margin-bottom:6px;border:0;background:transparent;color:inherit;opacity:1;font:11px/1.5 system-ui,sans-serif;white-space:normal}.reader-older:disabled{opacity:.55}
 .reader-status,.reader-error{padding:6px 10px;font:12px/1.6 system-ui,sans-serif;white-space:normal;overflow-wrap:anywhere}.reader-status{background:var(--warn-bg);color:var(--warn);flex-shrink:0}
 .reader-latest{position:absolute;bottom:44px;right:12px;min-height:40px;max-width:calc(100% - 24px);padding:7px 12px;border:0;border-radius:10px;background:var(--card);color:var(--ink);box-shadow:0 5px 18px -5px #0006;font-size:12px;z-index:3}
 .reader-navigation{display:flex;gap:8px;padding:4px 12px;background:var(--card);flex-shrink:0}

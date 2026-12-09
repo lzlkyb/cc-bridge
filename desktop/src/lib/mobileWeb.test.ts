@@ -1834,7 +1834,8 @@ interface MobileCore {
 const coreOf = (dom: JSDOM) => (dom.window as unknown as { CCB: MobileCore }).CCB;
 
 it('画面：按 spans 画出终端一屏，反色与光标都落在正确的位置', async () => {
-  const { dom } = openPhone({ token: TOKEN, setup: (bridge) => { bridge.sessions = SESSIONS; } });
+  // 光标条只在「一行一格」时画得准；折行默认开着，这屏的定位断言先关掉折行再量。
+  const { dom } = openPhone({ token: TOKEN, beforeBoot: w => w.localStorage.setItem('ccBridge.mobileWrap', 'off'), setup: (bridge) => { bridge.sessions = SESSIONS; } });
   await wait();
   await openSession(dom, '编译 NC 补丁');
   await click(dom, '画面');
@@ -3115,8 +3116,8 @@ it("列表、会话和工具的浏览器前进后退保持层级，重开不会�
   expect(dom.window.document.querySelector(".conversation")).toBeNull();
   dom.window.history.forward(); await wait();
   expect(dom.window.document.querySelector(".conversation")).not.toBeNull();
-  await clickLabel(dom, "更多会话操作"); await clickLabel(dom, "调整字号");
-  expect(dom.window.document.querySelector("dialog h2")?.textContent).toBe("阅读字号");
+  await clickLabel(dom, "更多会话操作"); await clickLabel(dom, "阅读显示");
+  expect(dom.window.document.querySelector("dialog h2")?.textContent).toBe("阅读显示");
   dom.window.history.back(); await wait();
   expect(dom.window.document.querySelector("dialog h2")?.textContent).toBe("会话工具");
   dom.window.history.back(); await wait();
@@ -3158,7 +3159,7 @@ it("全屏阅读关闭字号后仍可阅读，填入文件路径后返回直接�
   await clickLabel(dom, "更多会话操作"); await clickLabel(dom, "全屏阅读");
   expect(dom.window.document.body.classList.contains("mobile-reading")).toBe(true);
   expect(dom.window.history.state.depth).toBe(1);
-  await clickLabel(dom, "调整阅读字号"); await clickLabel(dom, "关闭工具面板");
+  await clickLabel(dom, "阅读显示"); await clickLabel(dom, "关闭工具面板");
   expect(dom.window.document.body.classList.contains("mobile-reading")).toBe(true);
   await clickLabel(dom, "退出全屏阅读");
   const original = dom.window.fetch as (path: string, init?: unknown) => Promise<ReturnType<typeof reply>>;
@@ -3251,6 +3252,20 @@ it("通知目标保留到配对和首次状态返回之后，不用空的预加�
   expect(dom.window.document.querySelector(".conversation")).not.toBeNull();
   expect(text(dom)).not.toContain("通知关联的会话已关闭");
   expect(scriptErrors()).toEqual([]);
+});
+
+it('折行开启时不画光标条，关掉折行后光标条按列定位', async () => {
+  // 折行把源行拆成多个视觉行，`left: <列>ch` 不再对应真实光标位置（列数超一屏时直接出界被裁）。
+  const wrapOn = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(wrapOn.dom, '重构导出模块');
+  expect(wrapOn.dom.window.document.querySelectorAll('.reader-current .term-caret').length).toBe(0);
+
+  // 关掉折行后回到一行一格，光标条必须还在原来那列上。
+  const wrapOff = openPhone({ token: TOKEN, beforeBoot: w => w.localStorage.setItem('ccBridge.mobileWrap', 'off'), setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(wrapOff.dom, '重构导出模块');
+  const carets = wrapOff.dom.window.document.querySelectorAll<HTMLElement>('.reader-current .term-caret');
+  expect(carets.length).toBe(1);
+  expect(carets[0].style.left).toBe('2ch');
 });
 
 it('宽行键盘支持粘贴与中文提交，重绘后保留焦点，Tab 可离开终端', async () => {

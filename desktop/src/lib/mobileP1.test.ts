@@ -40,7 +40,7 @@ function api(fetchFn: typeof fetch): Api {
 }
 type Toolkit = { menu(): void; newSession(): void; reset(): void; clear(): void; reading(): boolean };
 type Entry = { name: string; isDir: boolean; isSymlink?: boolean; size: number };
-function phone(permission = "approve", connected = true) {
+function phone(permission = "approve", connected = true, seed: Record<string, string> = {}) {
   const errors: string[] = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (error: Error) => errors.push(error.message));
@@ -49,6 +49,8 @@ function phone(permission = "approve", connected = true) {
   });
   windows.push(dom);
   const win = dom.window as unknown as Window & typeof globalThis & { CCBP1(env: unknown): Toolkit };
+  // 偏好是启动时从 localStorage 读的，必须在构造工具之前写进去。
+  Object.entries(seed).forEach(([key, value]) => win.localStorage.setItem(key, value));
   const document = win.document;
   const state = { token: "token", offline: false, device: { permission }, sessionId: "t1", sessionEpoch: 1, keys: { open: false }, commandsOpen: false };
   const session = { id: "t1", label: "检查服务日志", cwd: "/srv/app", connected };
@@ -421,7 +423,7 @@ describe("P1 phone tools", () => {
   it("changes only local font size, bounds and persists it, and exits reading with Escape", async () => {
     const p = phone(); p.tool.menu(); await p.click("全屏阅读");
     expect(p.tool.reading()).toBe(true); expect(p.document.body.classList.contains("mobile-reading")).toBe(true);
-    expect(p.env.syncCompose).toHaveBeenCalled(); await p.click("调整阅读字号");
+    expect(p.env.syncCompose).toHaveBeenCalled(); await p.click("阅读显示");
     for (let i = 0; i < 20; i++) await p.click("增大字号");
     expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("22"); expect(p.button("增大字号").disabled).toBe(true);
     expect(p.document.documentElement.style.getPropertyValue("--mobile-terminal-font")).toBe("22px");
@@ -430,6 +432,30 @@ describe("P1 phone tools", () => {
     expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("12"); await p.click("关闭工具面板");
     p.document.dispatchEvent(new p.win.KeyboardEvent("keydown", { key: "Escape" }));
     expect(p.tool.reading()).toBe(false); expect(p.api.sessionAction).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
+  it("keeps long-line wrapping on by default and remembers turning it off", async () => {
+    const p = phone();
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(true);
+    p.tool.menu(); await p.click("阅读显示");
+    const wrap = p.button("长行折行");
+    expect(wrap.getAttribute("aria-pressed")).toBe("true"); expect(wrap.textContent).toBe("长行折行：开");
+    expect(p.button("适合宽度").disabled).toBe(true);
+    await p.click("长行折行");
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(false);
+    expect(wrap.getAttribute("aria-pressed")).toBe("false"); expect(wrap.textContent).toBe("长行折行：关");
+    expect(p.win.localStorage.getItem("ccBridge.mobileWrap")).toBe("off");
+    expect(p.button("适合宽度").disabled).toBe(false);
+    await p.click("长行折行");
+    expect(p.win.localStorage.getItem("ccBridge.mobileWrap")).toBe("on");
+    expect(p.errors).toEqual([]);
+  });
+  it("restores a remembered off choice and re-enables fit-to-width", async () => {
+    const p = phone("approve", true, { "ccBridge.mobileWrap": "off" });
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(false);
+    p.tool.menu(); await p.click("阅读显示");
+    expect(p.button("长行折行").getAttribute("aria-pressed")).toBe("false");
+    expect(p.button("长行折行").textContent).toBe("长行折行：关");
+    expect(p.button("适合宽度").disabled).toBe(false);
   });
 });
 

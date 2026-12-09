@@ -7,6 +7,15 @@
     try { var saved = Number(localStorage.getItem("ccBridge.mobileFontSize")); if (saved >= 10 && saved <= 22) font = saved; } catch (e) { /* Private browsing keeps the default. */ }
     function applyFont() { document.documentElement.style.setProperty("--mobile-terminal-font", font + "px"); if (env.readerLayout) env.readerLayout(); }
     applyFont();
+    // 长行折行默认开：只记「关」，读不到当默认。渲染侧只认 body 上的 class（app.js `wrapLines`）。
+    var wrap = true;
+    try { wrap = localStorage.getItem("ccBridge.mobileWrap") !== "off"; } catch (e) { /* Private browsing keeps the default. */ }
+    function applyWrap() { document.body.classList.toggle("mobile-wrap", wrap); if (env.readerLayout) env.readerLayout(); }
+    function changeWrap(enabled) {
+      wrap = !!enabled; applyWrap();
+      try { localStorage.setItem("ccBridge.mobileWrap", wrap ? "on" : "off"); } catch (e) { /* This session only. */ }
+    }
+    applyWrap();
     function canWrite() { return !!state.token && !state.offline && (state.device || {}).permission === "approve"; }
     function live(id, epoch, token) { return !!dialog && state.sessionId === id && state.sessionEpoch === epoch && state.token === token; }
     function button(label, action, disabled, extra) {
@@ -145,7 +154,7 @@
         close(); state.keys.open = false; state.commandsOpen = false;
         if (hadCommands) env.render();
         document.body.appendChild(el("div", { id: "p1-reading-tools", class: "p1-reading-tools" }, [
-          button("退出全屏阅读", function () { setReading(false); }), button("调整阅读字号", fontPanel)
+          button("退出全屏阅读", function () { setReading(false); }), button("阅读显示", fontPanel)
         ]));
       }
       env.syncCompose(); env.measureCompose();
@@ -155,18 +164,31 @@
       try { localStorage.setItem("ccBridge.mobileFontSize", String(font)); } catch (e) { /* Keep the session preference in memory. */ }
     }
     function fontPanel() {
-      var host = open("阅读字号", fontPanel), size = el("output", { text: font + " px", "aria-live": "polite" });
+      var host = open("阅读显示", fontPanel), size = el("output", { text: font + " px", "aria-live": "polite" });
       function update(delta) { changeFont(delta === 0 ? 12 : font + delta); size.textContent = font + " px"; less.disabled = font <= 10; more.disabled = font >= 22; }
       var less = button("减小字号", function () { update(-1); }, font <= 10);
       var more = button("增大字号", function () { update(1); }, font >= 22);
       host.appendChild(el("div", { class: "p1-font-controls" }, [less, size, more]));
       host.appendChild(button("恢复默认字号", function () { update(0); }));
+      // 折行开着时「适合宽度」没有意义（本来就不横滑），置灰保留，免得用户以为功能没了。
       var fit = button(document.body.classList.contains("mobile-fit") ? "恢复可读字号" : "适合宽度", function () {
         var enabled = document.body.classList.toggle("mobile-fit"); fit.textContent = enabled ? "恢复可读字号" : "适合宽度";
         if (env.readerLayout) env.readerLayout();
-      });
+      }, wrap);
+      var wrapButton;
+      // 名字固定成「长行折行」，开关状态走 aria-pressed + 文案后缀：读屏念一次就懂，测试也不用追着改。
+      function syncWrapButton() {
+        wrapButton.textContent = "长行折行：" + (wrap ? "开" : "关");
+        wrapButton.setAttribute("aria-pressed", wrap ? "true" : "false");
+        fit.disabled = wrap;
+        fit.title = wrap ? "已按屏幕宽度折行，不需要再缩放字号" : "";
+      }
+      wrapButton = button("长行折行", function () { changeWrap(!wrap); syncWrapButton(); });
+      syncWrapButton();
+      host.appendChild(wrapButton);
       host.appendChild(fit);
-      host.appendChild(el("p", { class: "note", text: "仅调整手机阅读大小，不改变电脑终端行列。" }));
+      host.appendChild(el("p", { class: "note", text: "宽度够时仍是一行，超出手机宽度才折行；关掉后改为左右滑动查看。" }));
+      host.appendChild(el("p", { class: "note", text: "仅调整手机阅读显示，不改变电脑终端行列。" }));
     }
     function menu(event) {
       if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
@@ -189,7 +211,7 @@
       }
       row("查看文件", "folder", files, !session.connected || state.offline);
       row("全屏阅读", "expand", function () { finish(function () { setReading(true); }); });
-      row("调整字号", "type", fontPanel);
+      row("阅读显示", "type", fontPanel);
       if (env.remoteScroll) {
         // 后退再前进时路由恢复靠这个回调重开面板；漏了它 `overlay.reopen()` 会抛异常，
         // 后面的 rememberRoute 与回调全部被跳过（面板再也回不来）。

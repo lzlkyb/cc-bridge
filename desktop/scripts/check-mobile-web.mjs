@@ -645,9 +645,17 @@ if (process.argv.includes('--serve')) {
     await click('更多会话操作');await click('全屏阅读');
     assert.equal(await page.locator('.compose').isVisible(),false);assert.equal(await page.locator('.top').isVisible(),false);
     const frameBefore=await page.evaluate(()=>JSON.stringify(window.ccbFixture.screen || {cols:40,rows:3}));
-    await click('调整阅读字号');await click('增大字号');
+    await click('阅读显示');await click('增大字号');
     assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--mobile-terminal-font').trim()),'13px');
     assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileFontSize')),'13');
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),true,'长行折行默认开启');
+    assert.equal(await page.getByRole('button',{name:'长行折行',exact:true}).getAttribute('aria-pressed'),'true');
+    await click('长行折行');
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),false);
+    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileWrap')),'off');
+    await click('长行折行');
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),true);
+    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileWrap')),'on');
     await click('关闭工具面板');
     const remoteWrites=()=>page.evaluate(()=>window.ccbFixture.calls.filter(c=>/\/(input|key|wheel)$/.test(c.path)).length);
     const writesBeforeReading=await remoteWrites();
@@ -674,7 +682,7 @@ if (process.argv.includes('--serve')) {
       assert(await page.locator('.p1-file-list button').last().evaluate(e=>{const r=e.getBoundingClientRect(),p=e.closest('.p1-body').getBoundingClientRect();return r.top>=p.top-1&&r.bottom<=p.bottom+1;}),'短屏仍能滚动访问最后文件');
       await click("文件：a' b.txt");await click('预览文本');await page.getByLabel('文本文件预览',{exact:true}).waitFor();await fit('p1-preview-'+colorScheme+'-'+width);
       if(width===390)await capture('phone-p1-files-'+colorScheme);
-      await click('关闭工具面板');await click('更多会话操作');await click('调整字号');await fit('p1-font-'+colorScheme+'-'+width);
+      await click('关闭工具面板');await click('更多会话操作');await click('阅读显示');await fit('p1-font-'+colorScheme+'-'+width);
       await click('恢复默认字号');await click('关闭工具面板');await click('更多会话操作');await click('全屏阅读');await fit('p1-reading-'+colorScheme+'-'+width);
       if(width===320&&colorScheme==='dark')await capture('phone-p1-reading');await click('退出全屏阅读');
     }

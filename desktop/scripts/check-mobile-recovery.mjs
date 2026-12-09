@@ -82,7 +82,7 @@ async function completedToolNavigation({page,open,click,settle,checks}) {
     await page.locator('button.session').nth(1).click();await page.locator('.terminal-frame').waitFor();
     await click('更多会话操作');await click('全屏阅读');await settle();
     assert(await page.locator('body').evaluate(node=>node.classList.contains('mobile-reading')));
-    await click('调整阅读字号');await click('关闭工具面板');await settle();
+    await click('阅读显示');await click('关闭工具面板');await settle();
     assert(await page.locator('body').evaluate(node=>node.classList.contains('mobile-reading')));await click('退出全屏阅读');
     await click('更多会话操作');await click('查看文件');await click("文件：a' b.txt");await click('填入输入框');await settle();
     assert.equal(await page.locator('dialog').count(),0);assert.equal(await page.evaluate(()=>history.state.depth),1);

@@ -47,7 +47,13 @@ async function checkKeypad(width, height, reducedMotion) {
     await page.locator('button.session').nth(1).click();
     const wide = page.locator('.reader-current .term-wide').first(); await wide.waitFor();
     assert.equal(await page.locator('.reader-horizontal,[aria-label="横向位置"]').count(), 0);
-    assert(await wide.evaluate(node => { node.scrollLeft = 80; return node.scrollWidth > node.clientWidth && node.scrollLeft > 0; }), 'Wide content must retain native horizontal scrolling');
+    // 默认折行：宽内容落在屏幕宽度内，右侧不再被裁掉（用户报的就是这一屏看不全）。
+    assert.equal(await page.evaluate(() => document.body.classList.contains('mobile-wrap')), true, 'Long-line wrapping must default to on');
+    assert(await wide.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Wrapped wide content must fit the frame width');
+    // 关掉折行仍要能原生横滑，老行为不能被这次改动弄丢。
+    await page.evaluate(() => document.body.classList.remove('mobile-wrap'));
+    assert(await wide.evaluate(node => { node.scrollLeft = 80; return node.scrollWidth > node.clientWidth && node.scrollLeft > 0; }), 'Turning wrapping off must retain native horizontal scrolling');
+    await page.evaluate(() => document.body.classList.add('mobile-wrap'));
     await page.locator('.compose-input').fill('保留这份草稿');
     await page.locator('.compose-input').focus();
     await page.evaluate(() => {
