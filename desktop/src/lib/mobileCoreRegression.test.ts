@@ -8,7 +8,8 @@ const DESKTOP = existsSync(new URL("../package.json", import.meta.url))
 const SOURCE = readFileSync(new URL("src-tauri/mobile/web/core.js", DESKTOP), "utf8");
 
 interface Queue {
-  run<T>(task: () => T | Promise<T>): Promise<T>;
+  run<T>(task: () => T | Promise<T>, options?: { pipeline?: boolean } | null): Promise<T>;
+  runBatch<T>(task: (value: T) => T | Promise<T>, value: T, merge: (previous: T, next: T) => T | null, options?: { pipeline?: boolean } | null): Promise<T>;
   blocked(): boolean;
   resume(): void;
 }
@@ -21,6 +22,9 @@ interface Frame {
   rows?: number;
   changed?: number[];
   lines?: Record<number, unknown[][]>;
+  mouse?: { supported: boolean; encoding?: string; revision?: number } | null;
+  grid?: Record<number, unknown[][]>;
+  rowTokens?: Record<number, string>;
 }
 interface Terminal {
   epoch: string;
@@ -29,20 +33,49 @@ interface Terminal {
   needsFull: boolean;
   retiredEpochs: string[];
   lastRequest: number;
+  mouse: Frame["mouse"];
+  grid: Record<number, unknown[][]>;
+  rowTokens: Record<number, string>;
 }
 interface Api {
   state(): Promise<unknown>;
-  input(id: string, text: string, operationId: string): Promise<unknown>;
+  input(id: string, text: string, operationId: string, action?: string): Promise<unknown>;
+  key(id: string, key: string, operationId: string): Promise<unknown>;
+  mouse(id: string, target: unknown, operationId: string, feedback?: unknown): Promise<unknown>;
   terminal(id: string, since?: number, epoch?: string): Promise<unknown>;
   wheel(id: string, direction: number, steps: number, since?: number, epoch?: string): Promise<unknown>;
   cancelReads(): void;
 }
 interface Core {
-  createApi(options: { fetchFn: typeof fetch; getToken(): string; readTimeoutMs?: number; writeTimeoutMs?: number }): Api;
+  createApi(options: { fetchFn: typeof fetch; getToken(): string; readTimeoutMs?: number; writeTimeoutMs?: number; transport?: { request(path: string, body: unknown): Promise<unknown> | null } }): Api;
   createWriteQueue(): Queue;
+  isPipelinedKey(name: string): boolean;
+  createLiveTransport(options: {
+    createSocket(url: string): FakeSocket;
+    getFrame(): Terminal;
+    onFrame(frame: Frame): void;
+    onTiming?(ms: number): void;
+  }): { open(path: string, token: string): void; close(): void; ready(): boolean; request(path: string, body: unknown): (Promise<unknown> & { dispatched?: Promise<void> }) | null };
   emptyTerminal(): Terminal;
+  copyTerminal(view: Terminal): Terminal;
   applyFrame(view: Terminal, frame: Frame, request?: number): boolean;
   mergeTurns<T>(current: T[], incoming: T[]): { turns: T[]; changed: boolean; pruned?: boolean };
+}
+class FakeSocket {
+  onopen?: () => void; onmessage?: (event: { data: string }) => void; onclose?: () => void; onerror?: () => void;
+  respondWrites = false;
+  sent: string[] = [];
+  send(value: string) {
+    this.sent.push(value);
+    const packet = JSON.parse(value);
+    queueMicrotask(() => {
+      if (packet.token) this.onmessage?.({ data: JSON.stringify({ type: "ready" }) });
+      else if (packet.type === "ping") this.onmessage?.({ data: JSON.stringify({ type: "pong", id: packet.id }) });
+      else if (packet.type === "write" && this.respondWrites) this.onmessage?.({ data: JSON.stringify({ type: "result", id: packet.id, status: 200, body: { status: "keyed" } }) });
+    });
+  }
+  open() { this.onopen?.(); }
+  close() { this.onclose?.(); }
 }
 function core(): Core {
   const win: { CCB?: Core } = {};
@@ -63,6 +96,49 @@ const full = (epoch: string, seq: number, text = epoch + seq): Frame => ({
   lines: { 0: [[0, text, -1, -1, 0]], 1: [[0, "unchanged row", -1, -1, 0]] }
 });
 afterEach(() => vi.useRealTimers());
+
+describe("mobile mouse frame and delivery", () => {
+  it("merges exact grids and row proofs, freezes history and fails closed on old servers", () => {
+    const c = core(), view = c.emptyTerminal();
+    c.applyFrame(view, { ...full("epoch", 1), mouse: { supported: true, encoding: "sgr", revision: 9 },
+      grid: { 0: [[0, "中", 2]], 1: [[0, "menu", 1]] }, rowTokens: { 0: "a", 1: "b" } });
+    const history = c.copyTerminal(view);
+    c.applyFrame(view, { epoch: "epoch", seq: 2, cols: 40, rows: 2, changed: [1], lines: { 1: [[0, "new", -1, -1, 0]] },
+      mouse: view.mouse, grid: { 1: [[0, "n", 1]] }, rowTokens: { 1: "c" } });
+    expect(view.grid[0]).toEqual([[0, "中", 2]]); expect(view.rowTokens).toEqual({ 0: "a", 1: "c" });
+    view.grid[0][0][1] = "changed"; view.mouse!.revision = 10;
+    expect(history.grid[0][0][1]).toBe("中"); expect(history.mouse?.revision).toBe(9);
+    c.applyFrame(view, { ...full("epoch", 3), mouse: null });
+    expect(view.mouse).toBeNull(); expect(view.grid).toEqual({ 0: [], 1: [] });
+    expect(view.rowTokens).toEqual({ 0: "", 1: "" });
+  });
+
+  it("routes a click as an acknowledged websocket barrier before Enter", async () => {
+    const c = core(), socket = new FakeSocket(), order: string[] = [];
+    const live = c.createLiveTransport({ createSocket: () => socket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    live.open("/api/sessions/t1/terminal", "token"); socket.open(); await tick();
+    const queue = c.createWriteQueue();
+    const click = queue.run(() => live.request("/api/sessions/t1/mouse", { target: { row: 1 }, operationId: "click-1" })!);
+    const enter = queue.run(() => { order.push("enter"); return true; });
+    await tick();
+    const packet = JSON.parse(socket.sent.find(s => JSON.parse(s).type === "write")!);
+    expect(packet.action).toBe("mouse"); expect(order).toEqual([]);
+    socket.onmessage?.({ data: JSON.stringify({ type: "result", id: packet.id, status: 200, body: { status: "clicked" } }) });
+    await click; await enter; expect(order).toEqual(["enter"]); live.close();
+  });
+
+  it("does not replay a timed-out click and blocks later Enter until explicitly resumed", async () => {
+    vi.useFakeTimers();
+    const c = core(), fetchFn = vi.fn<typeof fetch>().mockImplementation(() => new Promise<Response>(() => {}));
+    const api = c.createApi({ fetchFn, getToken: () => "token", writeTimeoutMs: 30 }), queue = c.createWriteQueue();
+    const clicked = queue.run(() => api.mouse("t1", { row: 1 }, "click-1")).catch(error => error);
+    const key = vi.fn(async () => true), enter = queue.run(key).catch(error => error);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(await clicked).toMatchObject({ code: "execution-unknown" });
+    expect(await enter).toMatchObject({ code: "execution-unknown" });
+    expect(fetchFn).toHaveBeenCalledOnce(); expect(key).not.toHaveBeenCalled(); expect(queue.blocked()).toBe(true);
+  });
+});
 
 describe("mobile API request lifetimes", () => {
   it("terminates an ignored read at its deadline and aborts the transport", async () => {
@@ -190,6 +266,117 @@ describe("mobile ordered write stream", () => {
     expect(await secondSession.run(() => "other session finished")).toBe("other session finished");
     gate.resolve("first finished");
     await expect(first).resolves.toBe("first finished");
+  });
+});
+
+describe("mobile live transport", () => {
+  it("falls back to the existing HTTP write when WebSocket is unavailable", async () => {
+    const c = core(), terminal = c.emptyTerminal();
+    const transport = c.createLiveTransport({ createSocket: () => { throw new Error("WebSocket unavailable"); }, getFrame: () => terminal, onFrame: () => {} });
+    transport.open("/api/sessions/t1/terminal", "mb_token");
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(response({ status: "keyed" }));
+    const api = c.createApi({ fetchFn, getToken: () => "mb_token", transport });
+    await expect(api.key("t1", "up", "op-fallback")).resolves.toEqual({ status: "keyed" });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn.mock.calls[0][0]).toBe("/api/sessions/t1/key");
+    expect(JSON.parse(String(fetchFn.mock.calls[0][1]?.body))).toEqual({ key: "up", operationId: "op-fallback" });
+    transport.close();
+  });
+
+  it("opens with a one-time hello and sends an ordered write without HTTP", async () => {
+    const c = core(), socket = new FakeSocket(), terminal = c.emptyTerminal(); socket.respondWrites = true;
+    terminal.seq = 4; terminal.epoch = "epoch-a";
+    const transport = c.createLiveTransport({ createSocket: () => socket, getFrame: () => terminal, onFrame: () => {} });
+    transport.open("/api/sessions/tab%2Fa/terminal", "mb_token"); socket.open(); await tick();
+    expect(transport.ready()).toBe(true);
+    expect(JSON.parse(socket.sent[0])).toMatchObject({ token: "mb_token", since: 4, epoch: "epoch-a" });
+    const receipt = transport.request("/api/sessions/tab%2Fa/key", { key: "up", operationId: "op-1" });
+    expect(receipt).not.toBeNull();
+    await expect(receipt!).resolves.toMatchObject({ status: "keyed" });
+    expect(socket.sent.some(value => JSON.parse(value).type === "write")).toBe(true);
+    transport.close();
+  });
+
+  it("marks an in-flight write unknown on disconnect and never retries it", async () => {
+    const c = core(), socket = new FakeSocket(), terminal = c.emptyTerminal();
+    const transport = c.createLiveTransport({ createSocket: () => socket, getFrame: () => terminal, onFrame: () => {} });
+    transport.open("/api/sessions/t1/terminal", "mb_token"); socket.open(); await tick();
+    const receipt = transport.request("/api/sessions/t1/key", { key: "up", operationId: "op-2" });
+    socket.onclose?.();
+    await expect(receipt!).rejects.toMatchObject({ code: "execution-unknown" });
+    expect(socket.sent.filter(value => JSON.parse(value).type === "write")).toHaveLength(1);
+    transport.close();
+  });
+
+  it("does not let a wheel take the only waiting slot from the keyboard", async () => {
+    const c = core(), socket = new FakeSocket();
+    const transport = c.createLiveTransport({ createSocket: () => socket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    transport.open("/api/sessions/t1/terminal", "mb_token"); socket.open(); await tick();
+    const writes = () => socket.sent.map(value => JSON.parse(value)).filter(packet => packet.type === "write");
+    for (let i = 0; i < 8; i += 1) void transport.request("/api/sessions/t1/key", { key: "up", operationId: `op-${i}` })!.catch(() => {});
+    await tick();
+    expect(writes()).toHaveLength(8);
+    // 8 条都在途：滚轮可丢可合并，只能让位，不能占住唯一的等待位。
+    await expect(transport.request("/api/sessions/t1/wheel", { direction: 1, steps: 1 })!).rejects.toMatchObject({ code: "keys-busy" });
+    const typed = transport.request("/api/sessions/t1/key", { key: "a", operationId: "op-a" })!;
+    let rejected = false;
+    typed.catch(() => { rejected = true; });
+    await tick();
+    // 键盘进的是等待位（等回执），不是被拒。
+    expect(rejected).toBe(false);
+    socket.onmessage?.({ data: JSON.stringify({ type: "result", id: writes()[0].id, status: 200, body: {} }) });
+    await tick();
+    expect(writes().some(packet => packet.body.key === "a")).toBe(true);
+    transport.close();
+  });
+
+  it("holds a queued Enter until the preceding insert has a receipt", async () => {
+    const c = core(), socket = new FakeSocket();
+    const transport = c.createLiveTransport({ createSocket: () => socket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    transport.open("/api/sessions/t1/terminal", "mb_token"); socket.open(); await tick();
+    const api = c.createApi({ fetchFn: vi.fn<typeof fetch>(), getToken: () => "mb_token", transport });
+    const queue = c.createWriteQueue();
+    const writes = () => socket.sent.map(value => JSON.parse(value)).filter(packet => packet.type === "write");
+    const insert = queue.run(() => api.input("t1", "x".repeat(5000), "op-ins", "insert"), { pipeline: true }).catch(error => error);
+    const enter = queue.run(() => api.key("t1", "enter", "op-enter")).catch(error => error);
+    await tick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // 粘贴刚上 socket、还没有回执：Enter 不能跟着发出去。
+    expect(writes().map(packet => packet.action)).toEqual(["input"]);
+    socket.onmessage?.({ data: JSON.stringify({ type: "result", id: writes()[0].id, status: 413, body: { error: "input-too-long", message: "一次最多 4096 字节" } }) });
+    expect(await insert).toMatchObject({ code: "input-too-long" });
+    expect(await enter).toMatchObject({ code: "sequence-cancelled" });
+    expect(writes().map(packet => packet.action)).toEqual(["input"]);
+    transport.close();
+  });
+
+  it("still lets arrow keys overtake an unreceipted insert", async () => {
+    const c = core(), socket = new FakeSocket();
+    const transport = c.createLiveTransport({ createSocket: () => socket, getFrame: () => c.emptyTerminal(), onFrame: () => {} });
+    transport.open("/api/sessions/t1/terminal", "mb_token"); socket.open(); await tick();
+    const api = c.createApi({ fetchFn: vi.fn<typeof fetch>(), getToken: () => "mb_token", transport });
+    const queue = c.createWriteQueue();
+    void queue.run(() => api.input("t1", "abc", "op-ins", "insert"), { pipeline: true }).catch(() => {});
+    void queue.run(() => api.key("t1", "up", "op-up"), c.isPipelinedKey("up") ? { pipeline: true } : null).catch(() => {});
+    await tick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(socket.sent.map(value => JSON.parse(value)).filter(packet => packet.type === "write")
+      .map(packet => packet.action)).toEqual(["input", "key"]);
+    transport.close();
+  });
+});
+
+describe("mobile write ordering policy", () => {
+  it("only lets cursor movement overtake an unreceipted write", () => {
+    const c = core();
+    // 只动光标/翻页/行编辑：可以抢跑，连按才跟手。
+    for (const key of ["up", "down", "left", "right", "tab", "shift-tab", "backspace", "delete", "home", "end", "page-up", "page-down"]) {
+      expect(c.isPipelinedKey(key), key).toBe(true);
+    }
+    // 会让远端提交、执行、挂起或中断：必须等前一条的回执。
+    for (const key of ["enter", "shift-enter", "alt-enter", "1", "2", "3", "4", "esc", "ctrl-c", "ctrl-d", "ctrl-z", "ctrl-a", "f1", "f12"]) {
+      expect(c.isPipelinedKey(key), key).toBe(false);
+    }
   });
 });
 

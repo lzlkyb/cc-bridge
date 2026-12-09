@@ -135,12 +135,34 @@ function fakeWheel(over: Partial<FakeWheel> = {}): FakeWheel {
 }
 
 describe("attachSelectWheelGuard（滚轮守卫）", () => {
-  const setup = (extra?: Partial<Terminal>) => {
+  const setup = (extra?: Partial<Terminal>, selecting?: () => boolean) => {
     const container = fakeContainer();
     const scrollLines = vi.fn();
-    const term = { scrollLines, ...extra } as unknown as Terminal;
-    const detach = attachSelectWheelGuard(container as unknown as HTMLElement, () => term);
+    const term = {
+      hasSelection: () => false,
+      options: {},
+      cols: 80,
+      scrollLines,
+      ...extra,
+    } as unknown as Terminal;
+    const detach = attachSelectWheelGuard(container as unknown as HTMLElement, () => term, selecting);
     return { container, scrollLines, term, detach };
+  };
+
+  /** 有选区的 TUI（Claude Code 那一档：普通屏 + 鼠标追踪 ⇒ forwardMain）。 */
+  const withSelection = (over: Record<string, unknown> = {}) => {
+    const select = vi.fn();
+    let live = true;
+    const base = {
+      hasSelection: () => live,
+      getSelectionPosition: () => ({ start: { x: 0, y: 5 }, end: { x: 10, y: 7 } }),
+      select,
+      options: { scrollOnUserInput: true },
+      modes: { mouseTrackingMode: "any" },
+      buffer: { active: { type: "normal" } },
+      ...over,
+    } as unknown as Partial<Terminal>;
+    return { ...setup(base), select, clear: () => { live = false; } };
   };
 
   it("🔴 非选择态：输入闸残留（收尾被异常路径漏掉）→ 顺手松开，不让终端一直哑着", () => {
@@ -196,12 +218,98 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     expect(wheels[0].opts?.passive).toBe(false);
   });
 
-  it("🔴 选择态不再吞滚轮（第六轮）：滚轮归属与选择态解耦，选择态泄漏也不会让整片滚不动", () => {
-    const { container } = setup();
+  it("🔴 拖选进行中滚轮必须真的滚（不是吞掉什么都不做）：拦下事件 + 本地翻历史", () => {
+    const { container, scrollLines } = setup({ buffer: { active: { type: "normal" } } } as unknown as Partial<Terminal>, () => true);
+    const e = fakeWheel({ deltaY: -3, deltaMode: 1 });
+    container.fireWheel(e);
+    expect(scrollLines).toHaveBeenCalledWith(-3);
+    expect(e.prevented).toBe(true);
+    expect(e.stopped).toBe(true);
+  });
+
+  it("拖选进行中且备用屏（无历史）：只拦不滚，也不放给 xterm 转发", () => {
+    const { container, scrollLines } = setup({ buffer: { active: { type: "alternate" } } } as unknown as Partial<Terminal>, () => true);
+    const e = fakeWheel({ deltaY: -3, deltaMode: 1 });
+    container.fireWheel(e);
+    expect(scrollLines).not.toHaveBeenCalled();
+    expect(e.prevented).toBe(true);
+    expect(e.stopped).toBe(true);
+  });
+
+  it("🔴 有选区时滚轮照常送远端，但要临时关掉「弹回底部」并在事后还原", async () => {
+    const { container, term } = withSelection();
     const e = fakeWheel();
     container.fireWheel(e);
+    // 放行：不 preventDefault / 不 stopPropagation，远端才能收到这一格。
     expect(e.prevented).toBe(false);
     expect(e.stopped).toBe(false);
+    // xterm 处理这一格时（同一轮事件派发内）必须看到 false，否则视口直接弹回底部。
+    expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(false);
+    await Promise.resolve();
+    expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(true);
+  });
+
+  it("🔴 有选区时滚轮结束后按快照重放选区（高亮不能因滚轮消失）", async () => {
+    const { container, select, clear } = withSelection();
+    container.fireWheel(fakeWheel());
+    clear(); // 模拟 xterm 在事件派发中把选区清掉（onUserInput → clearSelection）
+    await Promise.resolve();
+    // 绝对行线性展开：anchor=5*80+0，caret=7*80+10 ⇒ 长度 170，起点 (0,5)。
+    expect(select).toHaveBeenCalledExactlyOnceWith(0, 5, 170);
+  });
+
+  it("滚轮期间用户自己重新选了：以用户为准，不覆盖", async () => {
+    const select = vi.fn();
+    const { container } = setup({
+      hasSelection: () => true,
+      getSelectionPosition: () => ({ start: { x: 0, y: 5 }, end: { x: 10, y: 7 } }),
+      select,
+      options: { scrollOnUserInput: true },
+      modes: { mouseTrackingMode: "any" },
+      buffer: { active: { type: "normal" } },
+    } as unknown as Partial<Terminal>);
+    container.fireWheel(fakeWheel());
+    await Promise.resolve();
+    // 还原时仍有选区 ⇒ 用户已经自己选过一段，别拿旧快照覆盖。
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("缓冲切换后不重放（旧坐标指向别的行），但 scrollOnUserInput 必须还原", async () => {
+    let bufferType = "normal";
+    let live = true;
+    const select = vi.fn();
+    const { container, term } = setup({
+      hasSelection: () => live,
+      getSelectionPosition: () => ({ start: { x: 0, y: 5 }, end: { x: 10, y: 7 } }),
+      select,
+      options: { scrollOnUserInput: true },
+      modes: { mouseTrackingMode: "any" },
+      buffer: { active: { type: "normal" } },
+    } as unknown as Partial<Terminal>);
+    // 展开会求值 getter，所以切换必须用 defineProperty 挂在实例上。
+    Object.defineProperty(term, "buffer", { configurable: true, get: () => ({ active: { type: bufferType } }) });
+    container.fireWheel(fakeWheel());
+    live = false;          // xterm 已清掉选区
+    bufferType = "alternate"; // TUI 换屏
+    await Promise.resolve();
+    expect(select).not.toHaveBeenCalled();
+    expect(term.options.scrollOnUserInput).toBe(true);
+  });
+
+  it("本地滚动档（无鼠标追踪）不做快照：xterm 自己滚视口且不清选区", async () => {
+    const select = vi.fn();
+    const { container, term } = setup({
+      hasSelection: () => true,
+      getSelectionPosition: () => ({ start: { x: 0, y: 5 }, end: { x: 10, y: 7 } }),
+      select,
+      options: { scrollOnUserInput: true },
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: { type: "normal" } },
+    } as unknown as Partial<Terminal>);
+    container.fireWheel(fakeWheel());
+    expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(true);
+    await Promise.resolve();
+    expect(select).not.toHaveBeenCalled();
   });
 
   it("🔴 输入闸残留 → 守卫顺手开闸（收尾被异常路径漏掉时的第二道保险）", () => {
@@ -238,6 +346,20 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     container.fireWheel(e);
     expect(e.prevented).toBe(false);
     expect(e.stopped).toBe(false);
+  });
+
+  it("🔴 合成的滚动条 wheel 也要保住选区（拖滚动条往下看，上面的高亮不能消失）", async () => {
+    const { container, term, select, clear } = withSelection();
+    const e = fakeWheel();
+    markSynthWheel(e as unknown as WheelEvent);
+    container.fireWheel(e);
+    // 两条都不能破：不能吞（xterm 还要靠这一格把 SGR 发给远端）、也不能不管（它会清选区）。
+    expect(e.prevented).toBe(false);
+    expect(e.stopped).toBe(false);
+    expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(false);
+    clear(); // 模拟 xterm 把选区清掉
+    await Promise.resolve();
+    expect(select).toHaveBeenCalledExactlyOnceWith(0, 5, 170);
   });
 
   it("卸载后监听移除", () => {

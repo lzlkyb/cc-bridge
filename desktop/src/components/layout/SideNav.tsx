@@ -87,7 +87,7 @@ function SideNavImpl({
   /** 返回工作区：App 决定回到离开设置前的工作区 tab。 */
   onBackFromSettings?: () => void;
   onTerminalSidebarReady?: (node: HTMLDivElement | null) => void;
-  /** 底部工具槽（手机连接入口）：渲染在设置行上方，工作区与设置目录两种模式都在；折叠态只剩图标。 */
+  /** 底部工具槽：手机连接由调用方在设置页隐藏，保留组件挂载以持续接收状态。 */
   footerTool?: ReactNode;
 }) {
   const access = useCurrentConnection(status);

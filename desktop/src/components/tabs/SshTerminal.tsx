@@ -248,7 +248,9 @@ export function SshTerminal({
         className="relative min-h-0 flex-1 overflow-hidden p-2"
         style={{ background: surface }}
       >
-        <div ref={containerRef} className="h-full w-full" />
+        {/* `relative`：自绘滚动条（`.tui-sb`）的定位基准就是这一层。挂在外层 `p-2` 上时
+            全靠 `top/bottom/right` 的魔法数字去抵消 padding，改内边距就错位。 */}
+        <div ref={containerRef} className="relative h-full w-full" />
         <SshTerminalFind search={search} />
         {cmdOpen && toolbarActive && visible && (
           <SshSessionHistoryPanel key={sessionId} termRef={termRef} connectionId={conn.id} cwd={status.cwd} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />

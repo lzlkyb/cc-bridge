@@ -475,7 +475,7 @@ function AppContent() {
           unreadCount={unreadCount}
           status={status}
           collapsed={sideCollapsed}
-          footerTool={<MobileBridge collapsed={sideCollapsed} />}
+          footerTool={<MobileBridge collapsed={sideCollapsed} hidden={activeTab === "settings"} />}
           onTerminalSidebarReady={setTerminalSidebarHost}
           settingsSections={settingsSections}
           settingsActiveId={settingsActiveId}
@@ -536,7 +536,12 @@ function AppContent() {
           {/* 终端常驻挂载：切 app tab 用 CSS 隐藏而非卸载，保活 SSH 会话。
               避免 TabsContent 在 active!==value 时 return null 卸载 TerminalTab、
               导致前端 sessions state 丢失需重新连接。复用 TerminalTab 内部已验证的 display:none 模式。 */}
-          <TabsContent value="terminal" keepMounted className="h-full overflow-hidden">
+          {/* 手机会话操作的监听也在工作区内，首次访问前就必须挂载，不能只保活访问过的页面。 */}
+          {/* ⚠️ `eager` 的代价：应用启动就挂载 TerminalTab，不是切到这一页才挂。
+              所以 TerminalTab 里**不能**做「挂载即恢复会话 / 挂载即连远端」——那会变成
+              一开机就连服务器。恢复只能由用户点横幅触发（`useSessionRestore`），
+              连接只能由用户点条目触发。要加启动逻辑先回来看这一行。 */}
+          <TabsContent value="terminal" keepMounted eager className="h-full overflow-hidden">
             <Suspense fallback={<TabFallback kind="blank" />}>
               <TerminalTab status={status} sidebarHost={terminalSidebarHost} sidebarCollapsed={sideCollapsed} onSidebarCollapsedChange={setSideCollapsed} onNavigate={handleNavigate} onChanged={refetchStatus}
                 openRequest={activeTab === "terminal" ? pendingAnchor : null} />

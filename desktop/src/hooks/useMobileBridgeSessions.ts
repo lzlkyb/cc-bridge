@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "../lib/tauri";
 import { reportUiError } from "../lib/uiErrorReport";
+import { currentMobileStatus, subscribeMobileStatus } from "../lib/mobileExecutionState";
 import type { TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 
@@ -9,6 +10,7 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  *
  * 标签列表、连接状态、cwd、Claude Code 的 OSC 7501 状态都只在前端里，Rust 没有别的办法知道。
  * 这里是唯一的信息来源，所以只报事实、不出主意：怎么翻译成手机页上的文字是那边的事。
+ * OSC 状态从同步状态表订阅，避免必须等 React 元数据 effect 才开始上报；无手机查看需求时不订阅。
  *
  * 不是轮询。内容变了才发，最多延迟 [`REPORT_THROTTLE_MS`] 就发一次。
  * 与 Rust 侧 `mobile::sessions::SessionReport` 一一对应（serde camelCase），字段名不要单边改。
@@ -21,7 +23,7 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  * **永不停止的脉冲源**，100 ms 的脉冲让 300 ms 的去抖窗口永远等不到——上报被饿死。
  *
  * 症状不是「少发几次」，而是**一份都发不出去**：手机上停在「终端刚挂载、CC 还没输出」
- * 的那份快照上（`title` / `agent` / `cwd` 全是 null），显示成「Claude Code 未上报状态」；
+ * 的那份快照上（`title` / `agent` / `cwd` 全是 null），显示成「程序状态未知」；
  * 电脑上标签徽标却一直是好的（它读的是同一份 `metaBySession`，不需要经过上报）。
  *
  * 实测（真 setTimeout，5 秒窗口）：100 ms 脉冲 ≡ 去抖 5 秒发 0 次；同样条件换成节流发 3 次。
@@ -79,7 +81,9 @@ export function mobileSessionsOf(
   };
   return sessions.map((session) => {
     const meta = metaBySession[session.sessionId];
-    const agent = meta?.agent ?? null;
+    // OSC parsing updates this map synchronously; React metadata follows on the next render/effect.
+    // 订阅通知会立即安排快照，这里再读一次实时值，避免序列化 effect 更新前的旧状态。
+    const agent = currentMobileStatus(session.sessionId, meta?.agent ?? null);
     return {
       id: session.tabId,
       connectionId: session.conn.id,
@@ -124,8 +128,11 @@ export function useMobileBridgeSessions(
   const inFlight = useRef(false);
   const generation = useRef(0);
   const retryDelay = useRef(REPORT_THROTTLE_MS);
+  const source = useRef({ sessions, metaBySession, cwdBySession, active });
+  source.current = { sessions, metaBySession, cwdBySession, active };
   /** 指向最近一次渲染的函数，计时器回调靠它读到最新的 `latest`（同 `onMetaRef` 的套路）。 */
   const flush = useRef<() => void>(() => undefined);
+  const refreshLatest = useRef<() => void>(() => undefined);
 
   flush.current = () => {
     timer.current = null;
@@ -152,6 +159,16 @@ export function useMobileBridgeSessions(
     });
   };
 
+  refreshLatest.current = () => {
+    const current = source.current;
+    if (!current.active) return;
+    latest.current = JSON.stringify(mobileSessionsOf(
+      current.sessions, current.metaBySession, current.cwdBySession
+    ));
+    if (latest.current === sent.current || timer.current !== null || inFlight.current) return;
+    timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
+  };
+
   useEffect(() => {
     if (!active) {
       generation.current++;
@@ -163,13 +180,23 @@ export function useMobileBridgeSessions(
       latest.current = "";
       return;
     }
-    latest.current = JSON.stringify(mobileSessionsOf(sessions, metaBySession, cwdBySession));
-    if (latest.current === sent.current) return;
-    if (timer.current !== null || inFlight.current) return; // 已排队：让那一次去发最新的，别重置
-    timer.current = window.setTimeout(() => flush.current(), REPORT_THROTTLE_MS);
+    refreshLatest.current();
     // ⚠️ 这里**刻意不返回 clearTimeout**：一清就等于退回旧实现，高频变化下永远轮不到它触发。
     // 组件卸载时的清理在下面单独一个 effect 里（语义和以前一致：还没发的就作废）。
   }, [sessions, metaBySession, cwdBySession, active]);
+
+  useEffect(() => {
+    if (!active) return;
+    // 解析器先更新状态表，React 后续才传播标签元数据。手机查看时订阅并复用有界合并窗口。
+    return subscribeMobileStatus(() => refreshLatest.current());
+  }, [active]);
+
+  // 这里**刻意没有**「定时把同一份再发一遍」的心跳。曾经的 10 秒重发治的是
+  // 「invoke 回成功、Rust 却没落库」，但 `mobile_sessions_report` 里 `replace` 就是最后一步，
+  // 任何失败都会让 invoke reject（走下面那条补发路径）——那个窗口不存在。
+  // 手机侧又是 pull：每轮 `/api/state` 都取全量快照，本来就自带对账。
+  // 定时重发的唯一效果是每 10 秒白花一次 IPC、白打一条日志，并把 `sessionRevision`
+  // 刷成假变化（谁拿它判断「要不要重画」都永远失效不了）。要重推请先证明丢了哪一份。
 
   useEffect(
     () => () => {

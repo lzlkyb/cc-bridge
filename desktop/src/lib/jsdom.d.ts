@@ -25,10 +25,12 @@ declare module "jsdom" {
 
   export interface PhoneWindow {
     Event: typeof Event;
+    WheelEvent: typeof WheelEvent;
     EventTarget: typeof EventTarget;
     PopStateEvent: typeof PopStateEvent;
     dispatchEvent(event: Event): boolean;
     document: Document;
+    navigator: Navigator;
     location: { hash: string; pathname: string };
     history: History;
     localStorage: Storage;

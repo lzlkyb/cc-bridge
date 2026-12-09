@@ -1,3 +1,4 @@
+import { sampleBurst } from "../lib/terminalFrameSink";
 import { useEffect, useRef } from "react";
 import { invoke, listen } from "../lib/tauri";
 import {
@@ -48,12 +49,13 @@ export function useMobileApproval(
         return;
       }
       try {
-        await invoke("mobile_execute", {
+        const accepted = await invoke<boolean>("mobile_execute", {
           kind: "approval",
           requestId: request.requestId,
           sshSessionId: resolution.sshSessionId,
           approvalId: request.approvalId,
         });
+        if (accepted) sampleBurst(resolution.sshSessionId, request.sessionId);
       } catch (error) {
         reply(
           request.requestId,

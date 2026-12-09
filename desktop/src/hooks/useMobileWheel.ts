@@ -3,6 +3,7 @@ import { listen } from "../lib/tauri";
 import { getTerminal } from "../lib/terminalRegistry";
 import { scrollRemoteLines } from "../lib/terminalScroll";
 import { sampleBurst } from "../lib/terminalFrameSink";
+import { noteWheelOutcome } from "../lib/wheelDiag";
 import {
   MOBILE_WHEEL_EVENT,
   resolveWheel,
@@ -36,13 +37,26 @@ export function useMobileWheel(
     let unlisten: (() => void) | undefined;
 
     void listen<MobileWheelRequest>(MOBILE_WHEEL_EVENT, (payload) => {
+      const started = performance.now();
       const resolution = resolveWheel(payload, live.current, meta.current);
-      if (!resolution.ok) return;
+      if (!resolution.ok) {
+        // 解析失败 = 会话已关、方向非法、或正在等回答。后一种是**故意**不转发，
+        // 日志里必须能区分它和「终端不接滚轮」，否则会误改转发判据。
+        noteWheelOutcome("unresolved", performance.now() - started);
+        return;
+      }
       const term = getTerminal(resolution.sshSessionId);
-      if (!term) return;
+      if (!term) {
+        noteWheelOutcome("no-term", performance.now() - started);
+        return;
+      }
       // 返回 false = 这个终端不接滚轮（普通屏 / 没开鼠标追踪）：什么也不做，
       // 也不往手机回话，手机的「滚了没反应」由界面文案解释。
-      if (!scrollRemoteLines(term, resolution.direction, resolution.steps)) return;
+      if (!scrollRemoteLines(term, resolution.direction, resolution.steps)) {
+        noteWheelOutcome("not-forwarded", performance.now() - started);
+        return;
+      }
+      noteWheelOutcome("forwarded", performance.now() - started);
       // 真的滚了才补采：这一下不等 500 毫秒的下一个拍点，80/300 毫秒各采一次直接上报。
       // 少了这一步，手机要等到「拍点 + 自己下一次轮询」才看见画面动（最坏 2.5 秒）。
       sampleBurst(resolution.sshSessionId, payload.sessionId);

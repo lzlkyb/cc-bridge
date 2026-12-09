@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
-import { attachTerminalScrollControls, attachShiftWheel, type WheelOwner } from "../lib/terminalScroll";
+import { attachShiftWheel, type WheelOwner } from "../lib/terminalScroll";
+import { attachTerminalScrollControls } from "../lib/terminalScrollControls";
 import { loadTuiScrollSpeed } from "../lib/terminalScrollSpeed";
 
 interface Params {

@@ -5,6 +5,28 @@ import type { ProgramStatus } from "./terminalProgramStatus";
  * 远端若无任何状态变化却偷偷替换同文操作，OSC 7501 本身无法提供这种保证。
  */
 const current = new Map<string, ProgramStatus | null>();
+const listeners = new Set<() => void>();
+
+function sameStatus(a: ProgramStatus | null | undefined, b: ProgramStatus | null | undefined): boolean {
+  return a === b || !!a && !!b
+    && a.approvalId === b.approvalId
+    && a.state === b.state
+    && a.kind === b.kind
+    && a.app === b.app
+    && a.title === b.title
+    && a.msg === b.msg
+    && a.progress === b.progress;
+}
+
+function notifyStatusChanged(): void {
+  for (const listener of listeners) listener();
+}
+
+/** 订阅 OSC 状态变化。手机同步器仅在有实际查看需求时订阅。 */
+export function subscribeMobileStatus(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 export function observeMobileStatus(sessionId: string, value: ProgramStatus | null): ProgramStatus | null {
   const previous = current.get(sessionId);
@@ -14,7 +36,10 @@ export function observeMobileStatus(sessionId: string, value: ProgramStatus | nu
       && previous.app === value.app && previous.title === value.title && previous.msg === value.msg;
     next = { ...value, approvalId: same && previous.approvalId ? previous.approvalId : crypto.randomUUID() };
   }
-  current.set(sessionId, next);
+  if (!current.has(sessionId) || !sameStatus(previous, next)) {
+    current.set(sessionId, next);
+    notifyStatusChanged();
+  }
   return next;
 }
 
@@ -23,5 +48,5 @@ export function currentMobileStatus(sessionId: string, fallback: ProgramStatus |
 }
 
 export function forgetMobileStatus(sessionId: string): void {
-  current.delete(sessionId);
+  if (current.delete(sessionId)) notifyStatusChanged();
 }

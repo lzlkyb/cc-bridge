@@ -14,13 +14,13 @@ const MobileQuickPanel = lazy(() => import("./MobileQuickPanel").then((module) =
  * 它常驻挂载，所以配对成功、设备撤销这些变化即使面板关着也能收到并提示。
  * 起停连接的只有总开关；关浮层、关抽屉都不碰监听。
  */
-export function MobileBridge({ collapsed }: { collapsed: boolean }) {
+export function MobileBridge({ collapsed, hidden = false }: { collapsed: boolean; hidden?: boolean }) {
   const [surface, setSurface] = useState<"quick" | "drawer" | null>(null);
   const [closing, setClosing] = useState(false);
   const closeTimer = useRef<number>();
   const [drawerTab, setDrawerTab] = useState<MobileDrawerTab>("devices");
   const trigger = useRef<HTMLButtonElement>(null);
-  const { status, error, refresh, setStatus } = useMobileBridge(surface !== null && !closing);
+  const { status, error, refresh, setStatus } = useMobileBridge(!hidden && surface !== null && !closing);
   const summary = summarizeMobile(status, error);
 
   // 新设备配对成功要弹一条通知：这个入口没有邮箱门槛，「有人连上了」得让用电脑的人看见。
@@ -40,6 +40,13 @@ export function MobileBridge({ collapsed }: { collapsed: boolean }) {
   }, [status]);
 
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+  useEffect(() => {
+    if (!hidden) return;
+    // Keep the connection hook mounted, but never reopen a stale surface on return.
+    window.clearTimeout(closeTimer.current);
+    setSurface(null);
+    setClosing(false);
+  }, [hidden]);
 
   const manage = useCallback((tab: MobileDrawerTab) => {
     window.clearTimeout(closeTimer.current);
@@ -67,6 +74,7 @@ export function MobileBridge({ collapsed }: { collapsed: boolean }) {
   );
 
   const tone = summary.tone === "ok" ? "is-good" : summary.tone === "warn" ? "is-warn" : "";
+  if (hidden) return null;
   return (
     <MobileBridgeContext.Provider value={ui}>
       <button

@@ -29,6 +29,20 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const SCAN_DIRS = ["src/components", "src/hooks"];
+/**
+ * 目录之外单独纳管的文件。
+ *
+ * `src/lib` 整体纳入会一次牵出十几个存量超标文件（`types.ts` 965 行等），那是一次独立清理；
+ * 但**新写的 lib 模块没有理由不进棘轮**：`terminalScrollControls.ts` 一落地就 500 行，
+ * 正是规则 7 要堵的「复杂度搬到 `.ts` 里就没人管」（2026-12-08 审查）。
+ * 以后新增 lib 文件按需往这里加，只增不减地收口。
+ */
+const EXTRA_FILES = [
+  "src/lib/terminalScroll.ts",
+  "src/lib/terminalScrollControls.ts",
+  "src/lib/terminalScrollBarView.ts",
+  "src/lib/terminalThumbMath.ts",
+];
 
 const MAX_LINES = 300;
 const MAX_HOOKS = 8;
@@ -77,6 +91,14 @@ const BASELINE = {
   // ── 行数合格、但状态数超标 ──
   // 状态数同样采用棘轮；SshFileBrowser 的目录请求已独立，现已回到默认上限内。
   "src/components/backup/BackupCleanupDialog.tsx": { hooks: 13 },
+  // ── `src/lib` 单独纳管（见 EXTRA_FILES） ──
+  // 2026-12-08：`terminalScrollControls.ts` 原本 506 行，已按
+  // 「纯几何/游标（terminalThumbMath）→ 视图（terminalScrollBarView）→ 接线（本文件）」
+  // 拆成 181 / 207 / 296，三份都在默认上限内，**已移出本表**。拆的理由不是行数好看：
+  // 那次审查的两个真 bug（thumb 跟不上指针、轨道比 24px 矮时溢出）都在纯函数层，
+  // 而接线层的 P1-2（滚轮压在胶囊上不动内容）只有 DOM 测试抓得到——混在一个文件里
+  // 两类测试都得重读全文。
+  "src/lib/terminalScroll.ts": { lines: 324 },
 };
 
 function walk(dir, out = []) {
@@ -103,35 +125,36 @@ function countHooks(src) {
 const violations = [];
 const shrunk = [];
 
-for (const d of SCAN_DIRS) {
-  for (const file of walk(join(ROOT, d))) {
-    const rel = relative(ROOT, file).split(sep).join("/");
-    const src = readFileSync(file, "utf8");
-    // 与 `wc -l` 一致（数换行符）：文件末尾那个换行后面的空串不算一行。
-    // 不统一的话，人用 wc 看到 575、脚本报 576，登基线时必错。
-    const lines = src.split("\n").length - (src.endsWith("\n") ? 1 : 0);
-    const hooks = countHooks(src);
-    const base = BASELINE[rel];
+for (const file of [
+  ...SCAN_DIRS.flatMap((d) => walk(join(ROOT, d))),
+  ...EXTRA_FILES.map((f) => join(ROOT, f)),
+]) {
+  const rel = relative(ROOT, file).split(sep).join("/");
+  const src = readFileSync(file, "utf8");
+  // 与 `wc -l` 一致（数换行符）：文件末尾那个换行后面的空串不算一行。
+  // 不统一的话，人用 wc 看到 575、脚本报 576，登基线时必错。
+  const lines = src.split("\n").length - (src.endsWith("\n") ? 1 : 0);
+  const hooks = countHooks(src);
+  const base = BASELINE[rel];
 
-    const lineCap = base?.lines ?? MAX_LINES;
-    const hookCap = base?.hooks ?? MAX_HOOKS;
+  const lineCap = base?.lines ?? MAX_LINES;
+  const hookCap = base?.hooks ?? MAX_HOOKS;
 
-    if (lines > lineCap) {
-      violations.push(
-        base
-          ? `${rel}：${lines} 行，超过登记基线 ${lineCap}（存量文件只允许变小）`
-          : `${rel}：${lines} 行，超过上限 ${MAX_LINES}`,
-      );
-    } else if (base?.lines && lines < base.lines) {
-      shrunk.push(`${rel}：${lines} 行（基线 ${base.lines}，可以调低了）`);
-    }
+  if (lines > lineCap) {
+    violations.push(
+      base
+        ? `${rel}：${lines} 行，超过登记基线 ${lineCap}（存量文件只允许变小）`
+        : `${rel}：${lines} 行，超过上限 ${MAX_LINES}`,
+    );
+  } else if (base?.lines && lines < base.lines) {
+    shrunk.push(`${rel}：${lines} 行（基线 ${base.lines}，可以调低了）`);
+  }
 
-    if (hooks > hookCap) {
-      violations.push(
-        `${rel}：${hooks} 个 useState/useEffect，超过上限 ${hookCap}` +
-          `（互相牵扯的状态越多，越容易出“新 effect 撞旧生命周期”这类 bug）`,
-      );
-    }
+  if (hooks > hookCap) {
+    violations.push(
+      `${rel}：${hooks} 个 useState/useEffect，超过上限 ${hookCap}` +
+        `（互相牵扯的状态越多，越容易出“新 effect 撞旧生命周期”这类 bug）`,
+    );
   }
 }
 

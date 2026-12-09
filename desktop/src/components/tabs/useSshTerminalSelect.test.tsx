@@ -164,6 +164,38 @@ it("拖选期间滚轮不会打开输入锁，切换缓冲时停止当前手势"
   expect(isSelectHold(term)).toBe(false);
 });
 
+it("🔴 拖选进行中滚轮真的滚视口（不是静默吞掉），输入闸仍保持闭合", () => {
+  tracked();
+  const scrollLines = vi.fn();
+  (term as unknown as { scrollLines: typeof scrollLines }).scrollLines = scrollLines;
+  act(() => press({ shiftKey: true }));
+  const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -3, deltaMode: 1 });
+  act(() => screen.dispatchEvent(wheel));
+  expect(wheel.defaultPrevented).toBe(true);
+  expect(scrollLines).toHaveBeenCalledWith(-3);
+  expect(isSelectHold(term)).toBe(true);
+  act(() => pointer(window, "pointerup"));
+});
+
+it("🔴 有选区时滚轮由守卫重放高亮（接线到真实 term.select）", async () => {
+  tracked();
+  const select = vi.fn();
+  const target = term as unknown as Record<string, unknown>;
+  target.select = select;
+  target.cols = 80;
+  target.getSelectionPosition = () => ({ start: { x: 0, y: 2 }, end: { x: 4, y: 3 } });
+  (term.options as unknown as Record<string, unknown>).scrollOnUserInput = true;
+  text = "已选中的一段";
+  const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -1, deltaMode: 1 });
+  act(() => screen.dispatchEvent(wheel));
+  // xterm 把滚轮当用户输入 ⇒ onUserInput ⇒ clearSelection
+  act(() => { text = ""; });
+  await settle();
+  // anchor=2*80+0、caret=3*80+4 ⇒ 长度 84，起点 (0,2)
+  expect(select).toHaveBeenCalledExactlyOnceWith(0, 2, 84);
+  expect(term.options.scrollOnUserInput).toBe(true);
+});
+
 it("相对滚动按钮不启动选区手势", () => {
   tracked();
   const rail = container.appendChild(document.createElement("button"));

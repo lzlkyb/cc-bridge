@@ -24,9 +24,10 @@
  */
 
 import { sampleFrame, type FrameLine, type FrameTheme, type Span } from "./terminalFrame";
+import { ERASE_SAVED } from "./terminalEraseStrip";
 
-/** `CSI 3 J` ——「擦掉已保存的行」。Claude Code 每次整屏重绘都带这一段。 */
-export const ERASE_SAVED = "\u001b[3J";
+/** `CSI 3 J` ——「擦掉已保存的行」。定义收口在 `terminalEraseStrip`，这里 re-export 供既有调用方。 */
+export { ERASE_SAVED };
 
 /** 两次快照的最小间隔。重绘频率远高于此，没必要每次重绘都存一屏。 */
 export const SNAP_MIN_GAP_MS = 500;
@@ -246,8 +247,15 @@ export function historyCount(): number {
 }
 
 export interface EraseCapture {
-  /** 所有终端输出都要过这里（替代直接 `term.write`）。 */
-  feed(data: string, done: () => void): void;
+  /**
+   * 所有终端输出都要过这里（替代直接 `term.write`）。
+   *
+   * @param erased 这批数据里有没有 `3J`。**上游若已把 `3J` 从 `data` 里剥掉**
+   *   （`terminalEraseStrip`），必须用这个参数显式告知——否则这里再判
+   *   `hasEraseSaved(data)` 永远为 false，手机历史就再也抢不到屏。
+   *   不传时回落到 `hasEraseSaved(data)`（既有调用方与单测不受影响）。
+   */
+  feed(data: string, done: () => void, erased?: boolean): void;
   /** 组件卸载：丢掉挂在队列里的批次和未上报的快照。 */
   dispose(): void;
 }
@@ -278,8 +286,11 @@ export function createEraseCapture(deps: EraseCaptureDeps): EraseCapture {
   let inflight = 0;
   let lastSnapAt = 0;
   let disposed = false;
-  /** 因为队列非空而被推迟的批次（FIFO，正常最多一两条）。 */
-  const deferred: Array<{ data: string; done: () => void }> = [];
+  /**
+   * 因为队列非空而被推迟的批次（FIFO，正常最多一两条）。
+   * `erased` 必须跟着走：`data` 可能已被上游剥掉 3J，放行时再判就永远判不出来。
+   */
+  const deferred: Array<{ data: string; done: () => void; erased: boolean }> = [];
 
   const capture = () => {
     if (deps.enabled && !deps.enabled()) return;
@@ -303,24 +314,25 @@ export function createEraseCapture(deps: EraseCaptureDeps): EraseCapture {
   /** 队列空了就把挂住的批次放行。每一条放行前都重新判一次 3J。 */
   const flush = () => {
     while (!disposed && inflight === 0 && deferred.length > 0) {
-      const next = deferred.shift() as { data: string; done: () => void };
-      if ((!deps.enabled || deps.enabled()) && hasEraseSaved(next.data)) capture();
+      const next = deferred.shift() as { data: string; done: () => void; erased: boolean };
+      if ((!deps.enabled || deps.enabled()) && next.erased) capture();
       writeNow(next.data, next.done);
     }
   };
 
   return {
-    feed(data: string, done: () => void) {
+    feed(data: string, done: () => void, erased?: boolean) {
       if (disposed) return;
-      if ((!deps.enabled || deps.enabled()) && hasEraseSaved(data)) {
+      const hit = erased ?? hasEraseSaved(data);
+      if ((!deps.enabled || deps.enabled()) && hit) {
         if (inflight > 0 || deferred.length > 0) {
-          deferred.push({ data, done });
+          deferred.push({ data, done, erased: hit });
           return;
         }
         capture();
       } else if (deferred.length > 0) {
         // A pending erase batch must retain its place when demand disappears.
-        deferred.push({ data, done });
+        deferred.push({ data, done, erased: hit });
         return;
       }
       writeNow(data, done);

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { Terminal } from "@xterm/xterm";
 import { afterEach, expect, it, vi } from "vitest";
-import { attachTerminalScrollControls } from "./terminalScroll";
+import { attachTerminalScrollControls } from "./terminalScrollControls";
 import { copyTerminalSelection, extendTerminalSelection, rememberSelectionShape } from "./terminalSelection";
 
 vi.mock("../components/ui/toast", () => ({ toast: vi.fn() }));
@@ -42,34 +42,68 @@ it("键盘扩选保持起点，跳过宽字的后半格", () => {
   expect(select.mock.calls).toEqual([[1, 0, 2], [1, 0, 3]]);
 });
 
-it("备用屏只发送相对滚动，普通屏只有离开底部才提供回到最新", () => {
+it("TUI 档：接管时藏原生滑块、滚轮让胶囊出现、点胶囊发 Ctrl+End", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   const host = document.body.appendChild(document.createElement("div"));
   const element = host.appendChild(document.createElement("div"));
   element.classList.add("enable-mouse-events");
   const screen = element.appendChild(document.createElement("div"));
   screen.className = "xterm-screen";
-  const sent: number[] = [];
-  element.addEventListener("wheel", e => sent.push(e.deltaY));
   const active = { type: "alternate", viewportY: 0, baseY: 0 };
   let refresh = () => {};
-  const scrollToBottom = vi.fn(() => { active.viewportY = active.baseY; refresh(); });
   const input = vi.fn();
-  const term = { element, options: { scrollback: 1000 }, modes: { mouseTrackingMode: "vt200" }, onWriteParsed: () => ({ dispose() {} }), input, scrollToBottom, focus: vi.fn(), onScroll: () => ({ dispose() {} }),
+  const term = { element, rows: 24, options: { scrollback: 1000, theme: undefined }, modes: { mouseTrackingMode: "vt200" },
+    onWriteParsed: () => ({ dispose() {} }), onData: () => ({ dispose() {} }), input,
+    scrollToBottom: vi.fn(), focus: vi.fn(), onScroll: () => ({ dispose() {} }),
     buffer: { active, onBufferChange(cb: () => void) { refresh = cb; return { dispose() {} }; } },
   } as unknown as Terminal;
-  const off = attachTerminalScrollControls(term, host, { speed: () => 3 });
-  const buttons = host.querySelectorAll("button");
-  expect(buttons[2].hidden).toBe(true);
-  buttons[0].click();
-  expect(sent).toEqual([-1, -1, -1]);
-  expect(input).not.toHaveBeenCalled();
-  Object.assign(active, { type: "normal", viewportY: 5, baseY: 25 });
+  const off = attachTerminalScrollControls(term, host, { speed: () => 1 });
+  // 这一档原生滑块的位置是假的（viewportY 不动），必须藏掉并让自绘条接管。
+  expect(element.hasAttribute("data-tui-scrollbar-owned")).toBe(true);
+  const bar = host.querySelector(".tui-sb") as HTMLElement;
+  expect(bar.dataset.tuiScrollbar).toBe("");
+  const pill = host.querySelector("button") as HTMLButtonElement;
+  expect(pill.hidden).toBe(true); // 在底部：不打扰
+  // 真实滚轮上滚一格 → 位置离开底部 → 胶囊出现
+  host.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, deltaMode: 1, bubbles: true }));
+  expect(pill.hidden).toBe(false);
+  pill.click();
+  expect(input).toHaveBeenCalledExactlyOnceWith("\x1b[1;5F", false);
+  expect(pill.hidden).toBe(true);
+  // 再上滚一次 → 切缓冲 ⇒ 位置归底（新内容几乎必然在底部），胶囊收起
+  host.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, deltaMode: 1, bubbles: true }));
+  expect(pill.hidden).toBe(false);
   refresh();
-  expect(buttons[0].hidden).toBe(true);
-  expect(buttons[2].hidden).toBe(false);
-  buttons[2].click();
+  expect(pill.hidden).toBe(true);
+  off();
+  expect(host.querySelector("button")).toBeNull();
+  expect(host.querySelector(".tui-sb")).toBeNull();
+  expect(element.hasAttribute("data-tui-scrollbar-owned")).toBe(false);
+});
+
+it("本地档：不藏原生滑块，只有离开底部才提供回到最新", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const host = document.body.appendChild(document.createElement("div"));
+  const element = host.appendChild(document.createElement("div"));
+  const screen = element.appendChild(document.createElement("div"));
+  screen.className = "xterm-screen";
+  const active = { type: "normal", viewportY: 5, baseY: 25 };
+  let refresh = () => {};
+  const scrollToBottom = vi.fn(() => { active.viewportY = active.baseY; refresh(); });
+  const term = { element, rows: 24, options: { scrollback: 1000, theme: undefined }, modes: { mouseTrackingMode: "none" },
+    onWriteParsed: () => ({ dispose() {} }), onData: () => ({ dispose() {} }), input: vi.fn(),
+    scrollToBottom, focus: vi.fn(), onScroll: () => ({ dispose() {} }),
+    buffer: { active, onBufferChange(cb: () => void) { refresh = cb; return { dispose() {} }; } },
+  } as unknown as Terminal;
+  const off = attachTerminalScrollControls(term, host);
+  // 这一档 viewportY 是真实位置，原生滑块最准，不能动它。
+  expect(element.hasAttribute("data-tui-scrollbar-owned")).toBe(false);
+  expect((host.querySelector(".tui-sb") as HTMLElement).style.display).toBe("none");
+  const pill = host.querySelector("button") as HTMLButtonElement;
+  expect(pill.hidden).toBe(false);
+  pill.click();
   expect(scrollToBottom).toHaveBeenCalledOnce();
-  expect(buttons[2].hidden).toBe(true);
+  expect(pill.hidden).toBe(true);
   off();
   expect(host.querySelector("button")).toBeNull();
 });

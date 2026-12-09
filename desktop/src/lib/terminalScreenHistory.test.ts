@@ -310,3 +310,42 @@ it("卸载之后不再抢屏，也不再往里写", () => {
 it("擦除序列的字面值不能被改写", () => {
   expect(ERASE_SAVED).toBe("\u001b[3J");
 });
+
+/*
+ * `erased` 参数存在的唯一理由：上游（`terminalEraseStrip`）已经把 `3J` 从字节里剥掉，
+ * 这里再从 `data` 里找就永远找不到。漏了它 ⇒ 手机「看历史」静默失效，且**不会报错**。
+ */
+it("🔴 上游剥掉 3J 后，靠 erased 参数仍能抢屏", () => {
+  const order: string[] = [];
+  const snapshot = vi.fn(() => {
+    order.push("snapshot");
+    return snap(3, "before");
+  });
+  const write = vi.fn((_data: string, done: () => void) => {
+    order.push("write");
+    done();
+  });
+  const capture = createEraseCapture({ snapshot, write, onSnap: () => order.push("snap") });
+
+  // 数据里已经没有 3J，只有上游给的标记。
+  capture.feed("redraw", () => {}, true);
+  expect(order).toEqual(["snapshot", "snap", "write"]);
+});
+
+it("🔴 挂起后放行：erased 跟着批次走，不因 data 已剥而丢失", () => {
+  /** 手工控制解析完成时机，模拟「上一批还没画上去」。 */
+  let pending: (() => void) | null = null;
+  const snapshot = vi.fn(() => snap(3, "x"));
+  const write = vi.fn((data: string, done: () => void) => {
+    if (data === "first") pending = done;
+    else done();
+  });
+  const capture = createEraseCapture({ snapshot, write, onSnap: () => {} });
+
+  capture.feed("first", () => {});
+  capture.feed("second", () => {}, true);
+  // 还没轮到它：这时快照会读到 first 之前的画面。
+  expect(snapshot).not.toHaveBeenCalled();
+  pending!();
+  expect(snapshot).toHaveBeenCalledTimes(1);
+});

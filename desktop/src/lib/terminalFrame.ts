@@ -15,6 +15,8 @@
  * - **宽字符**（CJK、emoji）只输出首格，`getWidth() === 0` 的续格跳过；文本本身是完整字符。
  */
 
+import { gridCells, mouseRowToken, type GridCell, type MouseSnapshot } from "./terminalTouch";
+
 /** span 里的属性位。 */
 export const FLAG_BOLD = 1;
 export const FLAG_DIM = 2;
@@ -252,6 +254,9 @@ export interface FrameUpdate {
   defaultFg: string;
   defaultBg: string;
   cursor: { x: number; y: number; visible: boolean };
+  mouse?: MouseSnapshot;
+  grid?: Record<number, GridCell[]>;
+  rowTokens?: Record<number, string>;
 }
 
 /** 采样需要的上一帧状态。跨调用保存，别每次重建。 */
@@ -262,6 +267,8 @@ export interface FrameState {
   /** 上一帧每一行的指纹，长度 = rows。 */
   prints: string[];
   cursor: { x: number; y: number; visible: boolean };
+  mouse?: MouseSnapshot;
+  rowTokens?: Record<number, string>;
 }
 
 export interface SampleInput {
@@ -273,6 +280,7 @@ export interface SampleInput {
   defaultFg: string;
   defaultBg: string;
   cursor: { x: number; y: number; visible: boolean };
+  mouse?: MouseSnapshot;
 }
 
 export interface SampleResult {
@@ -291,19 +299,26 @@ export interface SampleResult {
 export function sampleFrame(input: SampleInput, prev: FrameState | null): SampleResult {
   const palette = paletteOf(input.theme);
   const resized = !prev || prev.cols !== input.cols || prev.rows !== input.rows;
+  const contextChanged = JSON.stringify(prev?.mouse) !== JSON.stringify(input.mouse);
+  const full = resized || contextChanged;
   const seq = (prev?.seq ?? 0) + 1;
   const prints: string[] = [];
-  const lines: Record<number, Span[]> = {};
+  const lines: Record<number, Span[]> = {}, allLines: Record<number, Span[]> = {};
+  const grid: Record<number, GridCell[]> = {}, rowTokens: Record<number, string> = {};
   const changed: number[] = [];
 
   for (let y = 0; y < input.rows; y++) {
     const line = input.line(y);
     const spans = line ? lineSpans(line, input.cols, palette) : [];
-    const print = lineFingerprint(spans);
-    prints.push(print);
-    if (resized || prev?.prints[y] !== print) {
-      changed.push(y);
-      lines[y] = spans;
+    if (input.mouse?.supported) grid[y] = gridCells(line, input.cols);
+    const print = lineFingerprint(spans) + (input.mouse?.supported ? JSON.stringify(grid[y]) : "");
+    prints.push(print); allLines[y] = spans;
+    if (full || prev?.prints[y] !== print) { changed.push(y); lines[y] = spans; }
+  }
+  if (input.mouse?.supported) {
+    for (let y = 0; y < input.rows; y++) {
+      rowTokens[y] = mouseRowToken(prints, y);
+      if (prev?.rowTokens?.[y] !== rowTokens[y] && !changed.includes(y)) { changed.push(y); lines[y] = allLines[y]; }
     }
   }
 
@@ -319,25 +334,27 @@ export function sampleFrame(input: SampleInput, prev: FrameState | null): Sample
     rows: input.rows,
     prints,
     cursor: { ...input.cursor },
+    ...(input.mouse ? { mouse: input.mouse, rowTokens } : {}),
   };
 
   // 画面没变、光标也没动：不发。光标也要比——停在输入框里等下一次输入时，
   // 屏幕上什么都没有，但「光标在哪」正是用户想看的。
-  if (!resized && changed.length === 0 && !cursorMoved) {
+  if (!full && changed.length === 0 && !cursorMoved) {
     return { update: null, state };
   }
 
   return {
     update: {
       seq,
-      full: resized,
+      full,
       cols: input.cols,
       rows: input.rows,
-      changed: resized ? Array.from({ length: input.rows }, (_, i) => i) : changed,
+      changed: full ? Array.from({ length: input.rows }, (_, i) => i) : changed,
       lines,
       defaultFg: input.defaultFg,
       defaultBg: input.defaultBg,
       cursor: { ...input.cursor },
+      ...(input.mouse ? { mouse: input.mouse, grid: Object.fromEntries(changed.map(y => [y, grid[y] ?? []])), rowTokens: Object.fromEntries(changed.map(y => [y, rowTokens[y] ?? ""])) } : {}),
     },
     state,
   };

@@ -1,3 +1,4 @@
+import { sampleBurst } from "../lib/terminalFrameSink";
 import { useEffect, useRef } from "react";
 import { enqueueMobileWrite } from "../lib/mobileWriteQueue";
 import { getTerminal } from "../lib/terminalRegistry";
@@ -49,13 +50,15 @@ export function useMobileInput(
         return false;
       }
       try {
-        return await invoke<boolean>("mobile_execute", {
+        const accepted = await invoke<boolean>("mobile_execute", {
           kind: request.action === "insert" ? "insert" : "input",
           requestId: request.requestId,
           sshSessionId: resolution.sshSessionId,
           approvalId: null,
           ...(/[\r\n\t]/.test(request.text) ? { bracketedPaste: getTerminal(resolution.sshSessionId)?.modes.bracketedPasteMode === true } : {}),
         });
+        if (accepted) sampleBurst(resolution.sshSessionId, request.sessionId);
+        return accepted;
       } catch (error) {
         reply(
           request,

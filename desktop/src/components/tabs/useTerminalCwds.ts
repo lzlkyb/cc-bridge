@@ -4,6 +4,7 @@ import { useMobileApproval } from "../../hooks/useMobileApproval";
 import { useMobileBridgeSessions } from "../../hooks/useMobileBridgeSessions";
 import { useMobileInput } from "../../hooks/useMobileInput";
 import { useMobileKeys } from "../../hooks/useMobileKeys";
+import { useMobileMouse } from "../../hooks/useMobileMouse";
 import { useMobileTerminalFrame } from "../../hooks/useMobileTerminalFrame";
 import { useMobileWheel } from "../../hooks/useMobileWheel";
 import { useMobileDemand } from "../../hooks/useMobileDemand";
@@ -51,6 +52,7 @@ export function useTerminalCwds(
   useMobileInput(sessions, metaBySession);
   // 手机按下的键：只核对会话在不在，**不判程序状态**——Esc / Ctrl+C 的意义就是打断。
   useMobileKeys(sessions);
+  useMobileMouse(sessions);
   // 手机滑出来的滚轮：不写 PTY，在桌面的 xterm 上合成 WheelEvent（能不能滚由下游判）；
   // 「等人回答」的标签不转发，所以这里把状态表也传下去。
   useMobileWheel(sessions, metaBySession);

@@ -81,3 +81,39 @@ it("退出期间重新打开会取消旧卸载任务，减少动态效果时立�
   expect(host.querySelector('[data-testid="quick"]')).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it.each([false, true])("设置页隐藏入口与面板，返回工作区不自动重开，折叠=%s", async (collapsed) => {
+  await act(async () => { root.render(<MobileBridge collapsed={collapsed} />); });
+  await click("手机连接");
+  expect(h.hook).toHaveBeenLastCalledWith(true);
+  await act(async () => { root.render(<MobileBridge collapsed={collapsed} hidden />); });
+  expect(host.querySelector("button")).toBeNull();
+  expect(host.querySelector('[data-testid="quick"]')).toBeNull();
+  expect(h.hook).toHaveBeenLastCalledWith(false);
+  expect(h.state.setStatus).not.toHaveBeenCalled();
+  await act(async () => { root.render(<MobileBridge collapsed={collapsed} />); });
+  expect(host.querySelector('[aria-label="手机连接"]')).not.toBeNull();
+  expect(host.querySelector('[data-testid="quick"]')).toBeNull();
+  await click("手机连接");
+  expect(host.querySelector('[data-testid="quick"]')).not.toBeNull();
+});
+
+it("进入设置收起设备管理，取消旧退场计时器，返回后可正常扫码", async () => {
+  await click("手机连接");
+  await click("管理");
+  await act(async () => { root.render(<MobileBridge collapsed={false} hidden />); });
+  expect(host.querySelector('[data-testid="drawer"]')).toBeNull();
+  expect(h.hook).toHaveBeenLastCalledWith(false);
+  await act(async () => { root.render(<MobileBridge collapsed={false} />); });
+  expect(host.querySelector('[data-testid="drawer"]')).toBeNull();
+  await click("手机连接");
+  await click("关闭扫码");
+  const clearTimer = vi.spyOn(window, "clearTimeout");
+  await act(async () => { root.render(<MobileBridge collapsed={false} hidden />); });
+  expect(clearTimer).toHaveBeenCalled();
+  clearTimer.mockRestore();
+  await act(async () => { root.render(<MobileBridge collapsed={false} />); });
+  await click("手机连接");
+  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+  expect(host.querySelector('[data-testid="quick"]')?.getAttribute("data-closing")).toBe("false");
+});

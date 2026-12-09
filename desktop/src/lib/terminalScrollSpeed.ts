@@ -1,7 +1,8 @@
 /**
  * TUI 滚动速度的持久化（纯前端观感偏好，与 lib/terminalPreset.ts 同一套做法）。
  *
- * 语义：点击上翻或下翻时，向远端应用发送的滚轮步数。localStorage 不进备份——偏好丢失回到默认，可接受。
+ * 语义：全屏程序里一格滚轮滚动的行数（`CLAUDE_CODE_SCROLL_SPEED`），同时决定滚动条
+ * 拖动/点轨道的步长。localStorage 不进备份——偏好丢失回到默认，可接受。
  */
 const SPEED_KEY = "cc-bridge.tui-scroll-speed";
 const SPEEDS = [1, 3, 5] as const;

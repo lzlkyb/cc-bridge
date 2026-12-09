@@ -1,3 +1,4 @@
+import { sampleBurst } from "../lib/terminalFrameSink";
 import { useEffect, useRef } from "react";
 import { getTerminal } from "../lib/terminalRegistry";
 import { enqueueMobileWrite } from "../lib/mobileWriteQueue";
@@ -45,13 +46,15 @@ export function useMobileKeys(sessions: SshSessionRef[]) {
         return false;
       }
       try {
-        return await invoke<boolean>("mobile_execute", {
+        const accepted = await invoke<boolean>("mobile_execute", {
           kind: "key",
           requestId: request.requestId,
           sshSessionId: resolution.sshSessionId,
           approvalId: null,
           ...(getTerminal(resolution.sshSessionId)?.modes.applicationCursorKeysMode ? { applicationCursorKeys: true } : {}),
         });
+        if (accepted) sampleBurst(resolution.sshSessionId, request.sessionId);
+        return accepted;
       } catch (error) {
         reply(
           request.requestId,

@@ -1,6 +1,8 @@
 import { invoke } from "./tauri";
 import { getTerminal } from "./terminalRegistry";
 import { sampleFrame, type FrameState, type FrameUpdate } from "./terminalFrame";
+import { noteForwardedWithoutChange } from "./wheelDiag";
+import { terminalMouseSnapshot } from "./terminalTouch";
 
 /**
  * 「屏幕镜像」的采样出口：把 xterm 的一屏折成帧，报给 Rust 侧的帧缓存（手机来取）。
@@ -47,7 +49,15 @@ let reports: Promise<unknown> = Promise.resolve();
 let revision = 0;
 let retained: ReadonlySet<string> | null = null;
 let burstReporting = false;
-const pendingBursts = new Map<string, string>();
+/** 一次补采的「有没有采到新东西」跟踪器。只在诊断里用，不进上报内容。 */
+interface BurstTracker {
+  produced: boolean;
+}
+
+/** 每个会话在途补采的跟踪器；`cancelBurst` 与最后一拍都会清。 */
+const burstTrackers = new Map<string, BurstTracker>();
+/** 待补采的会话 → 重放要用的上下文（`tabId` + 是否最后一拍 + 跟踪器）。 */
+const pendingBursts = new Map<string, { tabId: string; isLast: boolean; tracker?: BurstTracker }>();
 
 /** 一条待上报的帧。`id` 是手机会话 id（= 标签的 `tabId`），不是 SSH `sessionId`。 */
 export interface FramePayload {
@@ -72,12 +82,13 @@ function invalidate(sessionId: string): void {
  *
  * 无论有没有变化都会保存基线——不保存的话下一次会把整屏都算成「变了」。
  */
-export function sampleSession(sessionId: string): FrameUpdate | null {
+export function sampleSession(sessionId: string, inspectOnly = false): FrameUpdate | null {
   if (retained && !retained.has(sessionId)) return null;
   const term = getTerminal(sessionId);
   if (!term) return null;
 
   if (term.modes.synchronizedOutputMode) {
+    if (inspectOnly) return null;
     const skipped = (skips.get(sessionId) ?? 0) + 1;
     if (skipped <= MAX_SYNC_SKIPS) {
       skips.set(sessionId, skipped);
@@ -98,9 +109,11 @@ export function sampleSession(sessionId: string): FrameUpdate | null {
       defaultBg: term.options.theme?.background ?? "#000000",
       // 光标可见性读不到（`\x1b[?25l` 只在渲染器内部生效），先恒为真。
       cursor: { x: buffer.cursorX, y: buffer.cursorY, visible: true },
+      mouse: terminalMouseSnapshot(term),
     },
-    states.get(sessionId) ?? null
+    inspectOnly ? null : states.get(sessionId) ?? null
   );
+  if (inspectOnly) return sampled.update;
   states.set(sessionId, sampled.state);
   if (sampled.update) sampledBy.set(sampled.update, { sessionId, generation: generations.get(sessionId) ?? 0 });
   return sampled.update;
@@ -176,21 +189,42 @@ export function reportFrames(
 export function sampleBurst(sessionId: string, tabId: string): void {
   cancelBurst(sessionId);
   if (retained && !retained.has(sessionId)) return;
+  // 记这一批补采到底有没有采到新东西。**两次都没采到**正是手机收到 `unchanged`
+  // 然后把手势预测的位移弹回去的成因（见 `lib/wheelDiag.ts`），只有这里知道。
+  const tracker: BurstTracker = { produced: false };
+  burstTrackers.set(sessionId, tracker);
   bursts.set(
     sessionId,
-    WHEEL_BURST_MS.map((ms) => setTimeout(() => sendBurst(sessionId, tabId), ms))
+    WHEEL_BURST_MS.map((ms, index) =>
+      setTimeout(
+        () => sendBurst(sessionId, tabId, index === WHEEL_BURST_MS.length - 1, tracker),
+        ms,
+      ),
+    ),
   );
 }
 
-function sendBurst(sessionId: string, tabId: string): void {
+function sendBurst(
+  sessionId: string,
+  tabId: string,
+  isLast = false,
+  tracker?: BurstTracker,
+): void {
   if (retained && !retained.has(sessionId)) return;
   if (burstReporting) {
     // 慢 IPC 时每个会话只记一次待补采，发送前再读最新屏幕。
-    pendingBursts.set(sessionId, tabId);
+    // 上下文要一起存：否则重放时丢掉 `isLast` / `tracker`，「转发后无新帧」就永远漏记。
+    pendingBursts.set(sessionId, { tabId, isLast, tracker });
     return;
   }
   const update = sampleSession(sessionId);
-  if (!update) return;
+  if (!update) {
+    // 最后一次采样仍没有变化 ⇒ 补采窗口内桌面端确实没画出新内容。
+    if (isLast && tracker && !tracker.produced) noteForwardedWithoutChange();
+    if (isLast) burstTrackers.delete(sessionId);
+    return;
+  }
+  if (tracker) tracker.produced = true;
   const started = revision;
   burstReporting = true;
   void reportFrames([{ id: tabId, sshSessionId: sessionId, update }])
@@ -200,13 +234,14 @@ function sendBurst(sessionId: string, tabId: string): void {
       burstReporting = false;
       const pending = [...pendingBursts];
       pendingBursts.clear();
-      for (const [id, tab] of pending) sendBurst(id, tab);
+      for (const [id, ctx] of pending) sendBurst(id, ctx.tabId, ctx.isLast, ctx.tracker);
     });
 }
 
 /** 取消一个会话在途的补采（标签关掉、重连换 sessionId 时用）。 */
 export function cancelBurst(sessionId: string): void {
   const timers = bursts.get(sessionId);
+  burstTrackers.delete(sessionId);
   if (!timers) return;
   for (const timer of timers) clearTimeout(timer);
   bursts.delete(sessionId);
@@ -235,6 +270,7 @@ export function clearFrameSink(): void {
   retained = null;
   burstReporting = false;
   pendingBursts.clear();
+  burstTrackers.clear();
   for (const sessionId of [...bursts.keys()]) cancelBurst(sessionId);
   states.clear();
   skips.clear();

@@ -264,7 +264,7 @@ describe("手机页纯逻辑 core.js", () => {
         tone: "neutral",
         text: "连接已断开"
       });
-      expect(CCB.sessionState(session({}))).toEqual({ tone: "neutral", text: "Claude Code 未上报状态" });
+      expect(CCB.sessionState(session({}))).toEqual({ tone: "neutral", text: "程序状态未知" });
       expect(
         CCB.sessionState(session({ agent: { state: "blocked", kind: "permission" } }))
       ).toEqual({ tone: "warn", text: "等你确认权限" });
@@ -444,9 +444,11 @@ describe("手机页纯逻辑 core.js", () => {
         "internal",
         "invalid",
         "invalid-query",
+        "invalid-target",
         "keys-busy",
         "lan-offline",
         "misdirected",
+        "mouse-busy",
         "no-lan-address",
         "no-token",
         "not-found",

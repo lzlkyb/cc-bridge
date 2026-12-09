@@ -26,7 +26,7 @@ export function TerminalInteractionSettings({ status, onSaved = noop }: { status
       checked={status?.sshCopyOnSelectEnabled ?? true} disabled={!status}
       pending={saveState.isPending("ssh-copy-on-select")} saved={saveState.isSaved("ssh-copy-on-select")} error={saveState.errorFor("ssh-copy-on-select")}
       onChange={value => { void saveState.save({ sshCopyOnSelectEnabled: value }, "ssh-copy-on-select"); }} />
-    <SettingsRow id="terminal-scroll-speed" label="TUI 滚动速度" sub="点击上翻或下翻时发送的滚动步数" last
+    <SettingsRow id="terminal-scroll-speed" label="TUI 滚动速度" sub="全屏程序里每格滚轮滚动的行数（也决定滚动条拖动步长）" last
       info="远端应用决定每一步实际移动多少。改动即时生效。"
       saved={feedback.isSaved("speed")} error={feedback.errorFor("speed")}
       control={<SettingsChoice label="TUI 滚动速度" value={String(speed)} options={TUI_SCROLL_SPEEDS.map(v => ({ value: String(v), label: `${v} 步` }))}

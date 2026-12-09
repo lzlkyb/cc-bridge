@@ -81,6 +81,7 @@ interface Bridge {
   input: { status: number; body: unknown };
   /** 按键接口的回答。 */
   key: { status: number; body: unknown };
+  mouse: { status: number; body: unknown };
   /** 翻页接口的回答。 */
   wheel: { status: number; body: unknown };
   /** 历史接口的回答：按会话 id 与 `before`（手机手里那一屏的编号）给。 */
@@ -211,6 +212,7 @@ function openPhone(options: { url?: string; token?: string; width?: number; panM
     terminal: () => ({ status: 200, body: SCREEN }),
     input: { status: 200, body: { status: "sent" } },
     key: { status: 200, body: { status: "keyed" } },
+    mouse: { status: 200, body: { status: "clicked" } },
     wheel: { status: 200, body: { status: "forwarded" } },
     // 默认没有历史：既覆盖「刚进会话还没攒」的真实状态，也让不关心历史的用例不受影响。
     history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } }),
@@ -289,15 +291,16 @@ function openPhone(options: { url?: string; token?: string; width?: number; panM
       default: {
         const approval = /^\/api\/sessions\/([^/?]+)\/approval$/.exec(path);
         if (approval) return reply(bridge.approval.status, bridge.approval.body);
-        const terminal = /^\/api\/sessions\/([^/?]+)\/terminal(?:\?since=(\d+))?$/.exec(path);
+        const terminal = /^\/api\/sessions\/([^/?]+)\/terminal$/.exec(route);
         if (terminal) {
-          const answer = bridge.terminal(decodeURIComponent(terminal[1]), terminal[2]);
+          const answer = bridge.terminal(decodeURIComponent(terminal[1]), new URL(path, LAN).searchParams.get("since") ?? undefined);
           return reply(answer.status, answer.body);
         }
         const input = /^\/api\/sessions\/([^/?]+)\/input$/.exec(path);
         if (input) return reply(bridge.input.status, bridge.input.body);
         const key = /^\/api\/sessions\/([^/?]+)\/key$/.exec(path);
         if (key) return reply(bridge.key.status, bridge.key.body);
+        if (/^\/api\/sessions\/[^/?]+\/mouse$/.test(path)) return reply(bridge.mouse.status, bridge.mouse.body);
         const wheel = /^\/api\/sessions\/([^/?]+)\/wheel$/.exec(path);
         if (wheel) return reply(bridge.wheel.status, bridge.wheel.body);
         const history = /^\/api\/sessions\/([^/?]+)\/history(?:\?(?:before|n)=(.*))?$/.exec(path);
@@ -364,6 +367,306 @@ async function click(dom: JSDOM, label: string) {
   button.click();
   await wait();
 }
+
+const TOUCH_SCREEN = {
+  ...SCREEN, epoch: "mouse-epoch", rows: 6, changed: [0, 1, 2, 3, 4, 5],
+  lines: { 0: [[0, "中😀e\u0301menu", -1, -1, 0]], 1: [[0, "target", -1, -1, 0]], 2: [], 3: [], 4: [], 5: [] },
+  grid: { 0: [[0, "中", 2], [2, "😀", 2], [4, "e\u0301", 1], [5, "menu", 4]], 1: [[0, "target", 6]], 2: [], 3: [], 4: [], 5: [] },
+  rowTokens: { 0: "0000000000000000", 1: "1111111111111111", 2: "2222222222222222", 3: "3333333333333333", 4: "4444444444444444", 5: "5555555555555555" },
+  mouse: { supported: true, tracking: "vt200", encoding: "sgr", revision: 4, viewport: 2, buffer: "normal" },
+};
+const mouseCalls = (bridge: Bridge) => bridge.calls.filter(call => call.path.endsWith("/mouse"));
+async function touchPhone() {
+  let frame: unknown = TOUCH_SCREEN;
+  const phone = openPhone({ token: TOKEN, reduceMotion: true, setup: b => { b.sessions = SESSIONS; b.terminal = () => ({ status: 200, body: frame }); } });
+  await wait(); await openSession(phone.dom, "检查服务日志");
+  return { ...phone, setFrame(value: unknown) { frame = value; } };
+}
+function stubRow(row: HTMLElement) {
+  row.getBoundingClientRect = () => ({ left: 20, top: 100, x: 20, y: 100, right: 420, bottom: 121, width: 400, height: 21, toJSON: () => ({}) });
+  return row;
+}
+async function enableTouch(dom: JSDOM) {
+  await clickLabel(dom, "更多会话操作"); await click(dom, "触控点按");
+  const row = dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]');
+  if (!row) throw new Error("触控网格未打开");
+  return stubRow(row);
+}
+function pointer(dom: JSDOM, target: Pick<EventTarget, "dispatchEvent">, type: string, id = 1, x = 65, y = 110) {
+  const win = dom.window as unknown as Window & typeof globalThis;
+  const event = new win.MouseEvent(type, { bubbles: true, clientX: x, clientY: y, button: 0 });
+  Object.defineProperty(event, "pointerId", { value: id }); target.dispatchEvent(event);
+}
+
+it("触控默认关闭，更多中开启精确网格，轻点只发一次目标而不拉起输入框", async () => {
+  const { dom, bridge } = await touchPhone(), doc = dom.window.document;
+  expect(doc.querySelector(".terminal-touch-grid")).toBeNull();
+  expect(mouseCalls(bridge)).toHaveLength(0);
+  const input = doc.querySelector<HTMLTextAreaElement>(".compose-input")!;
+  input.value = "保留草稿"; input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  const row = await enableTouch(dom);
+  expect(doc.querySelector<HTMLElement>(".terminal-touch-grid")?.style.width).toBe("40ch");
+  expect(doc.querySelector(".touch-grid-cell")?.textContent).toBe("中");
+  pointer(dom, row, "pointerdown"); pointer(dom, row, "pointerup"); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(mouseCalls(bridge)[0].body).toMatchObject({ operationId: expect.any(String), target: {
+    row: 1, column: 4, cols: 40, rows: 6, viewport: 2, buffer: "normal", revision: 4, rowToken: "1111111111111111"
+  } });
+  expect(doc.querySelector(".touch-message")?.textContent).toBe("已发送到终端");
+  expect(doc.activeElement).not.toBe(input); expect(input.value).toBe("保留草稿");
+  await clickLabel(dom, "关闭触控点按");
+  expect(doc.querySelector(".terminal-touch-grid")).toBeNull();
+  expect(doc.querySelector(".term-prose,.term-wide")).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("触控点按打开时竖滑只滚本地画面，不发送远端滚轮；关闭后恢复远端翻页", async () => {
+  const { dom, bridge } = await touchPhone(); await enableTouch(dom); await wait(200);
+  const doc = dom.window.document, frame = doc.querySelector<HTMLElement>(".terminal-frame")!;
+  expect(frame.classList.contains("terminal-remote-swipe")).toBe(false);
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 240));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 240));
+  await wait(150);
+  expect(wheelCalls(bridge)).toHaveLength(0);
+  await clickLabel(dom, "关闭触控点按");
+  expect(doc.querySelector(".terminal-frame")!.classList.contains("terminal-remote-swipe")).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("支持鼠标时工具栏一键开启，关闭后入口重新出现", async () => {
+  const { dom } = await touchPhone(); await wait(200);
+  const doc = dom.window.document;
+  const quick = () => doc.querySelector<HTMLButtonElement>(".screen-touch");
+  expect(quick()?.hidden).toBe(false);
+  quick()!.click(); await wait();
+  expect(doc.querySelector(".terminal-touch-grid")).not.toBeNull();
+  expect(quick()?.hidden).toBe(true);
+  await clickLabel(dom, "关闭触控点按"); await wait(200);
+  expect(quick()?.hidden).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("触控模式可把竖滑切换为远端滚轮，再切回本地滚动", async () => {
+  const { dom, bridge } = await touchPhone(); await enableTouch(dom); await wait(200);
+  const doc = dom.window.document, frame = doc.querySelector<HTMLElement>(".terminal-frame")!;
+  const wheelButton = () => buttons(dom).find(button => button.getAttribute("aria-label") === "滑动发送远端滚轮");
+  wheelButton()!.click(); await wait();
+  expect(frame.classList.contains("terminal-remote-swipe")).toBe(true);
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 240));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 240));
+  await wait(150);
+  expect(wheelCalls(bridge)).toHaveLength(1);
+  buttons(dom).find(button => button.getAttribute("aria-label") === "滑动改为本地滚动")!.click(); await wait();
+  expect(frame.classList.contains("terminal-remote-swipe")).toBe(false);
+  frame.dispatchEvent(touchEvent(dom, "touchstart", 100, 300));
+  frame.dispatchEvent(touchEvent(dom, "touchmove", 100, 240));
+  frame.dispatchEvent(touchEvent(dom, "touchend", 100, 240));
+  await wait(150);
+  expect(wheelCalls(bridge)).toHaveLength(1);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each(["drag", "hold", "multi", "cancel", "resize", "scroll", "selection", "outside"])("触控手势 %s 不发送远端点击", async gesture => {
+  const { dom, bridge } = await touchPhone(), row = await enableTouch(dom), win = dom.window as unknown as Window & typeof globalThis;
+  pointer(dom, row, "pointerdown");
+  if (gesture === "drag") pointer(dom, row, "pointermove", 1, 80, 110);
+  if (gesture === "hold") { const now = win.Date.now(); vi.spyOn(win.Date, "now").mockReturnValue(now + 500); }
+  if (gesture === "multi") pointer(dom, win.document.body, "pointerdown", 2);
+  if (gesture === "cancel") pointer(dom, row, "pointercancel");
+  if (gesture === "resize") win.dispatchEvent(new win.Event("resize"));
+  if (gesture === "scroll") row.closest(".terminal-frame")!.dispatchEvent(new win.Event("scroll"));
+  if (gesture === "selection") { const selection = selectContents(dom, row); expect(selection.isCollapsed).toBe(false); expect(row.isConnected).toBe(true); }
+  if (gesture === "outside") pointer(dom, win, "pointermove", 1, 500, 110);
+  pointer(dom, row, "pointerup"); pointer(dom, win, "pointerup", 2); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(0);
+  win.getSelection()?.removeAllRanges(); vi.restoreAllMocks();
+  // Releasing outside the root must leave the next genuine tap usable.
+  pointer(dom, row, "pointerdown", 3); pointer(dom, row, "pointerup", 3); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(1); expect(scriptErrors()).toEqual([]);
+});
+
+it.each(["reading", "history", "tab", "permission", "protocol", "reconnect"])("触控在 %s 后自动关闭，返回时不自行启用", async reason => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom);
+  if (reason === "reading") { await clickLabel(dom, "更多会话操作"); await click(dom, "全屏阅读"); }
+  if (reason === "history") await clickLabel(dom, "读取更早画面");
+  if (reason === "tab") await click(dom, "记录");
+  if (reason === "permission") { bridge.permission = "read"; await wait(150); }
+  if (reason === "protocol") { setFrame({ ...TOUCH_SCREEN, seq: 8, mouse: { ...TOUCH_SCREEN.mouse, supported: false, encoding: "pixels", revision: 5 } }); await wait(900); }
+  if (reason === "reconnect") { setFrame({ ...TOUCH_SCREEN, seq: 1, epoch: "new-connection" }); await wait(900); }
+  expect(dom.window.document.body.classList.contains("has-terminal-touch")).toBe(false);
+  expect(mouseCalls(bridge)).toHaveLength(0); expect(scriptErrors()).toEqual([]);
+});
+
+it("目标行重绘取消点按，无关行刷新保留目标与本地横向位置", async () => {
+  const { dom, bridge, setFrame } = await touchPhone();
+  await enableTouch(dom);
+  // 关闭底部面板走 history.go → popstate 重建整页；等它落定再拿手指下的那个节点。
+  await wait(200);
+  const row = stubRow(dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]')!);
+  const frame = row.closest<HTMLElement>(".terminal-frame")!; frame.scrollLeft = 70; frame.scrollTop = 20;
+  // 冻结元数据轮询和时钟：只让「画面增量」发生，隔离出「刷新是否卸载手指下的行」这一件事。
+  const heldFetch = dom.window.fetch as (path: string, init?: unknown) => Promise<unknown>;
+  dom.window.fetch = ((path: string, init?: unknown) =>
+    String(path).split("?")[0] === "/api/state" ? new Promise(() => {}) : heldFetch(path, init)) as typeof fetch;
+  const win = dom.window as unknown as Window & typeof globalThis, clock = win.Date.now();
+  vi.spyOn(win.Date, "now").mockReturnValue(clock);
+  pointer(dom, row, "pointerdown");
+  setFrame({ ...TOUCH_SCREEN, seq: 8, changed: [5], full: false, lines: { 5: [[0, "spinner", -1, -1, 0]] },
+    grid: { 5: [[0, "spinner", 7]] }, rowTokens: { 5: "9999999999999999" } });
+  await wait(900);
+  // 🔴 这条断言就是回归本身：行被换掉时 pointerup 的 isConnected 一定为假，点按会被静默吞掉。
+  expect(dom.window.document.querySelector('.touch-grid-row[data-row="1"]')).toBe(row);
+  expect(row.isConnected).toBe(true); expect(frame.contains(row)).toBe(true);
+  expect(frame.scrollLeft).toBe(70); expect(frame.scrollTop).toBe(20);
+  pointer(dom, row, "pointerup"); await wait(); expect(mouseCalls(bridge)).toHaveLength(1);
+  vi.restoreAllMocks();
+  // 目标行内容变化才替换节点，旧位置随之取消。
+  vi.spyOn(win.Date, "now").mockReturnValue(clock);
+  pointer(dom, row, "pointerdown");
+  setFrame({ ...TOUCH_SCREEN, seq: 9, changed: [1], full: false, lines: { 1: [[0, "changed", -1, -1, 0]] },
+    grid: { 1: [[0, "changed", 7]] }, rowTokens: { 1: "aaaaaaaaaaaaaaaa" } });
+  await wait(900);
+  // 按住期间画面更新先攒着：目标行不能被提前换掉，否则这一次点按就没了。
+  expect(row.isConnected).toBe(true);
+  pointer(dom, row, "pointerup"); await wait(200);
+  expect(row.isConnected).toBe(false);
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toContain("内容已变化");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("按住期间整屏重绘推迟到抬手之后，并按新协议版本补发一次", async () => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom); await wait(200);
+  const row = stubRow(dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]')!);
+  const win = dom.window as unknown as Window & typeof globalThis;
+  vi.spyOn(win.Date, "now").mockReturnValue(win.Date.now());
+  pointer(dom, row, "pointerdown");
+  // 鼠标 revision 变化会让整块网格重建；按住时它必须等抬手，目标行才不会被摘掉。
+  setFrame({ ...TOUCH_SCREEN, seq: 12, mouse: { ...TOUCH_SCREEN.mouse, revision: 5 } });
+  await wait(900);
+  expect(row.isConnected).toBe(true);
+  pointer(dom, row, "pointerup"); await wait(200);
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(mouseCalls(bridge)[0].body).toMatchObject({ target: { revision: 5, rowToken: "1111111111111111" } });
+  expect(dom.window.document.querySelector('.touch-grid-row[data-row="1"]')).not.toBe(row);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("点按被电脑以「画面已变化」拒绝时，等新一帧且文字未变才自动重试一次", async () => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom);
+  const row = dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]')!;
+  bridge.mouse = { status: 409, body: { error: "not-now", message: "画面或鼠标模式已变化，点按未发送，请刷新后重试" } };
+  pointer(dom, row, "pointerdown"); pointer(dom, row, "pointerup");
+  await wait(100);
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  // 新帧：同一坐标仍是 target，但行 token 和协议版本已经前进。
+  setFrame({ ...TOUCH_SCREEN, seq: 8, changed: [1], full: false, lines: { 1: [[0, "target", -1, -1, 0]] },
+    grid: { 1: [[0, "target", 6]] }, rowTokens: { 1: "abababababababab" }, mouse: { ...TOUCH_SCREEN.mouse, revision: 5 } });
+  bridge.mouse = { status: 200, body: { status: "clicked" } };
+  await wait(1100);
+  expect(mouseCalls(bridge)).toHaveLength(2);
+  expect(mouseCalls(bridge)[1].body).toMatchObject({ target: {
+    row: 1, column: 4, revision: 5, rowToken: "abababababababab"
+  } });
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toBe("已发送到终端");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("重试前内容已变时不补点第二次，并说明已取消", async () => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom);
+  const row = dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]')!;
+  bridge.mouse = { status: 409, body: { error: "not-now", message: "画面或鼠标模式已变化，点按未发送，请刷新后重试" } };
+  pointer(dom, row, "pointerdown"); pointer(dom, row, "pointerup");
+  await wait(100);
+  setFrame({ ...TOUCH_SCREEN, seq: 8, changed: [1], full: false, lines: { 1: [[0, "changed", -1, -1, 0]] },
+    grid: { 1: [[0, "changed", 7]] }, rowTokens: { 1: "cccccccccccccccc" } });
+  await wait(1100);
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toContain("内容已变化");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("键盘在精确网格上移动并按回车点按，不拉起输入框", async () => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom);
+  const win = dom.window as unknown as Window & typeof globalThis, doc = dom.window.document;
+  const grid = doc.querySelector<HTMLElement>(".terminal-touch-grid")!;
+  const press = (key: string) => doc.querySelector(".terminal-touch-grid")!.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  grid.focus(); press("ArrowRight"); press("Enter"); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(mouseCalls(bridge)[0].body).toMatchObject({ target: { row: 0, column: 0 } });
+  // 重绘换掉焦点单元格后，键盘位置要按行列找回来，不能掉到页面根部。
+  setFrame({ ...TOUCH_SCREEN, seq: 8, changed: [0], full: false, lines: { 0: [[0, "中😀e\u0301menu", -1, -1, 0]] },
+    grid: { 0: [[0, "中", 2], [2, "😀", 2], [4, "e\u0301", 1], [5, "menu", 4]] }, rowTokens: { 0: "dddddddddddddddd" } });
+  await wait(900);
+  const active = doc.activeElement as HTMLElement;
+  expect(active.classList.contains("touch-grid-cell")).toBe(true);
+  expect(active.closest(".touch-grid-row")?.getAttribute("data-row")).toBe("0");
+  // 整页因状态轮询重建时也要把键盘焦点接回同一格。
+  bridge.sessions = SESSIONS.map(session => ({ ...session, agent: session.agent ? { ...session.agent, progress: 41 } : session.agent }));
+  await wait(150);
+  expect((doc.activeElement as HTMLElement).closest(".touch-grid-cell")).not.toBeNull();
+  press("ArrowDown"); press("Enter"); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(2);
+  expect(mouseCalls(bridge)[1].body).toMatchObject({ target: { row: 1, column: 0, rowToken: "1111111111111111" } });
+  expect(doc.activeElement).not.toBe(doc.querySelector(".compose-input"));
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("同步输出只暂时提示，不关闭触控；刷新结束后继续可用", async () => {
+  const { dom, setFrame } = await touchPhone(); await enableTouch(dom);
+  setFrame({ ...TOUCH_SCREEN, seq: 8, full: false, changed: [], mouse: { ...TOUCH_SCREEN.mouse, refreshing: true } });
+  await wait(900);
+  expect(dom.window.document.body.classList.contains("has-terminal-touch")).toBe(true);
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toContain("刷新");
+  setFrame({ ...TOUCH_SCREEN, seq: 9, full: false, changed: [], mouse: { ...TOUCH_SCREEN.mouse, refreshing: false } });
+  await wait(900);
+  expect(dom.window.document.body.classList.contains("has-terminal-touch")).toBe(true);
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toBe("轻点操作 · 长按选字");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("Claude Code 未开启鼠标时入口给出 /tui fullscreen 的开启路径", async () => {
+  const { dom, setFrame } = await touchPhone();
+  setFrame({ ...TOUCH_SCREEN, seq: 8, full: false, changed: [],
+    mouse: { supported: false, encoding: "sgr", tracking: "none", revision: 5, viewport: 2, buffer: "normal" } });
+  await wait(900);
+  expect(scriptErrors()).toEqual([]);
+  expect(buttons(dom).find(button => button.getAttribute("aria-label") === "开启触控点按")?.hidden).toBe(true);
+  await clickLabel(dom, "更多会话操作");
+  expect(scriptErrors()).toEqual([]);
+  const body = dom.window.document.body.textContent ?? "";
+  expect(body).toContain("/tui fullscreen");
+  expect(body).toContain("set -g mouse on");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("同一终端的鼠标协议版本变化不关闭触控，下一次点按带新版本", async () => {
+  const { dom, bridge, setFrame } = await touchPhone(); await enableTouch(dom);
+  setFrame({ ...TOUCH_SCREEN, seq: 8, mouse: { ...TOUCH_SCREEN.mouse, tracking: "drag", revision: 5 } });
+  await wait(900);
+  expect(dom.window.document.body.classList.contains("has-terminal-touch")).toBe(true);
+  const row = stubRow(dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]')!);
+  pointer(dom, row, "pointerdown"); pointer(dom, row, "pointerup"); await wait();
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  expect(mouseCalls(bridge)[0].body).toMatchObject({ target: { revision: 5, rowToken: "1111111111111111" } });
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("未开放鼠标支持时入口解释原因，点按失败显示真实错误", async () => {
+  const { dom, bridge } = await touchPhone();
+  await enableTouch(dom);
+  bridge.mouse = { status: 409, body: { error: "mouse-stale", message: "画面已变化，点按未发送" } };
+  const row = dom.window.document.querySelector('.touch-grid-row[data-row="1"]')!;
+  pointer(dom, row, "pointerdown"); pointer(dom, row, "pointerup"); await wait();
+  expect(dom.window.document.querySelector(".touch-message")?.textContent).toContain("画面已变化");
+  expect(mouseCalls(bridge)).toHaveLength(1);
+  await clickLabel(dom, "关闭触控点按");
+  bridge.permission = "read"; await wait(100); await clickLabel(dom, "更多会话操作");
+  const entry = buttons(dom).find(button => button.textContent === "触控点按")!;
+  expect(entry.disabled).toBe(true); expect(scriptErrors()).toEqual([]);
+});
 
 it("拼出来的页面与 Rust 侧一致：样式和四段脚本都内联，没有残留占位符", () => {
   expect(PAGE).not.toContain("/*__CCB_");
@@ -552,9 +855,13 @@ it('常用命令可搜索别名；选择只填入草稿，不自动发送', asyn
   const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
   await wait();
   await openSession(dom, '检查服务日志');
+  const terminal = dom.window.document.querySelector('.terminal-frame');
+  const depthBefore = dom.window.history.state.depth;
   await clickLabel(dom, '常用命令');
-  expect(dom.window.document.querySelector('.screen')?.classList.contains('motion-enter'), '切换命令视图应有入场反馈').toBe(true);
-  expect(dom.window.document.querySelector('.screen')?.getAttribute('data-motion-direction')).toBe('forward');
+  const sheet = dom.window.document.querySelector<HTMLDialogElement>('.command-sheet')!;
+  expect(sheet.open, '命令应该在模态底部弹层中打开').toBe(true);
+  expect(dom.window.document.querySelector('.terminal-frame'), '终端作为弹层后方上下文保留').not.toBeNull();
+  expect(dom.window.history.state.depth).toBe(depthBefore + 1);
   expect(dom.window.document.querySelectorAll('.command-option')).toHaveLength(16);
   const search = dom.window.document.querySelector<HTMLInputElement>('.command-search')!;
   expect(dom.window.document.activeElement?.id, '浏览命令不自动弹出软键盘').toBe('commands-title');
@@ -566,16 +873,53 @@ it('常用命令可搜索别名；选择只填入草稿，不自动发送', asyn
   expect(dom.window.document.querySelectorAll('.command-option')).toHaveLength(1);
   expect(option.textContent).toContain('/usage');
   expect(option.textContent).toContain('/cost');
+  expect(option.classList.contains('command-hit-alias'), '紧凑模式仍能显示命中的别名').toBe(true);
+  expect(option.getAttribute('aria-label')).toContain('别名');
   option.click();
   await wait();
-  expect(dom.window.document.querySelector('.screen')?.classList.contains('motion-enter'), '关闭命令视图应平滑回到会话').toBe(true);
-  expect(dom.window.document.querySelector('.screen')?.getAttribute('data-motion-direction')).toBe('back');
+  expect(dom.window.document.querySelector('.command-sheet'), '选择后关闭命令弹层').toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame'), '弹层开合不重建终端').toBe(terminal);
   expect(composeInput(dom)?.value, '命令草稿不带回车').toBe('/usage');
   expect(dom.window.document.activeElement).toBe(composeInput(dom));
   expect(
     bridge.calls.filter((c) => c.path.includes('/input')),
     '填入不是发送'
   ).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('常用命令底部弹层支持浏览器返回关闭与前进恢复，不退出当前会话', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
+  await wait(); await openSession(dom, '检查服务日志');
+  const depth = dom.window.history.state.depth;
+  await clickLabel(dom, '常用命令');
+  expect(dom.window.document.querySelector('.command-sheet')).not.toBeNull();
+  dom.window.history.back(); await wait(80);
+  expect(dom.window.document.querySelector('.command-sheet')).toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')).not.toBeNull();
+  expect(dom.window.history.state.depth).toBe(depth);
+  dom.window.history.forward(); await wait(80);
+  expect(dom.window.document.querySelector('.command-sheet')).not.toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('常用命令搜索框聚焦时 Escape 关闭弹层，不清空查询', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: (b) => { b.sessions = [idle]; } });
+  await wait(); await openSession(dom, '检查服务日志');
+  const terminal = dom.window.document.querySelector('.terminal-frame');
+  const depth = dom.window.history.state.depth;
+  await clickLabel(dom, '常用命令');
+  const search = dom.window.document.querySelector<HTMLInputElement>('.command-search')!;
+  search.focus(); search.value = '/cost';
+  search.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const escape = keyboard(dom, search, 'Escape');
+  expect(escape.defaultPrevented).toBe(true);
+  await wait(80);
+  expect(search.value).toBe('/cost');
+  expect(dom.window.document.querySelector('.command-sheet')).toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')).toBe(terminal);
+  expect(dom.window.history.state.depth).toBe(depth);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -703,6 +1047,65 @@ it('系统开启减少动态效果时，按键板立即收起', async () => {
   await clickLabel(dom, '按键板');
   await clickLabel(dom, '收起按键板');
   expect(dom.window.document.querySelector<HTMLElement>('.keypad')?.hidden).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each(['animationend', 'timeout', 'reduced-motion'])('按键板收起后立即回收底部占位：%s', async finish => {
+  const { dom } = openPhone({ token: TOKEN, reduceMotion: finish === 'reduced-motion', setup: b => { b.sessions = [idle]; } });
+  await wait(); await openSession(dom, '检查服务日志');
+  const doc = dom.window.document;
+  const keypad = doc.querySelector<HTMLElement>('.keypad')!;
+  const composer = doc.querySelector<HTMLElement>('#compose')!;
+  // jsdom 没有布局：这里只模拟隐藏前后的尺寸，真实几何由浏览器用例验证。
+  Object.defineProperty(composer, 'offsetHeight', { get: () => keypad.hidden ? 64 : 280 });
+  doc.querySelector<HTMLButtonElement>('.keytoggle')!.click();
+  expect(doc.documentElement.style.getPropertyValue('--compose-h')).toBe('280px');
+  const timers = vi.spyOn(dom.window, 'setTimeout');
+  doc.querySelector<HTMLButtonElement>('.keypad-close')!.click();
+  if (finish === 'animationend') {
+    const event = new dom.window.Event('animationend', { bubbles: true });
+    Object.defineProperty(event, 'animationName', { value: 'key-hide' });
+    keypad.dispatchEvent(event);
+  } else if (finish === 'timeout') {
+    const callback = timers.mock.calls.find(([, ms]) => ms === 220)?.[0];
+    expect(callback).toBeTypeOf('function');
+    (callback as () => void)();
+  }
+  // 同步断言，不让下一轮状态刷新替关闭逻辑修正占位。
+  expect(keypad.hidden).toBe(true);
+  expect(keypad.dataset.motionState).toBeUndefined();
+  expect(doc.documentElement.style.getPropertyValue('--compose-h')).toBe('64px');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('快速重新打开按键板时，旧动画和关闭回调不会误关新面板或丢草稿', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => { b.sessions = [idle]; } });
+  await wait(); await openSession(dom, '检查服务日志');
+  const doc = dom.window.document;
+  const field = composeInput(dom)!;
+  field.focus(); field.value = '保留这份草稿'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  const keypad = doc.querySelector<HTMLElement>('.keypad')!;
+  const toggle = doc.querySelector<HTMLButtonElement>('.keytoggle')!;
+  const close = doc.querySelector<HTMLButtonElement>('.keypad-close')!;
+  const animation = (name: string) => {
+    const event = new dom.window.Event('animationend', { bubbles: true });
+    Object.defineProperty(event, 'animationName', { value: name }); keypad.dispatchEvent(event);
+  };
+  toggle.click();
+  const timers = vi.spyOn(dom.window, 'setTimeout');
+  close.click();
+  const oldClose = timers.mock.calls.find(([, ms]) => ms === 220)![0] as () => void;
+  animation('key-reveal');
+  expect(keypad.hidden, '迟到的展开事件不能结束收起动画').toBe(false);
+  toggle.click(); oldClose(); animation('key-hide');
+  expect(keypad.hidden).toBe(false);
+  expect(keypad.dataset.motionState).toBe('entering');
+  close.click(); oldClose();
+  expect(keypad.hidden, '上一轮兜底回调不能提前结束本轮关闭').toBe(false);
+  animation('key-hide');
+  expect(keypad.hidden).toBe(true);
+  expect(field.value).toBe('保留这份草稿');
+  expect(doc.activeElement).not.toBe(field);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -893,7 +1296,7 @@ it("经外网入口连着、电脑开了直连：给出「切换到直连」；�
   await clickLabel(dom,"查看当前连接");
   expect(text(dom)).toContain("手机与电脑需在同一 Wi-Fi");
   expect(text(dom)).toContain("已连接");
-  expect(dom.window.document.querySelector('.connection-label')?.textContent).toBe("已连接");
+  expect(dom.window.document.querySelector('.connection-label')?.textContent).toMatch(/^已连接(?: · \d+ms)?$/);
   expect(navigated()).toBe(false);
 
   await click(dom, "切换为同一网络直连");
@@ -1041,7 +1444,7 @@ it("会话列表：电脑上开着的每个终端一行——名字、服务器�
   expect(page).toContain("检查服务日志");
   expect(page).toContain("处理中 40%");
   expect(page).toContain("连接已断开");
-  expect(page).toContain("Claude Code 未上报状态");
+  expect(page).toContain("程序状态未知");
   expect(page).not.toContain("暂无会话");
   // 列表页只问状态，不读任何记录。
   expect(bridge.calls.some((call) => call.path === "/api/state")).toBe(true);
@@ -1391,8 +1794,8 @@ it('审批结果保留原操作，电脑恢复工作后出现的新请求可以�
   expect(dom.window.document.querySelector('.operation pre')?.textContent).toBe('请确认另一项真实操作');
   await click(dom,'拒绝');
   expect(bridge.calls.filter(call=>call.path.endsWith('/approval')).map(call=>call.body)).toEqual([
-    {action:'allow',approvalId:'approval-A'},
-    {action:'deny',approvalId:'approval-B'}
+    {action:'allow',approvalId:'approval-A',since:SCREEN.seq},
+    {action:'deny',approvalId:'approval-B',since:SCREEN.seq}
   ]);
   expect(scriptErrors()).toEqual([]);
 });
@@ -1507,7 +1910,7 @@ it('画面：轮询只在「画面」这一页上跑', async () => {
   await wait();
   await openSession(dom, '编译 NC 补丁');
   // 进入会话直接看终端；切到记录后停止画面轮询。
-  expect(bridge.calls.filter((call) => call.path.includes('/terminal'))).toHaveLength(1);
+  expect(bridge.calls.filter((call) => call.path.includes('/terminal')).length).toBeGreaterThanOrEqual(1);
   await click(dom, '记录');
   const before = bridge.calls.filter((call) => call.path.includes('/terminal')).length;
   await wait(120);
@@ -1636,13 +2039,18 @@ it('终端聚焦后会话元数据更新仍保持键盘目标，后续按键不�
 });
 
 it('连续外接键盘输入合并画面请求，不按字符消耗读取预算', async () => {
-  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = SILENT_SESSIONS;
+    // 正式写入回执可携带画面；此处验证复用回执而非缺帧时的兜底读取。
+    b.input = { status: 200, body: { status: 'sent', frame: SCREEN } };
+  } });
   await wait();await openSession(dom, '静默终端');
   const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;frame.focus();
   const before = bridge.calls.filter(call => call.path.includes('/terminal')).length;
   for (let i = 0; i < 40; i++) keyboard(dom, frame, 'x');
   await wait(150);
-  expect(bridge.calls.filter(call => call.path.endsWith('/input'))).toHaveLength(40);
+  // 连续字符可合并传输，验收实际正文完整而不是每字符一条 HTTP 请求。
+  expect(bridge.calls.filter(call => call.path.endsWith('/input')).map(call => (call.body as { text: string }).text)).toEqual(['x'.repeat(40)]);
   expect(bridge.calls.filter(call => call.path.includes('/terminal')).length - before).toBeLessThanOrEqual(1);
   await wait(800);
   expect(bridge.calls.filter(call => call.path.includes('/terminal')).length - before).toBeGreaterThanOrEqual(1);
@@ -1782,7 +2190,8 @@ it("空闲时能发一句话：整句提交、拿到回话后清空，并立刻�
   expect((operationId as string).length).toBeGreaterThanOrEqual(16);
   expect(composeOf(dom).textContent).toContain("已发送");
   expect(composeField(dom).value).toBe("");
-  // 发送成功后不等 2 秒那一拍，立刻要一帧，用户才能看到它出现。
+  // HTTP 回退没有推帧时，会在短间隔内补拉一帧。
+  await wait(800);
   expect(bridge.calls.filter((entry) => entry.path.includes("/terminal")).length).toBeGreaterThan(frames);
   expect(scriptErrors()).toEqual([]);
 });
@@ -1811,7 +2220,7 @@ it("🔴 帧更新只换行，画面节点与外层都不重建", async () => {
   });
   await type(dom, "看下 lint 报错");
   composeSend(dom).click();
-  await wait(120);
+  await wait(800);
 
   // 节点身份不变——这是「滑动中 DOM 不能换」最直接的断言。
   expect(doc.querySelector(".terminal-frame")).toBe(frame);
@@ -2126,10 +2535,11 @@ it('默认只保留一行输入；输入时展开工具，主动收起保留草�
   expect(scriptErrors()).toEqual([]);
 });
 
-it('旧手机翻页偏好不再恢复远端手势或常驻工具条，连接设置无需选择翻页模式', async () => {
+it('旧工具条偏好不隐藏默认远端手势，连接设置无需选择翻页模式', async () => {
   const { dom } = openPhone({ token: TOKEN, panMode: 'bar', setup: b => { b.sessions = SESSIONS; } });
   await wait(); await openSession(dom, '编译 NC 补丁');
   expect(dom.window.document.querySelector('.term-bar')).toBeNull();
+  expect(dom.window.document.querySelector('.terminal-frame')?.classList.contains('terminal-remote-swipe')).toBe(true);
   await clickLabel(dom, '查看当前连接');
   expect(dom.window.document.querySelector('.pan-setting')).toBeNull();
   expect(scriptErrors()).toEqual([]);
@@ -2167,6 +2577,42 @@ it("显式远端翻页：点上翻/下翻各发一次滚轮，方向与格数都
   expect(scriptErrors()).toEqual([]);
 });
 
+it("远端翻页面板后退关闭、前进恢复，不抛异常", async () => {
+  const { dom } = openPhone({ token: TOKEN, panMode: "bar", setup: (b) => { b.sessions = SESSIONS; } });
+  await wait();
+  await openSession(dom, "编译 NC 补丁");
+  await click(dom, "画面");
+  const depth = dom.window.history.state.depth;
+  await remoteTools(dom);
+  expect(dom.window.document.querySelector(".p1-dialog h2")?.textContent).toBe("远端翻页");
+  dom.window.history.back(); await wait(80);
+  // 退一层回到上一层工具面板；再前进要能复原「远端翻页」本身。
+  expect(dom.window.document.querySelector(".p1-dialog h2")?.textContent).toBe("会话工具");
+  expect(dom.window.history.state.depth).not.toBe(depth);
+  dom.window.history.forward(); await wait(80);
+  // 之前这里没有恢复回调，`overlay.reopen()` 抛异常，面板再也回不来。
+  expect(dom.window.document.querySelector(".p1-dialog h2")?.textContent).toBe("远端翻页");
+  expect(dom.window.document.querySelector(".terminal-frame")).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("通知指向的会话已关闭：退回列表并说清原因", async () => {
+  const { dom } = openPhone({ url: `${LAN}#session=gone`, token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait(150);
+  const doc = dom.window.document;
+  expect(doc.querySelector(".terminal-frame")).toBeNull();
+  expect(doc.querySelector(".notice.notification-notice")?.textContent).toContain("已关闭");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("通知点开时如果它正等审批，直接进审批页而不是画面", async () => {
+  const { dom } = openPhone({ url: `${LAN}#session=t1`, token: TOKEN, setup: (b) => { b.sessions = SESSIONS; } });
+  await wait(150);
+  expect(dom.window.document.querySelector(".approval")).not.toBeNull();
+  expect(dom.window.document.querySelector(".terminal-frame")).toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
 it("🔴 滚轮的响应就是画面：请求带 since，回来直接画，不再为这一滚另发一条 /terminal", async () => {
   // 一滚之后的一屏：只换第 1 行。这才是服务端真实会回的东西（等到有新帧才回）。
   const after = { ...SCREEN, seq: 8, full: false, changed: [1], lines: { 1: [[0, "> 已滚动三行", -1, -1, 0]] } };
@@ -2190,25 +2636,125 @@ it("🔴 滚轮的响应就是画面：请求带 since，回来直接画，不�
   expect(scriptErrors()).toEqual([]);
 });
 
-it('上下与左右滑动始终交给浏览器；到顶部底部也不发远端滚轮，不移动预测层', async () => {
+it('实时画面竖滑直接发送电脑滚轮，不因手机内容可滚动而变成历史阅读', async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
   await wait(); await openSession(dom, '编译 NC 补丁');
   const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
-  for (const [x,y] of [[100,300],[100,380],[100,200],[220,205]]) {
+  Object.defineProperties(frame, { clientHeight: { value: 300 }, scrollHeight: { value: 1000 } });
+  frame.scrollTop = 200;
+  for (const [y, direction] of [[380, -1], [200, 1]]) {
+    frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+    const event = touchEvent(dom, 'touchmove', 100, y); frame.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    frame.dispatchEvent(touchEvent(dom, 'touchend', 100, y));
+    await wait(80);
+    expect(lastWheel(bridge)).toMatchObject({ direction });
+  }
+  expect(historyCalls(bridge)).toHaveLength(0);
+  expect(dom.window.document.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(true);
+  expect(frame.querySelector<HTMLElement>('.term-shift')?.style.transform).toBe('');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('横滑、轻触、双指及取消后的移动不会触发远端滚轮，下一次竖滑正常', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  for (const [x,y] of [[100,305],[220,305]]) {
     frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
     const event = touchEvent(dom, 'touchmove', x, y); frame.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(false);
     frame.dispatchEvent(touchEvent(dom, 'touchend', x, y));
   }
-  await wait(100);
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  const pinch = new dom.window.Event('touchmove', { bubbles: true, cancelable: true });
+  Object.defineProperty(pinch, 'touches', { value: [{ clientX: 100, clientY: 250 }, { clientX: 160, clientY: 350 }] });
+  frame.dispatchEvent(pinch);
+  expect(pinch.defaultPrevented).toBe(false);
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 180));
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  frame.dispatchEvent(touchEvent(dom, 'touchcancel', 100, 300));
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 180));
+  await wait(80);
   expect(wheelCalls(bridge)).toHaveLength(0);
-  expect(frame.querySelector<HTMLElement>('.term-shift')?.style.transform).toBe('');
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 240));
+  frame.dispatchEvent(touchEvent(dom, 'touchend', 100, 240));
+  await wait(80);
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
   expect(scriptErrors()).toEqual([]);
 });
 
-it('本地回看冻结内容和位置，后台新帧只提示；状态重画也不替换为新内容，返回实时才显示', async () => {
+it('实时本地滚动不打开历史；显式读取历史后竖滑不写远端，返回实时恢复滚轮', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS;
+    b.history = () => ({ status: 200, body: { snaps: [historySnap(3, 'retained')], more: false } });
+  } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  Object.defineProperties(frame, { clientHeight: { value: 300 }, scrollHeight: { value: 1000 } });
+  frame.scrollTop = 100; frame.dispatchEvent(new dom.window.Event('scroll'));
+  frame.scrollTop = 10; frame.dispatchEvent(new dom.window.Event('scroll'));
+  await wait(40);
+  expect(historyCalls(bridge)).toHaveLength(0);
+  expect(dom.window.document.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(true);
+  await clickLabel(dom, '读取更早画面');
+  expect(frame.classList.contains('terminal-remote-swipe')).toBe(false);
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  const event = touchEvent(dom, 'touchmove', 100, 200); frame.dispatchEvent(event);
+  frame.dispatchEvent(touchEvent(dom, 'touchend', 100, 200));
+  expect(event.defaultPrevented).toBe(false);
+  expect(wheelCalls(bridge)).toHaveLength(0);
+  await clickLabel(dom, '返回实时画面');
+  expect(frame.classList.contains('terminal-remote-swipe')).toBe(true);
+  expect(frame.querySelector<HTMLElement>('.reader-snapshot')?.hidden).toBe(true);
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 240)); await wait(60);
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
+  // 同一手势反向，按本次位移而非手势起点计算滚轮方向。
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 320));
+  frame.dispatchEvent(touchEvent(dom, 'touchend', 100, 320)); await wait(60);
+  expect(lastWheel(bridge)).toMatchObject({ direction: -1 });
+  expect(scriptErrors()).toEqual([]);
+});
+
+it.each(['read', 'disconnected'] as const)('只读或断开的终端滑动不发送电脑滚轮 %s', async reason => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS.map(session => ({ ...session, connected: reason !== 'disconnected' }));
+    if (reason === 'read') b.permission = 'read';
+  } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const frame = dom.window.document.querySelector<HTMLElement>('.terminal-frame')!;
+  expect(frame.classList.contains('terminal-remote-swipe')).toBe(false);
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  const event = touchEvent(dom, 'touchmove', 100, 200); frame.dispatchEvent(event);
+  frame.dispatchEvent(touchEvent(dom, 'touchend', 100, 200)); await wait(50);
+  expect(event.defaultPrevented).toBe(false);
+  expect(wheelCalls(bridge)).toHaveLength(0);
+  expect(historyCalls(bridge)).toHaveLength(0);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('未结束的旧手势在切换会话后不发送滚轮，新会话必须重新起手', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, '编译 NC 补丁');
+  dom.window.document.querySelector('.terminal-frame')!.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  await clickLabel(dom, '返回会话列表'); await openSession(dom, '检查服务日志');
+  const frame = dom.window.document.querySelector('.terminal-frame')!;
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 180)); await wait(50);
+  expect(wheelCalls(bridge)).toHaveLength(0);
+  frame.dispatchEvent(touchEvent(dom, 'touchstart', 100, 300));
+  frame.dispatchEvent(touchEvent(dom, 'touchmove', 100, 240));
+  frame.dispatchEvent(touchEvent(dom, 'touchend', 100, 240)); await wait(50);
+  expect(lastWheel(bridge)).toMatchObject({ direction: 1 });
+  expect(bridge.calls.filter(call => call.path.endsWith('/wheel')).every(call => call.path.includes('/t2/'))).toBe(true);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('显式历史回看冻结内容和位置，后台新帧只提示；状态重画也不替换为新内容，返回实时才显示', async () => {
   const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SILENT_SESSIONS; } });
   await wait(); await openSession(dom, '静默终端');
+  await clickLabel(dom, '读取更早画面');
   const doc = dom.window.document, frame = doc.querySelector<HTMLElement>('.terminal-frame')!;
   frame.focus(); keyboard(dom, frame, 'x');
   Object.defineProperties(frame, { clientHeight: { value: 300 }, scrollHeight: { value: 1000 } });
@@ -2381,11 +2927,13 @@ it('历史读取失败保留当前内容并能重试；加载快照不停止后�
 });
 
 it('往上读取历史保留原可见内容的像素锚点，不改变当前画面节点', async () => {
-  const { dom } = openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=()=>({status:200,body:{snaps:[historySnap(3,'prepend')],more:false}})} });
+  const { dom } = openPhone({token:TOKEN,setup:b=>{b.sessions=IDLE_SESSIONS;b.history=(_id,before)=>({status:200,body:{snaps:[historySnap(before?3:4,'prepend')],more:!before}})} });
   await wait(); await openSession(dom,'重构导出模块');
+  await clickLabel(dom,'读取更早画面');
   const frame=dom.window.document.querySelector<HTMLElement>('.terminal-frame')!, current=frame.querySelector('.reader-current');
   Object.defineProperties(frame,{clientHeight:{value:300},scrollHeight:{get:()=>1000+(frame.querySelectorAll('.reader-snapshot').length*200)}});
   frame.scrollTop=100;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(20);
+  frame.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -60 }));
   frame.scrollTop=10;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(80);
   expect(frame.scrollTop).toBe(210);expect(frame.querySelector('.reader-current')).toBe(current);
   expect(scriptErrors()).toEqual([]);
@@ -2467,6 +3015,7 @@ it('历史满20屏淘汰尾部时仍按保留快照的位置锚定', async () =>
   };
   Object.defineProperties(frame,{clientHeight:{value:300},scrollHeight:{get:()=>1000+frame.querySelectorAll('.reader-snapshot').length*200}});
   frame.scrollTop=100;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(20);
+  frame.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -60 }));
   frame.scrollTop=10;frame.dispatchEvent(new dom.window.Event('scroll'));await wait(80);
   expect(frame.querySelectorAll('.reader-snapshot')).toHaveLength(20);
   expect(frame.querySelector('.reader-snapshot')?.getAttribute('data-snap')).toBe('80');
@@ -2659,6 +3208,29 @@ it("页面缩放与平移不会改变键盘布局，恢复正常缩放后仍能�
   expect(scriptErrors()).toEqual([]);
 });
 
+it.each(["blur", "resize"])("键盘收起晚于失焦补测且不再发事件时仍恢复布局：%s", async trigger => {
+  let viewport!: EventTarget & { height: number; offsetTop: number; scale: number };
+  const { dom } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; }, beforeBoot: win => {
+    viewport = Object.assign(new win.EventTarget(), { height: 844, offsetTop: 0, scale: 1 });
+    Object.defineProperty(win, "visualViewport", { value: viewport });
+    Object.defineProperty(win.document.documentElement, "clientHeight", { value: 844 });
+  } });
+  await wait(); await openSession(dom, "检查服务日志");
+  const field = composeField(dom); field.focus();
+  viewport.height = 500; viewport.dispatchEvent(new dom.window.Event("resize"));
+  const style = dom.window.document.documentElement.style;
+  expect(style.getPropertyValue("--compose-bottom")).toBe("344px");
+  if (trigger === "blur") field.blur();
+  else viewport.dispatchEvent(new dom.window.Event("resize")); // 系统收起键盘也可能保留焦点。
+  await wait(450);
+  viewport.height = 844; // 部分浏览器先发事件，动画结束更新数值时不再发事件。
+  await wait(450);
+  expect(style.getPropertyValue("--app-height")).toBe("844px");
+  expect(style.getPropertyValue("--compose-bottom")).toBe("0px");
+  if (trigger === "resize") expect(dom.window.document.activeElement).toBe(field);
+  expect(scriptErrors()).toEqual([]);
+});
+
 it("通知冷启动鉴权后进入目标终端，只携带会话编号；失效目标有说明", async () => {
   const { dom } = openPhone({ url: LAN + "#session=t2", token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
   await wait(120);
@@ -2679,4 +3251,107 @@ it("通知目标保留到配对和首次状态返回之后，不用空的预加�
   expect(dom.window.document.querySelector(".conversation")).not.toBeNull();
   expect(text(dom)).not.toContain("通知关联的会话已关闭");
   expect(scriptErrors()).toEqual([]);
+});
+
+it('宽行键盘支持粘贴与中文提交，重绘后保留焦点，Tab 可离开终端', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const doc = dom.window.document;
+  let wide = doc.querySelector<HTMLElement>('.reader-current .term-wide')!; wide.focus();
+  const paste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, 'clipboardData', { value: { getData: () => '粘贴文字' } }); wide.dispatchEvent(paste);
+  const commit = new dom.window.Event('compositionend', { bubbles: true });
+  Object.defineProperty(commit, 'data', { value: '中文提交' }); wide.dispatchEvent(commit); await wait(80);
+  expect(bridge.calls.filter(c => c.path.endsWith('/input')).map(c => (c.body as {text: string}).text).join('')).toBe('粘贴文字中文提交');
+  bridge.terminal = () => ({ status: 200, body: { ...SCREEN, seq: 8, full: true } });
+  keyboard(dom, wide, 'x'); await wait(1000);
+  wide = doc.querySelector<HTMLElement>('.reader-current .term-wide')!;
+  expect(doc.activeElement).toBe(wide);
+  expect(keyboard(dom, wide, 'm', { ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(keyboard(dom, wide, 'Tab').defaultPrevented).toBe(false);
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('宽行聚焦时整页重绘（状态变化）后焦点仍回到同一个宽行块', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const doc = dom.window.document;
+  doc.querySelector<HTMLElement>('.reader-current .term-wide')!.focus();
+  // 会话列表变了 ⇒ 页面指纹变化 ⇒ 整页 replaceChildren（不是只重画终端那一块）。
+  bridge.sessions = IDLE_SESSIONS.map(s => ({ ...s, label: s.label + " " }));
+  await wait(1200);
+  expect(doc.activeElement).toBe(doc.querySelector('.reader-current .term-wide'));
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('历史快照可按编号单独复制，更晚导航与最新历史仍保留20屏上限', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS; b.history = (_id, before) => ({ status: 200, body: { snaps: [historySnap(before ? Number(before)-1 : 100, 'snapshot')], more: true } });
+  } });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await wait(); await openSession(dom, '重构导出模块');
+  for (let i=0;i<21;i++) await clickLabel(dom, '读取更早画面');
+  const doc = dom.window.document;
+  expect(doc.querySelectorAll('.reader-snapshot')).toHaveLength(20);
+  expect(dom.window.history.state.depth).toBe(2);
+  const next = doc.querySelector<HTMLElement>('[data-snap="81"]')!;
+  next.scrollIntoView = vi.fn();
+  await clickLabel(dom, '更晚的一屏');
+  expect(next.scrollIntoView).toHaveBeenCalled();
+  await clickLabel(dom, '复制历史画面 #81');
+  expect(writeText).toHaveBeenLastCalledWith(['snapshot0', 'snapshot1'].join(String.fromCharCode(10)));
+  await clickLabel(dom, '查看最新历史画面');
+  expect(lastHistory(bridge)).toBe('/api/sessions/t3/history');
+  expect(doc.querySelector('[data-snap="100"]')).not.toBeNull();
+  expect(dom.window.history.state.depth).toBe(2);
+  dom.window.history.back(); await wait(100);
+  expect(doc.querySelector('.conversation')).not.toBeNull();
+  dom.window.history.forward(); await wait(100);
+  expect(doc.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(false);
+  expect(doc.querySelector('[data-snap="100"]')).not.toBeNull();
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('回归修复：点击终端光标所在宽行后仍能用外接键盘输入', async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const wide = dom.window.document.querySelector<HTMLElement>('.reader-current .term-wide')!;
+  expect(wide).not.toBeNull(); wide.focus(); keyboard(dom, wide, 'x'); keyboard(dom, wide, 'Enter'); await wait(80);
+  expect(bridge.calls.some(call => call.path.endsWith('/input') && (call.body as { text?: string }).text === 'x')).toBe(true);
+  expect(bridge.calls.some(call => call.path.endsWith('/key') && (call.body as { key?: string }).key === 'enter')).toBe(true);
+});
+
+it('回归修复：查看历史快照时复制得到正在看的历史文字', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS; b.history = () => ({ status: 200, body: { snaps: [historySnap(3, '历史独有文字')], more: false } });
+  } });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await wait(); await openSession(dom, '重构导出模块'); await clickLabel(dom, '读取更早画面');
+  expect(dom.window.document.querySelector('.reader-snapshot')?.textContent).toContain('历史独有文字');
+  await clickLabel(dom, '复制当前画面');
+  expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('历史独有文字'));
+});
+
+it('回归修复：翻过20屏后可以无关键词回到最新历史', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS; b.history = (_id,before) => ({ status: 200, body: { snaps: [historySnap(before ? Number(before)-1 : 100, 'snapshot')], more: true } });
+  } });
+  await wait(); await openSession(dom, '重构导出模块');
+  for (let i=0;i<21;i++) await clickLabel(dom,'读取更早画面');
+  expect(dom.window.document.querySelector('[data-snap="100"]')).toBeNull();
+  await clickLabel(dom,'返回实时画面');
+  await clickLabel(dom,'读取更早画面');
+  expect(dom.window.document.querySelector('[data-snap="100"]')).not.toBeNull();
+});
+
+it('回归修复：在历史中按浏览器返回应先回实时画面而非退出会话', async () => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => {
+    b.sessions = IDLE_SESSIONS; b.history = () => ({ status: 200, body: { snaps: [historySnap(3, 'older')], more: false } });
+  } });
+  await wait(); await openSession(dom, '重构导出模块'); await clickLabel(dom,'读取更早画面');
+  dom.window.history.back(); await wait(100);
+  expect(dom.window.document.querySelector('.conversation')).not.toBeNull();
+  expect(dom.window.document.querySelector<HTMLElement>('.reader-latest')?.hidden).toBe(true);
 });

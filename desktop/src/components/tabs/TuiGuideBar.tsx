@@ -147,7 +147,7 @@ export function TuiGuideBar({ flips, onSend, onDismiss, onCollapse }: Props) {
         <div className="overflow-hidden">
           <p className="px-2.5 pb-2.5 pl-11 text-[11.5px] leading-relaxed text-muted-foreground">
             本会话滚轮归属已切换 {flips} 次。Claude Code 在 fullscreen 与经典渲染器间切换时，滚轮的去处会跟着变——忽而在{" "}
-            <b>本地</b>、忽而在 <b>应用</b>，偶尔落在两边都不接的去处。全屏时可使用「上翻」和「下翻」。按住{" "}
+            <b>本地</b>、忽而在 <b>应用</b>，偶尔落在两边都不接的去处。滚轮交给应用时，右缘会出现一条可拖的滚动条。按住{" "}
             <b>Shift</b> 拖动可以选中当前画面的文字。
           </p>
         </div>

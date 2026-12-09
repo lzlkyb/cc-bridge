@@ -7,6 +7,13 @@ const DESKTOP = existsSync(new URL("../package.json", import.meta.url)) ? new UR
 const read = (path: string) => readFileSync(new URL(path, DESKTOP), "utf8");
 const CORE = read("src-tauri/mobile/web/core.js");
 const P1 = read("src-tauri/mobile/web/p1.js");
+// Standalone tools receive the same production sheet binder as app.js; do not duplicate its gestures.
+const APP = read("src-tauri/mobile/web/app.js");
+const SHEET_BINDER = / {2}function bindMobileSheet\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
+// The binder sizes the sheet from the same production helpers; inject them instead of faking layout rules.
+const SHEET_MODE = / {2}function sheetMode\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
+const APPLY_SHEET_MODE = / {2}function applySheetMode\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
+if (!SHEET_BINDER || !SHEET_MODE || !APPLY_SHEET_MODE) throw new Error("Production sheet binder was not found");
 const windows: JSDOM[] = [];
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const deferred = <T,>() => {
@@ -65,9 +72,14 @@ function phone(permission = "approve", connected = true) {
     node.append(...children); return node;
   }
   let operation = 0;
-  const env = { state, el, api: apiMock, operationId: () => "operation-" + ++operation, errorText: (error: Error) => error.message,
+  const icon = () => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("aria-hidden", "true"); return svg;
+  };
+  const env = { state, el, icon, api: apiMock, operationId: () => "operation-" + ++operation, errorText: (error: Error) => error.message,
     currentSession: () => session, render: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), disconnected: vi.fn(),
-    syncCompose: vi.fn(), measureCompose: vi.fn(), copy: vi.fn(), refreshSessions: vi.fn(async () => {}), fillPath: vi.fn() };
+    syncCompose: vi.fn(), measureCompose: vi.fn(), copy: vi.fn(), refreshSessions: vi.fn(async () => {}), fillPath: vi.fn(),
+    sheetInteractions: win.eval(SHEET_MODE + "\n" + APPLY_SHEET_MODE + "\n(" + SHEET_BINDER + ")") };
   win.eval(P1);
   const tool = win.CCBP1(env);
   const button = (label: string) => {
@@ -126,6 +138,47 @@ describe("P1 API transport", () => {
 });
 
 describe("P1 phone tools", () => {
+  it("groups tools with SVG icons and preserves action names and permission gates", async () => {
+    const p = phone("read", false); p.tool.menu();
+    expect(p.document.querySelector("dialog")?.classList.contains("p1-sheet")).toBe(true);
+    expect(Array.from(p.document.querySelectorAll(".p1-group"), node => node.textContent)).toEqual(["当前会话", "会话管理"]);
+    expect(p.button("查看文件").querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(p.button("查看文件").disabled).toBe(true);
+    expect(p.button("重命名会话").disabled).toBe(true);
+    expect(p.button("重新连接会话").disabled).toBe(true);
+    expect(p.button("关闭会话").disabled).toBe(true);
+    expect(p.errors).toEqual([]);
+  });
+  it("dismisses only a backdrop tap and restores the opener without executing an action", () => {
+    const p = phone(), opener = p.document.createElement("button");
+    p.document.body.appendChild(opener); opener.focus(); p.tool.menu();
+    const panel = p.document.querySelector("dialog")!;
+    panel.getBoundingClientRect = () => ({ left: 10, top: 200, right: 390, bottom: 844 } as DOMRect);
+    p.document.querySelector(".p1-body")!.dispatchEvent(new p.win.MouseEvent("click", { bubbles: true, clientX: 40, clientY: 240 }));
+    expect(panel.isConnected).toBe(true);
+    panel.dispatchEvent(new p.win.MouseEvent("click", { bubbles: true, clientX: 4, clientY: 100 }));
+    expect(panel.isConnected).toBe(false); expect(p.document.activeElement).toBe(opener);
+    expect(p.api.sessionAction).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
+  it("closes only after a downward header drag; canceled, short, body and tablet drags preserve the sheet", () => {
+    const p = phone(); Object.defineProperty(p.win, "innerWidth", { configurable: true, value: 390 });
+    p.tool.menu();
+    const drag = (selector: string, delta: number, end = "pointerup") => {
+      const target = p.document.querySelector(selector)!;
+      for (const [type, y] of [["pointerdown", 200], ["pointermove", 200 + delta], [end, 200 + delta]] as const) {
+        const event = new p.win.MouseEvent(type, { bubbles: true, clientY: y });
+        Object.defineProperty(event, "pointerId", { value: 1 }); target.dispatchEvent(event);
+      }
+    };
+    drag(".p1-body", 150); expect(p.document.querySelector("dialog")).not.toBeNull();
+    drag(".p1-header", 12); expect(p.document.querySelector("dialog")).not.toBeNull();
+    drag(".p1-grab", 150, "pointercancel"); expect(p.document.querySelector("dialog")).not.toBeNull();
+    Object.defineProperty(p.win, "innerWidth", { configurable: true, value: 820 });
+    drag(".p1-header", 150); expect(p.document.querySelector("dialog")).not.toBeNull();
+    Object.defineProperty(p.win, "innerWidth", { configurable: true, value: 390 });
+    drag(".p1-header", 150); expect(p.document.querySelector("dialog")).toBeNull();
+    expect(p.api.sessionAction).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
   it("disables stale file operations and uploads while changing directories", async () => {
     const p = phone(); await p.files();
     const pending = deferred<{ path: string; entries: Entry[]; truncated: boolean }>();

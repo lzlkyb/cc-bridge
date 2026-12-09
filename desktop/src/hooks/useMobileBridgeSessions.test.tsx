@@ -6,6 +6,7 @@ import type { SshConnection } from "../lib/types";
 import type { ProgramStatus } from "../lib/terminalProgramStatus";
 import type { TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
+import { forgetMobileStatus, observeMobileStatus } from "../lib/mobileExecutionState";
 import {
   REPORT_THROTTLE_MS,
   REPORT_RETRY_MAX_MS,
@@ -105,6 +106,45 @@ it("断开的标签照报，只是标成未连接；没有上报过状态的终�
   expect(out[0].agent).toBeNull();
 });
 
+it("手机快照使用 OSC 解析器的即时状态，不等待 React 标签元数据 effect", () => {
+  observeMobileStatus("s1", working);
+  expect(mobileSessionsOf([tab()], {}, {})[0].agent).toEqual(working);
+  forgetMobileStatus("s1");
+});
+
+it("OSC 状态变化不等 React 重渲染也会触发手机快照上报", async () => {
+  await render([[tab()], {}, {}]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(1);
+  expect(sent()[0][1]).toEqual({ sessions: [expect.objectContaining({ agent: null })] });
+
+  // 只改同步状态表；不重新 render Probe，也不改 metaBySession。
+  await act(async () => { observeMobileStatus("s1", working); });
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(2);
+  expect(sent()[1][1]).toEqual({
+    sessions: [expect.objectContaining({ agent: expect.objectContaining({ state: "working" }) })],
+  });
+  forgetMobileStatus("s1");
+});
+
+it("没有手机查看需求时不订阅状态；开始查看后首份快照读取最新值", async () => {
+  forgetMobileStatus("s1");
+  await render([[tab()], {}, {}, false]);
+  observeMobileStatus("s1", working);
+  await advance(60_000);
+  expect(sent()).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+
+  await render([[tab()], {}, {}, true]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(1);
+  expect(sent()[0][1]).toEqual({
+    sessions: [expect.objectContaining({ agent: expect.objectContaining({ state: "working" }) })],
+  });
+  forgetMobileStatus("s1");
+});
+
 it("同一台机器开两个终端时名字不重复", () => {
   const out = mobileSessionsOf(
     [tab(), tab({ tabId: "t2", sessionId: "s2" }), tab({ tabId: "t3", sessionId: "s3" })],
@@ -180,7 +220,7 @@ it("最多延迟 300 毫秒发一次；窗口内连着来的变化都并进那�
 });
 
 it("标题按 CC 转圈的节奏高频变，也不会把上报饿死", async () => {
-  // 🔴 回归用例（2026-12-06）：电脑上标签徽标一直是好的，手机永远停在「Claude Code 未上报状态」。
+  // 🔴 回归用例（2026-12-06）：电脑上标签徽标一直是好的，手机永远停在「程序状态未知」。
   // 原因是去抖被 100 毫秒的标题脉冲无限重置，一份都发不出去。
   // ⚠️ 标题必须每条都不同：固定 3 个转圈字符循环的话，300 毫秒窗口正好回到同一个值，
   //    「内容没变就不发」会挡住它——那考的是去重，不是饥饿。
@@ -217,6 +257,18 @@ it("对象换了引用但内容没变时不发", async () => {
   await render([[tab()], { s1: meta({ ...working }) }, { s1: "/srv/app" }]);
   await advance(60_000);
   expect(sent(), "一个字没变就不再打扰 Rust 侧").toHaveLength(1);
+});
+
+it("手机一直看着、内容一个字没变时，也不会隔一阵把同一份重发一遍", async () => {
+  // 🔴 回归守卫（2026-12-08）：这里原来挂着一个 10 秒心跳，一小时白花 360 次 IPC、360 条日志，
+  // 还把 Rust 的 `sessionRevision` 刷成「每 10 秒 +1」的假计数。它想治的窗口
+  // （invoke 回成功但没落库）在 Tauri 下不存在——命令体里的 `replace` 就是最后一步；
+  // 手机侧又是每轮拉全量，本来就自带对账。再加回来这条会红。
+  await render([[tab()], { s1: meta(working) }, {}, true]);
+  await advance(REPORT_THROTTLE_MS);
+  expect(sent()).toHaveLength(1);
+  await advance(5 * 60_000);
+  expect(sent(), "内容没变就不该再打扰 Rust 侧").toHaveLength(1);
 });
 
 it("内容变了才再发，发的是变化后的那份", async () => {

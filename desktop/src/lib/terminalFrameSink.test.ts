@@ -6,6 +6,7 @@ vi.mock("./tauri", () => ({ invoke: mocks.invoke }));
 
 import type { Terminal } from "@xterm/xterm";
 import { registerTerminal } from "./terminalRegistry";
+import { __resetWheelDiagForTests, noteWheelOutcome } from "./wheelDiag";
 import {
   clearFrameSink,
   MAX_SYNC_SKIPS,
@@ -96,6 +97,18 @@ afterEach(() => {
 });
 
 describe("sampleSession（采一屏）", () => {
+  it("点按前只读核验不消耗待上报增量，未完成同步重绘时拒绝核验", () => {
+    const { term, lines, raw } = fakeTerm(["before"]);
+    mount("s1", term);
+    sampleSession("s1");
+    lines[0] = "after";
+    expect(sampleSession("s1", true)?.lines[0][0][1]).toBe("after");
+    expect(sampleSession("s1")?.changed).toEqual([0]);
+    expect(sampleSession("s1")).toBeNull();
+    raw.modes.synchronizedOutputMode = true;
+    for (let i = 0; i < MAX_SYNC_SKIPS + 2; i++) expect(sampleSession("s1", true)).toBeNull();
+  });
+
   it("没有终端就什么都不报", () => {
     expect(sampleSession("missing")).toBeNull();
   });
@@ -157,6 +170,12 @@ describe("retainSessions（对账）", () => {
 });
 
 describe("sampleBurst（滚轮后补采）", () => {
+  /** 从 `mocks.invoke` 里挑出诊断上报，读它写下的窗口正文。 */
+  const diagMessages = () =>
+    mocks.invoke.mock.calls
+      .filter((call) => call[0] === "report_ui_diag")
+      .map((call) => String((call[1] as Record<string, unknown> | undefined)?.message ?? ""));
+
   it("🔴 80ms 就上报第一帧，不等 500ms 拍点；没有第二次变化就不再发", async () => {
     vi.useFakeTimers();
     mocks.invoke.mockResolvedValue(true);
@@ -218,6 +237,44 @@ describe("sampleBurst（滚轮后补采）", () => {
     await vi.advanceTimersByTimeAsync(320);
     expect(mocks.invoke).toHaveBeenCalledTimes(2);
     expect(mocks.invoke.mock.calls[1][1].frames[0].update.full).toBe(true);
+  });
+
+  it("🔴 两拍都没采到新内容 ⇒ 记「转发后无新帧」", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T12:00:00Z"));
+    __resetWheelDiagForTests();
+    mocks.invoke.mockResolvedValue(true);
+    // 第一拍会建立基线（必然有 update），要的是「两拍都没有新东西」：
+    // 先手工采一次，把基线坐实，再触发补采。
+    const { term } = fakeTerm(["a"]);
+    mount("s1", term);
+    sampleSession("s1");
+    mocks.invoke.mockClear();
+
+    sampleBurst("s1", "tab-1");
+    await vi.advanceTimersByTimeAsync(320);
+    // 画面一格没动 ⇒ 上游会收到 `unchanged`，手机把手势位移弹回去。
+    for (let i = 0; i < 20; i += 1) noteWheelOutcome("forwarded", 1);
+    const line = diagMessages().find((m) => m.includes("转发后无新帧"));
+    expect(line, "补采窗口内没有新帧时必须留下证据").toContain("转发后无新帧 1");
+  });
+
+  it("两拍里有一次采到新内容 ⇒ 不记「无新帧」", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T12:00:00Z"));
+    __resetWheelDiagForTests();
+    mocks.invoke.mockResolvedValue(true);
+    const { term, lines } = fakeTerm(["a"]);
+    mount("s1", term);
+    sampleSession("s1");
+    mocks.invoke.mockClear();
+
+    sampleBurst("s1", "tab-1");
+    lines[0] = "b";
+    await vi.advanceTimersByTimeAsync(320);
+    for (let i = 0; i < 20; i += 1) noteWheelOutcome("forwarded", 1);
+    const line = diagMessages().find((m) => m.includes("转发后无新帧"));
+    expect(line).toContain("转发后无新帧 0");
   });
 });
 
