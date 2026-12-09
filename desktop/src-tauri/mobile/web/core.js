@@ -46,6 +46,10 @@
   function createApi(opts) {
     var pendingReads = [];
     function call(method, path, body, needsAuth, binary, timeoutMs) {
+      if (method === "POST" && opts.transport) {
+        var live = opts.transport.request(path, body);
+        if (live) return live;
+      }
       var headers = { Accept: "application/json" };
       var init = { method: method, headers: headers, credentials: "omit", cache: "no-store" };
       if (body !== undefined) { headers["Content-Type"] = binary ? "application/octet-stream" : "application/json"; init.body = binary ? body : JSON.stringify(body); }
@@ -58,7 +62,7 @@
       var controller = typeof AbortController === "function" ? new AbortController() : null;
       if (controller) init.signal = controller.signal;
       return new Promise(function (resolve, reject) {
-        var settled = false;
+        var settled = false, started = Date.now();
         var cancel = function () { finish(apiError("aborted", 0, "页面已切换")); if (controller) controller.abort(); };
         var timer = setTimeout(function () {
           // A lost write acknowledgement is not proof that the terminal was untouched.
@@ -69,6 +73,9 @@
           if (settled) return;
           settled = true; clearTimeout(timer);
           var at = pendingReads.indexOf(cancel); if (at >= 0) pendingReads.splice(at, 1);
+          if (!error && read && (path === "/api/state" || path.indexOf("/api/state?") === 0 || /\/terminal(?:\?|$)/.test(path)) && opts.onTiming && (!needsAuth || headers.Authorization === "Bearer " + opts.getToken())) {
+            opts.onTiming(Math.max(1, Date.now() - started));
+          }
           if (error) reject(error); else resolve(value);
         }
         if (read) pendingReads.push(cancel);
@@ -140,11 +147,11 @@
        * 提交一次审批。`action` 是 `"allow"` / `"deny"`；电脑端核对「此刻真的在等你确认」
        * 之后才把键写进终端，最多等 3 秒。失败时错误码说明原因（见 errorText）。
        */
-      approve: function (id, action, approvalId) {
+      approve: function (id, action, approvalId, feedback) {
         return call(
           "POST",
           "/api/sessions/" + encodeURIComponent(id) + "/approval",
-          { action: action, approvalId: approvalId },
+          Object.assign({ action: action, approvalId: approvalId }, feedback || {}),
           true
         );
       },
@@ -182,8 +189,8 @@
       search: function (id, query) {
         return call("GET", "/api/sessions/" + encodeURIComponent(id) + "/search?q=" + encodeURIComponent(query), undefined, true);
       },
-      input: function (id, text, operationId, action) {
-        var body = { text: text, operationId: operationId };
+      input: function (id, text, operationId, action, feedback) {
+        var body = Object.assign({ text: text, operationId: operationId }, feedback || {});
         if (action === "insert") body.action = action;
         return call(
           "POST",
@@ -217,11 +224,15 @@
        * 与 `input` 的关键差别：**电脑端不判程序状态**。`working` 时按 Esc 就是打断它，
        * `blocked:question` 时方向键和数字就是答案。所以这个调用没有「先看能不能发」这一层。
        */
-      key: function (id, key, operationId) {
+      mouse: function (id, target, operationId, feedback) {
+        return call("POST", "/api/sessions/" + encodeURIComponent(id) + "/mouse",
+          Object.assign({ target: target, operationId: operationId }, feedback || {}), true);
+      },
+      key: function (id, key, operationId, repeat, feedback) {
         return call(
           "POST",
           "/api/sessions/" + encodeURIComponent(id) + "/key",
-          { key: key, operationId: operationId },
+          Object.assign({ key: key, operationId: operationId }, repeat > 1 ? { repeat: repeat } : {}, feedback || {}),
           true
         );
       }
@@ -235,7 +246,7 @@
   function sessionState(session) {
     if (!session.connected) return { tone: "neutral", text: "连接已断开" };
     var agent = session.agent;
-    if (!agent) return { tone: "neutral", text: "Claude Code 未上报状态" };
+    if (!agent) return { tone: "neutral", text: "程序状态未知" };
     switch (agent.state) {
       case "blocked":
         if (agent.kind === "permission") return { tone: "warn", text: "等你确认权限" };
@@ -299,7 +310,7 @@
       seq: 0, epoch: "", retiredEpochs: [], lastRequest: 0, needsFull: false,
       cols: 0,
       rows: 0,
-      lines: {},
+      lines: {}, grid: {}, rowTokens: {}, mouse: null,
       defaultFg: "",
       defaultBg: "",
       cursor: { x: 0, y: 0, visible: false },
@@ -331,9 +342,15 @@
     }
     if (reset && view.epoch) { view.retiredEpochs.push(view.epoch); if (view.retiredEpochs.length > 8) view.retiredEpochs.shift(); }
     var resized = view.rows !== frame.rows || view.cols !== frame.cols;
-    if (frame.full || resized) view.lines = {};
+    if (frame.full || resized) { view.lines = {}; view.grid = {}; view.rowTokens = {}; }
+    view.grid = view.grid || {}; view.rowTokens = view.rowTokens || {};
+    view.mouse = frame.mouse || null;
     var changed = frame.changed || [], lines = frame.lines || {};
-    for (var i = 0; i < changed.length; i++) view.lines[changed[i]] = lines[changed[i]] || [];
+    for (var i = 0; i < changed.length; i++) {
+      var y = changed[i]; view.lines[y] = lines[y] || [];
+      view.grid[y] = frame.grid && frame.grid[y] || [];
+      view.rowTokens[y] = frame.rowTokens && frame.rowTokens[y] || "";
+    }
     view.dirty = frame.full || resized ? null : changed.slice();
     view.seq = frame.seq || 0; view.epoch = epoch; view.needsFull = false;
     view.lastRequest = Math.max(view.lastRequest || 0, request || 0);
@@ -356,8 +373,9 @@
 
   /** Freeze the displayed frame separately from the live delta accumulator while reading back. */
   function copyTerminal(view) {
-    var copy = Object.assign({}, view, { lines: {}, cursor: Object.assign({}, view.cursor) });
+    var copy = Object.assign({}, view, { lines: {}, grid: {}, rowTokens: Object.assign({}, view.rowTokens), mouse: view.mouse && Object.assign({}, view.mouse), cursor: Object.assign({}, view.cursor) });
     Object.keys(view.lines).forEach(function (y) { copy.lines[y] = view.lines[y].map(function (span) { return span.slice(); }); });
+    Object.keys(view.grid || {}).forEach(function (y) { copy.grid[y] = view.grid[y].map(function (cell) { return cell.slice(); }); });
     return copy;
   }
 
@@ -507,6 +525,10 @@
         return "电脑端没有响应，请到电脑上处理。";
       case "busy":
         return "上一条还在处理，请稍后再试。";
+      case "invalid-target":
+        return "点按位置无效，请刷新终端画面后重试。";
+      case "mouse-busy":
+        return "点按太多，电脑端还没处理完，请稍后再试。";
       case "keys-busy":
         // 键不串行，只有「几百个键全悬着、电脑端一条都没回」才会走到这里。
         // 不能复用 busy 那句「上一条还在处理」——键根本没有「上一条」在等。
@@ -598,27 +620,182 @@
     return { hot: [], tone: "", notice: "" };
   }
 
+  /**
+   * 只有这些键可以「抢跑」（不等前一条的回执就发出去）。
+   *
+   * 判据是**它不会让远端执行任何东西**：只移动光标、翻页、做行编辑。反过来，Enter
+   * （含 shift/alt 变体）、数字选项、功能键、Ctrl 组合都可能让远端提交或执行，必须等
+   * 前一条写入的回执——否则前一条被拒（比如粘贴超过 4096 字节）之后紧接的 Enter 仍会
+   * 落进 PTY，执行的是终端里原有的半截命令，而用户看到的是「发送失败」。
+   */
+  var PIPELINE_KEYS = ["up", "down", "left", "right", "tab", "shift-tab",
+    "backspace", "delete", "home", "end", "page-up", "page-down"];
+
+  function isPipelinedKey(name) {
+    return PIPELINE_KEYS.indexOf(name) >= 0;
+  }
+
   /** A failed move cancels its queued Enter; an uncertain write needs explicit reconciliation. */
   function createWriteQueue() {
-    var tail = Promise.resolve(), generation = 0, blocked = false;
-    return {
-      run: function (task) {
-        var expected = generation;
-        var next = tail.then(function () {
-          if (blocked) throw apiError("execution-unknown", 0, "先核对终端，再恢复操作");
-          if (expected !== generation) throw apiError("sequence-cancelled", 0, "前序操作未完成，后续按键已取消");
-          return task();
-        });
-        tail = next.catch(function (error) {
-          if (error.code !== "sequence-cancelled") {
-            generation++;
-            if (["execution-unknown", "network", "timeout", "unreachable"].indexOf(error.code) >= 0) blocked = true;
-          }
-        });
-        return next;
+    var tail = Promise.resolve(), acked = Promise.resolve(), generation = 0, blocked = false, batch = null;
+    function enqueue(task, pipeline) {
+      var expected = generation;
+      // 提交类任务（Enter、发送、审批、点按）必须等此前每一笔都有回执：那笔仍可能被拒绝，
+      // 而这一笔一旦发出去就会真的落到远端，事后取消已经来不及。
+      var gate = pipeline ? tail : Promise.all([tail, acked]);
+      var started = gate.then(function () {
+        if (blocked) throw apiError("execution-unknown", 0, "先核对终端，再恢复操作");
+        if (expected !== generation) throw apiError("sequence-cancelled", 0, "前序操作未完成，后续按键已取消");
+        var result = task();
+        return { result: result, pipeline: pipeline && !!(result && result.dispatched) };
+      });
+      var completed = started.then(function (entry) { return entry.result; }).catch(function (error) {
+        if (error.code !== "sequence-cancelled") {
+          generation++;
+          if (["execution-unknown", "network", "timeout", "unreachable"].indexOf(error.code) >= 0) blocked = true;
+        }
+        throw error;
+      });
+      // The live server serializes execution locally; release only the next pipelined send when
+      // bytes are on the socket. HTTP writes have no dispatch signal, so retain ACK ordering.
+      tail = started.then(function (entry) {
+        return entry.pipeline ? Promise.race([completed.catch(function () {}), entry.result.dispatched.catch(function () {})]) : completed.catch(function () {});
+      }, function () { return completed.catch(function () {}); });
+      acked = completed.catch(function () {});
+      return started.then(function (entry) { return entry.result; });
+    }
+    var queue = {
+      run: function (task, options) {
+        batch = null;
+        return enqueue(task, !!(options && options.pipeline));
+      },
+      runBatch: function (task, value, merge, options) {
+        var combined = batch && batch.task === task && batch.generation === generation && merge(batch.value, value);
+        if (combined) { batch.value = combined; return batch.promise; }
+        var job = { task: task, value: value, generation: generation };
+        job.promise = queue.run(function () { if (batch === job) batch = null; return task(job.value); }, options);
+        batch = job; return job.promise;
       },
       blocked: function () { return blocked; },
-      resume: function () { generation++; blocked = false; }
+      resume: function () { generation++; blocked = false; batch = null; }
+    };
+    return queue;
+  }
+
+  function createLatencyMonitor() {
+    var samples = [], slow = 0, fast = 0, degraded = false, at = 0;
+    return {
+      sample: function (ms) {
+        if (!Number.isFinite(ms) || ms <= 0) return;
+        at = Date.now(); samples.push(ms); if (samples.length > 5) samples.shift();
+        slow = ms >= 1000 ? slow + 1 : 0; fast = ms < 800 ? fast + 1 : 0;
+        if (slow >= 3) degraded = true; if (fast >= 3) degraded = false;
+      },
+      status: function () {
+        if (!at || Date.now() - at > 30000) return null;
+        var sorted = samples.slice().sort(function (a, b) { return a - b; });
+        return { ms: Math.round(sorted[Math.floor(sorted.length / 2)]), slow: degraded };
+      },
+      reset: function () { samples = []; slow = fast = at = 0; degraded = false; }
+    };
+  }
+
+  function createLiveTransport(opts) {
+    var socket = null, ready = false, wanted = null, retry = 0, failures = 0, serial = 0;
+    var pending = Object.create(null), waiting = null, heartbeat = 0, deadline = 0, ping = null;
+    function drop() {
+      ready = false; clearTimeout(deadline); clearInterval(heartbeat); deadline = heartbeat = 0; ping = null;
+      var old = socket; socket = null; if (old) { old.onopen = old.onmessage = old.onclose = old.onerror = null; old.close(); }
+      Object.keys(pending).forEach(function (key) { var item = pending[key]; clearTimeout(item.timer); item.reject(apiError("execution-unknown", 0, "写入结果未知，请核对终端")); });
+      pending = Object.create(null);
+      if (waiting) { waiting.reject(apiError("sequence-cancelled", 0, "连接已变化，后续按键已取消")); waiting = null; }
+    }
+    function failed() {
+      drop();
+      if (opts.onState) opts.onState(false);
+      if (wanted && !retry) retry = setTimeout(function () { retry = 0; connect(); }, Math.min(30000, 1000 * Math.pow(2, failures++)));
+    }
+    function dispatch(item) {
+      pending[item.id] = item;
+      item.timer = setTimeout(failed, opts.writeTimeoutMs || 15000);
+      try {
+        socket.send(JSON.stringify({ type: "write", id: item.id, action: item.action, body: item.body }));
+        item.dispatched();
+      } catch (error) { failed(); }
+    }
+    function flush() {
+      if (!waiting || !ready || Object.keys(pending).length >= 8) return;
+      var item = waiting; waiting = null; dispatch(item);
+    }
+    function sendPing() {
+      if (!ready) return;
+      if (ping && Date.now() - ping.at > 12000) { failed(); return; }
+      if (!ping) { ping = { id: ++serial, at: Date.now() }; try { socket.send(JSON.stringify({ type: "ping", id: ping.id })); } catch (error) { failed(); } }
+    }
+    function connect() {
+      if (!wanted || !opts.createSocket || socket) return;
+      var target = wanted;
+      try { socket = opts.createSocket(target.path.replace(/\/terminal$/, "/live")); } catch (error) { failed(); return; }
+      var current = socket;
+      deadline = setTimeout(failed, 5000);
+      current.onopen = function () {
+        if (socket !== current || wanted !== target) return;
+        var frame = opts.getFrame();
+        current.send(JSON.stringify({ token: target.token, since: frame.needsFull ? 0 : frame.seq, epoch: frame.needsFull ? "" : frame.epoch }));
+      };
+      current.onmessage = function (event) {
+        if (socket !== current || wanted !== target) return;
+        var data; try { data = JSON.parse(event.data); } catch (error) { failed(); return; }
+        if (data.type === "ready") {
+          clearTimeout(deadline); ready = true; failures = 0;
+          heartbeat = setInterval(sendPing, 5000); sendPing();
+          if (opts.onState) opts.onState(true);
+        } else if (data.type === "pong" && ping && data.id === ping.id) {
+          if (opts.onTiming) opts.onTiming(Math.max(1, Date.now() - ping.at)); ping = null;
+        } else if (data.type === "frame" && ready) {
+          opts.onFrame(data.body);
+          if (opts.getFrame().needsFull) current.send(JSON.stringify({ type: "resync" }));
+        } else if (data.type === "result") {
+          var item = pending[data.id]; if (!item) return;
+          delete pending[data.id]; clearTimeout(item.timer);
+          if (data.status >= 400) {
+            var body = data.body || {}; item.reject(apiError(body.error || "http", data.status, body.message || "操作未完成"));
+            if (data.status === 401 || data.status === 403) failed(); else flush();
+          } else { item.resolve(data.body); flush(); }
+        }
+      };
+      current.onerror = current.onclose = failed;
+    }
+    return {
+      open: function (path, token) {
+        if (wanted && wanted.path === path && wanted.token === token) return;
+        this.close(); wanted = { path: path, token: token }; failures = 0; connect();
+      },
+      close: function () { wanted = null; clearTimeout(retry); retry = 0; drop(); },
+      ready: function () { return ready; },
+      request: function (path, body) {
+        if (!ready || !wanted || path.slice(0, path.lastIndexOf("/")) !== wanted.path.replace(/\/terminal$/, "")) return null;
+        var action = path.slice(path.lastIndexOf("/") + 1);
+        if (["key", "input", "approval", "wheel", "mouse"].indexOf(action) < 0) return null;
+        var item = { id: ++serial, action: action, body: body };
+        var result = new Promise(function (resolve, reject) { item.resolve = resolve; item.reject = reject; });
+        // 只有「不会让远端执行」的动作可以抢跑；Enter/提交/审批/点按都保持回执屏障。
+        if (action === "input" && body.action === "insert" || action === "key" && isPipelinedKey(body.key)) {
+          result.dispatched = new Promise(function (resolve) { item.dispatched = resolve; });
+        } else item.dispatched = function () {};
+        // 滚轮可丢可合并，键盘不能：它**不进那个唯一的等待位**，满载就丢这一格。
+        // 否则「8 个按键还在途时滑一下」，随后键入的字符会收到 keys-busy——字符真的丢掉。
+        if (action === "wheel") {
+          if (waiting || Object.keys(pending).length >= 8) {
+            item.reject(apiError("keys-busy", 409, "电脑端还没处理完，这一格滚动已丢弃"));
+            return result;
+          }
+          dispatch(item);
+          return result;
+        }
+        if (waiting) return Promise.reject(apiError("keys-busy", 409, "电脑端还没处理完，请稍后再试"));
+        waiting = item; flush(); return result;
+      }
     };
   }
 
@@ -627,6 +804,9 @@
     parseHash: parseHash,
     createApi: createApi,
     createWriteQueue: createWriteQueue,
+    isPipelinedKey: isPipelinedKey,
+    createLatencyMonitor: createLatencyMonitor,
+    createLiveTransport: createLiveTransport,
     permissionLabel: permissionLabel,
     handoffUrl: handoffUrl,
     relativeTime: relativeTime,

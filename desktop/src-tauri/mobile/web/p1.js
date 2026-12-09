@@ -14,7 +14,9 @@
     }
     function close() {
       if (!dialog) return;
-      var old = dialog; dialog = null; body = null; old.remove();
+      var old = dialog; dialog = null; body = null;
+      if (old.open && old.close) old.close();
+      old.remove();
       if (openedAt && openedAt.isConnected) openedAt.focus({ preventScroll: true });
       openedAt = null;
     }
@@ -27,12 +29,14 @@
       close(); openedAt = document.activeElement;
       if (env.openOverlay) env.openOverlay(reopen);
       body = el("div", { class: "p1-body" });
-      dialog = el("dialog", { class: "p1-dialog", "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+      dialog = el("dialog", { class: "p1-dialog p1-sheet", "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+        el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
         el("header", { class: "p1-header" }, [el("h2", { id: "p1-title", text: title }), button("关闭工具面板", dismiss)]), body
       ]);
+      if (env.sheetInteractions) env.sheetInteractions(dialog, dismiss);
       document.body.appendChild(dialog);
       if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
-      dialog.querySelector("button").focus({ preventScroll: true });
+      dialog.querySelector(".p1-header button").focus({ preventScroll: true });
       return body;
     }
     function note(host, message, bad) {
@@ -136,6 +140,7 @@
       reading = !!value; document.body.classList.toggle("mobile-reading", reading);
       var old = document.getElementById("p1-reading-tools"); if (old) old.remove();
       if (reading) {
+        if (env.stopTouch) env.stopTouch();
         var hadCommands = state.commandsOpen;
         close(); state.keys.open = false; state.commandsOpen = false;
         if (hadCommands) env.render();
@@ -167,22 +172,41 @@
       if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
       var session = env.currentSession(); if (!session) return;
       var host = open("会话工具", menu), writable = canWrite();
-      if (env.notifications) host.appendChild(button("任务提醒", function () { close(); env.notifications(); }));
-      if (env.openKeys) host.appendChild(button("特殊按键", function () { close(); env.openKeys(); }));
-      host.appendChild(button("查看文件", files, !session.connected || state.offline));
-      host.appendChild(button("全屏阅读", function () { finish(function () { setReading(true); }); }));
-      host.appendChild(button("调整字号", fontPanel));
-      if (env.remoteScroll) host.appendChild(button("远端翻页", function () {
-        var target = open("远端翻页");
-        target.appendChild(el("p", { class: "note", text: "下面的按钮和实时画面上的上下滑动都会发送电脑滚轮。读取更早画面后，滑动用于本地阅读。" }));
-        target.appendChild(button("向远端画面上翻", function () { env.remoteScroll(-1); }, !writable));
-        target.appendChild(button("向远端画面下翻", function () { env.remoteScroll(1); }, !writable));
-      }));
-      host.appendChild(button("重命名会话", function () { rename(session); }, !writable));
-      if (!session.connected) {
-        var reconnect = button("重新连接会话", function () { act({ action: "reconnect", sessionId: session.id }, host, reconnect); }, !writable); host.appendChild(reconnect);
+      host.parentNode.classList.add("p1-menu");
+      function row(label, glyph, action, disabled, extra) {
+        var control = button(label, action, disabled, extra);
+        control.replaceChildren(env.icon(glyph, 20), el("span", { class: "p1-row-label", text: label }), env.icon("chevronRight", 20));
+        host.appendChild(control); return control;
       }
-      host.appendChild(button("关闭会话", function () { confirmClose(session); }, !writable, "bad"));
+      host.appendChild(el("h3", { class: "p1-group", text: "当前会话" }));
+      if (env.notifications) row("任务提醒", "bell", function () { finish(env.notifications); });
+      if (env.openKeys) row("特殊按键", "keyboard", function () { close(); env.openKeys(); });
+      if (env.touchStatus) {
+        var touch = env.touchStatus();
+        var touchControl = row(touch.on ? "关闭触控点按" : "触控点按", "hand", function () { finish(env.toggleTouch); }, !touch.on && !!touch.reason && !touch.transient);
+        touchControl.setAttribute("aria-pressed", touch.on ? "true" : "false");
+        if (touch.reason) { touchControl.title = touch.reason; host.appendChild(el("p", { class: "note", text: touch.reason })); }
+      }
+      row("查看文件", "folder", files, !session.connected || state.offline);
+      row("全屏阅读", "expand", function () { finish(function () { setReading(true); }); });
+      row("调整字号", "type", fontPanel);
+      if (env.remoteScroll) {
+        // 后退再前进时路由恢复靠这个回调重开面板；漏了它 `overlay.reopen()` 会抛异常，
+        // 后面的 rememberRoute 与回调全部被跳过（面板再也回不来）。
+        var remoteScrollPanel = function () {
+          var target = open("远端翻页", remoteScrollPanel);
+          target.appendChild(el("p", { class: "note", text: "下面的按钮和实时画面上的上下滑动都会发送电脑滚轮。读取更早画面后，滑动用于本地阅读。" }));
+          target.appendChild(button("向远端画面上翻", function () { env.remoteScroll(-1); }, !canWrite()));
+          target.appendChild(button("向远端画面下翻", function () { env.remoteScroll(1); }, !canWrite()));
+        };
+        row("远端翻页", "scroll", remoteScrollPanel);
+      }
+      host.appendChild(el("h3", { class: "p1-group", text: "会话管理" }));
+      row("重命名会话", "edit", function () { rename(session); }, !writable);
+      if (!session.connected) {
+        var reconnect = row("重新连接会话", "refresh", function () { act({ action: "reconnect", sessionId: session.id }, host, reconnect); }, !writable);
+      }
+      row("关闭会话", "close", function () { confirmClose(session); }, !writable, "bad");
     }
     function join(dir, name) { return (dir === "/" ? "" : dir.replace(/\/$/, "")) + "/" + name; }
     function files(initialPath, selectedFile) {

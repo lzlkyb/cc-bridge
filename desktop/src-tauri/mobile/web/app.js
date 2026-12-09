@@ -108,6 +108,13 @@
   var activeViewTransition = null;
   var motionRevision = 0;
   var terminalTabNavigation = false;
+  var touchMode = false, touchIdentity = "", touchMessage = "", touchGeneration = 0;
+  // 手指按住目标时先不换画面：整屏重建会把手底下的行摘掉，点按还没发就没了。
+  var touchHolding = false, touchPaintPending = false, touchShowPending = null, touchRetryTimer = 0;
+  // 键盘网格的当前位置；只记行列，不记节点，重绘后按它找回。
+  var touchFocus = null;
+  // 默认竖滑只滚本地；开启后同一次竖滑发送远端滚轮（Claude Code 全屏靠它翻会话）。
+  var touchWheel = false;
   var tabletSidebar = null;
   var tabletSidebarCollapsed = false;
   var tabletWindowKnown = false;
@@ -120,7 +127,7 @@
   var notificationStateReady = false;
 
   function freshHistory() {
-    return { active: false, view: C.emptyTerminal(), n: 0, stack: [], more: true, loading: false, error: "", empty: false, pending: 0, fetched: false, cacheVersion: "" };
+    return { active: false, view: C.emptyTerminal(), n: 0, stack: [], more: true, loading: false, error: "", empty: false, pending: 0, fetched: false, cacheVersion: "", trimmed: false };
   }
 
   function freshInput() {
@@ -147,7 +154,30 @@
     };
   }
 
+  var latency = C.createLatencyMonitor();
+  var interactiveUntil = 0;
+  var live = C.createLiveTransport({
+    createSocket: typeof window.WebSocket === "function" ? function (path) {
+      var url = new URL(path, window.location.href); url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      return new window.WebSocket(url.href);
+    } : null,
+    getFrame: function () { return state.terminal; },
+    onTiming: function (ms) { latency.sample(ms); syncConnectionTiming(); },
+    onFrame: function (frame) {
+      if (C.applyFrame(state.terminal, frame, ++state.frameRequest)) {
+        state.terminal.error = ""; state.lastFrameAt = Date.now(); state.quietPolls = 0; paintTerminal();
+      }
+    },
+    onState: function (open) {
+      // 实时通道恢复就把「连接中断」擦掉：静止画面不会再有任何内容变化，
+      // 光靠 WS 推帧永远等不到那次重画，错误会一直挂到切会话。
+      if (open && state.terminal.error) { state.terminal.error = ""; paint(); }
+      if (state.view === "session" && state.pane === "screen") scheduleTerminalBeat(0);
+    }
+  });
   var api = C.createApi({
+    transport: live,
+    onTiming: function (ms) { latency.sample(ms); syncConnectionTiming(); },
     fetchFn: function (path, init) {
       return window.fetch(path, init);
     },
@@ -155,13 +185,99 @@
       return state.token;
     }
   });
+  function bindMobileSheet(panel, dismiss) {
+    var gesture = null, settleClick = false;
+    function phoneSheet() {
+      var height = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--app-height")) || window.innerHeight;
+      return window.innerWidth < 768 || height <= 500;
+    }
+    function setExpanded(expanded) {
+      panel.classList.toggle("sheet-expanded", !!expanded);
+      var grab = panel.querySelector(".p1-grab");
+      if (grab) {
+        grab.setAttribute("aria-expanded", expanded ? "true" : "false");
+        grab.setAttribute("aria-label", expanded ? "收起到底部面板" : "展开底部面板");
+      }
+    }
+    var grab = panel.querySelector(".p1-grab");
+    if (grab) setExpanded(panel.classList.contains("sheet-expanded"));
+    // The panel is not in the document yet, so this has to target it directly.
+    applySheetMode(panel, sheetMode());
+    panel.addEventListener("click", function (event) {
+      if (settleClick) { settleClick = false; return; }
+      if (event.target !== panel || gesture) return;
+      var bounds = panel.getBoundingClientRect();
+      if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) dismiss();
+    });
+    panel.addEventListener("pointerdown", function (event) {
+      if (event.button !== 0 || event.isPrimary === false || !phoneSheet() ||
+          !event.target.closest(".p1-header,.p1-grab") || event.target.closest("button:not(.p1-grab)")) return;
+      var expanded = panel.classList.contains("sheet-expanded"), inlineHeight = panel.style.height;
+      panel.classList.remove("sheet-expanded"); panel.style.height = "";
+      var baseHeight = panel.getBoundingClientRect().height;
+      if (expanded) panel.classList.add("sheet-expanded");
+      panel.style.height = inlineHeight;
+      gesture = { id: event.pointerId, y: event.clientY, delta: 0, started: performance.now(), grab: !!event.target.closest(".p1-grab"),
+        height: panel.getBoundingClientRect().height, baseHeight: baseHeight,
+        maxHeight: parseFloat(getComputedStyle(panel).maxHeight) || baseHeight, expanded: expanded };
+      panel.classList.add("sheet-dragging");
+      if (panel.setPointerCapture) panel.setPointerCapture(event.pointerId);
+    });
+    panel.addEventListener("pointermove", function (event) {
+      if (!gesture || gesture.id !== event.pointerId) return;
+      gesture.delta = event.clientY - gesture.y;
+      if (gesture.delta > 0 && !gesture.expanded) {
+        panel.style.transform = "translateY(" + gesture.delta + "px)";
+        panel.style.height = "";
+      } else {
+        var height = Math.max(gesture.baseHeight, Math.min(gesture.maxHeight, gesture.height - gesture.delta));
+        panel.style.transform = "";
+        panel.style.height = height + "px";
+      }
+    });
+    function release(event) {
+      if (!gesture || gesture.id !== event.pointerId) return;
+      var active = gesture, delta = active.delta, elapsed = Math.max(1, performance.now() - active.started);
+      gesture = null;
+      panel.style.transform = ""; panel.style.height = ""; panel.classList.remove("sheet-dragging");
+      if (panel.hasPointerCapture && panel.hasPointerCapture(event.pointerId)) panel.releasePointerCapture(event.pointerId);
+      if (event.type !== "pointerup") return;
+      function settle() {
+        // Collapsing moves the pointer's release point above the shorter sheet; that synthetic
+        // click must not be read as a backdrop tap.
+        settleClick = true;
+        window.setTimeout(function () { settleClick = false; }, 0);
+      }
+      if (active.grab && Math.abs(delta) <= 8) {
+        // Pointer capture retargets the synthetic click to the dialog, so a tap is resolved here.
+        settle();
+        setExpanded(!active.expanded);
+      } else if (delta < -40) setExpanded(true);
+      else if (delta > 40 && active.expanded) { settle(); setExpanded(false); }
+      else if (!active.expanded && (delta > 90 || delta > 28 && delta / elapsed > .65)) dismiss();
+    }
+    panel.addEventListener("pointerup", release);
+    panel.addEventListener("pointercancel", release);
+    panel.addEventListener("lostpointercapture", release);
+    if (grab) {
+      // Keyboard and assistive activation still arrive as a click with no pointer detail.
+      grab.addEventListener("click", function (event) {
+        if (event.detail !== 0) return;
+        event.preventDefault();
+        setExpanded(!panel.classList.contains("sheet-expanded"));
+      });
+    }
+  }
+
   var p1 = window.CCBP1({
-    state: state, el: el, api: api, operationId: newOperationId, errorText: C.errorText,
+    state: state, el: el, icon: icon, api: api, operationId: newOperationId, errorText: C.errorText,
+    sheetInteractions: bindMobileSheet,
     currentSession: currentSession, render: paint, openSession: openSession, closeSession: backToSessions,
     disconnected: disconnected, syncCompose: syncCompose, measureCompose: measureCompose, copy: copyOperation,
     refreshSessions: refreshSessions,
     notifications: function () { p2.open(); },
     readerLayout: syncReaderControls,
+    touchStatus: touchStatus, toggleTouch: toggleTouch, stopTouch: function () { if (touchMode) toggleTouch(); },
     remoteScroll: function (direction) { closeHistory(); queueWheel(direction, 3); },
     openKeys: function () { state.keys.open = true; state.inputExpanded = true; rememberRoute(true); syncCompose(); },
     openOverlay: openOverlay, dismissOverlay: dismissOverlay,
@@ -177,6 +293,7 @@
   });
   var p2 = window.CCBP2({
     state: state, el: el, icon: icon, refreshSessions: refreshSessions, disconnected: disconnected, openSession: openSession,
+    sheetInteractions: bindMobileSheet,
     openOverlay: openOverlay, dismissOverlay: dismissOverlay,
     openApproval: function (id) { openSession(id, false, true); }, openNotification: queueNotification
   });
@@ -204,8 +321,13 @@
     var id = notificationTarget; notificationTarget = "";
     var hash = new URLSearchParams(window.location.hash.slice(1)); hash.delete("session");
     window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search + (hash.size ? "#" + hash.toString() : ""));
-    if (id.length <= 128 && state.sessions.some(function (session) { return session.id === id; })) openSession(id);
-    else { notificationNotice = "通知关联的会话已关闭或不可访问，请从列表选择其他会话。"; viewApp(); }
+    if (id.length <= 128 && state.sessions.some(function (session) { return session.id === id; })) openSession(id, false, true);
+    else {
+      notificationNotice = "通知关联的会话已关闭或不可访问，请从列表选择其他会话。";
+      // 会话已经不在了：只 `viewApp()` 会把 sessionId、全屏阅读的 body 类与 history 路由
+      // 都留在原地，顶栏、会话 tab 和侧栏可能仍按「还在会话里」隐身，用户连列表都挑不动。
+      closeSession();
+    }
   }
 
   function sessionQueue(id) {
@@ -221,7 +343,7 @@
     return input ? C.inputBlockedReason(session.agent) : "";
   }
   function writeError(code, message) { var error = new Error(message); error.code = code; return error; }
-  function abandonReads() { state.sessionEpoch++; state.readBusy = {}; api.cancelReads(); }
+  function abandonReads() { stopTouch(); state.sessionEpoch++; state.readBusy = {}; api.cancelReads(); }
   function liveRequest(id, epoch) { return !!state.token && state.sessionId === id && state.sessionEpoch === epoch; }
   function loadAppearance() {
     try {
@@ -298,7 +420,7 @@
     activeOverlay = ""; overlayRoutes = Object.create(null);
     if (p1) p1.clear();
     if (p2) p2.clear();
-    state.token = "";
+    state.token = ""; latency.reset(); live.close();
     // 草稿只属于这次连接，退出或撤销后不能被浏览器后退或迟到回包恢复。
     searchState = freshSearch(); searchRevision++;
     state.drafts = Object.create(null);
@@ -348,6 +470,12 @@
     chevronDown: "M6 9l6 6 6-6",
     expand: "M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5",
     more: "M5 12h.01M12 12h.01M19 12h.01",
+    folder: "M3 7h7l2-3h9v16H3z",
+    type: "M4 19 10 5l6 14M6 15h8M18 11h5M20.5 8v6",
+    scroll: "M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4",
+    edit: "m4 16 12-12 4 4L8 20H4zM13 7l4 4",
+    refresh: "M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-2l3 3M4 16l3 3a7 7 0 0 0 11-2",
+    hand: "M8 13V5a2 2 0 0 1 4 0v6-3a2 2 0 0 1 4 0v3-1a2 2 0 0 1 4 0v6a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-3l-4-6a2 2 0 0 1 3-2l1 2",
     keyboard: "M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10",
     bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"
   };
@@ -363,13 +491,15 @@
   /** Preserve the content-list position and focus when a poll changes the current page. */
   function show(node, view, fingerprint, afterCommit) {
     if (state.view === view && fingerprint && state.painted === fingerprint) return;
+    // 按住点按目标期间整页重建同样会摘掉手指下的节点；只留最后一次，抬手后再提交。
+    if (touchHolding) { touchShowPending = [node, view, fingerprint, afterCommit]; return; }
     var renderRevision = ++motionRevision;
     if (activeViewTransition && typeof activeViewTransition.skipTransition === "function") activeViewTransition.skipTransition();
     activeViewTransition = null;
     var sameView = state.view === view;
     var previousMotion = state.motionKey ? state.motionKey.split("|") : [];
     var wasOffline = !!root.querySelector(".offline-banner:not([hidden])");
-    var nextMotionKey = [view, state.sessionId, state.pane, state.commandsOpen].join("|");
+    var nextMotionKey = [view, state.sessionId, state.pane].join("|");
     if (view === "session" && state.view === view && nextMotionKey === state.motionKey && contentSelection()) {
       selectionDeferred = true;
       syncCompose();
@@ -378,9 +508,7 @@
     var animate = nextMotionKey !== state.motionKey;
     var motionDirection = "forward";
     if (previousMotion.length) {
-      if (previousMotion[0] === view && previousMotion[3] !== String(state.commandsOpen)) {
-        motionDirection = state.commandsOpen ? "forward" : "back";
-      } else if ((previousMotion[0] === "session" && view === "app") ||
+      if ((previousMotion[0] === "session" && view === "app") ||
         (previousMotion[0] === "device" && (view === "session" || view === "app"))) {
         motionDirection = "back";
 
@@ -396,6 +524,9 @@
     if (oldList) state.scrollOffsets[oldList.className] = oldList.scrollTop;
     var focused = document.activeElement;
     var focusKey = sameView && root.contains(focused) ? focused.getAttribute("data-focus") : "";
+    // 整页重绘前记下键盘是否在触控网格里；重建后按行列把焦点接回去。
+    var restoreTouchFocus = !!touchMode && !!touchFocus && !!focused &&
+      !!(focused.closest && focused.closest(".terminal-touch-grid"));
     if (view !== "device") state.handoffPending = null;
     state.view = view; state.painted = fingerprint || ""; state.motionKey = nextMotionKey;
     if (animate && node && node.classList) {
@@ -439,9 +570,13 @@
         var targets = root.querySelectorAll("[data-focus]");
         for (var i = 0; i < targets.length; i++) if (targets[i].getAttribute("data-focus") === focusKey) targets[i].focus({ preventScroll: true });
       }
+      if (restoreTouchFocus && touchMode && touchFocus) {
+        var nextGrid = root.querySelector(".terminal-touch-grid");
+        if (nextGrid && !nextGrid.contains(document.activeElement)) focusTouchCell(nextGrid, touchFocus.row, touchFocus.column, false);
+      }
       // 输入条在 `#app` 之外，`replaceChildren` 管不到它：页面换了要跟着显示/收起。
       // 这里是**所有页面渲染的唯一出口**，所以放这一处就够（`state.view` 在上一行已更新）。
-      syncCompose();
+      syncCompose(); syncConnectionTiming();
       if (afterCommit) afterCommit();
     }
     if (canTransition) {
@@ -484,9 +619,22 @@
         el("b", { title: options.title || "CC Bridge", text: options.title || "CC Bridge" })
       ]),
       options.status === false ? null : el("div", { class: "p2-top-actions" }, [p2.trigger(), el("button", { type: "button", class: "connection-status " + (state.offline ? "warn" : "ok"), "aria-label": "查看当前连接", "data-focus": "connection", onClick: openDevice }, [
-        el("span", { class: "connection-label", text: state.offline ? "离线" : state.entry === "lan" ? "直连" : "已连接" }), icon("chevronRight", 13)
+        el("span", { class: "connection-label", text: connectionLabel() }), icon("chevronRight", 13)
       ])])
     ]);
+  }
+  function connectionLabel() {
+    if (state.offline) return "离线";
+    var timing = latency.status(), base = state.entry === "lan" ? "直连" : "已连接";
+    return base + (timing ? " · " + (timing.ms >= 1000 ? (timing.ms / 1000).toFixed(1) + "s" : timing.ms + "ms") : "");
+  }
+  function syncConnectionTiming() {
+    var button = root.querySelector(".connection-status"); if (!button) return;
+    var timing = latency.status(), slow = !state.offline && timing && timing.slow;
+    button.querySelector(".connection-label").textContent = connectionLabel();
+    button.classList.toggle("warn", !!state.offline || !!slow);
+    button.classList.toggle("ok", !state.offline && !slow);
+    button.title = (slow ? "网络较慢。" : "") + "显示网络往返；终端画面延迟还取决于电脑处理速度";
   }
   function offlineBanner() {
     return el("div", { class: "offline-banner", role: "status", hidden: !state.offline }, [icon("alert", 16), el("span", { text: "离线 · 显示上次记录" }), el("button", { type: "button", text: "重试连接", "data-focus": "retry", onClick: poll })]);
@@ -841,6 +989,7 @@
   function closeSession() {
     activeOverlay = "";
     if (p1) p1.reset();
+    if (p2) p2.close();
     abandonReads(); state.commandsOpen = false; state.commandPending = null;
     stopTerminalPoll();
     searchState = freshSearch(); searchRevision++;
@@ -912,7 +1061,10 @@
       if (!liveRequest(id, epoch) || state.approval !== attempt || writeReason(false) || !awaitingPermission(currentSession()) || ((currentSession().agent || {}).approvalId || "") !== approvalId) {
         var error = new Error("审批已变化"); error.code = "stale-approval"; throw error;
       }
-      return api.approve(id, action, approvalId);
+      wakeTerminal(); var request = ++state.frameRequest;
+      return api.approve(id, action, approvalId, writeFeedback()).then(function (res) {
+        acceptWriteFrame(res, id, epoch, request); return res;
+      });
     }).then(function () {
       if (!liveRequest(id, epoch) || state.approval !== attempt) return;
       attempt.status = "done"; paint(); poll();
@@ -1007,8 +1159,109 @@
     return row;
   }
 
+  function touchGrid(term) {
+    var grid = el("div", { class: "term-shift terminal-touch-grid", tabindex: touchFocus ? -1 : 0, role: "grid",
+      "aria-label": "终端画面，方向键移动，回车点按，Esc 关闭触控",
+      "aria-rowcount": String(term.rows), "aria-colcount": String(term.cols) });
+    grid.style.width = term.cols + "ch";
+    grid.dataset.context = [term.epoch, term.cols, term.rows, term.defaultFg, term.defaultBg, JSON.stringify(term.mouse)].join(":");
+    for (var y = 0; y < term.rows; y++) {
+      var spans = term.lines[y] || [];
+      var row = el("div", { class: "term-line touch-grid-row", "data-row": String(y), "data-token": term.rowTokens[y] || "",
+        role: "row", "aria-rowindex": String(y + 1) });
+      (term.grid[y] || []).forEach(function (cell) {
+        var style = spans.filter(function (span) { return span[0] <= cell[0]; }).pop() || [0, "", -1, -1, 0];
+        var node = termSpan([cell[0], cell[1], style[2], style[3], style[4]], term);
+        node.classList.add("touch-grid-cell"); node.style.left = (cell[0] * 100 / term.cols) + "%"; node.style.width = (cell[2] * 100 / term.cols) + "%";
+        node.setAttribute("data-column", String(cell[0])); node.setAttribute("tabindex", "-1");
+        node.setAttribute("role", "gridcell"); node.setAttribute("aria-colindex", String(cell[0] + 1));
+        if (cell[2] > 1) node.setAttribute("aria-colspan", String(cell[2]));
+        row.appendChild(node);
+      });
+      if (term.cursor && term.cursor.visible && term.cursor.y === y) {
+        var caret = el("i", { class: "term-caret", "aria-hidden": "true" }); caret.style.left = term.cursor.x + "ch"; row.appendChild(caret);
+      }
+      grid.appendChild(row);
+    }
+    grid.addEventListener("keydown", function (event) { touchGridKey(event, grid); });
+    grid.addEventListener("focusout", function (event) {
+      // 单元格失焦后让网格本身重新成为 Tab 入口，否则键盘用户回不来。
+      if (!grid.contains(event.relatedTarget)) grid.setAttribute("tabindex", "0");
+    });
+    if (touchFocus) focusTouchCell(grid, touchFocus.row, touchFocus.column, false);
+    return grid;
+  }
+
+  function touchRowCells(grid, row) {
+    var line = grid.querySelector('.touch-grid-row[data-row="' + row + '"]');
+    return line ? Array.prototype.slice.call(line.querySelectorAll(".touch-grid-cell")) : [];
+  }
+
+  /** 目标列落在宽字符的哪一格；没有覆盖到就取右边最近的一格。 */
+  function touchCellAt(cells, column) {
+    var covering = null, nearest = null;
+    cells.forEach(function (cell) {
+      var start = Number(cell.getAttribute("data-column")), span = Number(cell.getAttribute("aria-colspan") || 1);
+      if (column >= start && column < start + span) covering = cell;
+      if (!nearest || Math.abs(start - column) < Math.abs(Number(nearest.getAttribute("data-column")) - column)) nearest = cell;
+    });
+    return covering || nearest;
+  }
+
+  function focusTouchCell(grid, row, column, scroll) {
+    var cell = touchCellAt(touchRowCells(grid, row), column);
+    grid.querySelectorAll(".touch-grid-cell[tabindex='0']").forEach(function (node) { node.setAttribute("tabindex", "-1"); });
+    grid.setAttribute("tabindex", "-1");
+    if (!cell) { touchFocus = null; grid.setAttribute("tabindex", "0"); return false; }
+    cell.setAttribute("tabindex", "0");
+    cell.focus({ preventScroll: scroll !== true });
+    touchFocus = { row: Number(cell.closest(".touch-grid-row").getAttribute("data-row")), column: Number(cell.getAttribute("data-column")) };
+    return true;
+  }
+
+  function touchGridKey(event, grid) {
+    if (!touchMode) return;
+    var key = event.key;
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", " ", "Escape"].indexOf(key) < 0) return;
+    event.preventDefault(); event.stopPropagation();
+    if (key === "Escape") { toggleTouch(); return; }
+    var focused = event.target.closest && event.target.closest(".touch-grid-cell");
+    var row = focused ? Number(focused.closest(".touch-grid-row").getAttribute("data-row")) : (touchFocus ? touchFocus.row : 0);
+    var column = focused ? Number(focused.getAttribute("data-column")) : (touchFocus ? touchFocus.column : 0);
+    var cells = touchRowCells(grid, row);
+    if (key === "Enter" || key === " ") {
+      var target = touchTarget(row, column);
+      if (target) sendTouch(target, touchCellText(row, column));
+      return;
+    }
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      if (!cells.length) return;
+      if (!focused) { focusTouchCell(grid, row, Number(cells[0].getAttribute("data-column")), true); return; }
+      var at = cells.indexOf(touchCellAt(cells, column));
+      var next = Math.max(0, Math.min(cells.length - 1, at + (key === "ArrowLeft" ? -1 : 1)));
+      focusTouchCell(grid, row, Number(cells[next].getAttribute("data-column")), true);
+      return;
+    }
+    if (key === "Home" || key === "End") {
+      var rowCells = touchRowCells(grid, row);
+      if (rowCells.length) { focusTouchCell(grid, row, Number(rowCells[key === "Home" ? 0 : rowCells.length - 1].getAttribute("data-column")), true); return; }
+      var rowCount = grid.querySelectorAll(".touch-grid-row").length;
+      for (var y = row; y >= 0 && y < rowCount; y += key === "Home" ? -1 : 1) {
+        var found = touchRowCells(grid, y);
+        if (found.length) { focusTouchCell(grid, y, Number(found[0].getAttribute("data-column")), true); break; }
+      }
+      return;
+    }
+    var step = key === "ArrowUp" ? -1 : 1, totalRows = grid.querySelectorAll(".touch-grid-row").length;
+    for (var targetRow = row + step; targetRow >= 0 && targetRow < totalRows; targetRow += step) {
+      var candidates = touchRowCells(grid, targetRow);
+      if (candidates.length) { focusTouchCell(grid, targetRow, column, true); return; }
+    }
+  }
+
   /** Consecutive grid rows get their own horizontal scroller; prose uses the phone width. */
   function terminalLines(term) {
+    if (touchMode && !state.history.active && term.mouse && term.mouse.supported) return touchGrid(term);
     var shift = el("div", { class: "term-shift" }), wide = null;
     for (var y = 0; y < term.rows; y++) {
       var spans = term.lines[y] || [], text = C.lineText(spans);
@@ -1016,7 +1269,15 @@
       var row = termLine(spans, term, y);
       row.classList.toggle("term-prose", !grid);
       if (grid) {
-        if (!wide) { wide = el("div", { class: "term-wide", "data-row": String(y), tabindex: 0, role: "region", "aria-label": "横向查看宽内容" }); shift.appendChild(wide); }
+        if (!wide) {
+          // `data-focus` 让整页重绘（状态轮询）后焦点回到同一个宽行块：只按 `data-focus`
+          // 恢复，没有它焦点会掉到 `body`，之后按键就不再进终端了。
+          wide = el("div", {
+            class: "term-wide", "data-row": String(y), "data-focus": "term-wide:" + y,
+            tabindex: 0, role: "region", "aria-label": "横向查看宽内容"
+          });
+          shift.appendChild(wide);
+        }
         wide.appendChild(row);
       } else { wide = null; shift.appendChild(row); }
     }
@@ -1036,40 +1297,89 @@
       el("div", { class: "reader-boundary", text: "当前画面" }),
       term.rows ? terminalLines(term) : el("p", { class: "muted", role: "status", text: state.offline ? "离线，画面暂停。" : "正在获取画面…" })
     ]));
+    frame.addEventListener("wheel", function (event) { if (event.deltaY < 0) frame.__readOlder = true; }, { passive: true });
+    frame.addEventListener("pointerdown", function () { frame.__readOlder = true; }, { passive: true });
+    frame.addEventListener("touchstart", function (event) { frame.__touchY = event.touches.length === 1 ? event.touches[0].clientY : null; }, { passive: true });
+    frame.addEventListener("touchmove", function (event) {
+      if (event.touches.length !== 1) { frame.__touchY = null; return; }
+      var y = event.touches[0].clientY;
+      if (frame.__touchY !== null && y > frame.__touchY) frame.__readOlder = true;
+      frame.__touchY = y;
+    }, { passive: true });
+    frame.addEventListener("keydown", function (event) {
+      if (["ArrowUp", "PageUp", "Home"].indexOf(event.key) >= 0) frame.__readOlder = true;
+    });
     frame.addEventListener("scroll", function () {
       if (!frame.clientHeight || frame.__restoring || !state.history.active) return;
       var top = frame.scrollTop, previous = frame.__top || 0;
       frame.__top = top;
       var bottom = frame.scrollHeight - top - frame.clientHeight < 20;
-      if (bottom && state.history.active && !state.touching) closeHistory();
+      if (bottom && state.history.active && !state.touching) { returnToLive(); return; }
       // Load only after an upward user scroll, never because an incoming frame changed the height.
-      if (top < 36 && top < previous && state.history.more && !state.history.loading && !contentSelection()) loadHistory(state.history.n || null);
+      if (frame.__readOlder && top < 36 && top < previous && state.history.more && !state.history.loading && !contentSelection()) {
+        frame.__readOlder = false; loadHistory(state.history.n || null);
+      }
       syncReaderControls();
     }, { passive: true });
     return frame;
   }
 
   function pauseReader() {
+    if (touchMode) toggleTouch();
+    var entering = !state.history.active;
+    if (entering) rememberRoute(false);
     if (!state.history.view.rows) state.history.view = C.copyTerminal(state.terminal);
     state.history.active = true;
+    // 仅首次进入回看压入一层；继续翻屏和轮询不能制造额外返回层级。
+    if (entering) rememberRoute(true);
     syncReaderControls();
   }
 
   function repaintTerminal(frame, term) {
+    if (!frame) return;
     if (contentSelection()) { selectionDeferred = true; return; }
+    // 手指还按着目标：先记住有新画面，抬手/取消后再画，别把目标行摘掉。
+    if (touchHolding) { touchPaintPending = true; return; }
     var current = frame.querySelector(".reader-current");
     if (!current) return;
+    syncTouchMode();
     frame.style.backgroundColor = term.defaultBg || "";
     frame.style.color = term.defaultFg || "";
     var horizontal = {};
+    var focusedWide = document.activeElement && document.activeElement.closest(".term-wide");
+    var focusedRow = focusedWide && current.contains(focusedWide) ? focusedWide.dataset.row : null;
     current.querySelectorAll(".term-wide").forEach(function (block) {
       horizontal[block.dataset.row] = block.scrollLeft / Math.max(1, block.scrollWidth - block.clientWidth);
     });
-    var label = current.firstElementChild;
-    current.replaceChildren(label, term.rows ? terminalLines(term) : el("p", { class: "muted", text: "正在获取画面…" }));
+    var label = current.firstElementChild, left = frame.scrollLeft, top = frame.scrollTop;
+    var focusedCell = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".touch-grid-cell") : null;
+    var gridFocused = focusedCell || (document.activeElement && document.activeElement.classList.contains("terminal-touch-grid"));
+    if (focusedCell) touchFocus = { row: Number(focusedCell.closest(".touch-grid-row").getAttribute("data-row")), column: Number(focusedCell.getAttribute("data-column")) };
+    var next = term.rows ? terminalLines(term) : el("p", { class: "muted", text: "正在获取画面…" });
+    var previousGrid = current.querySelector(".terminal-touch-grid");
+    if (previousGrid && next.classList.contains("terminal-touch-grid") && previousGrid.dataset.context === next.dataset.context) {
+      // Snapshot first: moving a row out shifts the remaining live indices.
+      var oldRows = Array.prototype.slice.call(previousGrid.children);
+      // Carry unchanged rows into the new grid so an unrelated update never detaches the row under a finger.
+      Array.prototype.slice.call(next.children).forEach(function (row, y) {
+        var previous = oldRows[y];
+        if (!previous || !previous.dataset.token || previous.dataset.token !== row.dataset.token) return;
+        var caret = previous.querySelector(".term-caret"), nextCaret = row.querySelector(".term-caret");
+        if (caret) caret.remove(); if (nextCaret) previous.appendChild(nextCaret);
+        next.replaceChild(previous, row);
+      });
+    }
+    current.replaceChildren(label, next);
+    if (touchMode) { frame.scrollLeft = left; frame.scrollTop = top; }
+    if (touchMode && touchFocus && gridFocused) {
+      var nextGrid = current.querySelector(".terminal-touch-grid");
+      if (nextGrid && !nextGrid.contains(document.activeElement)) focusTouchCell(nextGrid, touchFocus.row, touchFocus.column, false);
+    }
     current.querySelectorAll(".term-wide").forEach(function (block) {
       block.scrollLeft = (horizontal[block.dataset.row] || 0) * (block.scrollWidth - block.clientWidth);
+      if (block.dataset.row === focusedRow) block.focus({ preventScroll: true });
     });
+    if (focusedRow !== null && !current.contains(document.activeElement)) frame.focus({ preventScroll: true });
     syncReaderControls();
   }
 
@@ -1092,7 +1402,9 @@
     if (h.error) host.appendChild(el("p", { class: "reader-error", role: "status", text: h.error }));
     h.stack.forEach(function (item) {
       var section = el("section", { class: "reader-snapshot", "data-snap": String(item.n) }, [
-        el("div", { class: "reader-boundary", text: "历史画面 · #" + item.n }), terminalLines(item.view)
+        el("div", { class: "reader-boundary", text: "历史画面 · #" + item.n }), terminalLines(item.view),
+        el("button", { type: "button", class: "reader-copy", "aria-label": "复制历史画面 #" + item.n,
+          text: "复制此历史画面", onClick: function (event) { copyOperation(terminalText(item.view), event.currentTarget); } })
       ]);
       section.style.color = item.view.defaultFg; section.style.backgroundColor = item.view.defaultBg;
       host.appendChild(section);
@@ -1100,24 +1412,26 @@
   }
 
   /** Prepend snapshots without guessing overlapping rows: explicit boundaries preserve source truth. */
-  function loadHistory(before, reveal) {
+  function loadHistory(before, reveal, latest) {
     var h = state.history, id = state.sessionId, epoch = state.sessionEpoch;
-    if (!id || h.loading || !h.more || state.pane !== "screen") return Promise.resolve();
+    if (!id || h.loading || !h.more && !latest || state.pane !== "screen") return Promise.resolve();
     pauseReader(); h.loading = true; h.error = "";
     if (!h.cacheVersion) h.cacheVersion = readerVersion();
     var seq = ++historySeq;
     var trigger = root.querySelector(".reader-older"); if (trigger) { trigger.disabled = true; trigger.textContent = "正在读取更早画面…"; }
+    syncReaderControls();
     return api.history(id, before).then(function (res) {
       if (!liveRequest(id, epoch) || seq !== historySeq || state.history !== h) return;
       h.loading = false; h.fetched = true; h.more = !!res.more;
       var snaps = (res.snaps || []).filter(function (snap) { return !before || snap.n < before; });
+      if (latest) { h.stack = []; h.trimmed = false; }
       snaps.forEach(function (snap) {
         if (!h.stack.some(function (item) { return item.n === snap.n; })) h.stack.push({ n: snap.n, view: historyView(snap) });
       });
       if (!snaps.length) h.more = false;
       h.stack.sort(function (a, b) { return a.n - b.n; });
-      // Bound phone memory; discarded newer snapshots remain recoverable through history search.
-      if (h.stack.length > HISTORY_STACK_MAX) h.stack.length = HISTORY_STACK_MAX;
+      // 上限保持 20 屏；记住淘汰以便返回实时后可重新从最新历史开始。
+      if (h.stack.length > HISTORY_STACK_MAX) { h.stack.length = HISTORY_STACK_MAX; h.trimmed = true; }
       h.n = h.stack.length ? h.stack[0].n : 0; h.empty = !h.stack.length;
       updateHistoryDom(reveal);
     }, function (err) {
@@ -1135,6 +1449,7 @@
     var top = frame.scrollTop, height = frame.scrollHeight;
     var anchor = frame.querySelector(".reader-snapshot");
     var anchorTop = anchor && anchor.offsetHeight ? anchor.getBoundingClientRect().top : null;
+    frame.__readOlder = false;
     frame.__restoring = true; readerHistory(frame);
     var retained = anchor && frame.querySelector('[data-snap="' + anchor.dataset.snap + '"]');
     var shift = retained && anchorTop !== null ? retained.getBoundingClientRect().top - anchorTop : frame.scrollHeight - height;
@@ -1146,10 +1461,36 @@
   function readerVersion() { return state.terminal.epoch + "/" + state.terminal.seq; }
   function refreshHistoryCache() {
     var h = state.history;
-    if (!h.fetched || h.cacheVersion === readerVersion()) return false;
+    if (!h.fetched || !h.trimmed && h.cacheVersion === readerVersion()) return false;
     // Restart from the newest retained snapshot only after leaving the frozen reader.
-    h.stack = []; h.n = 0; h.more = true; h.empty = false; h.error = ""; h.fetched = false; h.cacheVersion = "";
+    h.stack = []; h.n = 0; h.more = true; h.empty = false; h.error = ""; h.fetched = false; h.cacheVersion = ""; h.trimmed = false;
     return true;
+  }
+  function returnToLive() {
+    var route = window.history.state;
+    closeHistory();
+    if (route && route.panel === "history" && !activeOverlay && routeDepth > 0) window.history.back();
+    else rememberRoute(false);
+  }
+  function visibleHistorySnapshot(frame) {
+    var sections = Array.from(frame.querySelectorAll(".reader-snapshot:not([hidden])"));
+    var bounds = frame.getBoundingClientRect();
+    return sections.find(function (section) {
+      var box = section.getBoundingClientRect();
+      return box.bottom > bounds.top && box.top < bounds.bottom;
+    }) || (!bounds.height ? sections[0] : null);
+  }
+  function copyScreen(event) {
+    var frame = root.querySelector(".terminal-frame"), snapshot = frame && state.history.active && visibleHistorySnapshot(frame);
+    var item = snapshot && state.history.stack.find(function (entry) { return String(entry.n) === snapshot.dataset.snap; });
+    copyOperation(terminalText(item ? item.view : state.history.active ? state.history.view : state.terminal), event.currentTarget);
+  }
+  function newerHistory() {
+    var frame = root.querySelector(".terminal-frame"), current = frame && visibleHistorySnapshot(frame);
+    var next = current && current.nextElementSibling;
+    if (next && next.classList.contains("reader-snapshot")) {
+      if (next.scrollIntoView) next.scrollIntoView({ block: "start" });
+    } else if (state.history.trimmed) loadHistory(null, true, true);
   }
   function closeHistory() {
     historySeq++; searchRevision++; searchState.busy = false; updateSearchStatus();
@@ -1161,54 +1502,266 @@
     syncReaderControls();
   }
   function syncReaderControls() {
+    var stoppedTouch = syncTouchMode();
     var h = state.history, panel = root.querySelector(".live-panel"); if (!panel) return;
     var frame = panel.querySelector(".terminal-frame");
+    if (stoppedTouch) repaintTerminal(frame, h.active && h.view.rows ? h.view : state.terminal);
     // 浏览器须在手势开始前知道竖向滚动的归属；历史/只读模式保留原生阅读。
-    frame.classList.toggle("terminal-remote-swipe", !h.active && !writeReason(false));
+    // Touch mode is a fixed remote grid: vertical swipes scroll this page, never the remote buffer.
+    frame.classList.toggle("terminal-remote-swipe", (!h.active && !writeReason(false) && !touchMode) || (touchMode && touchWheel));
     frame.querySelectorAll(".reader-snapshot,.reader-error").forEach(function (node) { node.hidden = !h.active; });
     var latest = panel.querySelector(".reader-latest");
     latest.hidden = !h.active;
     latest.textContent = h.pending ? "回到实时 · 有新画面" : "回到实时";
+    panel.querySelector(".reader-navigation").hidden = !h.active;
+    panel.querySelectorAll(".reader-navigation button").forEach(function (button) { button.disabled = h.loading; });
+    var visibleSnapshot = visibleHistorySnapshot(frame);
+    panel.querySelector('[aria-label="更晚的一屏"]').disabled = h.loading || !h.trimmed &&
+      (!visibleSnapshot || !visibleSnapshot.nextElementSibling);
     var status = panel.querySelector(".reader-status");
     status.textContent = state.terminal.error || ""; status.hidden = !status.textContent;
-    var blocks = panel.querySelectorAll(".term-wide"), wide = false, visible = null;
-    var bounds = panel.querySelector(".terminal-frame").getBoundingClientRect();
-    blocks.forEach(function (block) {
+    panel.querySelectorAll(".term-wide").forEach(function (block) {
       block.style.fontSize = "";
-      var overflow = block.scrollWidth > block.clientWidth + 1;
-      if (document.body.classList.contains("mobile-fit") && overflow && block.clientWidth) {
+      if (document.body.classList.contains("mobile-fit") && block.clientWidth && block.scrollWidth > block.clientWidth + 1) {
         block.style.fontSize = (parseFloat(getComputedStyle(block).fontSize) * block.clientWidth / block.scrollWidth).toFixed(2) + "px";
       }
-      var rect = block.getBoundingClientRect();
-      if (overflow && rect.bottom > bounds.top && rect.top < bounds.bottom) { wide = true; if (!visible) visible = block; }
     });
-    panel.querySelector(".reader-horizontal").hidden = !wide || document.body.classList.contains("mobile-fit");
-    if (visible) {
-      var percent = Math.round(visible.scrollLeft / Math.max(1, visible.scrollWidth - visible.clientWidth) * 100);
-      panel.querySelector(".reader-horizontal input").value = String(percent);
-      panel.querySelector(".reader-horizontal output").textContent = percent + "%";
-    }
   }
   function viewScreen() {
     var h = state.history, term = h.active && h.view.rows ? h.view : state.terminal;
     var frame = terminalFrame(term); readerHistory(frame);
-    var range = el("input", { type: "range", min: 0, max: 100, value: 0, "aria-label": "横向位置", onInput: function () {
-      frame.querySelectorAll(".term-wide").forEach(function (block) { block.scrollLeft = (block.scrollWidth - block.clientWidth) * Number(range.value) / 100; });
-      position.textContent = range.value + "%";
-    } });
-    var position = el("output", { text: "0%" });
-    frame.addEventListener("scroll", function (event) {
-      var block = event.target;
-      if (!block.classList || !block.classList.contains("term-wide")) return;
-      var value = Math.round(block.scrollLeft / Math.max(1, block.scrollWidth - block.clientWidth) * 100);
-      range.value = String(value); position.textContent = value + "%";
-    }, true);
     return el("div", { class: "record-panel live-panel" }, [frame,
+      el("div", { class: "touch-status", hidden: !touchMode }, [
+        el("span", { class: "touch-message", role: "status", text: touchMessage || "触控点按已开启" }),
+        el("button", { type: "button", class: "touch-wheel", "aria-label": "滑动发送远端滚轮", "aria-pressed": "false",
+          title: "当前滑动只滚本地画面", onClick: toggleTouchWheel }, [icon("scroll", 14)]),
+        el("button", { type: "button", "aria-label": "关闭触控点按", onClick: toggleTouch }, [icon("close", 16)])
+      ]),
       el("p", { class: "reader-status", role: "status", hidden: !state.terminal.error, text: state.terminal.error }),
-      el("div", { class: "reader-horizontal", hidden: true }, [el("span", { text: "横向位置" }), range, position]),
-      el("button", { type: "button", class: "reader-latest", "aria-label": "返回实时画面", hidden: !h.active, onClick: closeHistory }, ["回到实时"]),
+      el("div", { class: "reader-navigation", hidden: !h.active }, [
+        el("button", { type: "button", "aria-label": "更晚的一屏", text: "更晚", onClick: newerHistory }),
+        el("button", { type: "button", "aria-label": "查看最新历史画面", text: "最新历史", onClick: function () { loadHistory(null, true, true); } })
+      ]),
+      el("button", { type: "button", class: "reader-latest", "aria-label": "返回实时画面", hidden: !h.active, onClick: returnToLive }, ["回到实时"]),
       el("p", { class: "terminal-keyboard-hint", id: "terminal-keyboard-hint", role: "status", text: terminalKeyboardHint() })
     ]);
+  }
+
+  /** 没申请鼠标的程序各不相同：Claude Code 有官方开关，其余给通用排查。 */
+  function touchHint() {
+    var session = currentSession() || {}, app = String((session.agent || {}).app || "").toLowerCase();
+    if (app.indexOf("claude") >= 0) {
+      return "Claude Code 未接收鼠标点按：在电脑上的会话执行 /tui fullscreen；tmux 里还要 set -g mouse on；设过 CLAUDE_CODE_DISABLE_MOUSE 需取消";
+    }
+    return "当前程序未申请鼠标上报：vim 执行 :set mouse=a；tmux 执行 set -g mouse on；less 用 --mouse";
+  }
+  function touchStatus() {
+    var reason = writeReason(false), transient = false, mouse = state.terminal.mouse;
+    if (!reason && (state.view !== "session" || state.pane !== "screen" || state.history.active || p1 && p1.reading())) reason = "请先返回实时画面";
+    // 同步输出只是这一帧没画完；模式留着，电脑端会等它结束后再校验。
+    if (!reason && mouse && mouse.refreshing) { reason = "电脑端画面正在刷新，点按稍后生效"; transient = true; }
+    if (!reason && (!mouse || !mouse.supported || mouse.encoding !== "sgr")) {
+      // 程序已开鼠标、只是电脑端画面滚动过：别误说成「不支持」。
+      var protocolReady = mouse && mouse.encoding === "sgr" && mouse.tracking && ["none", "x10"].indexOf(mouse.tracking) < 0;
+      reason = protocolReady ? "电脑端画面不在最新位置，请回到实时画面底部后再试" : touchHint();
+    }
+    return { on: touchMode, reason: reason || "", transient: transient };
+  }
+  function stopTouch() {
+    if (touchMode) touchGeneration++;
+    touchMode = false; touchIdentity = ""; touchMessage = ""; touchFocus = null; touchWheel = false;
+    clearTimeout(touchRetryTimer); touchRetryTimer = 0;
+    // 模式已经关了：按住期间攒下的重绘不能再用旧界面挡住新画面。
+    touchHolding = false; touchPaintPending = false; touchShowPending = null;
+    document.body.classList.remove("has-terminal-touch");
+  }
+  function toggleTouch() {
+    if (touchMode) stopTouch();
+    else {
+      var open = touchStatus();
+      if (open.reason && !open.transient) return;
+      // Same terminal with a changed mouse protocol is still the same screen; each tap carries the live revision.
+      touchMode = true; touchWheel = false; touchGeneration++; touchIdentity = state.terminal.epoch;
+      touchMessage = "轻点操作 · 长按选字";
+    }
+    repaintTerminal(root.querySelector(".terminal-frame"), state.terminal);
+    syncReaderControls();
+  }
+  function toggleTouchWheel() {
+    if (!touchMode) return;
+    touchWheel = !touchWheel;
+    touchMessage = touchWheel ? "滑动滚动 · 轻点点按" : "轻点操作 · 长按选字";
+    syncReaderControls();
+  }
+  function syncTouchMode() {
+    var wasOn = touchMode, status = touchStatus();
+    // 只有持久不可用才关模式；同步输出这类瞬时刷新留在原地等下一帧。
+    if (touchMode && ((status.reason && !status.transient) || touchIdentity !== state.terminal.epoch)) stopTouch();
+    document.body.classList.toggle("has-terminal-touch", touchMode);
+    var frame = root.querySelector(".terminal-frame");
+    if (frame) frame.classList.toggle("terminal-touch-frame", touchMode);
+    var badge = root.querySelector(".touch-status");
+    if (badge) {
+      badge.hidden = !touchMode;
+      badge.querySelector(".touch-message").textContent = touchMode && status.reason && status.transient
+        ? status.reason : (touchMessage || "触控点按已开启");
+    }
+    var wheelButton = root.querySelector(".touch-wheel");
+    if (wheelButton) {
+      wheelButton.setAttribute("aria-pressed", touchWheel ? "true" : "false");
+      wheelButton.setAttribute("aria-label", touchWheel ? "滑动改为本地滚动" : "滑动发送远端滚轮");
+      wheelButton.title = touchWheel ? "当前滑动发送远端滚轮" : "当前滑动只滚本地画面";
+    }
+    // 工具栏一键入口：可用时显示，模式开着有独立关闭按钮，不可用时仍走菜单里的说明。
+    var quick = root.querySelector(".screen-touch");
+    if (quick) {
+      var ready = !touchMode && (!status.reason || status.transient);
+      quick.hidden = !ready;
+      quick.setAttribute("aria-pressed", touchMode ? "true" : "false");
+      quick.setAttribute("aria-label", touchMode ? "关闭触控点按" : "开启触控点按");
+      quick.title = touchMode ? "关闭触控点按" : (ready ? "点按此画面" : (status.reason || ""));
+    }
+    return wasOn && !touchMode;
+  }
+  function touchTarget(row, column) {
+    var term = state.terminal, mouse = term.mouse, status = touchStatus();
+    if (!touchMode || (status.reason && !status.transient) || !mouse || !term.rowTokens[row]) return null;
+    return { row: row, column: column, cols: term.cols, rows: term.rows,
+      viewport: mouse.viewport, buffer: mouse.buffer, revision: mouse.revision, rowToken: term.rowTokens[row] };
+  }
+  /** 点按位置当前的文字；重试只在同一位置仍是同一内容时才继续。 */
+  function touchCellText(row, column) {
+    var cells = state.terminal.grid[row] || [];
+    for (var i = 0; i < cells.length; i++) {
+      var cell = cells[i], span = Math.max(1, cell[2]);
+      if (column >= cell[0] && column < cell[0] + span) return cell[1] || "";
+    }
+    return "";
+  }
+  /** 只重试「确定没写进终端」的失败：本地画面校验、电脑端拒绝。写入结果未知绝不重试。 */
+  function touchRetryable(err) {
+    return !!err && ((err.code === "sequence-cancelled" && /画面/.test(err.message || "")) ||
+      (err.code === "not-now" && /点按/.test(err.message || "")));
+  }
+  function touchFailure(err, fallback) {
+    touchMessage = fallback || C.errorText(err);
+    state.keys.error = touchMessage;
+    syncCompose(); syncTouchMode(); wakeTerminal();
+    // 点按失败也和按键一样是瞬时提示：留在输入条上会像界面卡住。
+    clearTimeout(state.keys.errorTimer);
+    var shown = touchMessage;
+    state.keys.errorTimer = setTimeout(function () {
+      if (state.keys.error === shown) { state.keys.error = ""; syncCompose(); }
+    }, 5000);
+  }
+  /**
+   * 画面在点按发出前后刷新时，等下一帧再按新 token 点一次。
+   * 只有同一坐标的文字没变才重试——列表项挪走了就宁可取消。
+   */
+  function scheduleTouchRetry(target, text, generation, startSeq, original) {
+    var id = state.sessionId, epoch = state.sessionEpoch, started = Date.now();
+    clearTimeout(touchRetryTimer);
+    touchMessage = "画面正在刷新，自动重试…"; syncTouchMode();
+    if (!live.ready()) scheduleTerminalBeat(0);
+    function check() {
+      touchRetryTimer = 0;
+      if (!liveRequest(id, epoch) || generation !== touchGeneration || !touchMode) return;
+      var current = touchTarget(target.row, target.column);
+      if (!current) { touchFailure(original, "画面正在刷新，点按已取消，请稍后再试"); return; }
+      if (text && touchCellText(target.row, target.column) !== text) {
+        touchFailure(null, "点按位置的内容已变化，已取消"); return;
+      }
+      if (state.terminal.seq !== startSeq) { sendTouch(current, text, 1); return; }
+      if (Date.now() - started >= 1200) { touchFailure(original, "画面正在刷新，点按已取消，请稍后再试"); return; }
+      touchRetryTimer = setTimeout(check, 60);
+    }
+    check();
+  }
+  function sendTouch(target, text, tries) {
+    var id = state.sessionId, epoch = state.sessionEpoch, generation = touchGeneration, operation = newOperationId();
+    var startSeq = state.terminal.seq;
+    // 新的一次点按（或重试真正发出）取代之前排队的重试，避免旧目标稍后补点一下。
+    clearTimeout(touchRetryTimer); touchRetryTimer = 0;
+    touchMessage = "正在发送点按…"; syncTouchMode(); wakeTerminal();
+    sessionQueue(id).run(function () {
+      var current = touchTarget(target.row, target.column);
+      if (!liveRequest(id, epoch) || generation !== touchGeneration || JSON.stringify(current) !== JSON.stringify(target)) throw writeError("sequence-cancelled", "画面已变化，点按未发送");
+      var request = ++state.frameRequest;
+      return api.mouse(id, target, operation, writeFeedback()).then(function (res) { acceptWriteFrame(res, id, epoch, request); return res; });
+    }).then(function () {
+      if (liveRequest(id, epoch) && generation === touchGeneration) {
+        touchMessage = "已发送到终端"; state.keys.error = ""; clearTimeout(state.keys.errorTimer); syncCompose(); syncTouchMode();
+      }
+    }, function (err) {
+      if (!liveRequest(id, epoch) || generation !== touchGeneration) return;
+      if (err.status === 401) { disconnected(); return; }
+      if (!tries && touchRetryable(err)) { scheduleTouchRetry(target, text, generation, startSeq, err); return; }
+      touchFailure(err);
+    });
+  }
+  function endTouchHold() {
+    touchHolding = false;
+    var pending = touchShowPending; touchShowPending = null;
+    if (pending) {
+      touchPaintPending = false;
+      // 按住期间可能已经换了页面；旧页面的树不能再提交回来。
+      if (touchMode && pending[1] === state.view) show.apply(null, pending); else paint();
+      return;
+    }
+    if (touchPaintPending) { touchPaintPending = false; paintTerminal(); }
+  }
+  function attachTerminalTap(container) {
+    var candidate = null, pointers = Object.create(null);
+    function cancel() { candidate = null; endTouchHold(); }
+    window.addEventListener("pointerdown", function (event) {
+      pointers[event.pointerId] = true; cancel();
+      if (!container.contains(event.target) || !touchMode || event.button !== 0 || Object.keys(pointers).length !== 1 || contentSelection() || document.querySelector("dialog[open]")) return;
+      var row = event.target.closest && event.target.closest(".touch-grid-row"), frame = row && row.closest(".terminal-frame");
+      if (!row || !frame) return;
+      var bounds = row.getBoundingClientRect(), width = bounds.width / state.terminal.cols;
+      var column = Math.floor((event.clientX - bounds.left) / width), target = touchTarget(Number(row.dataset.row), column);
+      if (!target || column < 0 || column >= state.terminal.cols || !(width > 0)) return;
+      clearTimeout(touchRetryTimer); touchRetryTimer = 0;
+      candidate = { pointer: event.pointerId, x: event.clientX, y: event.clientY, time: Date.now(), target: target,
+        text: touchCellText(target.row, target.column),
+        row: row, frame: frame, bounds: bounds, scrollLeft: frame.scrollLeft, scrollTop: frame.scrollTop, generation: touchGeneration };
+      touchHolding = true;
+    }, { passive: true });
+    window.addEventListener("pointermove", function (event) {
+      if (candidate && Math.hypot(event.clientX - candidate.x, event.clientY - candidate.y) >= 8) cancel();
+    }, { passive: true });
+    window.addEventListener("pointerup", function (event) {
+      delete pointers[event.pointerId];
+      var tap = candidate; candidate = null;
+      var sendable = tap && tap.pointer === event.pointerId && tap.row.isConnected && tap.generation === touchGeneration && Date.now() - tap.time < 450 && !contentSelection();
+      if (sendable) {
+        var bounds = tap.row.getBoundingClientRect();
+        if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= 8 || bounds.x !== tap.bounds.x || bounds.y !== tap.bounds.y || bounds.width !== tap.bounds.width ||
+            tap.frame.scrollLeft !== tap.scrollLeft || tap.frame.scrollTop !== tap.scrollTop) sendable = false;
+      }
+      if (sendable) {
+        // 按住期间状态可能已经前进：同一位置还是同一段文字，就用新的 revision/token 发。
+        var current = touchTarget(tap.target.row, tap.target.column);
+        if (current && (!tap.text || touchCellText(tap.target.row, tap.target.column) === tap.text)) {
+          touchFocus = { row: tap.target.row, column: tap.target.column };
+          sendTouch(current, tap.text);
+        } else if (current) {
+          touchMessage = "点按位置的内容已变化，已取消"; syncTouchMode();
+        } else {
+          touchMessage = "画面已刷新，点按已取消"; syncTouchMode();
+        }
+      }
+      endTouchHold();
+    }, { passive: true });
+    window.addEventListener("pointercancel", function (event) { delete pointers[event.pointerId]; cancel(); }, { passive: true });
+    container.addEventListener("contextmenu", cancel, { passive: true });
+    container.addEventListener("scroll", cancel, { passive: true, capture: true });
+    window.addEventListener("resize", cancel, { passive: true });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", cancel, { passive: true });
+      window.visualViewport.addEventListener("scroll", cancel, { passive: true });
+    }
+    window.addEventListener("blur", function () { pointers = Object.create(null); cancel(); });
   }
 
   // ── 远端翻页 ─────────────────────────────────────────────
@@ -1300,9 +1853,9 @@
   function attachTerminalSwipe(container) {
     var gesture = null;
     container.addEventListener("touchstart", function (event) {
-      gesture = null;
+      end();
       if (event.touches.length !== 1 || state.view !== "session" || state.pane !== "screen" ||
-          state.history.active || writeReason(false) || contentSelection()) return;
+          state.history.active || document.body.classList.contains("mobile-reading") || writeReason(false) || contentSelection() || (touchMode && !touchWheel)) return;
       var frame = event.target.closest && event.target.closest(".terminal-frame");
       if (!frame || !container.contains(frame)) return;
       var touch = event.touches[0];
@@ -1315,7 +1868,7 @@
       // 多指、换会话、节点重建或权限变化均终止这次手势，不能落到另一条终端上。
       if (event.touches.length !== 1 || !state.touching || !liveRequest(gesture.id, gesture.epoch) ||
           state.history.active || state.pane !== "screen" || !container.contains(gesture.frame) ||
-          writeReason(false) || contentSelection()) { end(); return; }
+          document.body.classList.contains("mobile-reading") || writeReason(false) || contentSelection() || (touchMode && !touchWheel)) { end(); return; }
       var touch = event.touches[0], dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
       if (!gesture.axis) {
         if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_SLOP) return;
@@ -1341,6 +1894,7 @@
   function loadTerminal() {
     var id = state.sessionId, epoch = state.sessionEpoch;
     if (!id || state.view !== "session" || state.pane !== "screen" || !currentSession() || !currentSession().connected || document.visibilityState === "hidden") return Promise.resolve();
+    if (live.ready()) return Promise.resolve();
     if (state.readBusy.terminal) return state.readBusy.terminal;
     state.lastTerminalRequestAt = Date.now();
     var request = ++state.frameRequest, full = state.terminal.needsFull;
@@ -1381,15 +1935,20 @@
     var h = state.history, frame = root.querySelector(".terminal-frame");
     if (h.active && h.view.rows) { if (h.view.seq !== state.terminal.seq || h.view.epoch !== state.terminal.epoch) h.pending = 1; syncReaderControls(); return; }
     if (contentSelection()) { selectionDeferred = true; return; }
+    if (touchHolding) { touchPaintPending = true; return; }
     h.view = C.copyTerminal(state.terminal);
     if (!frame) return paint();
-    frame.__restoring = true; if (refreshHistoryCache()) readerHistory(frame); repaintTerminal(frame, h.view); frame.scrollTop = frame.scrollHeight; frame.__top = frame.scrollTop;
+    frame.__restoring = true; if (refreshHistoryCache()) readerHistory(frame); repaintTerminal(frame, h.view);
+    if (!touchMode) frame.scrollTop = frame.scrollHeight;
+    frame.__top = frame.scrollTop;
     window.requestAnimationFrame(function () { frame.__restoring = false; });
   }
 
   /** 下一拍隔多久：有滚轮在途就等它、刚滑过快、刚变过中速、久无变化最慢。 */
   function terminalPollGap() {
+    if (live.ready()) return 5000;
     if (state.terminal.needsFull) return 0;
+    if (Date.now() < interactiveUntil) return 750;
     var now = Date.now();
     // 有滚轮在途：那条响应本身会带回一帧，这里只留一个兜底间隔，别在一条已经
     // 要走一秒的隧道上再叠一条。
@@ -1424,13 +1983,65 @@
     state.terminalTimer = setTimeout(terminalBeat, delay === undefined ? terminalPollGap() : delay);
   }
 
+  function wakeTerminal() {
+    interactiveUntil = Date.now() + 4000; state.quietPolls = 0;
+    // The write response already carries a frame. Wake the idle timer without racing a GET.
+    if (state.view === "session" && state.pane === "screen" && !live.ready()) scheduleTerminalBeat(750);
+  }
+  function writeFeedback() {
+    return state.terminal.rows ? { since: state.terminal.seq, epoch: state.terminal.epoch || undefined } : {};
+  }
+  function acceptWriteFrame(result, id, epoch, request) {
+    if (!liveRequest(id, epoch)) return;
+    if (result && result.frame && C.applyFrame(state.terminal, result.frame, request)) {
+      state.lastFrameAt = Date.now(); state.terminal.error = ""; paintTerminal();
+    }
+    interactiveUntil = Date.now() + 4000;
+    if (state.pane === "screen" && !live.ready()) scheduleTerminalBeat(result && result.frame ? 750 : 0);
+  }
+  function mapWrite(promise, callback) {
+    var mapped = promise.then(callback); mapped.dispatched = promise.dispatched; return mapped;
+  }
+  function executeKeyBatch(job) {
+    if (!liveRequest(job.id, job.epoch)) throw writeError("sequence-cancelled", "会话已切换");
+    var reason = writeReason(false); if (reason) throw writeError("write-blocked", reason);
+    var request = ++state.frameRequest;
+    return mapWrite(api.key(job.id, job.key, newOperationId(), job.repeat, writeFeedback()), function (res) {
+      acceptWriteFrame(res, job.id, job.epoch, request); return res;
+    });
+  }
+  function mergeKeyBatch(previous, next) {
+    if (previous.id === next.id && previous.epoch === next.epoch && previous.key === next.key &&
+        ["up", "down", "left", "right"].indexOf(next.key) >= 0 && previous.repeat < 8) {
+      return { id: previous.id, epoch: previous.epoch, key: previous.key, repeat: previous.repeat + 1 };
+    }
+    return null;
+  }
+  function executeTextBatch(job) {
+    if (!liveRequest(job.id, job.epoch)) throw writeError("sequence-cancelled", "会话已切换");
+    var reason = writeReason(false); if (reason) throw writeError("write-blocked", reason);
+    var request = ++state.frameRequest;
+    return mapWrite(api.input(job.id, job.text, newOperationId(), "insert", writeFeedback()), function (res) {
+      acceptWriteFrame(res, job.id, job.epoch, request); return res;
+    });
+  }
+  function mergeTextBatch(previous, next) {
+    if (previous.id === next.id && previous.epoch === next.epoch && new TextEncoder().encode(previous.text + next.text).length <= 4096) {
+      return { id: previous.id, epoch: previous.epoch, text: previous.text + next.text };
+    }
+    return null;
+  }
   function startTerminalPoll() {
     stopTerminalPoll();
+    if (state.token && state.sessionId && state.pane === "screen" && document.visibilityState !== "hidden") {
+      live.open("/api/sessions/" + encodeURIComponent(state.sessionId) + "/terminal", state.token);
+    }
     // 立刻来一拍：切到画面页时用户就站在那儿等，不该先干等 2 秒。
     scheduleTerminalBeat(0);
   }
 
   function stopTerminalPoll() {
+    live.close();
     if (state.terminalTimer) clearTimeout(state.terminalTimer);
     state.terminalTimer = 0;
   }
@@ -1620,16 +2231,14 @@
       input: input, send: send, insert: quick.querySelector(".compose-insert"), hint: feedback, message: feedback.firstChild, reconcile: reconcile, inner: inner, filled: "",
       quick: quick, keypad: keypad, toggle: toggle, toggleLabel: toggleLabel, commands: commandsButton, nodes: nodes,
       dpad: dpad, numpad: numpad, directionGroup: directionGroup, numberGroup: numberGroup,
-      open: false, hot: "", motionTimer: 0
+      open: false, hot: "", motionTimer: 0, motionRevision: 0
     };
+    var current = compose;
     keypad.addEventListener("animationend", function (event) {
-      if (event.target !== keypad) return;
-      if (keypad.dataset.motionState === "leaving" && !compose.open) {
-        if (compose.motionTimer) window.clearTimeout(compose.motionTimer);
-        compose.motionTimer = 0;
-        keypad.hidden = true;
-        delete keypad.dataset.motionState;
-      } else if (keypad.dataset.motionState === "entering") {
+      if (event.target !== keypad || compose !== current) return;
+      if (event.animationName === "key-hide" && keypad.dataset.motionState === "leaving") {
+        finishKeypadClose(current, current.motionRevision);
+      } else if (event.animationName === "key-reveal" && current.open && keypad.dataset.motionState === "entering") {
         keypad.dataset.motionState = "active";
       }
     });
@@ -1657,6 +2266,17 @@
     // 直接写 DOM：`syncCompose` 只在焦点不在框里时回写，而点完胶囊焦点常常还在按钮上。
     compose.input.value = text;
     if (!compose.input.disabled) compose.input.focus();
+  }
+
+  function finishKeypadClose(current, revision) {
+    // 旧节点或上一轮收起的回调不能影响重新打开的面板。
+    if (compose !== current || current.open || current.motionRevision !== revision) return;
+    if (current.motionTimer) window.clearTimeout(current.motionTimer);
+    current.motionTimer = 0;
+    current.keypad.hidden = true;
+    delete current.keypad.dataset.motionState;
+    // 退场期间仍占据布局；真正隐藏后再回收终端预留的高度。
+    measureCompose();
   }
 
   /**
@@ -1705,29 +2325,25 @@
     compose.quick.hidden = open || (!state.inputExpanded && !approvalOnly && !state.commandsOpen);
     compose.inner.hidden = open || approvalOnly;
     if (compose.open !== open) {
-      compose.open = open;
-      if (compose.motionTimer) window.clearTimeout(compose.motionTimer);
-      compose.motionTimer = 0;
+      var current = compose, revision = ++current.motionRevision;
+      current.open = open;
+      if (current.motionTimer) window.clearTimeout(current.motionTimer);
+      current.motionTimer = 0;
       if (open) {
-        compose.keypad.hidden = false;
-        compose.keypad.dataset.motionState = "entering";
+        current.keypad.hidden = false;
+        current.keypad.dataset.motionState = "entering";
       } else if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        compose.keypad.hidden = true;
-        delete compose.keypad.dataset.motionState;
+        finishKeypadClose(current, revision);
       } else {
-        compose.keypad.hidden = false;
-        compose.keypad.dataset.motionState = "leaving";
+        current.keypad.hidden = false;
+        current.keypad.dataset.motionState = "leaving";
         // animationend normally closes it; this timeout covers interrupted or unsupported CSS animation.
-        compose.motionTimer = window.setTimeout(function () {
-          if (compose && !compose.open) {
-            compose.keypad.hidden = true;
-            delete compose.keypad.dataset.motionState;
-          }
-          compose.motionTimer = 0;
+        current.motionTimer = window.setTimeout(function () {
+          finishKeypadClose(current, revision);
         }, 220);
       }
-      compose.toggle.className = "keytoggle" + (open ? " on" : "");
-      compose.toggle.setAttribute("aria-pressed", open ? "true" : "false");
+      current.toggle.className = "keytoggle" + (open ? " on" : "");
+      current.toggle.setAttribute("aria-pressed", open ? "true" : "false");
       measureCompose();
     }
     compose.commands.setAttribute("aria-expanded", state.commandsOpen ? "true" : "false");
@@ -1866,12 +2482,10 @@
     state.keys.error = "";
     // 刚操作过画面：让轮询切到跟手档，按完马上能看到反馈，而不是等两秒。
     state.lastWheelAt = Date.now();
-    sessionQueue(id).run(function () {
-      if (!liveRequest(id, epoch)) throw writeError("sequence-cancelled", "会话已切换");
-      var reason = writeReason(false);
-      if (reason) throw writeError("write-blocked", reason);
-      return api.key(id, name, newOperationId());
-    }).then(
+    wakeTerminal();
+    // 只有纯移动类按键可以不等前一条回执；Enter 之类提交键必须等，见 core.js::PIPELINE_KEYS。
+    sessionQueue(id).runBatch(executeKeyBatch, { id: id, epoch: epoch, key: name, repeat: 1 }, mergeKeyBatch,
+      C.isPipelinedKey(name) ? { pipeline: true } : null).then(
       function () {
         // 键写进去了，画面自己会变。这里不留「已按下」——那会变成一行常驻噪音。
       },
@@ -1925,8 +2539,11 @@
       if (!liveRequest(id, epoch) || state.input !== input || input.revision !== revision || input.text !== text) throw writeError("sequence-cancelled", "草稿已变化或会话已切换");
       var reason = writeReason(action !== "insert");
       if (reason) throw writeError("write-blocked", reason);
-      return api.input(id, text, input.operationId, action);
-    }).then(
+      wakeTerminal(); var request = ++state.frameRequest;
+      return api.input(id, text, input.operationId, action, writeFeedback()).then(function (res) {
+        acceptWriteFrame(res, id, epoch, request); return res;
+      });
+    }, action === "insert" ? { pipeline: true } : null).then(
       function () {
         // 回执更新它所属的草稿；切走后也要结算成功，避免重新打开时残留已发送正文。
         if (state.drafts[id] !== input || input.revision !== revision) return;
@@ -1943,7 +2560,7 @@
         }
         syncCompose();
         // 立即拉一帧，不用等下一个 2 秒才看到它出现。
-        loadTerminal();
+        // The acknowledged write schedules its own prompt refresh.
       },
       function (err) {
         if (state.drafts[id] !== input || input.revision !== revision) return;
@@ -1972,29 +2589,38 @@
 
   function updateCommandList(list) {
     if (!list) return;
-    var query = (state.commandSearch || "").trim();
+    var query = (state.commandSearch || "").trim(), lowered = query.toLowerCase();
     var matches = COMMANDS.filter(function (command) { return !query || commandMatches(command, query); });
     if (!matches.length) {
-      list.replaceChildren(el("li", { class: "command-empty", role: "status", text: "没有匹配的命令，试试命令名或用途。" }));
+      list.replaceChildren(el("li", { class: "command-empty", role: "status", text: "没有匹配的命令，试试命令名、别名或用途。" }));
+      list.scrollTop = state.commandScrollTop;
       return;
     }
     var blocked = !!writeReason(true) || state.input.sending;
     list.replaceChildren.apply(list, matches.map(function (command) {
+      function contains(value) { return !!query && String(value || "").toLowerCase().indexOf(lowered) >= 0; }
+      var nameHit = contains(command.name);
+      var aliasHit = !!query && (command.aliases || []).some(contains);
+      // Compact mode hides help text; keep the field that actually produced the match.
+      var detailHit = !!query && !nameHit && !aliasHit && contains(command.detail);
+      var hit = aliasHit ? " command-hit-alias" : detailHit ? " command-hit-detail" : "";
+      var aliases = command.aliases && command.aliases.length ? "，别名 " + command.aliases.join("、") : "";
       var button = el("button", {
-        type: "button", class: "command-option" + (command.caution ? " command-caution" : ""),
-        "aria-label": command.name + "，" + command.detail,
+        type: "button", class: "command-option" + (command.caution ? " command-caution" : "") + hit,
+        "aria-label": command.name + "，" + command.detail + aliases,
         "data-focus": "command:" + command.name, disabled: blocked,
         onClick: function () { selectCommand(command.name); }
       }, [
         el("span", { class: "command-copy" }, [
           el("code", { text: command.name }),
-          el("small", { text: command.detail }),
+          el("small", { class: "command-detail", text: command.detail }),
           command.aliases.length ? el("small", { class: "command-alias", text: "别名：" + command.aliases.join("、") }) : null
         ]),
         el("span", { class: "command-group", text: command.group })
       ]);
       return el("li", {}, [button]);
     }));
+    list.scrollTop = state.commandScrollTop;
   }
 
   function commandPanel() {
@@ -2003,21 +2629,59 @@
       "aria-label": "搜索常用命令", "data-focus": "command-search", autocomplete: "off",
       value: state.commandSearch, onInput: function (event) {
         state.commandSearch = event.target.value;
+        state.commandScrollTop = 0; list.scrollTop = 0;
         updateCommandList(list);
       }
     });
-    var list = el("ul", { class: "commands-list", "aria-label": "Claude Code 常用命令", tabindex: 0 });
+    var list = el("ul", { class: "commands-list", "aria-label": "Claude Code 常用命令", tabindex: 0, onScroll: function () { state.commandScrollTop = list.scrollTop; } });
     updateCommandList(list);
-    return el("section", { class: "commands-panel", "aria-label": "常用命令" }, [
-      el("header", { class: "commands-heading" }, [
+    var dialog = el("dialog", { class: "commands-panel command-sheet p1-dialog p1-sheet", "aria-labelledby": "commands-title", onCancel: function (event) { event.preventDefault(); closeCommands(); } }, [
+      el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
+      el("header", { class: "commands-heading p1-header" }, [
         el("div", { class: "commands-title" }, [el("h2", { id: "commands-title", tabindex: "-1", text: "Claude Code 命令" }), el("small", { text: "16 个常用命令" })]),
-        el("button", { type: "button", class: "command-close", "aria-label": "关闭常用命令", "data-focus": "command-close", onClick: closeCommands }, [icon("close", 18)])
+        el("button", { type: "button", class: "command-close", "aria-label": "关闭常用命令", "data-focus": "command-close", onClick: function () { closeCommands(); } }, [icon("close", 18)])
       ]),
       el("p", { class: "commands-hint", text: "选择后只填入草稿，不会自动发送；可补充参数后手动发送。" }),
       el("label", { class: "command-search-wrap" }, [icon("search", 17), search]),
       list,
       el("p", { class: "command-footnote", text: "命令是否可用取决于当前 Claude Code 版本与环境。" })
     ]);
+    // 搜索框会把 Escape 用作清空；命令面板内统一让它先关闭弹层。
+    dialog.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault(); closeCommands();
+    }, true);
+    bindMobileSheet(dialog, function () { closeCommands(); });
+    return dialog;
+  }
+
+  var commandSheet = null, commandDialog = null, commandDialogFocus = null, afterCommandDismiss = null;
+  function syncCommandAvailability() {
+    if (!commandSheet) return;
+    var blocked = !!writeReason(true) || state.input.sending;
+    Array.prototype.forEach.call(commandSheet.querySelectorAll(".command-option"), function (option) { option.disabled = blocked; });
+  }
+  function syncCommandSheet() {
+    var trigger = compose && compose.commands;
+    if (trigger) trigger.setAttribute("aria-expanded", state.commandsOpen ? "true" : "false");
+    if (state.commandsOpen) {
+      if (!commandSheet) {
+        commandSheet = commandPanel();
+        document.body.appendChild(commandSheet);
+        if (commandSheet.showModal) commandSheet.showModal(); else commandSheet.setAttribute("open", "");
+        var list = commandSheet.querySelector(".commands-list");
+        if (list) list.scrollTop = state.commandScrollTop;
+        var heading = commandSheet.querySelector("#commands-title");
+        if (heading) heading.focus({ preventScroll: true });
+      }
+      syncCommandAvailability();
+      return;
+    }
+    if (!commandSheet) return;
+    var old = commandSheet; commandSheet = null;
+    if (old.open && old.close) old.close();
+    old.remove();
+    if (trigger && state.view === "session") trigger.focus({ preventScroll: true });
   }
 
   function openCommands() {
@@ -2025,18 +2689,22 @@
     state.keys.open = false;
     state.digits = false;
     state.commandSearch = "";
+    state.commandScrollTop = 0;
     state.commandsOpen = true;
     rememberRoute(true);
     viewSession();
   }
 
-  function closeCommands() {
-    state.commandsOpen = false;
-    state.commandPending = null;
-    rememberRoute(false);
-    viewSession();
-    var trigger = compose && compose.commands;
-    if (trigger) trigger.focus({ preventScroll: true });
+  function closeCommands(after) {
+    if (!state.commandsOpen) { if (after) after(); return; }
+    if (after) afterCommandDismiss = { token: state.token, sessionId: state.sessionId, run: after };
+    if (!restoringRoute && routeDepth > 0 && window.history.state && window.history.state.panel === "commands") {
+      window.history.go(-1); return;
+    }
+    state.commandsOpen = false; state.commandPending = null;
+    rememberRoute(false); viewSession(); syncCommandSheet();
+    var pending = afterCommandDismiss; afterCommandDismiss = null;
+    if (pending && pending.token === state.token && pending.sessionId === state.sessionId) pending.run();
   }
 
   function selectCommand(name) {
@@ -2046,28 +2714,29 @@
       confirmCommandReplace(command.name);
       return;
     }
-    state.commandsOpen = false;
-    rememberRoute(false);
-    viewSession();
-    fillInput(command.name);
+    closeCommands(function () { fillInput(command.name); });
   }
-
-  var commandDialog = null;
   function closeCommandDialog(replace) {
     if (!commandDialog) return;
     var dialog = commandDialog;
     var pending = state.commandPending;
     commandDialog = null; state.commandPending = null; dialog.remove();
     if (replace && pending && pending.sessionId === state.sessionId && pending.revision === state.input.revision && pending.text === state.input.text && !writeReason(true)) {
-      state.commandsOpen = false; rememberRoute(false); viewSession(); fillInput(pending.name); return;
+      commandDialogFocus = null;
+      closeCommands(function () {
+        if (pending.token !== state.token || pending.sessionId !== state.sessionId || pending.revision !== state.input.revision || pending.text !== state.input.text) return;
+        fillInput(pending.name);
+      });
+      return;
     }
-    var trigger = root.querySelector("[data-focus='commands']");
-    if (trigger) trigger.focus({ preventScroll: true });
+    var returnFocus = commandDialogFocus; commandDialogFocus = null;
+    if (returnFocus && returnFocus.isConnected) returnFocus.focus({ preventScroll: true });
   }
 
   function confirmCommandReplace(name) {
     if (commandDialog) return;
-    state.commandPending = { name: name, text: state.input.text, revision: state.input.revision, sessionId: state.sessionId };
+    commandDialogFocus = document.activeElement;
+    state.commandPending = { name: name, text: state.input.text, revision: state.input.revision, sessionId: state.sessionId, token: state.token };
     var keep = el("button", { type: "button", class: "btn outline", text: "保留草稿", onClick: function () { closeCommandDialog(false); } });
     var replace = el("button", { type: "button", class: "btn primary", text: "替换草稿", onClick: function () { closeCommandDialog(true); } });
     commandDialog = el("dialog", { class: "exit-dialog command-dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "command-dialog-title", onCancel: function (event) { event.preventDefault(); closeCommandDialog(false); } }, [
@@ -2119,15 +2788,8 @@
     var id = state.sessionId, epoch = state.sessionEpoch;
     if (!text || writeReason(false)) return;
     state.lastWheelAt = Date.now();
-    sessionQueue(id).run(function () {
-      if (!liveRequest(id, epoch)) throw writeError("sequence-cancelled", "会话已切换");
-      var reason = writeReason(false);
-      if (reason) throw writeError("write-blocked", reason);
-      return api.input(id, text, newOperationId(), "insert");
-    }).then(function () {
-      // 连续输入合并到画面轮询，不能每个字符再占一次读额度。定时点按上一帧请求
-      // 计算，持续打字也不会把刷新无限向后推；750ms 留出状态与其他操作的预算。
-      if (liveRequest(id, epoch)) scheduleTerminalBeat(Math.max(0, POLL_WHEEL_MS - (Date.now() - state.lastTerminalRequestAt)));
+    wakeTerminal();
+    sessionQueue(id).runBatch(executeTextBatch, { id: id, epoch: epoch, text: text }, mergeTextBatch, { pipeline: true }).then(function () {
     }, function (err) {
       if (!liveRequest(id, epoch)) return;
       if (err.status === 401) { disconnected(); return; }
@@ -2137,7 +2799,7 @@
 
   function liveKeyboardTarget(event) {
     return !event.defaultPrevented && !(p1 && p1.reading()) && state.view === "session" && state.pane === "screen" && !state.history.active &&
-      event.target.closest && !event.target.closest(".term-wide") && event.target.closest(".terminal-frame");
+      event.target.closest && !event.target.closest("button,input,textarea,select,a,[contenteditable=true]") && event.target.closest(".terminal-frame");
   }
   function terminalKeyboardHint() {
     return terminalTabNavigation ? "Tab 切换页面焦点 · Ctrl+M 恢复终端按键" : "Ctrl+M 切换页面焦点模式，再按 Tab 离开终端";
@@ -2333,14 +2995,15 @@
       tab("screen", "画面", "查看终端画面", icon("terminal", 16)),
       tab("record", "记录", "查看会话记录", icon("message", 16)),
       el("button", { type: "button", class: "session-search-trigger", "aria-label": "搜索终端与记录", "aria-pressed": searchState.open ? "true" : "false", onClick: toggleSearch }, [icon("search", 16)]),
-      el("button", { type: "button", class: "screen-copy", "aria-label": "复制当前画面", onClick: function (event) { var f = root.querySelector(".terminal-frame"); copyOperation(f ? Array.prototype.map.call(f.querySelectorAll(".reader-current .term-line"), function (row) { return row.textContent; }).join("\n") : terminalText(state.history.active ? state.history.view : state.terminal), event.currentTarget); } }, [icon("copy", 16), el("span", { class: "sr-only", text: "复制" })]),
+      el("button", { type: "button", class: "screen-copy", "aria-label": "复制当前画面", onClick: copyScreen }, [icon("copy", 16), el("span", { class: "sr-only", text: "复制" })]),
+      el("button", { type: "button", class: "screen-touch", "aria-label": "开启触控点按", "aria-pressed": "false", "data-focus": "touch",
+        title: "点按此画面", hidden: state.pane !== "screen" || touchMode, onClick: toggleTouch }, [icon("hand", 16), el("span", { class: "screen-touch-label", text: "点按" })]),
       hasApproval ? tab("approval", state.approval.status === "done" ? "审批结果" : "待审批 1", "查看待审批操作", icon("shield", 16), "warn") : null,
       el("span", { class: "session-tabs-spacer", text: (state.device || {}).permission === "read" ? "只读" : "" }),
       el("button", { type: "button", class: "screen-full", "aria-label": "全屏阅读", onClick: function () { p1.fullscreen(); } }, [icon("expand", 18)])
     ]);
     var content;
-    if (state.commandsOpen) content = commandPanel();
-    else if (state.pane === "approval") content = approvalCard(session);
+    if (state.pane === "approval") content = approvalCard(session);
     else if (state.pane === "screen") content = viewScreen();
     else {
       var rows = [
@@ -2368,18 +3031,19 @@
     header.classList.add("session-top");
     header.appendChild(el("button", { type: "button", class: "p1-more", "aria-label": "更多会话操作", "data-focus": "session-more", onClick: p1.menu }, [icon("more", 20)]));
     var terminalSequence = state.terminal.seq;
-    show(screen([header, el("div", { class: "conversation" }, [offlineBanner(), tabs, searchState.open ? searchBar() : null, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, state.commandsOpen, searchState, screenPrint]), function () {
+    show(screen([header, el("div", { class: "conversation" }, [offlineBanner(), tabs, searchState.open ? searchBar() : null, content])]), "session", JSON.stringify([state.offline, state.entry, (state.device || {}).permission, session, record, state.approval, state.pane, state.unread, searchState, screenPrint]), function () {
       var liveFrame = root.querySelector(".live-panel .terminal-frame");
       if (liveFrame) {
         if (!state.history.view.rows) state.history.view = C.copyTerminal(state.terminal);
         if (!state.history.active && state.terminal.seq !== terminalSequence) repaintTerminal(liveFrame, state.terminal);
-        if (!state.history.active) liveFrame.scrollTop = liveFrame.scrollHeight;
+        if (!state.history.active && !touchMode) liveFrame.scrollTop = liveFrame.scrollHeight;
         syncReaderControls();
       }
       var hit = searchState.matches[searchState.index];
       if (searchState.open && !state.commandsOpen && !searchState.busy && !searchState.error && hit &&
         (hit.turn !== undefined ? state.pane === "record" : state.pane === "screen" && (hit.n ? state.history.stack.some(function (item) { return item.n === hit.n; }) : true))) highlightSearchHit(hit);
     });
+    syncCommandSheet();
     rememberRoute(false);
   }
 
@@ -2615,27 +3279,35 @@
     else stopTerminalPoll();
     viewSession();
     if (state.pane === "record") loadTranscript();
-    if (state.history.active && !wasHistory) loadHistory(state.history.n || null);
+    if (state.history.active && !wasHistory) {
+      if (!state.history.fetched) loadHistory(null, true);
+      else updateHistoryDom(true);
+    }
   }
 
   window.addEventListener("popstate", function (event) {
     if (!state.token) return;
     var route = event.state, overlay = route && overlayRoutes[route.overlay];
+    var afterCommand = afterCommandDismiss; afterCommandDismiss = null;
     p1.close(); p2.close(); closeExit(); activeOverlay = "";
     routeDepth = route && route.ccBridgeMobile === true && Number.isSafeInteger(route.depth) ? route.depth : 0;
     restoringRoute = true;
     try {
       restoreRoute(route);
-      if (overlay && overlay.token === state.token && (!overlay.sessionId || overlay.sessionId === state.sessionId && currentSession())) { activeOverlay = route.overlay; overlay.reopen(); }
+      // 面板可能是老版本登记的、没有恢复回调：先确认可调用，否则一处异常会把后面的
+      // rememberRoute 与 dismiss 回调全部跳掉。
+      if (overlay && typeof overlay.reopen === "function" && overlay.token === state.token && (!overlay.sessionId || overlay.sessionId === state.sessionId && currentSession())) { activeOverlay = route.overlay; overlay.reopen(); }
     } finally { restoringRoute = false; }
     rememberRoute(false);
     var after = afterOverlayDismiss; afterOverlayDismiss = null;
     if (after && after.token === state.token) after.run();
+    if (afterCommand && afterCommand.token === state.token && afterCommand.sessionId === state.sessionId) afterCommand.run();
   });
 
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") {
       stopPolling();
+      live.close();
       // 画面的链不在这里停：`terminalBeat` 自己在后台跳过请求、只续拍（停了就再也起不来）。
     } else if (state.token) {
       poll();
@@ -2695,6 +3367,32 @@
     );
   }
 
+  // A half-height sheet on a short (or keyboard-shrunk) phone leaves little room for
+  // fixed chrome. Compact mode keeps the same 50% height but hides command help text
+  // so at least one command row stays reachable above the list.
+  function sheetMode() {
+    var style = document.documentElement.style;
+    var height = parseFloat(style.getPropertyValue("--app-height")) || window.innerHeight;
+    if (window.innerWidth >= 768 && height > 500) return "";
+    var half = parseFloat(style.getPropertyValue("--sheet-half-height")) || height * 0.5;
+    var limits = getComputedStyle(document.documentElement);
+    var compactBelow = parseFloat(limits.getPropertyValue("--sheet-compact-height")) || 320;
+    var ultraBelow = parseFloat(limits.getPropertyValue("--sheet-ultra-height")) || 200;
+    if (half > 0 && half < ultraBelow) return "ultra";
+    if (half > 0 && half < compactBelow) return "compact";
+    return "";
+  }
+  function applySheetMode(panel, mode) {
+    panel.classList.toggle("sheet-compact", mode === "compact" || mode === "ultra");
+    panel.classList.toggle("sheet-ultra", mode === "ultra");
+  }
+  function syncSheetModes() {
+    var mode = sheetMode();
+    Array.prototype.forEach.call(document.querySelectorAll(".p1-dialog.p1-sheet"), function (panel) {
+      applySheetMode(panel, mode);
+    });
+  }
+
   // Keep the shell and fixed composer aligned with both keyboard and browser-chrome viewport changes.
   var viewport = window.visualViewport;
   var viewportFitFrame = 0;
@@ -2704,7 +3402,6 @@
     var scale = viewport ? viewport.scale || 1 : 1;
     var height = viewport ? viewport.height * scale : window.innerHeight;
     var offset = viewport && Math.abs(scale - 1) <= 0.01 ? viewport.offsetTop : 0;
-    if (height > 0) document.documentElement.style.setProperty("--app-height", Math.round(height) + "px");
     // 软键盘弹出时 iOS 只缩视觉视口、布局视口不动 ⇒ `position:fixed;bottom:0` 的元素
     // 会被键盘盖住。两者之差就是键盘占掉的高度，把输入条按它顶上去。
     // Android（键盘会让布局视口一起缩）算出来是 0，不影响。
@@ -2712,21 +3409,38 @@
       0,
       Math.round(document.documentElement.clientHeight - height - offset)
     ) : 0;
-    document.documentElement.style.setProperty("--compose-bottom", covered + "px");
+    if (!(height > 0)) return;
+    var style = document.documentElement.style;
+    var nextHeight = Math.round(height) + "px", nextHalfHeight = Math.round(height * 0.5) + "px", nextBottom = covered + "px";
+    // 过渡补测时数值通常不变，避免反复布局和把终端滚回底部。
+    if (style.getPropertyValue("--app-height") === nextHeight && style.getPropertyValue("--sheet-half-height") === nextHalfHeight && style.getPropertyValue("--compose-bottom") === nextBottom) return;
+    style.setProperty("--app-height", nextHeight);
+    style.setProperty("--sheet-half-height", nextHalfHeight);
+    style.setProperty("--compose-bottom", nextBottom);
     // Keyboard transitions can settle after blur; remeasure the composer with the final viewport.
-    measureCompose(); syncReaderControls();
+    measureCompose(); syncReaderControls(); syncSheetModes();
   };
   var scheduleViewportFit = function () {
-    if (viewportFitFrame) return;
-    viewportFitFrame = window.requestAnimationFrame(function () {
+    if (!viewportFitFrame) viewportFitFrame = window.requestAnimationFrame(function () {
       viewportFitFrame = 0;
       fitViewport();
     });
+    // 一些手机先发 resize/失焦，再结束键盘动画，最终数值变化没有新事件。
+    // 只在过渡后 1.2 秒内有限补测；系统收键盘仍保留输入焦点时也能恢复。
+    if (viewportFitTimer) window.clearTimeout(viewportFitTimer);
+    var step = 0, delays = [80, 160, 240, 320, 400];
+    var settle = function () {
+      fitViewport();
+      step++;
+      viewportFitTimer = step < delays.length ? window.setTimeout(settle, delays[step]) : 0;
+    };
+    viewportFitTimer = window.setTimeout(settle, delays[0]);
   };
-  window.addEventListener("resize", function () { syncTabletWorkspace(); measureCompose(); });
+  window.addEventListener("resize", function () { syncTabletWorkspace(); measureCompose(); syncSheetModes(); });
   if (viewport) {
-    viewport.addEventListener("resize", fitViewport, { passive: true });
-    viewport.addEventListener("scroll", fitViewport, { passive: true });
+    var viewportChanged = function () { fitViewport(); scheduleViewportFit(); };
+    viewport.addEventListener("resize", viewportChanged, { passive: true });
+    viewport.addEventListener("scroll", viewportChanged, { passive: true });
   }
   window.addEventListener("resize", scheduleViewportFit, { passive: true });
   window.addEventListener("orientationchange", scheduleViewportFit);
@@ -2735,15 +3449,11 @@
     var target = event.target;
     if (!target || !/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
     scheduleViewportFit();
-    if (viewportFitTimer) window.clearTimeout(viewportFitTimer);
-    viewportFitTimer = window.setTimeout(function () {
-      viewportFitTimer = 0;
-      fitViewport();
-    }, 300);
   });
   fitViewport();
   // 跟踪原生触摸起止，避免手指尚未离开时自动恢复实时。
   // 不绑在画面元素上——它每 2 秒被 `paint()` 重建一次，绑上去第一帧之后就失效了。
   attachTerminalSwipe(root);
+  attachTerminalTap(root);
   boot();
 })();

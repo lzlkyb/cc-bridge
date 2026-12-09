@@ -24,7 +24,9 @@
     function close() {
       navigation++;
       if (!dialog) return;
-      var old = dialog; dialog = null; body = null; old.remove();
+      var old = dialog; dialog = null; body = null;
+      if (old.open && old.close) old.close();
+      old.remove();
       if (opener && opener.isConnected) opener.focus({ preventScroll: true });
       opener = null;
     }
@@ -151,9 +153,12 @@
       if (env.openOverlay) env.openOverlay(open);
       body = el("div", { class: "p2-body" });
       var dismissButton = button("关闭提醒", dismiss);
-      dialog = el("dialog", { class: "p1-dialog p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+      dialog = el("dialog", { class: "p1-dialog p1-sheet p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+        el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
         el("header", { class: "p1-header" }, [el("h2", { id: "p2-title", text: "任务提醒" }), dismissButton]), body
-      ]); document.body.appendChild(dialog); render();
+      ]);
+      if (env.sheetInteractions) env.sheetInteractions(dialog, dismiss);
+      document.body.appendChild(dialog); render();
       if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
       dismissButton.focus({ preventScroll: true });
     }
@@ -209,6 +214,10 @@
     if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", function (event) {
       if (!event.source || !event.source.scriptURL || new URL(event.source.scriptURL, location.href).origin !== location.origin || new URL(event.source.scriptURL, location.href).pathname !== "/mobile-notifications-sw.js") return;
       if (!event.data || event.data.type !== "ccb:activity" || typeof event.data.sessionId !== "string") return;
+      // 点通知就算「看到了」。原来这里直接跳转，未读计数要等用户再进提醒面板点一次才清；
+      // 审批直达也一并交给 `queueNotification` → `openSession(..., pendingEntry)` 处理。
+      var seen = rows.slice().reverse().filter(function (row) { return row.sessionId === event.data.sessionId; })[0];
+      if (seen && !seen.read) { seen.read = true; saveJournal(); removeToast(); render(); }
       if (env.openNotification) { env.openNotification(event.data.sessionId); return; }
       if (!state.token) return;
       var item = rows.slice().reverse().filter(function (row) { return row.sessionId === event.data.sessionId; })[0];
