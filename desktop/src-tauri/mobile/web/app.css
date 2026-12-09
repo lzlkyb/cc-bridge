@@ -394,7 +394,6 @@ body.has-keypad .screen-note{display:none}
 .p1-action{width:100%;min-height:46px;padding:10px 12px;text-align:left;border:0;border-radius:10px;background:var(--soft);color:var(--ink);line-height:1.55;overflow-wrap:anywhere;font-size:14px}.p1-action.bad{color:var(--bad)}.p1-action small{display:block;color:var(--muted);font-size:12px;font-weight:400}.p1-action:hover:not(:disabled){filter:brightness(.96)}.p1-action:active:not(:disabled){transform:translateY(1px)}
 .p1-input{width:100%;min-width:0;min-height:46px;padding:8px 10px;background:var(--soft);color:var(--ink);border:1px solid var(--line);border-radius:10px;font-size:16px}.p1-connection-list,.p1-file-list{display:flex;flex-direction:column;gap:8px}.p1-directory-form{display:flex;gap:8px}.p1-directory-form>button{flex-shrink:0;padding:0 12px;border:0;border-radius:10px;background:var(--accent);color:var(--on-accent);min-height:46px}
 .p1-upload{max-width:100%;font-size:13px;min-height:44px;padding-block:6px}.p1-upload::file-selector-button{min-height:36px;margin-right:8px;border:0;border-radius:8px;padding:4px 10px;background:var(--soft);color:var(--ink)}.p1-upload-label{padding-block:8px}.p1-file-path{font:12px/1.6 ui-monospace,Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.p1-preview{max-height:42vh;overflow:auto;margin:0;padding:12px;border-radius:10px;background:var(--soft);font:13px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-.p1-font-controls{display:flex;align-items:center;gap:10px}.p1-font-controls .p1-action{flex:1;text-align:center}.p1-font-controls output{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--accent)}
 .terminal-frame{font-size:var(--mobile-terminal-font,11px)}
 .p1-reading-tools{position:fixed;z-index:15;right:max(12px,env(safe-area-inset-right));top:max(8px,env(safe-area-inset-top));display:flex;gap:6px;padding:4px;border-radius:12px;background:var(--card);box-shadow:0 4px 18px -8px #0006}.p1-reading-tools .p1-action{width:auto;min-height:40px;padding:6px 10px;font-size:12px}
 .mobile-reading .screen>.top,.mobile-reading .session-tabs,.mobile-reading .terminal-top,.mobile-reading .screen-note,.mobile-reading .history-nav,.mobile-reading .record-toolbar,.mobile-reading .compose{display:none}.mobile-reading .terminal-frame,.mobile-reading .message-list{padding-top:60px}.mobile-reading .conversation{padding-top:env(safe-area-inset-top)}
@@ -403,7 +402,27 @@ body.has-keypad .screen-note{display:none}
 @media(prefers-reduced-motion:reduce){.p1-action:active:not(:disabled){transform:none}}
 @media(forced-colors:active){.p1-action,.p1-more,.p1-create,.p1-dialog{border:1px solid ButtonText}.p1-dialog,.p1-reading-tools{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}.p1-dialog::backdrop{backdrop-filter:none}}
 .p2-top-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.p2-trigger{position:relative;display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;border:0;border-radius:12px;background:transparent;color:var(--ink)}.p2-trigger:hover{background:var(--soft)}.p2-count:empty{display:none}.p2-count{position:absolute;top:1px;right:0;min-width:17px;padding:1px 3px;border-radius:8px;background:var(--accent);color:var(--on-accent);font:600 10px/1.4 system-ui}
-.p2-dialog{max-width:440px}.p2-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}.p1-sheet .p2-body{padding:12px max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}.p2-body>.btn{width:100%}.p2-body>.note{margin:0 0 12px}.p2-list{list-style:none;margin:14px 0 0;padding:0}.p2-event{display:flex;align-items:flex-start;gap:12px;width:100%;padding:16px 0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:var(--ink);text-align:left}.p2-event:hover{background:var(--soft)}.p2-event-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:5px;overflow-wrap:anywhere}.p2-event-copy b{font-size:14px}.p2-event-copy span{font-size:13px}.p2-event-copy small{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.p2-event>.icon{margin-top:2px;flex-shrink:0;color:var(--muted)}.p2-event-dot{width:7px;height:7px;flex-shrink:0;margin-top:6px;border-radius:50%;background:var(--accent)}.p2-event-dot.read{background:var(--line)}.p2-empty{padding-block:20px;font-size:14px}.p2-setting{padding-top:20px}.p2-setting h3{font-size:14px;margin:0}.p2-setting .btn{width:100%}.p2-setting .note{font-size:12px;line-height:1.65}
+.p2-dialog{max-width:440px}.p2-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}.p1-sheet .p2-body{padding:12px max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+/* 提醒项：卡片里的一行，未读靠左侧 3px 竖条 + 实心圆点双重表达。
+   只用圆点（旧做法）时已读/未读只差 3px 灰度，手机上扫不出来。 */
+.p2-list{list-style:none;margin:0;padding:0;overflow:hidden}
+.p2-event{position:relative;display:flex;align-items:flex-start;gap:12px;width:100%;padding:14px 14px 14px 16px;border:0;border-radius:0;background:none;color:var(--ink);text-align:left;font:inherit}
+.p2-list>li+li>.p2-event{border-top:.5px solid var(--line)}
+.p2-event:active{background:color-mix(in srgb,var(--ink) 5%,transparent)}
+/* 竖条贴卡片内边缘：`.p2-event` 自身带 16px 左内距，写 left:0 会浮在文字上。 */
+.p2-event.unread:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+.p2-event-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px;overflow-wrap:anywhere}
+.p2-event-copy b{font-size:14px;font-weight:650}
+.p2-event-copy span{font-size:13px}
+.p2-event-copy small{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.p2-event .ss-chev{align-self:center;margin-right:0}
+.p2-empty{padding:22px 4px;font-size:14px;text-align:center}
+/* 系统通知那块：标题与说明走 p1-rows 的组标题/脚注，按钮本身仍是占满宽度的主操作
+   （它需要一次明确的系统授权，不该画成一个顺手的小行）。
+   组标题是 section 的第一个子元素，会命中 `.ss-gtitle:first-child{margin-top:0}`，
+   所以间距必须由 section 自己留，否则「系统通知」会贴着上一条提醒。 */
+.p2-setting{padding-top:14px}
+.p2-setting .p1-action{width:100%}
 .p2-toast{position:fixed;z-index:45;top:calc(env(safe-area-inset-top) + 64px);right:max(12px,env(safe-area-inset-right));width:min(360px,calc(100% - 24px));display:flex;align-items:flex-start;gap:4px;border-radius:14px;background:var(--card);color:var(--ink);box-shadow:0 10px 30px -8px #0005}.p2-toast-open{flex:1;min-width:0;text-align:left;border:0;background:transparent;color:inherit;padding:14px 8px 14px 16px}.p2-toast-open b,.p2-toast-open span{display:block;overflow-wrap:anywhere}.p2-toast-open b{font-size:14px}.p2-toast-open span{margin-top:5px;font-size:13px;color:var(--muted)}.p2-toast-dismiss{display:flex;align-items:center;justify-content:center;flex-shrink:0;min-width:44px;min-height:44px;border:0;background:transparent;color:var(--ink)}
 :root[data-mobile-material=glass] .p2-toast{background:var(--m-float);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
 @media(max-width:360px){.top:has(.p2-trigger){padding-inline:10px;gap:6px}.top:has(.p2-trigger) .brand{width:20px;height:20px;margin-right:0}.top:has(.p2-trigger) .who{gap:2px}.p2-body{padding:12px}.p2-top-actions{gap:0}.top:has(.p2-trigger) .connection-status{padding-inline:7px}.p2-trigger{min-width:40px}}
@@ -423,14 +442,19 @@ body.has-keypad .screen-note{display:none}
 .screen-touch-label{display:none}
 @media(min-width:420px){.session-tabs>.screen-touch{flex-basis:auto;padding-inline:9px;gap:4px}.screen-touch-label{display:inline}}
 .session-tabs>.session-tabs-spacer{order:1;margin:0;flex:1}.session-search-trigger,.screen-copy,.screen-full{order:2}.session-tabs>.warn{font-size:12px}
-.terminal-frame{overflow-x:hidden;overflow-y:auto;overflow-anchor:none;touch-action:pan-x pan-y pinch-zoom;line-height:1.5;font-size:var(--mobile-terminal-font,12px);padding:8px 12px 20px}
-.term-shift{transition:none;transform:none}.term-line{min-height:1.5em;line-height:1.5}.term-prose{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
-.term-wide{overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#7d7d7d transparent;max-width:100%;touch-action:pan-x pan-y pinch-zoom}
-.terminal-frame.terminal-remote-swipe{touch-action:pan-x pinch-zoom}
-.mobile-reading .terminal-frame.terminal-remote-swipe{touch-action:pan-x pan-y pinch-zoom}
+/* 横向滚动统一收在 frame 上：整屏共用一个 scrollLeft，滑一下所有行一起动。
+   `pinch-zoom` 故意不在 touch-action 里——双指缩放由 app.js 换算成阅读字号，
+   交给浏览器会变成整页缩放（顶栏和输入条一起放大，iOS 独立窗口还不允许）。 */
+.terminal-frame{overflow:auto;overflow-anchor:none;touch-action:pan-x pan-y;line-height:1.5;font-size:var(--mobile-terminal-font,12px);padding:8px 12px 20px}
+.term-shift{width:max-content;min-width:100%;transition:none;transform:none}.term-line{min-height:1.5em;line-height:1.5}.term-prose{white-space:pre;overflow-wrap:normal;max-width:none}
+/* 宽行块现在只是焦点分区（data-focus / tabindex），不再自己滚：宽度由内容决定，
+   溢出计入 frame 的可滚动区域，于是它跟整屏共用同一个横向位置。 */
+.term-wide{width:max-content;max-width:none;overflow:visible;touch-action:pan-x pan-y}
+.terminal-frame.terminal-remote-swipe{touch-action:pan-x}
+.mobile-reading .terminal-frame.terminal-remote-swipe{touch-action:pan-x pan-y}
 /* Touch mode preserves xterm's cell geometry; the status floats without reserving a row. */
-.terminal-frame.terminal-touch-frame{overflow-x:auto;padding-top:52px;touch-action:pan-x pan-y pinch-zoom}
-.terminal-frame.terminal-touch-frame.terminal-remote-swipe{touch-action:pan-x pinch-zoom}
+.terminal-frame.terminal-touch-frame{overflow-x:auto;padding-top:52px;touch-action:pan-x pan-y}
+.terminal-frame.terminal-touch-frame.terminal-remote-swipe{touch-action:pan-x}
 .terminal-touch-grid{font-variant-ligatures:none;max-width:none;min-width:0}
 .terminal-touch-grid:focus{outline:none}
 .terminal-touch-grid:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
@@ -445,11 +469,17 @@ body.has-keypad .screen-note{display:none}
 :root[data-mobile-material="glass"] .touch-status{background:var(--m-float);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
 @media(forced-colors:active){.touch-status{border-color:ButtonText;box-shadow:none}.terminal-touch-grid:focus-visible,.touch-grid-cell:focus-visible{outline-color:Highlight}}
 .term-wide .term-line{width:max-content;min-width:100%;white-space:pre}.term-caret{height:1.5em}
-/* 长行折行（默认开，`body.mobile-wrap`）：可用宽度够就照旧一行不折，超出屏幕才在行内折。
-   关掉后回到每块横向滚动。触控网格是绝对定位的等宽格，坐标靠列宽换算，绝不能被这里折行。 */
-body.mobile-wrap .terminal-frame:not(.terminal-touch-frame) .term-wide{overflow-x:hidden}
+/* 长行折行（默认关，`body.mobile-wrap`）：折行和「整屏平移」互斥——内容已经按屏宽排满，
+   再留横向滚动只会让手指滑到大片空白。所以折行时把 frame 的横向滚动关掉、内容层退回 100%。
+   触控网格是绝对定位的等宽格，坐标靠列宽换算，绝不能被这里折行。 */
+body.mobile-wrap .terminal-frame:not(.terminal-touch-frame){overflow-x:hidden}
+body.mobile-wrap .term-shift{width:auto;min-width:0}
+body.mobile-wrap .term-prose{white-space:pre-wrap;overflow-wrap:break-word;max-width:100%}
+body.mobile-wrap .terminal-frame:not(.terminal-touch-frame) .term-wide{width:auto;max-width:100%;overflow:hidden}
 body.mobile-wrap .terminal-frame:not(.terminal-touch-frame) .term-wide .term-line{width:auto;min-width:0;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}
-body.mobile-wrap .term-prose{overflow-wrap:break-word;word-break:normal}
+/* 折行模式下纯画线行（`.term-rule`）画成一条边，宽度跟随屏幕：它本来是按终端列数铺满的
+   装饰，再折行只会变成两三行横线。颜色跟随终端前景色，所以深浅主题都不用另配。 */
+body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1px solid currentColor;opacity:.4}
 .reader-boundary{display:flex;align-items:center;gap:9px;font:11px/1.5 system-ui,sans-serif;opacity:1;padding:10px 0 12px;white-space:normal}
 .reader-boundary:before,.reader-boundary:after{content:"";flex:1;border-top:1px solid currentColor;opacity:.25}.reader-current>.reader-boundary{display:none}.reader-history:has(.reader-snapshot)+.reader-current>.reader-boundary{display:flex}
 /* 历史最多 20 屏，每屏 40 行全量挂在 DOM 上；滚动时让浏览器跳过屏外渲染。
@@ -558,7 +588,157 @@ body.mobile-wrap .term-prose{overflow-wrap:break-word;word-break:normal}
 @media(prefers-reduced-motion:reduce){.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{animation:none}}
 @media(forced-colors:active){.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{border:1px solid ButtonText}}
 
-.command-sheet.commands-panel[open]{flex:none;min-width:0;max-width:600px}
+/* ── 工具面板的分组行语言（iOS inset-grouped）───────────────────────────────
+   2026-12-09 从「阅读显示」一块推广到全部 8 个工具面板。原来 25 个按钮全是
+   .p1-action：同一块浅色软块、无图标、无箭头，列表项 / 主操作 / 危险操作 / 说明
+   长得一模一样，「哪里能点」只能靠试。「会话文件」面板在 337px 视口里塞了 1600px
+   内容、26 个可点元素，全是同款软块。
+   一条规则：一个面板里只允许四种行 —— 可就点（chevron）、开关（滑块）、
+   静态（右侧写值/原因，无 chevron）、危险（文字与图标同时转 --bad）。
+   行高统一 48，卡片包一层，组标题 12px。
+
+   分层的唯一分叉点是下面四个派生令牌，结构只写一份：
+   - classic 把 --card 覆盖成 var(--bg)（app.css:113）⇒ 卡片必须用比页面深一档的 --soft，
+     写 background:var(--card) 会与 sheet 完全同色、整块糊平。
+   - glass 的 sheet 已是 --m-float 渐变 + blur（app.css:401），--card 与 sheet 亮度接近，
+     只能靠 --m-depth 的顶边高光 + 细 ring 分层；卡片**不加** backdrop-filter，
+     sheet 已有一层 blur，再叠一层中低端机滚动掉帧。 */
+.p1-sheet.p1-rows{
+  --card-layer:var(--soft);
+  --ctl:color-mix(in srgb,var(--bg) 84%,var(--ink));
+  --track:color-mix(in srgb,var(--ink) 20%,var(--card));
+  --card-shadow:0 0 0 .5px color-mix(in srgb,var(--ink) 10%,transparent);
+}
+:root[data-mobile-material="glass"] .p1-sheet.p1-rows{
+  --card-layer:var(--card);
+  --ctl:var(--soft);
+  --card-shadow:var(--m-depth),0 0 0 .5px color-mix(in srgb,var(--ink) 12%,transparent);
+  box-shadow:inset 0 1px 0 rgb(255 255 255 / .32),0 -12px 44px -20px #0007;
+}
+.p1-sheet.p1-rows .p1-body{gap:0}
+/* 关闭入口：原来是与标题同级的「关闭工具面板」文字链，看起来像副标题。改成 44×44 的 × 圆钮，
+   aria-label 一字不改（三处测试都按 aria-label/role name 找它）。 */
+.p1-sheet.p1-rows .p1-close{flex-shrink:0;width:44px;height:44px;margin-right:-8px;padding:0;border:0;background:none;display:grid;place-items:center;cursor:pointer;color:var(--muted)}
+.p1-sheet.p1-rows .p1-close>i{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:color-mix(in srgb,var(--ink) 10%,transparent);font-style:normal;font-size:18px;line-height:1}
+.p1-sheet.p1-rows .p1-close:active>i{background:color-mix(in srgb,var(--ink) 16%,transparent)}
+
+/* 组标题。右侧可挂一个次要动作（「全部标为已读」这类），不再占一整行 ——
+   占一整行时它是整个面板里最大的按钮，而它其实只是个顺手动作。 */
+.p1-sheet.p1-rows .ss-gtitle{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 7px;padding:0 2px;font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.01em}
+.p1-sheet.p1-rows .ss-gtitle:first-child{margin-top:0}
+.p1-sheet.p1-rows .ss-gact{flex-shrink:0;padding:0;border:0;background:none;color:var(--accent);font:600 12px/1.6 inherit}
+.p1-sheet.p1-rows .ss-gact:disabled{color:var(--muted);opacity:.5}
+.p1-sheet.p1-rows .ss-card{background:var(--card-layer);border-radius:12px;overflow:hidden;box-shadow:var(--card-shadow)}
+/* 行高 48、左右 14px；分隔线只画同卡片内的相邻行，首行上方与末行下方不画
+   （iOS 分组的关键细节）。 */
+.p1-sheet.p1-rows .ss-row{display:flex;align-items:center;gap:12px;width:100%;min-height:48px;padding:0 14px;border:0;background:none;color:var(--ink);text-align:left;font:inherit;font-size:15px}
+.p1-sheet.p1-rows .ss-card>.ss-row+.ss-row,.p1-sheet.p1-rows .ss-card>.ss-field+.ss-row{border-top:.5px solid var(--line)}
+.p1-sheet.p1-rows .ss-row-label{flex:1;min-width:0;overflow-wrap:anywhere}
+/* 行内两段文案：主标题 + 灰字副标题（尺寸、来源、后果）。用行标签里的 b/small 表达，
+   不额外加 class —— 标签本身就是 <span>，这样语义也更直白。 */
+.p1-sheet.p1-rows .ss-row-label>b{display:block;font-weight:400}
+.p1-sheet.p1-rows .ss-row-label>small{display:block;margin-top:1px;font-size:12px;line-height:1.45;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.p1-sheet.p1-rows .ss-ico{flex-shrink:0;width:20px;height:20px;display:grid;place-items:center;color:var(--muted)}
+.p1-sheet.p1-rows button.ss-row{cursor:pointer}
+.p1-sheet.p1-rows button.ss-row:active{background:color-mix(in srgb,var(--ink) 5%,transparent)}
+.p1-sheet.p1-rows .ss-chev{flex-shrink:0;width:8px;height:8px;border-right:1.6px solid var(--muted);border-bottom:1.6px solid var(--muted);transform:rotate(-45deg);opacity:.55;margin-right:2px}
+/* 危险行：文字、图标、箭头同时转 --bad。只把文字变红仍会被读成「另一类普通操作」，
+   三者一致才是「这条会丢东西」的完整信号。 */
+.p1-sheet.p1-rows .ss-row.ss-danger{color:var(--bad)}
+.p1-sheet.p1-rows .ss-row.ss-danger .ss-ico{color:var(--bad)}
+.p1-sheet.p1-rows .ss-row.ss-danger .ss-chev{border-right-color:var(--bad);border-bottom-color:var(--bad);opacity:.75}
+/* 静态行（不可点）：没有 chevron，右侧只放值或原因。 */
+.p1-sheet.p1-rows .ss-row.ss-static{cursor:default}
+/* 开关：48×29，开态用 --accent（本软件 indigo，不是 iOS 绿）。
+   关态轨道走 --track，不用 --line —— 玻璃下 --line 是 15% 蓝灰，薄到看不出这是轨道。 */
+.p1-sheet.p1-rows .ss-switch{position:relative;flex-shrink:0;width:48px;height:29px;border-radius:15px;background:var(--track);transition:background 180ms cubic-bezier(.25,.8,.25,1)}
+.p1-sheet.p1-rows .ss-switch:after{content:"";position:absolute;top:2px;left:2px;width:25px;height:25px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgb(0 0 0 / .25),0 2px 6px rgb(0 0 0 / .12);transition:transform 180ms cubic-bezier(.25,.8,.25,1)}
+.p1-sheet.p1-rows .ss-row[aria-pressed="true"] .ss-switch{background:var(--accent)}
+.p1-sheet.p1-rows .ss-row[aria-pressed="true"] .ss-switch:after{transform:translateX(19px)}
+/* 步进器：不画中间竖线（两条竖线会让它看起来像三个独立小块），靠 40px 键宽 + 56px 数字区自己分组。 */
+.p1-sheet.p1-rows .ss-stepper{display:flex;align-items:center;flex-shrink:0;height:32px;border-radius:9px;background:var(--ctl);overflow:hidden}
+.p1-sheet.p1-rows .ss-stepper button{width:40px;height:32px;border:0;background:none;color:var(--accent);font-size:18px;line-height:1;cursor:pointer;display:grid;place-items:center;font-weight:500;touch-action:manipulation}
+.p1-sheet.p1-rows .ss-stepper button:active{background:color-mix(in srgb,var(--ink) 7%,transparent)}
+.p1-sheet.p1-rows .ss-stepper button:disabled{color:var(--muted);opacity:.4;cursor:not-allowed}
+.p1-sheet.p1-rows .ss-stepper output{min-width:56px;text-align:center;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink)}
+/* 禁用行：不靠 55% 透明度含糊表达，右侧直接写原因。 */
+.p1-sheet.p1-rows .ss-row.ss-off{cursor:default;background:none}
+.p1-sheet.p1-rows .ss-row.ss-off .ss-row-label{color:var(--muted);opacity:.72}
+.p1-sheet.p1-rows .ss-hint{flex-shrink:0;font-size:11.5px;color:var(--muted);opacity:.8;white-space:nowrap}
+
+/* 输入行：与卡片同层，不再自带独立边框。左侧放图标，右侧放一个**文字**动作
+   （「前往」「保存名称」）—— 一行里再出现第二个方块按钮就回到「全是软块」的老样子。
+   输入框仍是 16px：iOS 在 < 16px 时聚焦会自动放大整页。 */
+.p1-sheet.p1-rows .ss-field{display:flex;align-items:center;gap:10px;min-height:48px;padding:0 14px}
+.p1-sheet.p1-rows .ss-field .ss-ico{width:20px}
+/* 输入框自己的 outline 会在卡片里画出两条紫色竖线（左右各一条），看着像绘制错误。
+   焦点改画在整行上：outline 收到行内侧、带圆角，语义从「这个输入框」升级成「正在编辑这一行」。 */
+.p1-sheet.p1-rows .ss-field input{flex:1;min-width:0;padding:12px 0;border:0;background:none;color:var(--ink);font:inherit;font-size:16px;outline:none}
+.p1-sheet.p1-rows .ss-field:focus-within{outline:2px solid var(--accent);outline-offset:-2px;border-radius:12px}
+.p1-sheet.p1-rows .ss-field input::placeholder{color:var(--muted);opacity:.75}
+.p1-sheet.p1-rows .ss-go{flex-shrink:0;padding:8px 0;border:0;background:none;color:var(--accent);font:600 14px/1.4 inherit}
+.p1-sheet.p1-rows .ss-go:disabled{color:var(--muted);opacity:.5}
+
+/* 主/次/危险按钮，只用于表单提交与危险确认。三个形态各只有一种用途：
+   实心 = 这条面板的正事；描边 = 退路；实心红 = 不可撤销。 */
+.p1-sheet.p1-rows .ss-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.p1-sheet.p1-rows .ss-actions.ss-one{grid-template-columns:1fr}
+.p1-sheet.p1-rows .ss-btn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 16px;border:1px solid transparent;border-radius:12px;font:600 15px/1.5 inherit;cursor:pointer}
+.p1-sheet.p1-rows .ss-btn.ss-solid{background:var(--accent);color:var(--on-accent)}
+/* 描边不能直接用 --line：classic 浅色下 --line(#dbe3ee) 与卡片底 --soft 只差一点，
+   截图里「保留会话」看起来是一行没有边界的文字，「退路」这个语义就丢了。
+   用 ink 24% 得到一条在任何材质下都能看见、但仍弱于实心主按钮的边界。 */
+.p1-sheet.p1-rows .ss-btn.ss-outline{border-color:color-mix(in srgb,var(--ink) 24%,transparent);background:transparent;color:var(--ink)}
+.p1-sheet.p1-rows .ss-btn.ss-outline:active{background:color-mix(in srgb,var(--ink) 6%,transparent)}
+.p1-sheet.p1-rows .ss-btn.ss-bad{background:var(--bad);color:#fff}
+:root[data-mobile-mode="dark"] .p1-sheet.p1-rows .ss-btn.ss-bad{color:#2a0f12}
+@media(prefers-color-scheme:dark){:root[data-mobile-mode="auto"] .p1-sheet.p1-rows .ss-btn.ss-bad{color:#2a0f12}}
+.p1-sheet.p1-rows .ss-btn:disabled{opacity:.45;cursor:not-allowed}
+
+/* 危险确认块：图标 + 标题 + 后果说明 + 底部双按钮。
+   原来是一句正文加「保留会话 / 确认关闭会话」两个同尺寸同底色软块，手指一滑就点错；
+   现在把「退路」画成描边、把「不可撤销」画成实心红，两者不再同形。 */
+.p1-sheet.p1-rows .ss-verify{padding:16px 14px 14px}
+.p1-sheet.p1-rows .ss-verify-head{display:flex;gap:12px;align-items:flex-start}
+.p1-sheet.p1-rows .ss-verify-head .ss-sym{flex-shrink:0;width:40px;height:40px;border-radius:12px;display:grid;place-items:center;background:var(--bad-bg);color:var(--bad)}
+.p1-sheet.p1-rows .ss-verify-head h3{margin:2px 0 4px;font-size:16px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
+.p1-sheet.p1-rows .ss-verify-head p{margin:0;font-size:13px;line-height:1.65;color:var(--muted)}
+.p1-sheet.p1-rows .ss-verify .ss-actions{margin-top:16px}
+
+/* 说明文字。以前是一整块 .p1-action 样式的软块，看着像按钮却点不动。 */
+.p1-sheet.p1-rows .ss-foot{margin:8px 2px 0;font-size:12px;line-height:1.55;color:var(--muted)}
+.p1-sheet.p1-rows .ss-foot+.ss-foot{margin-top:4px}
+/* 折叠区（改名或删除、目录操作）：摘要也是 48 行，展开后是卡片内的行。 */
+.p1-sheet.p1-rows details.ss-tools{margin-top:12px;border-radius:12px;background:var(--card-layer);box-shadow:var(--card-shadow);overflow:hidden}
+.p1-sheet.p1-rows details.ss-tools>summary{display:flex;align-items:center;gap:12px;min-height:48px;padding:0 14px;list-style:none;cursor:pointer;font-size:15px;color:var(--ink)}
+.p1-sheet.p1-rows details.ss-tools>summary::-webkit-details-marker{display:none}
+.p1-sheet.p1-rows details.ss-tools>summary .ss-chev{transform:rotate(45deg)}
+.p1-sheet.p1-rows details.ss-tools[open]>summary .ss-chev{transform:rotate(-135deg)}
+.p1-sheet.p1-rows details.ss-tools .ss-inner{padding:0 14px 12px}
+/* 预览条：放在标题下、第一组之前，不单独成组 —— 独立分组会把面板推到屏高七成，把终端遮掉大半。
+   字号直接吃 --mobile-terminal-font（改字号时自动跟着变），高度按 12px 三行钉死，
+   否则 30px 时预先按 em 会撑高整块面板。 */
+.p1-sheet.p1-rows .ss-preview{margin:0 0 12px;padding:10px 14px 8px;border-radius:12px;background:var(--card-layer);box-shadow:var(--card-shadow);overflow:hidden}
+.p1-sheet.p1-rows .ss-preview-text{margin:0;font:var(--mobile-terminal-font,12px)/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:break-word;max-height:54px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 74%,transparent);mask-image:linear-gradient(#000 74%,transparent)}
+/* 不折行时是「右边还有、被屏宽截掉」的真实状态，所以渐隐放在右边而不是下边 ——
+   直接硬切在卡片边缘看着像绘制出错。 */
+.p1-sheet.p1-rows[data-wrap="off"] .ss-preview-text{white-space:pre;overflow-wrap:normal;-webkit-mask-image:linear-gradient(90deg,#000 82%,transparent);mask-image:linear-gradient(90deg,#000 82%,transparent)}
+.p1-sheet.p1-rows .ss-preview-meta{display:flex;justify-content:space-between;gap:12px;margin-top:7px;font-size:11px;line-height:1.5;color:var(--muted)}
+.p1-sheet.p1-rows .ss-preview+.ss-gtitle{margin-top:0}
+/* 「阅读显示」的预览条与两张卡片让内容比 .p1-action 平铺高约 116px，半屏高度装不下就全靠滚动，
+   而这块面板改的正是「终端看起来多大」，让用户滚才能看到「适合宽度」很别扭。
+   🔴 只给手机形态加高：平板那条规则里 `--sheet-expanded-height:var(--sheet-default-height)`，
+   在这里引用 --sheet-expanded-height 会与它成环，两个值都变无效 ⇒ height 退回 auto。
+   判定条件与 app.js 的 `innerWidth>=768 && height>500`（非手机）对齐。
+   其它面板不加高：它们本来就该按半屏展开、由列表自己滚。 */
+@media(max-width:767px),(max-height:500px){
+  .p1-sheet.sheet-settings{--sheet-default-height:min(calc(var(--sheet-half-height,50dvh) + 116px),calc(var(--sheet-expanded-height) - 8px))}
+}
+@media(forced-colors:active){
+  .p1-sheet.p1-rows .ss-card,.p1-sheet.p1-rows .ss-preview,.p1-sheet.p1-rows details.ss-tools{outline:1px solid CanvasText}
+  .p1-sheet.p1-rows .ss-switch{outline:1px solid ButtonText}
+  .p1-sheet.p1-rows .ss-btn,.p1-sheet.p1-rows .ss-field input{border-color:ButtonText}
+}.command-sheet.commands-panel[open]{flex:none;min-width:0;max-width:600px}
 .command-sheet .commands-heading{min-height:60px;border-bottom:1px solid var(--line)}
 .command-sheet .commands-title{align-items:baseline;gap:8px}
 .command-sheet .command-close{width:44px;height:44px;flex-shrink:0;border-radius:10px;color:var(--accent)}
@@ -585,4 +765,18 @@ body.mobile-wrap .term-prose{overflow-wrap:break-word;word-break:normal}
 .p1-dialog.p1-sheet.sheet-ultra.command-sheet .command-search{height:40px}
 .p1-dialog.p1-sheet.sheet-ultra.command-sheet .command-option{min-height:40px;padding-block:2px}
 .connection-label{font-variant-numeric:tabular-nums}.connection-status{white-space:nowrap}
-.p1-dir-tools{padding-block:4px}.p1-dir-tools>summary{display:flex;align-items:center;min-height:44px;color:var(--muted);font-size:13px;cursor:pointer}.p1-dir-tools>:not(summary){margin-top:8px}.p1-dir-tools [hidden]{display:none!important}.p1-confirm{display:grid;gap:8px}
+.p1-confirm{display:grid;gap:8px}
+.p1-confirm [hidden]{display:none!important}
+/* 文件面板顶部的动作行：上传（原生 file input 包一层 label）+ 上级目录。
+   两者并排是为了把「路径 / 前往 / 上级 / 上传 / 目录操作」原来五行的占位压到两行 ——
+   会话文件面板在 337px 视口里曾塞了 1600px 内容，列表要滚很久才见到第一个文件。 */
+.p1-sheet.p1-rows .p1-file-tools{display:flex;align-items:center;gap:8px;margin-top:8px}
+.p1-sheet.p1-rows .p1-file-tools .p1-upload-label{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;min-height:48px;padding:0 12px;border:1px solid var(--line);border-radius:12px;font-size:15px;font-weight:600;color:var(--ink);cursor:pointer;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.p1-sheet.p1-rows .p1-file-tools .p1-upload-label.is-off{opacity:.45;cursor:not-allowed}
+/* 原生 file input 藏在 label 里，但仍要能被脚本按 aria-label 拿到并 setInputFiles。 */
+.p1-sheet.p1-rows .p1-file-tools .p1-upload{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.p1-sheet.p1-rows .p1-file-tools .ss-btn{flex-shrink:0;width:auto;min-height:48px;padding:0 16px;font-size:15px}
+/* .p1-body 在行语言里是 gap:0（行与行靠卡片内的分隔线衔接），相邻两张卡片就贴成一整块 ——
+   截图里「目录操作」和文件列表正是黏着的。这里只补「卡片 + 卡片」这一种：
+   组标题自带 margin:14px 0 7px，它与卡片的间距不用再叠。 */
+.p1-sheet.p1-rows .ss-card+.ss-card{margin-top:8px}

@@ -132,7 +132,16 @@ export function SshTerminal({
   useEffect(() => onCwdRef.current(status.cwd), [status.cwd]);
 
   // 滚轮路径由终端状态驱动；屏幕模式变化不代表程序故障。
-  const wheel = useWheelGuide({ sessionId, closed, termRef, containerRef });
+  // blocked（远端在等回答）必须走 ref：它每次渲染都变，作为依赖会让滚动 UI 反复重挂。
+  const agentBlockedRef = useRef(false);
+  agentBlockedRef.current = agent?.state === "blocked";
+  const wheel = useWheelGuide({
+    sessionId,
+    closed,
+    termRef,
+    containerRef,
+    blocked: () => agentBlockedRef.current,
+  });
   // 输出里的远端绝对路径 → 可点击（注册在 web-links 之后，URL 仍归它）。
   const onOpenFilePathRef = useRef(onOpenFilePath);
   onOpenFilePathRef.current = onOpenFilePath;

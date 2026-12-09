@@ -87,6 +87,10 @@ export function createScrollBarView(
 
   const render = (pos: number) => {
     lastPos = pos;
+    // 对外可观测的虚拟位置：接线测试靠它数「这一格到底有没有记进条子」。
+    // 只用于诊断/测试，渲染逻辑不读它。
+    const posText = String(pos);
+    if (bar.dataset.pos !== posText) bar.dataset.pos = posText;
     const px = track || measure();
     if (px <= 0) return;
     const { topPx, heightPx } = thumbMetrics(pos, TUI_VIRTUAL_TOTAL, term.rows || 24, px);

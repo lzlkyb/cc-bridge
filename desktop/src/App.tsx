@@ -10,6 +10,7 @@ import {
   setLastSeenVersion,
   countUnreadVersions,
   isEditableTarget,
+  shouldShowOnboarding,
 } from "./lib/utils";
 import type { SettingsSection } from "./lib/settingsSections";
 import { SETTINGS_CATEGORIES } from "./lib/settingsCategories";
@@ -195,10 +196,10 @@ function AppContent() {
   }, []);
 
 
-  // 首次使用引导
+  // 首次使用引导（判定收口在 shouldShowOnboarding：不只看 localStorage 标记，见其注释）
   const [showOnboarding, setShowOnboarding] = useState(false);
   useEffect(() => {
-    if (status && !isOnboardingDone()) {
+    if (status && shouldShowOnboarding(isOnboardingDone(), status.allowedRoots)) {
       setShowOnboarding(true);
     }
   }, [status]);

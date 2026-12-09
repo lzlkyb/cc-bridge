@@ -193,7 +193,9 @@ async fn run(
         outcome.map_err(|r| *r)
     });
     match task.await {
-        Ok(Ok(path)) => Json(serde_json::json!({"status": op.done(), "path": path})).into_response(),
+        Ok(Ok(path)) => {
+            Json(serde_json::json!({"status": op.done(), "path": path})).into_response()
+        }
         Ok(Err(r)) => r,
         Err(_) => remote_error(),
     }

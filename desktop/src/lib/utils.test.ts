@@ -7,7 +7,7 @@
  */
 import { describe, it, expect } from "vitest";
 import type { SshFileEntry } from "./types";
-import { canReadEntry, compareVersion, globMatch, isEditableTarget, isLoopbackHost, unreadEntryTitle } from "./utils";
+import { canReadEntry, compareVersion, globMatch, isEditableTarget, isLoopbackHost, shouldShowOnboarding, unreadEntryTitle } from "./utils";
 
 describe("compareVersion", () => {
   it("按段比较，并兼容策略端允许的 v 前缀", () => {
@@ -497,5 +497,26 @@ describe("unreadEntryTitle", () => {
   it("权限位补零到四位八进制（040 => 0040）", () => {
     const t = unreadEntryTitle({ uid: 1, gid: 2, mode: 0o40 } as SshFileEntry, viewer);
     expect(t).toContain("权限 0040");
+  });
+});
+
+/**
+ * 首次使用引导的判定（v3.5.1 回归：WebView2 profile 换了目录 ⇒ localStorage 标记丢失 ⇒
+ * 老用户被当成新装的重新引导一遍）。这里锁住两条：标记只是必要条件之一，配置里有目录
+ * 的人一律不弹。
+ */
+describe("shouldShowOnboarding", () => {
+  it("标记未完成但已配过目录 → 不弹（老用户升级的场景）", () => {
+    expect(shouldShowOnboarding(false, ["D:/proj"])).toBe(false);
+  });
+
+  it("标记未完成且目录为空 → 弹（真新装）", () => {
+    expect(shouldShowOnboarding(false, [])).toBe(true);
+    expect(shouldShowOnboarding(false, undefined)).toBe(true);
+  });
+
+  it("标记已完成 → 无论目录如何都不弹", () => {
+    expect(shouldShowOnboarding(true, [])).toBe(false);
+    expect(shouldShowOnboarding(true, ["D:/proj"])).toBe(false);
   });
 });

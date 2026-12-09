@@ -50,7 +50,9 @@ try {
       await page.setViewportSize({ width, height }); await menu();
       const side = width >= 768 && height > 500;
       await geometry(side);
-      assert.equal(await page.locator('.p1-group').count(), 2);
+      // 会话工具面板只有两个组（当前会话 / 会话管理）。组标题类名随行语言统一成 .ss-gtitle，
+      // 并且限定在 .p1-menu 里数：其它面板也有 .ss-gtitle。
+      assert.equal(await page.locator('.p1-menu .ss-gtitle').count(), 2);
       if (width === 390 || width === 820) await page.screenshot({ path: fileURLToPath(new URL('menu-' + material + '-' + mode + '-' + width + '.png', output)) });
       await click('查看文件'); await page.locator('.p1-file-list button').last().waitFor(); await geometry(side);
       const header = await page.locator('.p1-header').boundingBox();

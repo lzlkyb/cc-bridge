@@ -648,14 +648,14 @@ if (process.argv.includes('--serve')) {
     await click('阅读显示');await click('增大字号');
     assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--mobile-terminal-font').trim()),'13px');
     assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileFontSize')),'13');
-    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),true,'长行折行默认开启');
-    assert.equal(await page.getByRole('button',{name:'长行折行',exact:true}).getAttribute('aria-pressed'),'true');
-    await click('长行折行');
-    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),false);
-    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileWrap')),'off');
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),false,'长行折行默认关闭');
+    assert.equal(await page.getByRole('button',{name:'长行折行',exact:true}).getAttribute('aria-pressed'),'false');
     await click('长行折行');
     assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),true);
     assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileWrap')),'on');
+    await click('长行折行');
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),false);
+    assert.equal(await page.evaluate(()=>localStorage.getItem('ccBridge.mobileWrap')),'off');
     await click('关闭工具面板');
     const remoteWrites=()=>page.evaluate(()=>window.ccbFixture.calls.filter(c=>/\/(input|key|wheel)$/.test(c.path)).length);
     const writesBeforeReading=await remoteWrites();
@@ -670,6 +670,41 @@ if (process.argv.includes('--serve')) {
     assert.equal(await page.evaluate(()=>JSON.stringify(window.ccbFixture.screen || {cols:40,rows:3})),frameBefore);
     assert.equal(await page.evaluate(()=>window.ccbFixture.calls.filter(c=>c.path.includes('resize')).length),0);
     checks.push('P1全屏收起输入、字号仅本地持久化且不修改远端行列，文字/方向键/触摸/Esc不转发远端');
+
+    // 折行下的画线行必须是一条 1px 边，不能折成多行横线。jsdom 量不到高度，只能在这里量真实布局。
+    // 位置放在上面「画面未被修改」那条守卫之后：这一帧是测试自己换的，不该算到产品行为里。
+    // 帧带 epoch：同 seq 的重复拉取会被丢弃，「切换折行会不会重绘」于是真的在验产品行为，
+    // 而不是被每 180ms 一拍的夹具重画掩盖。
+    await page.evaluate(()=>{window.ccbFixture.screen={seq:99,epoch:'rule-check',full:true,cols:80,rows:3,changed:[0,1,2],
+      lines:{0:[[0,'─'.repeat(80),-1,-1,0]],1:[[0,'说明文字',-1,-1,0]],2:[[0,'─'.repeat(80),-1,-1,0]]},
+      defaultFg:'#edf1f9',defaultBg:'#111722',cursor:{x:9,y:1,visible:true}};});
+    await page.waitForFunction(()=>document.querySelector('.reader-current')?.textContent.includes('说明文字'));
+    await click('更多会话操作');await click('阅读显示');await click('长行折行');
+    await page.waitForFunction(()=>document.querySelectorAll('.reader-current .term-rule').length===2);
+    const ruleBoxes=await page.evaluate(()=>[...document.querySelectorAll('.reader-current .term-rule')].map(n=>({h:n.offsetHeight,w:n.offsetWidth})));
+    const currentWidth=await page.evaluate(()=>document.querySelector('.reader-current').clientWidth);
+    for(const box of ruleBoxes){assert(box.h<=2,'画线行必须是一条边，实际高 '+box.h+'px');assert(box.w>=currentWidth-24,'画线行要铺满屏宽，实际 '+box.w+'/'+currentWidth);}
+    assert.equal(await page.locator('.reader-current .term-rule .term-line').count(),0,'画线行里不该再有可折行的文本行');
+    // 关掉折行要立刻重画回原文：以前只切 body class，空闲画面上会留下 0 高的空壳，横线消失。
+    await click('长行折行');
+    await page.waitForFunction(()=>document.querySelectorAll('.reader-current .term-rule').length===0&&(document.querySelector('.reader-current')?.textContent||'').includes('────'));
+    assert.equal(await page.evaluate(()=>document.body.classList.contains('mobile-wrap')),false);
+    checks.push('折行下画线行渲染成一条边，关掉折行立即恢复原文');
+    await click('关闭工具面板');
+
+    // 「适合宽度」必须按整屏内容缩字号。默认不折行后正文行也会撑出横向滚动，只量宽行块
+    // 会让纯文字画面点了没反应——这里用一屏只有正文的画面（光标落在短提示行）守这条。
+    await page.evaluate(()=>{window.ccbFixture.screen={seq:100,epoch:'fit-check',full:true,cols:100,rows:2,changed:[0,1],
+      lines:{0:[[0,'ABCDEFGHIJ'.repeat(9),-1,-1,0]],1:[[0,'> ',-1,-1,0]]},
+      defaultFg:'#edf1f9',defaultBg:'#111722',cursor:{x:2,y:1,visible:true}};});
+    await page.waitForFunction(()=>document.querySelector('.reader-current')?.textContent.includes('ABCDEFGHIJ'));
+    await click('更多会话操作');await click('阅读显示');await click('适合宽度');
+    await page.waitForFunction(()=>!!document.querySelector('.terminal-frame').style.fontSize);
+    const fitBox=await page.evaluate(()=>{const f=document.querySelector('.terminal-frame');return {inline:f.style.fontSize,scrollWidth:f.scrollWidth,clientWidth:f.clientWidth};});
+    assert(fitBox.inline,'适合宽度必须真的缩小字号');
+    assert(fitBox.scrollWidth<=fitBox.clientWidth+1,'适合宽度后不能还有横向溢出：'+JSON.stringify(fitBox));
+    await click('恢复可读字号');await click('关闭工具面板');
+    checks.push('纯文字画面也能按整屏内容适合宽度');
 
     for(const colorScheme of ['light','dark'])for(const [width,height] of [[320,568],[390,420],[667,375]]) {
       await page.emulateMedia({colorScheme});await resize(width,height);await open('long');await session();

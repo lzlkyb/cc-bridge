@@ -277,6 +277,18 @@
     refreshSessions: refreshSessions,
     notifications: function () { p2.open(); },
     readerLayout: syncReaderControls,
+    // 折行开关会改变行级渲染（画线行换成一条边），只切 body class 不能重造已经画好的行：
+    // 关掉折行后那些空 `.term-rule` 会一直留着，原文再也回不来。这里按当前折行状态重画一次。
+    readerRepaint: function () {
+      var frame = root.querySelector(".terminal-frame");
+      if (!frame) return;
+      var h = state.history, top = frame.scrollTop;
+      frame.__restoring = true;
+      repaintTerminal(frame, h.active && h.view.rows ? h.view : state.terminal);
+      frame.scrollTop = h.active ? top : frame.scrollHeight;
+      frame.__top = frame.scrollTop;
+      window.requestAnimationFrame(function () { frame.__restoring = false; });
+    },
     touchStatus: touchStatus, toggleTouch: toggleTouch, stopTouch: function () { if (touchMode) toggleTouch(); },
     remoteScroll: function (direction) { closeHistory(); queueWheel(direction, 3); },
     openKeys: function () { state.keys.open = true; state.inputExpanded = true; rememberRoute(true); syncCompose(); },
@@ -477,7 +489,9 @@
     refresh: "M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-2l3 3M4 16l3 3a7 7 0 0 0 11-2",
     hand: "M8 13V5a2 2 0 0 1 4 0v6-3a2 2 0 0 1 4 0v3-1a2 2 0 0 1 4 0v6a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-3l-4-6a2 2 0 0 1 3-2l1 2",
     keyboard: "M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10",
-    bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"
+    bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4",
+    // 文件列表里的普通文件：列表项要能和目录一眼分开，共用 folder 就只剩副标题在区分。
+    file: "M6 2h9l3 3v17H6zM15 2v3h3"
   };
   function icon(name, size) {
     var node = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -1000,6 +1014,13 @@
   }
 
   function closeSession() {
+    // 🔴 关会话必须连历史层数一起退掉。面板叠在会话上时 depth 可能是 3（列表/会话/工具/确认），
+    // 只把当前条目改写成列表（replaceState）会让「返回」连按三次都没反应——三次都退到已关闭
+    // 会话的旧条目上，每次都重新走一遍 closeSession。
+    // `restoringRoute` 期间不退：那时是 popstate 自己走过来了，再 go() 会把用户甩回更早的条目。
+    // 同时也把 routeDepth 归零——列表就是根，之后按「返回」该直接退出页面而不是回到已关闭的会话。
+    var unwind = restoringRoute ? 0 : routeDepth;
+    routeDepth = 0;
     activeOverlay = "";
     if (p1) p1.reset();
     if (p2) p2.close();
@@ -1016,6 +1037,9 @@
     clearTimeout(state.keys.errorTimer);
     state.keys = { open: false, error: "", errorTimer: 0 };
     viewApp();
+    // 退到列表那条根条目上再改写它（viewApp 里的 rememberRoute 已把内容换成列表）。
+    // 一次退到位而不是逐层退：中间那些条目指向已关闭的会话，逐层退会闪回旧画面。
+    if (unwind > 0) window.history.go(-unwind);
   }
 
   /** 一轮：用户的发言在右，Claude Code 的回答回在左下。 */
@@ -1277,8 +1301,8 @@
   }
 
   /**
-   * 手机端「长行折行」偏好（默认开）：由 `p1` 的阅读显示面板切换，落在 `body` 上。
-   * 开着时宽度够仍是一行，只有超出可用宽度才折——大屏/平板多数行都不受影响。
+   * 手机端「长行折行」偏好（默认关）：由 `p1` 的阅读显示面板切换，落在 `body` 上。
+   * 开着时宽度够仍是一行，只有超出可用宽度才折——但 TUI 的列对齐会被打散，所以默认关。
    */
   function wrapLines() { return document.body.classList.contains("mobile-wrap"); }
 
@@ -1288,7 +1312,12 @@
     var shift = el("div", { class: "term-shift" }), wide = null;
     for (var y = 0; y < term.rows; y++) {
       var spans = term.lines[y] || [], text = C.lineText(spans);
-      var grid = C.isWideTerminalRow(text, term.cursor && term.cursor.visible && term.cursor.y === y);
+      var cursorRow = !!(term.cursor && term.cursor.visible && term.cursor.y === y);
+      // 折行模式下纯画线行直接画成一条 1px 边。TUI 的横线是按终端列数铺满的装饰，
+      // 按手机宽度折会把一条线拆成两三行横线（带标题的那种还会把中间的字挤成单独一行）。
+      // 光标落在这行时不换——换成 null 会把光标和可点区域一起弄丢，仍按原宽行处理。
+      if (!cursorRow && wrapLines() && C.isRuleRow(text)) { wide = null; shift.appendChild(el("div", { class: "term-rule" })); continue; }
+      var grid = C.isWideTerminalRow(text, cursorRow);
       var row = termLine(spans, term, y);
       row.classList.toggle("term-prose", !grid);
       if (grid) {
@@ -1297,7 +1326,7 @@
           // 恢复，没有它焦点会掉到 `body`，之后按键就不再进终端了。
           wide = el("div", {
             class: "term-wide", "data-row": String(y), "data-focus": "term-wide:" + y,
-            tabindex: 0, role: "region", "aria-label": wrapLines() ? "宽内容行" : "横向查看宽内容"
+            tabindex: 0, role: "region", "aria-label": "宽内容行"
           });
           shift.appendChild(wide);
         }
@@ -1344,7 +1373,57 @@
       }
       syncReaderControls();
     }, { passive: true });
+    attachFramePinch(frame);
     return frame;
+  }
+
+  /**
+   * 双指缩放只改阅读字号（`--mobile-terminal-font`），不用 transform、也不让浏览器缩放整页：
+   * 整页缩放会把顶栏和输入条一起放大，而且 iOS「添加到主屏」的独立窗口本来就不支持页面缩放。
+   * 监听挂在这个画面上，所以只有手指落在终端里才生效。
+   */
+  var pinchHand = null;
+  function attachFramePinch(frame) {
+    frame.addEventListener("touchstart", function (event) {
+      if (event.touches.length !== 2 || !p1 || !p1.setFont) return;
+      var a = event.touches[0], b = event.touches[1];
+      // 「适合宽度」的接管放到**第一次真正缩放**时再做：两根手指轻触/误触就取消整屏适配，
+      // 用户会莫名回到可读字号。
+      pinchHand = { dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+        font: p1.fontSize(), applied: 0, pad: parseFloat(getComputedStyle(frame).paddingLeft) || 0,
+        fit: document.body.classList.contains("mobile-fit") };
+    }, { passive: true });
+    frame.addEventListener("touchmove", function (event) {
+      if (!pinchHand || event.touches.length !== 2) return;
+      var a = event.touches[0], b = event.touches[1];
+      var next = pinchHand.font * ((Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1) / pinchHand.dist);
+      next = Math.max(10, Math.min(30, Math.round(next * 2) / 2));
+      if (next === pinchHand.applied) return;
+      pinchHand.applied = next;
+      // 「适合宽度」是整块行内字号覆盖，双指要接管得先退回可读字号，否则缩放完全不动。
+      // 放在这里而不是 touchstart：没真正缩放的手势不该改变已选的显示方式。
+      if (pinchHand.fit) {
+        document.body.classList.remove("mobile-fit");
+        frame.style.fontSize = "";
+        pinchHand.fit = false;
+      }
+      var rect = frame.getBoundingClientRect(),
+        cx = (a.clientX + b.clientX) / 2 - rect.left - pinchHand.pad,
+        cy = (a.clientY + b.clientY) / 2 - rect.top,
+        beforeW = frame.scrollWidth, beforeH = frame.scrollHeight;
+      p1.setFont(next);
+      // 按双指中心补偿滚动：不做这一步，放大后画面整体往左上角跳，正在看的那行就跑掉了。
+      if (beforeW > frame.clientWidth) frame.scrollLeft = Math.max(0, (frame.scrollLeft + cx) * (frame.scrollWidth / beforeW) - cx);
+      if (beforeH > frame.clientHeight) frame.scrollTop = Math.max(0, (frame.scrollTop + cy) * (frame.scrollHeight / beforeH) - cy);
+    }, { passive: true });
+    function release(event) {
+      if (!pinchHand || event.touches.length) return;
+      // 只落盘真正改过字号的手势：两指轻触后抬手不该把当前字号写进偏好。
+      if (pinchHand.applied && p1 && p1.commitFont) p1.commitFont();
+      pinchHand = null;
+    }
+    frame.addEventListener("touchend", release, { passive: true });
+    frame.addEventListener("touchcancel", release, { passive: true });
   }
 
   function pauseReader() {
@@ -1368,12 +1447,8 @@
     syncTouchMode();
     frame.style.backgroundColor = term.defaultBg || "";
     frame.style.color = term.defaultFg || "";
-    var horizontal = {};
     var focusedWide = document.activeElement && document.activeElement.closest(".term-wide");
     var focusedRow = focusedWide && current.contains(focusedWide) ? focusedWide.dataset.row : null;
-    current.querySelectorAll(".term-wide").forEach(function (block) {
-      horizontal[block.dataset.row] = block.scrollLeft / Math.max(1, block.scrollWidth - block.clientWidth);
-    });
     var label = current.firstElementChild, left = frame.scrollLeft, top = frame.scrollTop;
     var focusedCell = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".touch-grid-cell") : null;
     var gridFocused = focusedCell || (document.activeElement && document.activeElement.classList.contains("terminal-touch-grid"));
@@ -1393,13 +1468,15 @@
       });
     }
     current.replaceChildren(label, next);
-    if (touchMode) { frame.scrollLeft = left; frame.scrollTop = top; }
+    if (touchMode) frame.scrollTop = top;
+    // 横向位置是整屏共用的：清空再填内容时 scrollWidth 会短暂归零，scrollLeft 被夹回 0，
+    // 所以必须显式放回去（并按新宽度夹取，字号变小或内容变短时不会停在越界位置）。
+    frame.scrollLeft = Math.min(left, Math.max(0, frame.scrollWidth - frame.clientWidth));
     if (touchMode && touchFocus && gridFocused) {
       var nextGrid = current.querySelector(".terminal-touch-grid");
       if (nextGrid && !nextGrid.contains(document.activeElement)) focusTouchCell(nextGrid, touchFocus.row, touchFocus.column, false);
     }
     current.querySelectorAll(".term-wide").forEach(function (block) {
-      block.scrollLeft = (horizontal[block.dataset.row] || 0) * (block.scrollWidth - block.clientWidth);
       if (block.dataset.row === focusedRow) block.focus({ preventScroll: true });
     });
     if (focusedRow !== null && !current.contains(document.activeElement)) frame.focus({ preventScroll: true });
@@ -1543,12 +1620,19 @@
       (!visibleSnapshot || !visibleSnapshot.nextElementSibling);
     var status = panel.querySelector(".reader-status");
     status.textContent = state.terminal.error || ""; status.hidden = !status.textContent;
-    panel.querySelectorAll(".term-wide").forEach(function (block) {
-      block.style.fontSize = "";
-      if (document.body.classList.contains("mobile-fit") && block.clientWidth && block.scrollWidth > block.clientWidth + 1) {
-        block.style.fontSize = (parseFloat(getComputedStyle(block).fontSize) * block.clientWidth / block.scrollWidth).toFixed(2) + "px";
-      }
-    });
+    // 「适合宽度」按最宽的一行缩字号。基准必须覆盖**所有**行：正文默认不折行后，纯文字行
+    // 也会撑出横向滚动，只量 `.term-wide` 会让没有框线的画面点了一动不动。
+    // 非「适合宽度」时只做一次清理就返回——这个函数在滚动里每帧被调，别每次都量布局。
+    if (!document.body.classList.contains("mobile-fit") || wrapLines()) {
+      if (frame.style.fontSize) frame.style.fontSize = "";
+      return;
+    }
+    // 必须先清掉上一次的行内字号再量，否则每次滚动都按「已缩小后的字号」再乘一遍，字号会雪崩。
+    frame.style.fontSize = "";
+    var widest = 0;
+    panel.querySelectorAll(".term-shift").forEach(function (block) { widest = Math.max(widest, block.scrollWidth); });
+    var box = getComputedStyle(frame), avail = frame.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight);
+    frame.style.fontSize = widest > avail + 1 ? (parseFloat(box.fontSize) * avail / widest).toFixed(2) + "px" : "";
   }
   function viewScreen() {
     var h = state.history, term = h.active && h.view.rows ? h.view : state.terminal;

@@ -483,10 +483,10 @@ where
     });
 }
 
-/// 把 WebView2 的用户数据目录钉到本应用自己的路径。
+/// 清掉机器级的 `WEBVIEW2_USER_DATA_FOLDER`，让 tauri 自己传给 WebView2 的目录生效。
 ///
 /// 🔴 **机器级的 `WEBVIEW2_USER_DATA_FOLDER` 会劫持所有 WebView2 应用的数据目录。**
-/// 实测（2026-12-09）装了 GameViewer 的机器上它被写成 `C:\ProgramData\GameViewer\EBWebView`，
+/// 实测（2026-12-09）装了 GameViewer 的机器上它被写成 `C:\ProgramData\GameViewer\…`，
 /// 于是 cc-bridge 与 GameViewer 共用同一个 Chromium profile：单例锁互相抢、`Local State`
 /// 的版本对不上。症状不是启动报错，而是最难归因的那一类：
 ///
@@ -494,73 +494,56 @@ where
 /// - 或页面渲染进程直接崩成 Edge 的「此页存在问题 / Out of Memory」错误页；
 /// - 或点「刷新」后页面能出来，但整个窗口点不动。
 ///
-/// 环境变量优先级**高于** WebView2 的默认目录，而 tauri 按 `tauri.conf.json` 建窗口时
-/// 不会传 `data_directory`（`WebviewWindowBuilder::data_directory` 只有代码建窗才用得上），
-/// 所以唯一能拨正的入口就是**在 `Builder::build()` 之前**改写进程内的这个变量——
-/// 它对之后创建的每个 WebView2 环境都生效，包括 `show_or_create_main_window` 重建的主窗口。
+/// 拨正入口只有「在 `Builder::build()` 之前动进程环境」这一条：这个环境变量的优先级
+/// **高于**建 webview 时传的 `userDataFolder`（wry 一定会传 `%LOCALAPPDATA%\<identifier>`，
+/// 见 tauri `manager::webview`）。变量还在，我们传什么都作废；删掉它，tauri 的目录规则
+/// 才生效。删除对之后创建的每个 WebView2 环境都有效，包括重建的主窗口。
 ///
-/// 副作用（已接受）：此前被劫持期间写在 GameViewer 目录里的 `localStorage`（主题、
-/// 折叠状态这类轻量偏好）会回到默认值；业务配置在 `cc-bridge.db`，不受影响。
+/// 🔴 **不要改成「自己算一个路径再写回去」**（v3.5.1 就是这么写的，已回滚）：
+/// WebView2 会在给定目录**下面再建一层** profile 根目录，于是写 `<identifier>\EBWebView`
+/// 实际落到 `<identifier>\EBWebView\EBWebView` —— 一个全新的空 profile。表现是老用户升级后
+/// **重新弹出首次使用引导、主题 / 侧栏宽度 / 下载目录全回默认**，而 Rust 侧的 `config.json`
+/// 完好无损，属于「看着像新装的」那种最难查的回归。
+///
+/// 所以这里只**删**不**写**：路径规则永远归 tauri，将来它改规则我们自动跟随；
+/// 没被劫持的机器上变量本来就不存在，删除是空操作（零行为变化）。
 #[cfg(target_os = "windows")]
-fn pin_webview_data_dir(identifier: &str) {
-    if let Some(dir) = webview_data_dir_from(std::env::var_os("LOCALAPPDATA"), identifier) {
-        // edition 2021 下 `set_var` 是安全函数。WebView2 的 loader 在创建环境时才读它。
-        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir);
-    }
+fn pin_webview_data_dir() {
+    // WebView2 的 loader 在创建环境时才读它，所以 `Builder::build()` 之前删掉即可。
+    std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
 }
 
 #[cfg(not(target_os = "windows"))]
-fn pin_webview_data_dir(_identifier: &str) {}
-
-/// 纯函数：由 `%LOCALAPPDATA%` 与 bundle identifier 推出 WebView2 数据目录。
-///
-/// 与 tauri 的 `app_local_data_dir()` 是同一条规则（`%LOCALAPPDATA%\<identifier>\EBWebView`），
-/// 这里手动推导是因为 `main()` 里还拿不到 `AppHandle`。抽成纯函数是为了能断言路径拼装，
-/// 而不是靠「启动一次看看」——这条路径一旦拼错，表现就是上面注释里那三种崩溃。
-#[cfg(target_os = "windows")]
-fn webview_data_dir_from(
-    local_app_data: Option<std::ffi::OsString>,
-    identifier: &str,
-) -> Option<std::path::PathBuf> {
-    let base = local_app_data?;
-    if base.is_empty() || identifier.is_empty() {
-        return None;
-    }
-    Some(
-        std::path::PathBuf::from(base)
-            .join(identifier)
-            .join("EBWebView"),
-    )
-}
+fn pin_webview_data_dir() {}
 
 #[cfg(all(test, target_os = "windows"))]
 mod webview_data_dir_tests {
-    use super::webview_data_dir_from;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
+    /// 本文件源码，用来守住「只删不写」这条规则 —— 上面那种回归不能再犯第二次。
+    const SRC: &str = include_str!("main.rs");
+    const VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
     #[test]
-    fn joins_identifier_and_ebwebview_under_local_app_data() {
-        let got = webview_data_dir_from(
-            Some(OsString::from(r"C:\Users\x\AppData\Local")),
-            "com.ccbridge.desktop",
+    fn clears_machine_wide_override() {
+        // 模拟被 GameViewer 之类写坏的机器级变量。
+        std::env::set_var(VAR, r"C:\ProgramData\GameViewer\EBWebView");
+        super::pin_webview_data_dir();
+        assert!(
+            std::env::var_os(VAR).is_none(),
+            "劫持变量必须被清掉，否则 WebView2 仍会用别人的 profile"
         );
-        let want = PathBuf::from(r"C:\Users\x\AppData\Local")
-            .join("com.ccbridge.desktop")
-            .join("EBWebView");
-        assert_eq!(got, Some(want));
     }
 
     #[test]
-    fn returns_none_without_local_app_data_or_identifier() {
-        assert_eq!(webview_data_dir_from(None, "com.ccbridge.desktop"), None);
-        assert_eq!(
-            webview_data_dir_from(Some(OsString::from(r"C:\x")), ""),
-            None
+    fn never_writes_the_variable_back() {
+        // 只判「有没有出现写的动作」，不判路径怎么拼：路径归 tauri，我们不参与。
+        assert!(
+            !SRC.contains("env::set_var(\"WEBVIEW2_USER_DATA_FOLDER\""),
+            "这里只允许删除该变量；自己写回去会顶掉 tauri 的 data_directory，\
+             WebView2 再叠一层目录就把老用户的 profile 换成空的了"
         );
-        assert_eq!(
-            webview_data_dir_from(Some(OsString::new()), "com.ccbridge.desktop"),
-            None
+        assert!(
+            !SRC.contains(".join(\"EBWebView\")"),
+            "路径由 tauri 决定，不要在 main.rs 里拼 profile 子目录名"
         );
     }
 }
@@ -574,7 +557,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init(&log_hint);
 
     // 必须在 `Builder::build()`（它按 tauri.conf.json 创建主窗口）之前。
-    pin_webview_data_dir(context.config().identifier.as_str());
+    pin_webview_data_dir();
 
     // macOS：从 Finder / Dock / 启动台启动时，进程是 launchd 拉起来的，`PATH` 只有
     // `/usr/bin:/bin:/usr/sbin:/sbin`。用户装的 claude（`~/.local/bin`）、Homebrew、

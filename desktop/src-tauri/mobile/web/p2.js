@@ -10,7 +10,6 @@
     try { enabled = localStorage.getItem(KEY) === "on"; } catch (error) { /* This tab only. */ }
     function save() { try { if (enabled) localStorage.setItem(KEY, "on"); else localStorage.removeItem(KEY); } catch (error) { /* This tab only. */ } }
     function unread() { return rows.filter(function (item) { return !item.read; }).length; }
-    function button(label, action, extra) { return el("button", { type: "button", class: "btn outline" + (extra ? " " + extra : ""), text: label, onClick: action }); }
     function sync() {
       Array.prototype.forEach.call(document.querySelectorAll(".p2-trigger"), function (node) {
         var count = unread(); node.setAttribute("aria-label", "任务提醒，" + count + "条未读");
@@ -125,25 +124,40 @@
         detail = "暂时无法读取会话，请恢复连接后重试。"; render();
       });
     }
+    /* 统一行语言（与 p1 共用 app.css 的 .p1-rows 块）。
+       提醒项不再是一条条全宽度列表行，而是卡片 + 未读竖条：已读/未读只差一个 7px 圆点时，
+       手机上扫一眼根本分不出来。「全部标为已读」从占一整行的大按钮改成组标题右侧的小字 ——
+       它是顺手动作，不是这张面板的正事。
+       🔴 `.p2-event` / `.p2-setting` 是脚本选择器（check-mobile-web.mjs 数 `.p2-event` 个数、
+       量 `.p2-setting button` 的位置），类名不能改。 */
     function render() {
       sync(); if (!body) return;
       var focus = document.activeElement && document.activeElement.getAttribute("data-reminder"), scroll = body.scrollTop;
-      var read = button("全部标为已读", function () { rows.forEach(function (item) { item.read = true; }); saveJournal(); removeToast(); render(); });
+      var read = el("button", { type: "button", class: "ss-gact", text: "全部标为已读", "aria-label": "全部标为已读", onClick: function () { rows.forEach(function (item) { item.read = true; }); saveJournal(); removeToast(); render(); } });
       read.disabled = !unread(); read.setAttribute("data-reminder", "read");
-      var list = el("ul", { class: "p2-list", "aria-label": "任务状态提醒" });
+      var list = el("ul", { class: "p2-list ss-card", "aria-label": "任务状态提醒" });
       rows.slice().reverse().forEach(function (item) {
         var at = new Date(item.at).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-        var row = el("button", { type: "button", class: "p2-event", "data-reminder": String(item.id), onClick: function () { navigate(item); } }, [
-          el("span", { class: "p2-event-dot" + (item.read ? " read" : ""), "aria-hidden": "true" }),
-          el("span", { class: "p2-event-copy" }, [el("b", { text: names[item.kind] }), el("span", { text: item.label }), el("small", { text: at + (item.read ? " · 已读" : " · 未读") })]), env.icon("chevronRight", 16)
+        var row = el("button", { type: "button", class: "p2-event " + (item.read ? "read" : "unread"), "data-reminder": String(item.id), onClick: function () { navigate(item); } }, [
+          el("span", { class: "p2-event-copy" }, [el("b", { text: names[item.kind] }), el("span", { text: item.label }), el("small", { text: at + (item.read ? " · 已读" : " · 未读") })]),
+          el("span", { class: "ss-chev", "aria-hidden": "true" })
         ]); list.appendChild(el("li", {}, [row]));
       });
-      var system = button(enabling ? "正在开启…" : enabled && supported() && root.Notification.permission === "granted" ? "关闭系统通知" : "开启系统通知", setSystem);
+      var systemLabel = enabling ? "正在开启…" : enabled && supported() && root.Notification.permission === "granted" ? "关闭系统通知" : "开启系统通知";
+      var system = el("button", { type: "button", class: "p1-action p2-system", text: systemLabel, "aria-label": systemLabel, onClick: setSystem });
       system.disabled = enabling || !supported() || root.Notification.permission === "denied"; system.setAttribute("data-reminder", "system");
-      body.replaceChildren(el("p", { class: "note", text: "待审批、任务完成和终端断开会显示在这里。" }), read,
+      body.replaceChildren(
+        el("p", { class: "ss-gtitle" }, [el("span", { text: "最近提醒" }), read]),
         rows.length ? list : el("p", { class: "p2-empty muted", text: "暂时没有新提醒。首次打开从当前状态开始记录。" }),
-        gap ? el("p", { class: "note", text: "离开时间较长，仅保留最近的提醒；请同时核对当前会话状态。" }) : el("span", {}),
-        el("section", { class: "p2-setting", "aria-label": "系统通知" }, [el("h3", { text: "系统通知" }), el("p", { class: "note", role: "status", text: permissionText() }), system, el("p", { class: "note", text: "网页关闭或被系统冻结后不保证实时提醒。通知只显示状态，不展示任务内容。" })]));
+        gap ? el("p", { class: "ss-foot", text: "离开时间较长，仅保留最近的提醒；请同时核对当前会话状态。" }) : el("span", {}),
+        el("section", { class: "p2-setting", "aria-label": "系统通知" }, [
+          el("p", { class: "ss-gtitle" }, [el("span", { text: "系统通知" })]),
+          el("p", { class: "ss-foot", role: "status", text: permissionText() }),
+          el("p", { class: "ss-foot", text: "网页关闭或被系统冻结后不保证实时提醒。通知只显示状态，不展示任务内容。" }),
+          // 按钮放最后：说明文字若排在它下面，短屏滚到底时按钮会被推到视口上方，
+          // 用户以为「没有开启入口」。`check-mobile-web.mjs` 正是按这一点断言的。
+          system
+        ]));
       body.scrollTop = scroll;
       if (focus) { var target = Array.prototype.find.call(body.querySelectorAll("[data-reminder]"), function (node) { return node.getAttribute("data-reminder") === focus; }); if (target) target.focus({ preventScroll: true }); }
     }
@@ -152,8 +166,8 @@
       removeToast(); opener = document.activeElement;
       if (env.openOverlay) env.openOverlay(open);
       body = el("div", { class: "p2-body" });
-      var dismissButton = button("关闭提醒", dismiss);
-      dialog = el("dialog", { class: "p1-dialog p1-sheet p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
+      var dismissButton = el("button", { type: "button", class: "p1-close", "aria-label": "关闭提醒", onClick: dismiss }, [el("i", { text: "×", "aria-hidden": "true" })]);
+      dialog = el("dialog", { class: "p1-dialog p1-sheet p1-rows p2-dialog", "aria-labelledby": "p2-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
         el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
         el("header", { class: "p1-header" }, [el("h2", { id: "p2-title", text: "任务提醒" }), dismissButton]), body
       ]);

@@ -1,6 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
 import { isSelectHold, setSelectHold } from "./terminalInputHold";
 import { createScrollBarView } from "./terminalScrollBarView";
+import { createThumbDrag } from "./terminalScrollDrag";
 import {
   acceptsRemoteWheel,
   isSynthWheel,
@@ -15,8 +16,6 @@ import {
   TUI_MAX_WHEEL_PER_FRAME,
   TUI_VIRTUAL_TOTAL,
   createScrollCursor,
-  dragDeltaLines,
-  planDrag,
   wheelCounts,
 } from "./terminalThumbMath";
 
@@ -53,6 +52,14 @@ interface ScrollControlsOptions {
   onOwnerChange?: (owner: WheelOwner) => void;
   /** 远端每格滚轮滚几行（设置页「TUI 滚动速度」）。 */
   speed?: () => number;
+  /**
+   * 会话正在等用户回答（权限框 / 提问框）：整条滚动 UI 停手。
+   *
+   * 这一档远端按坐标做命中测试，滚一格就可能把对话框的选中项挪走——最终一路挪到
+   * "No" 上是真实发生过的误操作。手机上早已按同一判据不发（见 `mobileWheel.ts`），
+   * 桌面这条路径一直漏着（2026-12-09 审查 S2）。
+   */
+  blocked?: () => boolean;
 }
 
 /** 给终端挂上滚动 UI（自绘 thumb + 回到最新胶囊）。返回卸载函数。 */
@@ -70,44 +77,24 @@ export function attachTerminalScrollControls(
   const cursor = createScrollCursor(TUI_VIRTUAL_TOTAL);
   let owner: WheelOwner | undefined;
   const remote = () => acceptsRemoteWheel(owner ?? "unknown");
+  const blocked = () => opts.blocked?.() === true;
   const linesPerWheel = () => Math.max(1, Math.round(opts.speed?.() ?? 1));
+  /**
+   * 普通屏视口离开底部（Shift 滚轮、或切回本地档后用户自己翻的历史）。
+   *
+   * 这一档自绘条没有意义：真实位置只有 `viewportY` 知道，虚拟位置还停在原处。
+   * 继续显示自绘 thumb 就是「条子说谎」，所以交给 xterm 原生滑块（它读的是真实位置），
+   * 自绘条整体让位；回到最新后自动收回（2026-12-09 审查 S3）。
+   */
+  const inLocalHistory = () => {
+    const active = term.buffer?.active;
+    return !!active && active.type === "normal" && active.viewportY < active.baseY;
+  };
+  let owned = false;
   const paint = () => { view.render(cursor.pos); view.refreshPill(cursor.pos, remote()); };
-  const show = () => { if (remote()) view.show(); };
+  const show = () => { if (owned) view.show(); };
 
-  /* ── 逐帧推进：拖得再快也每帧最多 8 个 wheel ── */
-  let raf = 0;
-  const pump = () => {
-    raf = 0;
-    const per = linesPerWheel();
-    const { up, down, moved } = wheelCounts(cursor.pos, cursor.desired, per, TUI_MAX_WHEEL_PER_FRAME);
-    const sent =
-      up > 0 ? scrollRemoteLines(term, -1, up) : down > 0 ? scrollRemoteLines(term, 1, down) : false;
-    // 发不出去（选择态 / 元素未挂载）：放弃这次目标，否则 rAF 会空转。
-    if (!sent) {
-      cursor.settle();
-      return;
-    }
-    cursor.advance(moved);
-    paint();
-    // 🔴 差不足一格就停：一格滚 `per` 行，硬要凑到「恰好相等」会一直过冲再回滚。
-    if (Math.abs(cursor.desired - cursor.pos) >= per) raf = requestAnimationFrame(pump);
-  };
-  const schedule = () => {
-    if (!raf) raf = requestAnimationFrame(pump);
-  };
-
-  /* ── 拖动 ── */
-  let drag: { startY: number; startPos: number; pointerId: number } | null = null;
-
-  /** 收手。归属切走时也必须走这里：残留的指针捕获会让后续 pointermove 继续发 Ctrl+Home/End。 */
-  const endDrag = () => {
-    if (!drag) return;
-    if (view.thumb.hasPointerCapture(drag.pointerId)) view.thumb.releasePointerCapture(drag.pointerId);
-    delete view.thumb.dataset.dragging;
-    view.setDragging(false);
-    drag = null;
-  };
-
+  /* ── 边界序列 / 拖动 / 逐帧推进 ── */
   /**
    * 发边界跳转序列，返回「是否真的发出去了」。
    *
@@ -123,71 +110,66 @@ export function attachTerminalScrollControls(
     return true;
   };
 
-  const rebase = (nextPos: number, clientY: number) => {
-    cursor.jump(nextPos);
-    drag = drag ? { ...drag, startY: clientY, startPos: nextPos } : null;
-    paint();
-  };
+  let raf = 0;
+  function schedule() {
+    if (!raf) raf = requestAnimationFrame(pump);
+  }
+  const drag = createThumbDrag({
+    term,
+    view,
+    cursor,
+    blocked,
+    remote,
+    sendEdgeSeq,
+    paint,
+    schedule,
+    show,
+    notePointer: (x, y) => notePointer(term, x, y),
+  });
 
-  const onThumbDown = (event: PointerEvent) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    // 刻意不 stopPropagation：让容器的 grabFocus 照常跑，拖完终端仍持有焦点（否则键盘全哑）。
-    view.thumb.setPointerCapture(event.pointerId);
-    view.thumb.dataset.dragging = "1";
-    view.setDragging(true);
-    drag = { startY: event.clientY, startPos: cursor.pos, pointerId: event.pointerId };
-    show();
-  };
-
-  const onThumbMove = (event: PointerEvent) => {
-    // 归属切回本地（TUI 退出 / 切备用屏）就立刻收手：越界分支的 Ctrl+Home/End 会落到本地 shell。
-    if (!remote() || !drag) { endDrag(); return; }
-    if (!view.thumb.hasPointerCapture(event.pointerId)) return;
-    // 🔴 拖拽期间**不更新**命中坐标（`notePointer`）。合成 wheel 是按坐标做命中测试的，
-    // 而 thumb 的 y 会随拖动扫过整个终端高度——扫过权限对话框就等于一路改选中项。
-    // 这里沿用「用户进入滚动条之前最后一次在屏幕上的位置」：固定不动，拖多久都不会扫。
-    const travel = Math.max(1, view.trackPx() - view.thumbPx());
-    const plan = planDrag(
-      drag.startPos,
-      dragDeltaLines(drag.startY - event.clientY, travel, TUI_VIRTUAL_TOTAL),
-      TUI_VIRTUAL_TOTAL,
-    );
-    cursor.aim(plan.target);
-    // 发不出去（输入闸闭着）就不 rebase：位置留在原地，条子继续说实话。
-    if (plan.overflowUp > 0 && cursor.upArmed && sendEdgeSeq(TUI_EDGE_SEQ.home)) {
-      cursor.disarm("up");
-      rebase(0, event.clientY);
-    } else if (plan.overflowDown > 0 && cursor.downArmed && sendEdgeSeq(TUI_EDGE_SEQ.end)) {
-      cursor.disarm("down");
-      rebase(TUI_VIRTUAL_TOTAL, event.clientY);
+  /* ── 逐帧推进：拖得再快也每帧最多 8 个 wheel ── */
+  function pump() {
+    raf = 0;
+    // 拖到一半弹出了权限框：立刻收手，否则这一帧的合成 wheel 会去动对话框的选中项。
+    if (blocked()) { cursor.settle(); drag.end(); return; }
+    const per = linesPerWheel();
+    const { up, down, moved } = wheelCounts(cursor.pos, cursor.desired, per, TUI_MAX_WHEEL_PER_FRAME);
+    const sent =
+      up > 0 ? scrollRemoteLines(term, -1, up) : down > 0 ? scrollRemoteLines(term, 1, down) : false;
+    // 发不出去（选择态 / 元素未挂载）：放弃这次目标，否则 rAF 会空转。
+    if (!sent) {
+      cursor.settle();
+      return;
     }
-    schedule();
-    show();
-  };
-
-  const onThumbUp = () => endDrag();
-
-  /* ── 点轨道空白：翻一屏（与系统滚动条一致） ── */
-  const onBarDown = (event: PointerEvent) => {
-    if (event.target !== view.bar || event.button !== 0) return;
-    event.preventDefault();
-    const rect = view.bar.getBoundingClientRect();
-    // 这一下点击就是一次真实的指针定位：喂给合成 wheel 做命中测试，别退化成屏幕中心
-    // （中心常对着权限对话框 ⇒ 点一下滚动条就把选项挪了）。
-    notePointer(term, rect.left, event.clientY);
-    const thumbTop = view.thumb.getBoundingClientRect().top - rect.top;
-    const above = event.clientY - rect.top < thumbTop;
-    const page = Math.max(1, term.rows || 24);
-    cursor.aim(planDrag(cursor.pos, above ? page : -page, TUI_VIRTUAL_TOTAL).target);
-    schedule();
-    show();
-  };
+    cursor.advance(moved);
+    paint();
+    // 🔴 差不足一格就停：一格滚 `per` 行，硬要凑到「恰好相等」会一直过冲再回滚。
+    if (Math.abs(cursor.desired - cursor.pos) >= per) raf = requestAnimationFrame(pump);
+  }
 
   /* ── 真实滚轮：把用户的滚动也算进位置（否则一滚 thumb 就落后） ── */
   const onWheel = (event: WheelEvent) => {
     if (isSynthWheel(event) || event.shiftKey || event.deltaY === 0) return;
-    if (!remote() || isSelectHold(term)) return;
+    // Ctrl / Meta + 滚轮是**字号缩放**，不滚内容。此前这条路径照样把虚拟位置加了一格：
+    // 条子动了、屏幕没动（2026-12-09 审查 S1）。字号那条监听在同一节点上，
+    // stopPropagation 拦不住它，只能在这里先认出来。
+    if (event.ctrlKey || event.metaKey) return;
+    // 等回答：forward/forwardMain 走坐标命中，滚一格就是挪对话框的选中项；
+    // `arrows` 档（备用屏 + 未开鼠标追踪）的滚轮会被 xterm 编成方向键，同样能挪选项。
+    // 两档都必须在捕获阶段截死（连 xterm 那一格都不能放过去）；`local` 只翻本地历史，照旧放行。
+    if (blocked()) {
+      const current = ownerOf(term);
+      if (acceptsRemoteWheel(current) || current === "arrows") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
+    if (!remote()) return;
+    if (isSelectHold(term)) return;
+    // 视口在历史里时自绘条已让位（见 `inLocalHistory`），虚拟位置不许再动：
+    // 那一格由 xterm 按本地历史处理，条子没有资格声称「远端也滚了」。
+    if (inLocalHistory()) return;
     const down = event.deltaY > 0;
     // 一格 = 远端滚 speed 行（见 `wheelCounts` 的说明）。
     cursor.jump(cursor.pos + linesPerWheel() * (down ? 1 : -1));
@@ -218,11 +200,18 @@ export function attachTerminalScrollControls(
       // 归属变了（进/出 TUI、切备用屏）：位置归底并重置边界武装。
       cursor.jump(TUI_VIRTUAL_TOTAL);
       cursor.rearm();
-      endDrag();
+      drag.end();
     }
-    const tui = acceptsRemoteWheel(next);
-    element.toggleAttribute("data-tui-scrollbar-owned", tui);
-    view.setOwned(tui);
+    // 视口在历史里时自绘条让位给 xterm 原生滑块（S3）：原生滑块读的是真实 `viewportY`，
+    // 而虚拟位置此刻不知道用户翻到了哪。只在**变化时**改 DOM/属性，`onWriteParsed`
+    // 每批输出都会走到这里，反复 toggle 会白抖一次样式。
+    const tui = acceptsRemoteWheel(next) && !inLocalHistory();
+    if (tui !== owned) {
+      owned = tui;
+      element.toggleAttribute("data-tui-scrollbar-owned", tui);
+      view.setOwned(tui);
+      if (!tui) drag.end();
+    }
     // 必须用 `cursor.pos` 重画：上面可能刚归底，而 view 内部记的是上一次 `render` 的位置。
     paint();
   };
@@ -233,6 +222,12 @@ export function attachTerminalScrollControls(
     const active = term.buffer.active;
     if (active.type === "normal" && active.viewportY < active.baseY) term.scrollToBottom();
     if (!remote()) {
+      term.focus();
+      return;
+    }
+    // 等回答时不发 Ctrl+End：那在对话框里等于「跳到最后一个选项」，和滚一格挪选项同性质。
+    // 本地视口已经回底，胶囊会按 `pos` 继续留着，等闸开了再点一次即可。
+    if (blocked()) {
       term.focus();
       return;
     }
@@ -252,21 +247,24 @@ export function attachTerminalScrollControls(
   const parsed = term.onWriteParsed(refresh);
   const data = term.onData((chunk) => {
     // 回车 = 提交 = 远端几乎必然回到底部。这是位置估算唯一的「免费校准点」。
-    if (!chunk.includes("\r")) return;
+    // 只认**单独一个** `\r`：粘贴文本里夹的换行不是提交；等回答时按的回车是选项确认，
+    // 远端根本没回底——原来 `includes("\r")` 把这两种都当成提交，条子当场归底（S6）。
+    if (chunk !== "\r" || blocked()) return;
     cursor.jump(TUI_VIRTUAL_TOTAL);
     paint();
   });
   const observer = new MutationObserver(refresh);
   observer.observe(element, { attributes: true, attributeFilter: ["class"] });
 
-  view.thumb.addEventListener("pointerdown", onThumbDown);
-  view.thumb.addEventListener("pointermove", onThumbMove);
-  view.thumb.addEventListener("pointerup", onThumbUp);
-  view.thumb.addEventListener("pointercancel", onThumbUp);
-  view.bar.addEventListener("pointerdown", onBarDown);
+  view.thumb.addEventListener("pointerdown", drag.thumbDown);
+  view.thumb.addEventListener("pointermove", drag.thumbMove);
+  view.thumb.addEventListener("pointerup", drag.thumbUp);
+  view.thumb.addEventListener("pointercancel", drag.thumbUp);
+  view.bar.addEventListener("pointerdown", drag.barDown);
   // 🔴 必须用捕获：xterm 的 wheel handler 会 `stopPropagation`，冒泡阶段收不到正文滚轮 ——
   // 「远端滚了、条子纹丝不动」就是这么来的（条子说谎）。
-  container.addEventListener("wheel", onWheel, { passive: true, capture: true });
+  // 不能 passive：等回答那一档要 `preventDefault` 才能把这一格彻底按死在本地。
+  container.addEventListener("wheel", onWheel, { passive: false, capture: true });
   container.addEventListener("pointermove", onPointerMove, { passive: true });
   view.latest.addEventListener("click", backToLatest);
 
@@ -279,11 +277,11 @@ export function attachTerminalScrollControls(
     parsed.dispose();
     data.dispose();
     observer.disconnect();
-    view.thumb.removeEventListener("pointerdown", onThumbDown);
-    view.thumb.removeEventListener("pointermove", onThumbMove);
-    view.thumb.removeEventListener("pointerup", onThumbUp);
-    view.thumb.removeEventListener("pointercancel", onThumbUp);
-    view.bar.removeEventListener("pointerdown", onBarDown);
+    view.thumb.removeEventListener("pointerdown", drag.thumbDown);
+    view.thumb.removeEventListener("pointermove", drag.thumbMove);
+    view.thumb.removeEventListener("pointerup", drag.thumbUp);
+    view.thumb.removeEventListener("pointercancel", drag.thumbUp);
+    view.bar.removeEventListener("pointerdown", drag.barDown);
     container.removeEventListener("wheel", onWheel, { capture: true });
     container.removeEventListener("pointermove", onPointerMove);
     view.latest.removeEventListener("click", backToLatest);

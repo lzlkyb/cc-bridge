@@ -35,15 +35,22 @@ import { mouseTrackingActive } from "./terminalMouse";
  *
  * ## 代价与自愈
  *
- * 选区存在期间 TUI 收不到 hover（Claude Code 没有 hover 反馈，感知不到；链接悬停下划线
- * 在同一窗口内失效）。用户下一次点击时 xterm 自己清掉选区 ⇒ 判据自然失效：
+ * 选区存在期间、或本地视口停在历史里时，TUI 收不到 hover（Claude Code 没有 hover 反馈，
+ * 感知不到；链接悬停下划线在同一窗口内失效）。用户点回底部/下一次点击后判据自然失效：
  * **没有需要复位的状态、没有定时器，不可能泄漏**。
+ *
+ * 🔴 2026-12-09：判据从「有选区」扩到「有选区 || 普通屏视口在历史里」。
+ * 翻历史后还没起选区的第一下 hover 同样会被 xterm 编码成 SGR 报告，而
+ * `triggerDataEvent(report, true)` 里的 `scrollOnUserInput` 会把视口弹回底部；
+ * 等 pointerdown 再闭闸已经晚了，后续拖选会锚在错误行（实测 175 → 200）。
  */
 export function attachSelectionKeepGuard(term: Terminal, container: HTMLElement): () => void {
   const onMove = (e: MouseEvent) => {
     if (e.buttons !== 0) return; // 按住键的拖动：选区延伸与远端拖拽报告都该照常
     if (!mouseTrackingActive(term)) return; // 没开鼠标追踪：本来就不产生报告
-    if (!term.hasSelection()) return; // 没选区：hover 照常转发
+    const buffer = term.buffer?.active;
+    const browsingHistory = !!buffer && buffer.type === "normal" && buffer.viewportY < buffer.baseY;
+    if (!browsingHistory && !term.hasSelection()) return; // 在底部且没选区：hover 照常转发
     e.stopPropagation();
   };
   container.addEventListener("mousemove", onMove, true);

@@ -438,6 +438,25 @@ export function countUnreadVersions(versions: string[], lastSeen: string | null)
 }
 
 /**
+ * 是否该弹首次使用引导。
+ *
+ * 「点过跳过 / 走完」的标记存在 localStorage 里，而 localStorage 跟着 WebView2 的 profile
+ * 目录走 —— 存储位置一换（v3.5.1 就干过：profile 被多叠一层目录，等于换了个空 profile），
+ * 标记就"消失"，老用户会被当成新装的重新引导一遍。
+ *
+ * 所以判定不能只看这一个键，再加一条与存储位置无关的证据：**已经配过工作目录的人不可能是
+ * 新装的**（新装配置里 allowedRoots 是空数组）。这样以后再动 profile 路径也不会把老用户当
+ * 新用户；顺带也不再对"已经有目录的人"说"还没添加任何目录"这句错话。
+ */
+export function shouldShowOnboarding(
+  done: boolean,
+  allowedRoots: readonly string[] | undefined,
+): boolean {
+  if (done) return false;
+  return (allowedRoots?.length ?? 0) === 0;
+}
+
+/**
  * 绝对时间（备份 createdAt 形如 "YYYY-MM-DD HH:MM:SS"）转中文相对时间：
  * 刚刚 / X 分钟前 / X 小时前 / X 天前 / X 个月前 / X 年前。
  * 解析失败（如"未知时间"）原样返回，避免崩溃。

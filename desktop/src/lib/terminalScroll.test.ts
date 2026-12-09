@@ -98,7 +98,12 @@ function fakeContainer() {
       if (i >= 0) listeners.splice(i, 1);
     },
     fireWheel(e: unknown) {
-      for (const l of listeners.filter((x) => x.type === "wheel")) l.fn(e);
+      for (const l of listeners.filter((x) => x.type === "wheel")) {
+        l.fn(e);
+        // 与真实 DOM 一致：`stopImmediatePropagation` 之后同节点的后续监听不再执行。
+        // 字号缩放与自绘滚动条都挂在同一个 container 上，这条必须模拟出来。
+        if ((e as { stoppedImmediately?: boolean }).stoppedImmediately) break;
+      }
     },
   };
 }
@@ -111,8 +116,10 @@ interface FakeWheel {
   clientY: number;
   prevented: boolean;
   stopped: boolean;
+  stoppedImmediately: boolean;
   preventDefault(): void;
   stopPropagation(): void;
+  stopImmediatePropagation(): void;
 }
 
 function fakeWheel(over: Partial<FakeWheel> = {}): FakeWheel {
@@ -124,15 +131,23 @@ function fakeWheel(over: Partial<FakeWheel> = {}): FakeWheel {
     clientY: 0,
     prevented: false,
     stopped: false,
+    stoppedImmediately: false,
     preventDefault() {
       this.prevented = true;
     },
     stopPropagation() {
       this.stopped = true;
     },
+    stopImmediatePropagation() {
+      this.stopped = true;
+      this.stoppedImmediately = true;
+    },
     ...over,
   };
 }
+
+/** 重放排在 `setTimeout(0)`：等一个宏任务，相当于「整轮事件派发结束」。 */
+const flushRestore = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("attachSelectWheelGuard（滚轮守卫）", () => {
   const setup = (extra?: Partial<Terminal>, selecting?: () => boolean) => {
@@ -245,7 +260,7 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     expect(e.stopped).toBe(false);
     // xterm 处理这一格时（同一轮事件派发内）必须看到 false，否则视口直接弹回底部。
     expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(false);
-    await Promise.resolve();
+    await flushRestore();
     expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(true);
   });
 
@@ -253,8 +268,27 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     const { container, select, clear } = withSelection();
     container.fireWheel(fakeWheel());
     clear(); // 模拟 xterm 在事件派发中把选区清掉（onUserInput → clearSelection）
-    await Promise.resolve();
+    await flushRestore();
     // 绝对行线性展开：anchor=5*80+0，caret=7*80+10 ⇒ 长度 170，起点 (0,5)。
+    expect(select).toHaveBeenCalledExactlyOnceWith(0, 5, 170);
+  });
+
+  it("🔴 真实（trusted）滚轮：重放必须晚于整轮派发，不能在微任务里提前跑", async () => {
+    // Blink 对 trusted 输入会在每个 listener 之后做一次微任务检查点：
+    // 我们（捕获）→ 微任务 → xterm（目标/冒泡）。旧实现用 queueMicrotask，重放在
+    // 「xterm 清选区」之前就跑了：此刻 hasSelection() 仍为真 ⇒ 直接放弃，随后 xterm
+    // 才把选区清掉——真实滚轮永远丢选区，而脚本派发的滚轮（测试里常见）却看不出问题。
+    const { container, term, select, clear } = withSelection();
+    const ourWheel = container.listeners.find((l) => l.type === "wheel");
+    expect(ourWheel).toBeTruthy();
+    ourWheel!.fn(fakeWheel());
+    // 检查点：旧实现到这里已经重放并还原了 scrollOnUserInput，新实现必须还处于「按住」。
+    await Promise.resolve();
+    expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(false);
+    expect(select).not.toHaveBeenCalled();
+    // 检查点之后才轮到 xterm 的监听：它清掉选区。
+    clear();
+    await flushRestore();
     expect(select).toHaveBeenCalledExactlyOnceWith(0, 5, 170);
   });
 
@@ -269,7 +303,7 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
       buffer: { active: { type: "normal" } },
     } as unknown as Partial<Terminal>);
     container.fireWheel(fakeWheel());
-    await Promise.resolve();
+    await flushRestore();
     // 还原时仍有选区 ⇒ 用户已经自己选过一段，别拿旧快照覆盖。
     expect(select).not.toHaveBeenCalled();
   });
@@ -291,7 +325,7 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     container.fireWheel(fakeWheel());
     live = false;          // xterm 已清掉选区
     bufferType = "alternate"; // TUI 换屏
-    await Promise.resolve();
+    await flushRestore();
     expect(select).not.toHaveBeenCalled();
     expect(term.options.scrollOnUserInput).toBe(true);
   });
@@ -308,7 +342,7 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     } as unknown as Partial<Terminal>);
     container.fireWheel(fakeWheel());
     expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(true);
-    await Promise.resolve();
+    await flushRestore();
     expect(select).not.toHaveBeenCalled();
   });
 
@@ -337,6 +371,9 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     expect(scrollLines).toHaveBeenCalledWith(-3);
     expect(e.prevented).toBe(true);
     expect(e.stopped).toBe(true);
+    // 必须 stopImmediate：字号缩放挂在同一个 container 上，stopPropagation 拦不住它，
+    // 否则 Ctrl+Shift+滚轮会同时翻历史 + 缩放字号（2026-12-09 实测）。
+    expect(e.stoppedImmediately).toBe(true);
   });
 
   it("🔴 合成的滚动条 wheel 不被自己吞掉（否则拖动滚动条失效）", () => {
@@ -358,7 +395,7 @@ describe("attachSelectWheelGuard（滚轮守卫）", () => {
     expect(e.stopped).toBe(false);
     expect((term.options as unknown as { scrollOnUserInput: boolean }).scrollOnUserInput).toBe(false);
     clear(); // 模拟 xterm 把选区清掉
-    await Promise.resolve();
+    await flushRestore();
     expect(select).toHaveBeenCalledExactlyOnceWith(0, 5, 170);
   });
 

@@ -40,6 +40,7 @@ const SCAN_DIRS = ["src/components", "src/hooks"];
 const EXTRA_FILES = [
   "src/lib/terminalScroll.ts",
   "src/lib/terminalScrollControls.ts",
+  "src/lib/terminalScrollDrag.ts",
   "src/lib/terminalScrollBarView.ts",
   "src/lib/terminalThumbMath.ts",
 ];
@@ -98,7 +99,7 @@ const BASELINE = {
   // 那次审查的两个真 bug（thumb 跟不上指针、轨道比 24px 矮时溢出）都在纯函数层，
   // 而接线层的 P1-2（滚轮压在胶囊上不动内容）只有 DOM 测试抓得到——混在一个文件里
   // 两类测试都得重读全文。
-  "src/lib/terminalScroll.ts": { lines: 324 },
+  "src/lib/terminalScroll.ts": { lines: 322 },
 };
 
 function walk(dir, out = []) {

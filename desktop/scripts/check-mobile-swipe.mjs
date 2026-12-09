@@ -43,7 +43,7 @@ try {
         document.documentElement.dataset.mobileMode = mode;
       }, { material, mode });
       assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), true);
-      assert.equal(await frame.evaluate(node => getComputedStyle(node).touchAction), 'pan-x pinch-zoom');
+      assert.equal(await frame.evaluate(node => getComputedStyle(node).touchAction), 'pan-x');
       await swipe(true);
       assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.at(-1).body.direction), -1);
       await swipe(false);
@@ -55,7 +55,7 @@ try {
     await page.getByRole('button', { name: '读取更早画面', exact: true }).click();
     await page.locator('.reader-snapshot').waitFor();
     assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), false);
-    assert(['manipulation', 'pan-x pan-y pinch-zoom'].includes(await frame.evaluate(node => getComputedStyle(node).touchAction)));
+    assert.equal(['pan-x pan-y', 'manipulation'].includes(await frame.evaluate(node => getComputedStyle(node).touchAction)), true);
     const before = await page.evaluate(() => window.ccbFixture.wheelCalls.length);
     await swipe(false);
     assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.length), before);
@@ -66,7 +66,7 @@ try {
     assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.at(-1).body.direction), 1);
     await page.getByRole('button', { name: '全屏阅读', exact: true }).click();
     assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), true);
-    assert(['manipulation', 'pan-x pan-y pinch-zoom'].includes(await frame.evaluate(node => getComputedStyle(node).touchAction)));
+    assert.equal(['pan-x pan-y', 'manipulation'].includes(await frame.evaluate(node => getComputedStyle(node).touchAction)), true);
     const readingBefore = await page.evaluate(() => window.ccbFixture.wheelCalls.length);
     await swipe(false);
     assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.length), readingBefore);

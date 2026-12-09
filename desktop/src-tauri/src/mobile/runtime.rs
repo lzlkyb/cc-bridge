@@ -371,7 +371,10 @@ impl MobileRuntime {
     }
 
     /// 只停监听。隧道留着：改局域网开关不该把外网地址换掉。
-    fn stop_listeners_locked(&self, inner: &mut Inner) -> Vec<tauri::async_runtime::JoinHandle<()>> {
+    fn stop_listeners_locked(
+        &self,
+        inner: &mut Inner,
+    ) -> Vec<tauri::async_runtime::JoinHandle<()>> {
         self.demand.set_enabled(false);
         let mut stopped = Vec::new();
         for listener in inner.listeners.drain(..) {

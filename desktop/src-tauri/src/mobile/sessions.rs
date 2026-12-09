@@ -422,7 +422,11 @@ impl Sessions {
     /// 这个会话「连接层面读不到」的原因变了没有。**变了才值得记一条日志。**
     pub fn note_failure(&self, session_id: &str, error: &str) -> bool {
         let mut cache = self.lock_cache();
-        if cache.failures.get(session_id).is_some_and(|last| last == error) {
+        if cache
+            .failures
+            .get(session_id)
+            .is_some_and(|last| last == error)
+        {
             return false;
         }
         cache

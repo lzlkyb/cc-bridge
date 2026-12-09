@@ -205,6 +205,44 @@ it("相对滚动按钮不启动选区手势", () => {
   expect(write).not.toHaveBeenCalled();
 });
 
+it("🔴 视口停在历史里：无按键划过不再把视口弹回底部（xterm 的 hover 报告会滚底）", () => {
+  tracked();
+  Object.assign(term.buffer.active as object, { viewportY: 10, baseY: 100 });
+  const move = vi.fn();
+  screen.addEventListener("mousemove", move);
+  act(() => screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 0 })));
+  expect(move).not.toHaveBeenCalled();
+});
+
+it("视口在底部且无选区：划过照常放行，不误伤鼠标追踪", () => {
+  tracked();
+  Object.assign(term.buffer.active as object, { viewportY: 100, baseY: 100 });
+  const move = vi.fn();
+  screen.addEventListener("mousemove", move);
+  screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 0 }));
+  expect(move).toHaveBeenCalledOnce();
+});
+
+it("🔴 有选区时即使在底部也挡住空白划过：不能让 hover 报告把选中清掉", () => {
+  tracked();
+  Object.assign(term.buffer.active as object, { viewportY: 100, baseY: 100 });
+  text = "选中的一段";
+  const move = vi.fn();
+  screen.addEventListener("mousemove", move);
+  act(() => screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 0 })));
+  expect(move).not.toHaveBeenCalled();
+});
+
+it("🔴 Shift+滚轮不会连带缩放字号：同一 container 上的后续监听被 stopImmediate 挡掉", () => {
+  tracked();
+  const later = vi.fn();
+  container.addEventListener("wheel", later, { capture: true });
+  const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -1, shiftKey: true });
+  act(() => screen.dispatchEvent(wheel));
+  expect(wheel.defaultPrevented).toBe(true);
+  expect(later).not.toHaveBeenCalled();
+});
+
 it("停用拖拽即选时完整放行原生拖动，Shift 仍可临时选字", async () => {
   tracked();
   const down = vi.fn(), move = vi.fn(), up = vi.fn();

@@ -388,6 +388,18 @@
     return !!cursorRow || /[│┃┌┐└┘├┤┬┴┼─━╭╮╰╯]|\S[ \t]{2,}\S|^\s{2,}\S|^\s*[|+].*[|+]|[{};]\s*$/.test(text);
   }
 
+  /**
+   * 整行只是一条横向画线（TUI 的分割线、输入框上下边）。
+   * 折行模式下这类行必须单独处理：它是「按终端列数铺满」的装饰，按手机宽度折只会把
+   * 一条线拆成两三行横线。只认 box-drawing 横线字符，不认 ASCII `-`/`=`——那些常是
+   * 用户代码里的内容，替换掉就改写了原文。含角/竖线（`┌│┐`）的框行也不算。
+   */
+  function isRuleRow(text) {
+    var line = String(text || "").replace(/\s+$/, "");
+    if (!line || /[^─━═┄┅┈┉╌╍\s]/.test(line)) return false;
+    return (line.match(/[─━═┄┅┈┉╌╍]/g) || []).length >= 8;
+  }
+
   /** 路径的最后两段：列表行里靠它区分同一台机器上的几个终端（`/home/dev/work/nc` → `work/nc`）。 */  function pathTail(path) {
     var text = String(path || "");
     var parts = text.split(/[\\/]+/).filter(Boolean);
@@ -852,6 +864,7 @@
     lineText: lineText,
     copyTerminal: copyTerminal,
     isWideTerminalRow: isWideTerminalRow,
+    isRuleRow: isRuleRow,
     pathTail: pathTail,
     sessionKeyOf: sessionKeyOf,
     mergeTurns: mergeTurns,

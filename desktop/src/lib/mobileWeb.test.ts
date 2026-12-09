@@ -355,6 +355,12 @@ async function openSession(dom: JSDOM, label: string) {
 }
 const text = (dom: JSDOM) => dom.window.document.getElementById("app")?.textContent ?? "";
 const buttons = (dom: JSDOM) => Array.from(dom.window.document.querySelectorAll("button"));
+/** 等条件成立：满负载并行跑时固定 60ms 的 `wait()` 可能还没等完一次渲染，会造成假红。 */
+async function until(check: () => boolean, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) { if (check()) return; await wait(25); }
+  throw new Error("等待超时：" + String(check));
+}
 async function clickLabel(dom: JSDOM, label: string) {
   const button = buttons(dom).find(candidate => candidate.getAttribute('aria-label') === label);
   if (!button) throw new Error('找不到入口：' + label);
@@ -2832,10 +2838,18 @@ it('显式历史回看冻结内容和位置，后台新帧只提示；状态重�
 
 it('普通正文可按手机宽度折行；表格、代码缩进与光标行保留列结构，冻结副本不受后续增量影响', () => {
   const { dom } = openPhone();
-  const c = coreOf(dom) as MobileCore & { copyTerminal(v: TerminalView): TerminalView; isWideTerminalRow(t: string, cursor?: boolean): boolean };
+  const c = coreOf(dom) as MobileCore & { copyTerminal(v: TerminalView): TerminalView; isWideTerminalRow(t: string, cursor?: boolean): boolean; isRuleRow(t: string): boolean };
   expect(c.isWideTerminalRow('普通的终端说明文字')).toBe(false);
   for (const text of ['│ 位置 │ 用途 │','NAME    STATUS','    return value;','+------+-----+']) expect(c.isWideTerminalRow(text)).toBe(true);
   expect(c.isWideTerminalRow('输入',true)).toBe(true);
+  // 只有纯画线行算「装饰线」。含角/竖线的框、带文字的分割线、ASCII 横线都不算——
+  // 换掉它们等于改写原文，而 ASCII `---` 常出现在用户代码里。
+  expect(c.isRuleRow('────────────────────────────────────')).toBe(true);
+  expect(c.isRuleRow('  ━━━━━━━━━━━  ')).toBe(true);
+  expect(c.isRuleRow('┌──────────────────────────────────┐')).toBe(false);
+  expect(c.isRuleRow('────────── 已完成 3 项 ──────────')).toBe(false);
+  expect(c.isRuleRow('------------------------------------')).toBe(false);
+  expect(c.isRuleRow('─────')).toBe(false);
   const live = c.emptyTerminal(); c.applyFrame(live, SCREEN); const frozen = c.copyTerminal(live);
   c.applyFrame(live, { ...SCREEN, seq: 8, changed: [0], lines: {0:[[0,'已变化',-1,-1,0]]} });
   expect(c.lineText(frozen.lines[0])).toBe('$ claude'); expect(c.lineText(live.lines[0])).toBe('已变化');
@@ -3310,18 +3324,117 @@ it("通知目标保留到配对和首次状态返回之后，不用空的预加�
   expect(scriptErrors()).toEqual([]);
 });
 
-it('折行开启时不画光标条，关掉折行后光标条按列定位', async () => {
+it('折行开启时不画光标条，默认不折行时光标条按列定位', async () => {
   // 折行把源行拆成多个视觉行，`left: <列>ch` 不再对应真实光标位置（列数超一屏时直接出界被裁）。
-  const wrapOn = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  const wrapOn = openPhone({ token: TOKEN, beforeBoot: w => w.localStorage.setItem('ccBridge.mobileWrap', 'on'), setup: b => { b.sessions = IDLE_SESSIONS; } });
   await wait(); await openSession(wrapOn.dom, '重构导出模块');
+  expect(wrapOn.dom.window.document.body.classList.contains('mobile-wrap')).toBe(true);
   expect(wrapOn.dom.window.document.querySelectorAll('.reader-current .term-caret').length).toBe(0);
 
-  // 关掉折行后回到一行一格，光标条必须还在原来那列上。
-  const wrapOff = openPhone({ token: TOKEN, beforeBoot: w => w.localStorage.setItem('ccBridge.mobileWrap', 'off'), setup: b => { b.sessions = IDLE_SESSIONS; } });
+  // 默认不折行：一行一格，光标条必须还在原来那列上。
+  const wrapOff = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
   await wait(); await openSession(wrapOff.dom, '重构导出模块');
+  expect(wrapOff.dom.window.document.body.classList.contains('mobile-wrap')).toBe(false);
   const carets = wrapOff.dom.window.document.querySelectorAll<HTMLElement>('.reader-current .term-caret');
   expect(carets.length).toBe(1);
   expect(carets[0].style.left).toBe('2ch');
+});
+
+it('折行打开时纯画线行画成一条边，不再折成多行横线', async () => {
+  // TUI 的横线按终端列数铺满，折行会把一条线拆成两三行（带标题的那种还会把中间的字
+  // 挤成单独一行）。判定只在折行模式下生效，所以两种状态各看一次。
+  const rule = '─'.repeat(80);
+  const frame = {
+    seq: 9, full: true, cols: 80, rows: 3, changed: [0, 1, 2],
+    lines: { 0: [[0, rule, -1, -1, 0]], 1: [[0, '说明文字', -1, -1, 0]], 2: [[0, rule, -1, -1, 0]] },
+    defaultFg: '#c0caf5', defaultBg: '#1a1b26', cursor: { x: 9, y: 1, visible: true }
+  };
+  const boot = (wrap: boolean) => openPhone({
+    token: TOKEN,
+    beforeBoot: w => w.localStorage.setItem('ccBridge.mobileWrap', wrap ? 'on' : 'off'),
+    setup: b => { b.sessions = IDLE_SESSIONS; b.terminal = () => ({ status: 200, body: frame }); }
+  });
+
+  const off = boot(false);
+  await wait(); await openSession(off.dom, '重构导出模块');
+  const offDoc = off.dom.window.document;
+  await until(() => !!offDoc.querySelector('.reader-current .term-line'));
+  expect(offDoc.querySelectorAll('.reader-current .term-rule').length).toBe(0);
+  // 不折行时画线行仍是可横滑的宽行，原文一字不改。
+  expect(offDoc.querySelectorAll('.reader-current .term-wide').length).toBe(1);
+
+  const on = boot(true);
+  await wait(); await openSession(on.dom, '重构导出模块');
+  const onDoc = on.dom.window.document;
+  // 折行渲染要多一次重排，满负载并行时 60ms 固定等待不够。
+  await until(() => onDoc.querySelectorAll('.reader-current .term-rule').length === 2);
+  const rules = onDoc.querySelectorAll('.reader-current .term-rule');
+  expect(rules.length).toBe(2);
+  expect(onDoc.querySelectorAll('.reader-current .term-rule .term-line').length).toBe(0);
+  expect(rules[0].textContent).toBe('');
+  // 中间那行正文照旧，没被误判成画线。
+  expect(onDoc.querySelector('.reader-current')!.textContent).toContain('说明文字');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('折行开关切换会重绘：关掉后画线行恢复原文，不再留下空壳', async () => {
+  // 画线行是按「渲染那一刻」的折行状态决定画成原文还是一条边；只切 body class 时，
+  // 已经生成的 `.term-rule` 会一直留着（高度 0、没有文字），原文再也回不来。
+  const rule = '─'.repeat(80);
+  const frame = {
+    seq: 19, full: true, cols: 80, rows: 3, changed: [0, 1, 2],
+    lines: { 0: [[0, rule, -1, -1, 0]], 1: [[0, '说明文字', -1, -1, 0]], 2: [[0, rule, -1, -1, 0]] },
+    defaultFg: '#c0caf5', defaultBg: '#1a1b26', cursor: { x: 9, y: 1, visible: true }
+  };
+  const { dom } = openPhone({
+    token: TOKEN,
+    setup: b => { b.sessions = IDLE_SESSIONS; b.terminal = () => ({ status: 200, body: frame }); }
+  });
+  await wait(); await openSession(dom, '重构导出模块');
+  const doc = dom.window.document;
+  await until(() => !!doc.querySelector('.reader-current .term-line'));
+  expect(doc.querySelectorAll('.reader-current .term-rule').length).toBe(0);
+  await clickLabel(dom, '更多会话操作'); await clickLabel(dom, '阅读显示');
+  await clickLabel(dom, '长行折行');
+  await until(() => doc.querySelectorAll('.reader-current .term-rule').length === 2);
+  await clickLabel(dom, '长行折行');
+  await until(() => doc.querySelectorAll('.reader-current .term-rule').length === 0);
+  // 原文回来了，不是留下一个 0 高的空壳。
+  expect(doc.querySelector('.reader-current')!.textContent).toContain(rule.slice(0, 8));
+  expect(doc.querySelectorAll('.reader-current .term-line').length).toBe(3);
+  await clickLabel(dom, '关闭工具面板');
+  expect(scriptErrors()).toEqual([]);
+});
+
+it('双指放大只改阅读字号，手势中不落盘、抬手落盘一次', async () => {
+  // 布局宽度 jsdom 量不到，所以「按中心补偿滚动」交给真浏览器脚本（check-mobile-pan.mjs）；
+  // 这里守的是更容易回归的一半：字号换算、落盘时机，以及「轻触不算缩放」。
+  const { dom } = openPhone({ token: TOKEN, setup: b => { b.sessions = IDLE_SESSIONS; } });
+  await wait(); await openSession(dom, '重构导出模块');
+  const doc = dom.window.document;
+  const frame = doc.querySelector<HTMLElement>('.terminal-frame')!;
+  const read = () => parseFloat(doc.documentElement.style.getPropertyValue('--mobile-terminal-font'));
+  const touch = (type: string, points: Array<[number, number]>) => {
+    const event = new dom.window.Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'touches', { value: points.map(([clientX, clientY], i) => ({ identifier: i + 1, clientX, clientY })) });
+    frame.dispatchEvent(event);
+  };
+  expect(read()).toBe(12);
+  // 两根手指只是轻触、没有缩放：不能取消「适合宽度」，也不能落盘。
+  doc.body.classList.add('mobile-fit');
+  touch('touchstart', [[120, 400], [240, 400]]);
+  touch('touchend', []);
+  expect(doc.body.classList.contains('mobile-fit')).toBe(true);
+  expect(dom.window.localStorage.getItem('ccBridge.mobileFontSize')).toBeNull();
+  // 真正捏合后才接管显示方式并改字号。
+  touch('touchstart', [[120, 400], [240, 400]]);
+  touch('touchmove', [[60, 400], [300, 400]]);
+  expect(doc.body.classList.contains('mobile-fit')).toBe(false);
+  expect(read()).toBe(24);
+  expect(dom.window.localStorage.getItem('ccBridge.mobileFontSize')).toBeNull();
+  touch('touchend', []);
+  expect(dom.window.localStorage.getItem('ccBridge.mobileFontSize')).toBe('24');
+  expect(scriptErrors()).toEqual([]);
 });
 
 it('宽行键盘支持粘贴与中文提交，重绘后保留焦点，Tab 可离开终端', async () => {

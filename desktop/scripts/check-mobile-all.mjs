@@ -32,6 +32,7 @@ const base = `http://127.0.0.1:${port}/`;
 /** 依赖 `--serve` 实例的用例（它们用 `CCB_REVIEW_URL` 指过去）。 */
 const suites = [
   "check-mobile-keyboard.mjs",
+  "check-mobile-pan.mjs",
   "check-mobile-touch.mjs",
   "check-mobile-regressions.mjs",
   "check-mobile-sheets.mjs",

@@ -1926,6 +1926,8 @@ pub async fn ssh_delete_connection(
 /// 每秒上万个 IPC 事件，每个都要 JSON 序列化一次——webview 主线程直接被淹。
 /// 选一帧是因为 xterm 本来就是攒到 rAF 才渲染，比一帧更细的推送不会让人更早看到。
 const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+/// 断线后最多等多久让前端确认末尾输出，避免 ACK 阻塞住 `ssh_closed`。
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// 单批上限：攻到这个量就立刻发，不等窗口走完。
 const OUTPUT_BATCH_MAX: usize = 64 * 1024;
@@ -2211,10 +2213,24 @@ pub async fn ssh_connect(
         if !tail.is_empty() {
             let _ = out_tx.send(tail);
         }
-        // 🔴 先关掉 tx 并等泵线程把攒的都发完，再发断开/失败事件。
-        // 否则「连接已断开」会赶在最后一批输出前面到达，而那一批往往正是断开原因
-        // （sshd 的 "Connection closed by ..."）——用户会看到一个没有上文的错误。
+        // 先关掉 tx，让泵线程发完尾批；但等待前端 ACK 必须有上限。
+        // `OutputFlow::reserve` 会在 256 KiB 窗口满时等 xterm 解析回执。若前端暂停或
+        // 回执挂住，无期限 `join` 会让已退出的 SSH 永远不发 `ssh_closed`，标签一直显示在线。
+        // 正常情况给 1 秒把尾批排空；超时则 detach 输出消费者以解除 reserve，再优先报告断线。
         drop(out_tx);
+        let drain_deadline = Instant::now() + OUTPUT_DRAIN_GRACE;
+        while !pump.is_finished() && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !pump.is_finished() {
+            if let Some(session) = app_state.ssh_sessions.get(&sid) {
+                session.output.detach(None);
+            }
+            ::log::warn!(
+                "SSH 断线时终端输出 ACK 超时，优先更新断开状态 session={}",
+                &sid[..8.min(sid.len())]
+            );
+        }
         let _ = pump.join();
         // EOF：ssh 进程结束。区分三种情形：
         // 1) 主动断开（disconnected 已置）→ 静默，前端早已清 UI。

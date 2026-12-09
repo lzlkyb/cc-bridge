@@ -67,9 +67,10 @@ try {
       assert(Math.abs(metrics.emoji - 2 * metrics.width) < 1 && Math.abs(metrics.combining - metrics.width) < 1);
       const frame = page.locator('.terminal-frame');
       assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), false);
-      // Chromium serializes "pan-x pan-y pinch-zoom" as the equivalent keyword "manipulation".
+      // 双指缩放改由 JS 接管字号，所以 touch-action 里不再有 pinch-zoom（Chromium 只在
+      // 含 pinch-zoom 时才序列化成 manipulation）；纵向仍必须留给浏览器本地滚动。
       const touchAction = await frame.evaluate(node => window.getComputedStyle(node).touchAction);
-      assert(touchAction === 'manipulation' || touchAction.includes('pan-y'), `touch-action: ${touchAction}`);
+      assert(touchAction === 'pan-x pan-y' || touchAction.includes('pan-y'), `touch-action: ${touchAction}`);
       const wheelBefore = await page.evaluate(() => window.ccbFixture.wheelCalls.length);
       await frame.evaluate(node => {
         const send = (type, y) => {

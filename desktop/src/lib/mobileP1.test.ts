@@ -162,7 +162,7 @@ describe("P1 phone tools", () => {
   it("groups tools with SVG icons and preserves action names and permission gates", async () => {
     const p = phone("read", false); p.tool.menu();
     expect(p.document.querySelector("dialog")?.classList.contains("p1-sheet")).toBe(true);
-    expect(Array.from(p.document.querySelectorAll(".p1-group"), node => node.textContent)).toEqual(["当前会话", "会话管理"]);
+    expect(Array.from(p.document.querySelectorAll(".ss-gtitle"), node => node.textContent)).toEqual(["当前会话", "会话管理"]);
     expect(p.button("查看文件").querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
     expect(p.button("查看文件").disabled).toBe(true);
     expect(p.button("重命名会话").disabled).toBe(true);
@@ -486,37 +486,87 @@ describe("P1 phone tools", () => {
     expect(p.tool.reading()).toBe(true); expect(p.document.body.classList.contains("mobile-reading")).toBe(true);
     expect(p.env.syncCompose).toHaveBeenCalled(); await p.click("阅读显示");
     for (let i = 0; i < 20; i++) await p.click("增大字号");
-    expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("22"); expect(p.button("增大字号").disabled).toBe(true);
-    expect(p.document.documentElement.style.getPropertyValue("--mobile-terminal-font")).toBe("22px");
+    expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("30"); expect(p.button("增大字号").disabled).toBe(true);
+    expect(p.document.documentElement.style.getPropertyValue("--mobile-terminal-font")).toBe("30px");
     for (let i = 0; i < 20; i++) await p.click("减小字号");
     expect(p.button("减小字号").disabled).toBe(true); await p.click("恢复默认字号");
     expect(p.win.localStorage.getItem("ccBridge.mobileFontSize")).toBe("12"); await p.click("关闭工具面板");
     p.document.dispatchEvent(new p.win.KeyboardEvent("keydown", { key: "Escape" }));
     expect(p.tool.reading()).toBe(false); expect(p.api.sessionAction).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
   });
-  it("keeps long-line wrapping on by default and remembers turning it off", async () => {
+  it("keeps long-line wrapping off by default and remembers turning it on", async () => {
     const p = phone();
-    expect(p.document.body.classList.contains("mobile-wrap")).toBe(true);
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(false);
     p.tool.menu(); await p.click("阅读显示");
     const wrap = p.button("长行折行");
+    expect(wrap.getAttribute("aria-pressed")).toBe("false"); expect(wrap.textContent).toBe("长行折行：关");
+    expect(p.button("适合宽度").disabled).toBe(false);
+    await p.click("长行折行");
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(true);
     expect(wrap.getAttribute("aria-pressed")).toBe("true"); expect(wrap.textContent).toBe("长行折行：开");
+    expect(p.win.localStorage.getItem("ccBridge.mobileWrap")).toBe("on");
     expect(p.button("适合宽度").disabled).toBe(true);
     await p.click("长行折行");
-    expect(p.document.body.classList.contains("mobile-wrap")).toBe(false);
-    expect(wrap.getAttribute("aria-pressed")).toBe("false"); expect(wrap.textContent).toBe("长行折行：关");
     expect(p.win.localStorage.getItem("ccBridge.mobileWrap")).toBe("off");
-    expect(p.button("适合宽度").disabled).toBe(false);
-    await p.click("长行折行");
-    expect(p.win.localStorage.getItem("ccBridge.mobileWrap")).toBe("on");
     expect(p.errors).toEqual([]);
   });
-  it("restores a remembered off choice and re-enables fit-to-width", async () => {
-    const p = phone("approve", true, { "ccBridge.mobileWrap": "off" });
-    expect(p.document.body.classList.contains("mobile-wrap")).toBe(false);
+  it("restores a remembered on choice and disables fit-to-width", async () => {
+    const p = phone("approve", true, { "ccBridge.mobileWrap": "on" });
+    expect(p.document.body.classList.contains("mobile-wrap")).toBe(true);
     p.tool.menu(); await p.click("阅读显示");
-    expect(p.button("长行折行").getAttribute("aria-pressed")).toBe("false");
-    expect(p.button("长行折行").textContent).toBe("长行折行：关");
-    expect(p.button("适合宽度").disabled).toBe(false);
+    expect(p.button("长行折行").getAttribute("aria-pressed")).toBe("true");
+    expect(p.button("长行折行").textContent).toBe("长行折行：开");
+    expect(p.button("适合宽度").disabled).toBe(true);
+  });
+  it("holding a stepper key repeats, and the synthetic click after release adds nothing", async () => {
+    const p = phone();
+    p.tool.menu(); await p.click("阅读显示");
+    const more = p.button("增大字号");
+    const size = () => Number(p.document.querySelector(".ss-stepper output")!.textContent!.replace(" px", ""));
+    expect(size()).toBe(12);
+    // jsdom 没有 PointerEvent 构造器：派发同名的 Event 即可，代码只读 pointerType，
+    // 缺失时按「非鼠标」处理（正是触摸/触控笔的路径）。
+    more.dispatchEvent(new p.win.Event("pointerdown"));
+    await new Promise(done => setTimeout(done, 700));
+    const held = size();
+    expect(held).toBeGreaterThan(13); // 真的连发了；只走一步说明定时器没接上
+    more.dispatchEvent(new p.win.Event("pointerup"));
+    // 抬手后浏览器还会补一个 click：必须被吞掉，否则一次长按最后多跳一格。
+    more.click();
+    expect(size()).toBe(held);
+    expect(p.errors).toEqual([]);
+  });
+  it("spells out why fit-to-width is off, and keeps its accessible name on the visible text", async () => {
+    const p = phone();
+    p.tool.menu(); await p.click("阅读显示");
+    const hint = () => p.document.querySelector(".sheet-settings .ss-row[aria-label='适合宽度'] .ss-hint")!.textContent;
+    const sheet = () => p.document.querySelector(".sheet-settings")!;
+    expect(hint()).toBe("");
+    expect(sheet().getAttribute("data-wrap")).toBe("off");
+    // 可用时 aria-label 跟可见文字一致，否则读屏念的与屏幕上看到的不是一件事。
+    await p.click("适合宽度");
+    expect(p.button("恢复可读字号").textContent).toContain("恢复可读字号");
+    await p.click("恢复可读字号");
+    await p.click("长行折行");
+    expect(hint()).toBe("折行时不需要");
+    expect(sheet().getAttribute("data-wrap")).toBe("on");
+    expect(p.button("适合宽度").classList.contains("ss-off")).toBe(true);
+    await p.click("长行折行");
+    expect(hint()).toBe("");
+    expect(sheet().getAttribute("data-wrap")).toBe("off");
+    expect(p.errors).toEqual([]);
+  });
+  it("draws the settings close entry as a × disc but keeps the original accessible name", async () => {
+    const p = phone();
+    p.tool.menu(); await p.click("阅读显示");
+    const close = p.document.querySelector(".p1-close")!;
+    expect(close.tagName).toBe("BUTTON");
+    // 三处用例（mobileP1 / mobileWeb / check-mobile-sheets）都按 aria-label 找它，不能改。
+    expect(close.getAttribute("aria-label")).toBe("关闭工具面板");
+    expect(close.textContent).toBe("×");
+    await p.click("关闭工具面板");
+    expect(p.document.querySelector(".p1-dialog")).toBeNull();
+    expect(p.errors).toEqual([]);
   });
 });
 

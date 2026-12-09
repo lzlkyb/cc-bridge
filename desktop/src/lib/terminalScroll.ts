@@ -194,37 +194,22 @@ interface WheelSelection {
 }
 
 /**
- * 容器捕获阶段的滚轮守卫。三类滚轮分别走三条路，**都不许「吞掉但什么都不做」**：
+ * 容器捕获阶段的滚轮守卫。三类滚轮各走一条路，**都不许「吞掉但什么都不做」**：
  *
- * 1. Shift+滚轮 → 本地翻历史（`arrows` 档还会被 xterm 改写成方向键发给远端，必须拦）。
- * 2. 拖选进行中 → 本地翻历史。此时输入闸闭着（`disableStdin`），远端本来就收不到报告；
- *    但视口必须能滚，否则用户拖到屏幕边缘就再也够不到上面的内容（2026-12-08 报障：
- *    选择态整片吞滚轮，连输入闸/尺寸闸的自愈分支也一起被 return 掉了）。
- *    本地滚动只改 `viewportY`，不动选区锚点；后续 pointermove 按 `viewportY` 反查行，
- *    所以选区会自然延伸到新露出的行——这正是拖选该有的行为。
- * 3. 有选区 + `forward` / `forwardMain` → **放行给 xterm，事后把选区重放回来**。
- *    自绘滚动条合成的滚轮（`isSynthWheel`）走同一条路：它也过 `triggerDataEvent(report, true)`，
- *    所以「拖滚动条」必须和「滚轮」一样保住选区，区别只在于不许 `preventDefault`。
+ * 1. Shift+滚轮 → 本地翻历史（`arrows` 档还会改写成方向键发给远端，必须拦）。
+ * 2. 拖选进行中 → 本地翻历史。输入闸闭着，远端收不到报告，但视口必须能滚，
+ *    否则拖到屏幕边缘就够不到上面的内容；只改 `viewportY`，选区会自然延伸。
+ * 3. 有选区 + `forward` / `forwardMain` → 放行给 xterm，事后重放选区。
+ *    自绘滚动条合成的滚轮走同一条路，区别只在于不许 `preventDefault`。
  *
- * ## 为什么第 3 类要「快照 + 重放」（2026-12-08 报障：复制长内容时下滑，上面的选中就没了）
+ * 第 3 类必须「快照 + 重放」：滚轮走 `triggerDataEvent(report, true)` ⇒ 用户输入 ⇒
+ * `SelectionService` 清选区，并因 `scrollOnUserInput` 把视口弹回底部。所以临时关掉
+ * `scrollOnUserInput`（不能用 `disableStdin`，那会让滚轮送不到远端），事后再 `select()`。
  *
- * 这两档的滚轮会被 xterm 编码成 SGR 报告发给远端，而报告走
- * `CoreService.triggerDataEvent(report, true)`：`wasUserInput` 为真 ⇒ fire `onUserInput`
- * ⇒ `SelectionService` 里那句 `onUserInput(() => { hasSelection && clearSelection() })`
- * 直接把高亮清掉。同一个函数里还有 `scrollOnUserInput && ybase !== ydisp && scrollToBottom()`，
- * 于是「滚一格」= 选区清空 + 视口弹回底部，用户感觉完全滚不动。
- *
- * 两步都得做，缺一不可：
- * - `scrollOnUserInput = false` 挡掉「弹回底部」（**不能**用 `disableStdin`——那会在
- *   `triggerDataEvent` 开头就 return，滚轮也就送不到远端了）；
- * - 事件跑完后按快照 `select()` 重放高亮。
- *
- * 重放放在微任务里：xterm 的 wheel 监听挂在容器的子元素上（冒泡阶段），本守卫在捕获阶段
- * 先跑，此刻它还没处理这一格。微任务在整轮事件派发结束后执行，既能看到清空后的状态，
- * 又和 `select()` 的刷新落在同一帧——不会闪一下。
- *
- * 选区高亮是「复制」的唯一视觉依据，所以即便远端重绘（`\x1b[3J` 擦 scrollback）另有伤害，
- * 这里也必须先保证「滚轮不再主动销毁选区」。
+ * 🔴 重放必须晚于整轮事件派发，且**不能用 `queueMicrotask`**（2026-12-09 实测）：
+ * trusted 事件每个 listener 之后都有微任务检查点，微任务跑在 xterm 的 wheel 监听之前；
+ * 此刻选区还在，`restoreSelection` 直接退出，随后 xterm 才清掉 ⇒ 真实滚轮永远丢选区。
+ * 用 `setTimeout(0)` 排到派发结束之后，连续滚轮合并到同一个定时器。
  */
 export function attachSelectWheelGuard(
   container: HTMLElement,
@@ -232,10 +217,14 @@ export function attachSelectWheelGuard(
   selecting: () => boolean = () => false,
 ): () => void {
   let pending: WheelSelection | null = null;
+  let restoreTimer: ReturnType<typeof setTimeout> | undefined;
 
   const swallow = (e: WheelEvent) => {
     e.preventDefault();
-    e.stopPropagation();
+    // 用 stopImmediatePropagation 而不是 stopPropagation：字号缩放（useTerminalTypography）
+    // 和自绘滚动条都在**同一个 container** 上注册捕获监听；stopPropagation 不会阻止同节点
+    // 后续监听，于是 Ctrl+Shift+滚轮会同时滚本地历史 + 缩放字号（2026-12-09 实测）。
+    e.stopImmediatePropagation();
   };
 
   /** 就地本地滚动：拦下事件（别让 xterm 再转发一格）并翻历史。备用屏没有历史，只拦不滚。 */
@@ -271,12 +260,19 @@ export function attachSelectWheelGuard(
     const first = Math.min(anchor, caret);
     const last = Math.max(anchor, caret);
     if (last <= first) return;
-    // ⚠️ 矩形选（Alt+拖）能正确重放，靠的是 xterm 内部 `_activeSelectionMode` 的**粘性**：
-    // 公开的 `select(col,row,len)` 没有 mode 参数，`clearSelection()` 也不重置它（6.0.0 实测）。
-    // 哪天新版在 clear 里重置了，矩形选会被重放成流式选 —— `getSelection()` 变流式文本，
-    // 但 `terminalSelection.rawRectangle()` 仍按 start/end 范围还原矩形，raw 复制不受影响。
-    // 这条依赖没法在公开 API 层消除，改动 xterm 版本时请复查。
+    // ⚠️ 矩形选能重放靠 xterm 内部 `_activeSelectionMode` 的粘性：`select()` 没有 mode 参数，
+    // `clearSelection()` 也不重置它（6.0.0 实测）。升级 xterm 时请复查；raw 复制走 start/end
+    // 范围，即使重放成流式选也仍按矩形还原。
     term.select(first % snapshot.cols, Math.floor(first / snapshot.cols), last - first);
+  };
+
+  /** 把重放排到本轮事件派发之后（见头注：trusted 事件里微任务会跑在 xterm 之前）。 */
+  const scheduleRestore = () => {
+    if (restoreTimer !== undefined) clearTimeout(restoreTimer);
+    restoreTimer = setTimeout(() => {
+      restoreTimer = undefined;
+      restoreSelection();
+    }, 0);
   };
 
   const holdSelection = (term: Terminal) => {
@@ -294,7 +290,7 @@ export function attachSelectWheelGuard(
       scrollOnUserInput: term.options.scrollOnUserInput !== false,
     };
     term.options.scrollOnUserInput = false;
-    queueMicrotask(restoreSelection);
+    scheduleRestore();
   };
 
   const onWheel = (e: WheelEvent) => {
@@ -319,6 +315,8 @@ export function attachSelectWheelGuard(
   return () => {
     container.removeEventListener("wheel", onWheel, { capture: true });
     // 卸载时别把 `scrollOnUserInput` 永久留在 false（只还原选项，不重放选区）。
+    if (restoreTimer !== undefined) clearTimeout(restoreTimer);
+    restoreTimer = undefined;
     releaseHold();
   };
 }

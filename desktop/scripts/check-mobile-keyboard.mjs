@@ -47,13 +47,27 @@ async function checkKeypad(width, height, reducedMotion) {
     await page.locator('button.session').nth(1).click();
     const wide = page.locator('.reader-current .term-wide').first(); await wide.waitFor();
     assert.equal(await page.locator('.reader-horizontal,[aria-label="横向位置"]').count(), 0);
-    // 默认折行：宽内容落在屏幕宽度内，右侧不再被裁掉（用户报的就是这一屏看不全）。
-    assert.equal(await page.evaluate(() => document.body.classList.contains('mobile-wrap')), true, 'Long-line wrapping must default to on');
-    assert(await wide.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Wrapped wide content must fit the frame width');
-    // 关掉折行仍要能原生横滑，老行为不能被这次改动弄丢。
-    await page.evaluate(() => document.body.classList.remove('mobile-wrap'));
-    assert(await wide.evaluate(node => { node.scrollLeft = 80; return node.scrollWidth > node.clientWidth && node.scrollLeft > 0; }), 'Turning wrapping off must retain native horizontal scrolling');
+    // 默认不折行：横向滚动收在 frame 上，整屏共用一个位置（宽行块自己不再滚）。
+    assert.equal(await page.evaluate(() => document.body.classList.contains('mobile-wrap')), false, 'Long-line wrapping must default to off');
+    const pan = await page.evaluate(() => {
+      const frame = document.querySelector('.terminal-frame');
+      const lines = [...document.querySelectorAll('.reader-current .term-line')];
+      const before = lines.map(node => node.getBoundingClientRect().left);
+      frame.scrollLeft = 80;
+      const after = lines.map(node => node.getBoundingClientRect().left);
+      return { scrolled: frame.scrollWidth > frame.clientWidth + 1 && frame.scrollLeft > 0,
+        moved: before.map((x, i) => Math.round(x - after[i])),
+        // `overflow:hidden` 也能程序化滚动，只有 auto/scroll 才是「手指滑得动」。
+        overflowX: getComputedStyle(frame).overflowX,
+        inner: [...document.querySelectorAll('.reader-current .term-wide')].every(node => node.scrollLeft === 0) };
+    });
+    assert.equal(['auto', 'scroll'].includes(pan.overflowX), true, 'frame 必须真的可横向滑动，实际 overflow-x: ' + pan.overflowX);
+    assert.equal(pan.scrolled, true, 'Horizontal scrolling must live on the frame');
+    assert.equal(pan.inner, true, '宽行块自己不该再滚动');
+    assert.equal(new Set(pan.moved).size, 1, '同一屏内所有行必须滑走相同像素：' + JSON.stringify(pan.moved));
+    // 打开折行后宽内容落进屏幕宽度。
     await page.evaluate(() => document.body.classList.add('mobile-wrap'));
+    assert(await wide.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Wrapped wide content must fit the frame width');
     await page.locator('.compose-input').fill('保留这份草稿');
     await page.locator('.compose-input').focus();
     await page.evaluate(() => {
