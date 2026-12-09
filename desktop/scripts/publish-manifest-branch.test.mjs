@@ -412,3 +412,31 @@ describe("环境隔离：ambient GIT_DIR 不许把发布操作重定向到钩子
     }
   }, 60000);
 });
+
+/**
+ * 2026-12-08 v3.5.0 诊断：Rust 侧的 `check_sources` 早就把 Gitee 排第一，
+ * 但 `tauri.conf.json` 的 `plugins.updater.endpoints` 只有 gh-proxy 与 GitHub——
+ * tauri_plugin_updater 自己（启动自动检查等路径）不认 Rust 里硬编码的那条，
+ * 于是日志里十余次 `failed to check for updates` 全是这两个失败端点。
+ * 把 Gitee 清单补进配置第一位，插件与自定义检查才走同一条快路。
+ */
+describe("updater 插件端点配置", () => {
+  const conf = JSON.parse(read("desktop/src-tauri/tauri.conf.json"));
+  const endpoints = conf.plugins.updater.endpoints;
+  const GITEE =
+    "https://gitee.com/lzul/cc-bridge/raw/releases/latest/updater-gitee.json";
+
+  it("Gitee 清单必须在第一位，插件自动检查才不会先撞失败端点", () => {
+    expect(endpoints[0]).toBe(GITEE);
+  });
+
+  it("官方端点留作兜底，但都排在 Gitee 之后", () => {
+    expect(endpoints).toContain(
+      "https://gh-proxy.com/https://github.com/lzlkyb/cc-bridge/releases/latest/download/updater.json",
+    );
+    expect(endpoints).toContain(
+      "https://github.com/lzlkyb/cc-bridge/releases/latest/download/updater.json",
+    );
+    expect(endpoints.slice(1)).not.toContain(GITEE);
+  });
+});

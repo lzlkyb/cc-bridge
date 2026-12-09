@@ -217,7 +217,7 @@ describe("监听注册与启动自检的顺序", () => {
     expect(invokeAt).toBeGreaterThan(lastListenAt);
   });
 
-  it("24 小时内不重复发起可见检查（走静默路径，不动 UI 状态）", async () => {
+  it("检查间隔内不重复发起可见检查（走静默路径，不动 UI 状态）", async () => {
     localStorage.setItem(LAST_CHECK_KEY, String(Date.now()));
     await mount();
 
@@ -225,11 +225,102 @@ describe("监听注册与启动自检的顺序", () => {
     expect(state().status).toBe("idle");
   });
 
-  it("超过 24 小时后发起可见检查，状态进入检查中", async () => {
-    localStorage.setItem(LAST_CHECK_KEY, String(Date.now() - 25 * 60 * 60 * 1000));
+  it("超过 1 小时检查间隔后发起可见检查，状态进入检查中", async () => {
+    localStorage.setItem(LAST_CHECK_KEY, String(Date.now() - 61 * 60 * 1000));
     await mount();
 
     expect(state().status).toBe("checking");
+  });
+});
+
+describe("新版本发现节奏", () => {
+  const withPolicy = (policy: Record<string, unknown>) => {
+    h.invoke.mockImplementation(async (cmd: string) => {
+      // 每次 IPC 都返回新对象：真实后端每次都会新建 verdict，React 才会重新渲染。
+      if (cmd === "check_update_policy") return { ...policy };
+      return h.defaultInvoke(cmd);
+    });
+  };
+  const checks = () => h.invoke.mock.calls.filter(([cmd]) => cmd === "check_update").length;
+
+  it("策略里出现更新版本时立刻补一次清单检查", async () => {
+    withPolicy({ mandatory: false, currentVersion: "3.4.0", latestVersion: "3.5.0", source: "network" });
+    await mount();
+
+    // 启动自检 1 次 + 策略哨兵 1 次，不等 1 小时兜底定时器。
+    expect(checks()).toBe(2);
+  });
+
+  it("策略来自缓存时不触发哨兵，避免离线反复请求", async () => {
+    withPolicy({ mandatory: false, currentVersion: "3.4.0", latestVersion: "3.5.0", source: "cache" });
+    await mount();
+
+    expect(checks()).toBe(1);
+  });
+
+  it("同一版本的哨兵重试按 10 分钟起指数退避", async () => {
+    withPolicy({ mandatory: false, currentVersion: "3.4.0", latestVersion: "3.5.0", source: "network" });
+    await mount();
+    expect(checks()).toBe(2);
+
+    // 5 分钟后的策略轮询仍看到同一版本：不重复请求。
+    await act(async () => { vi.advanceTimersByTime(5 * 60_000); });
+    expect(checks()).toBe(2);
+
+    // 满 10 分钟允许再试一次（清单可能刚传播完）。
+    await act(async () => { vi.advanceTimersByTime(5 * 60_000); });
+    expect(checks()).toBe(3);
+
+    // 下一次窗口翻倍到 20 分钟：到第 20 分钟仍不重试。
+    await act(async () => { vi.advanceTimersByTime(10 * 60_000); });
+    expect(checks()).toBe(3);
+
+    // 到第 30 分钟（距上次 20 分钟）再试一次。
+    await act(async () => { vi.advanceTimersByTime(10 * 60_000); });
+    expect(checks()).toBe(4);
+  });
+
+  it("启动检查未结束时哨兵不消耗重试窗口", async () => {
+    withPolicy({ mandatory: false, currentVersion: "3.4.0", latestVersion: "3.5.0", source: "network" });
+    const base = h.invoke.getMockImplementation()!;
+    let release: (() => void) | null = null;
+    let first = true;
+    h.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_update" && first) {
+        first = false;
+        return new Promise<void>(resolve => { release = resolve; });
+      }
+      return base(cmd);
+    });
+    await mount();
+    // 启动检查还挂着：策略先到，但哨兵不能把这次机会算掉。
+    expect(checks()).toBe(1);
+
+    await act(async () => { release?.(); });
+    await flush();
+
+    // 5 分钟后的下一次策略轮询就补查，而不是等到 10 分钟。
+    await act(async () => { vi.advanceTimersByTime(5 * 60_000); });
+    expect(checks()).toBe(2);
+  });
+
+  it("兜底定时器在 1 小时时才补查", async () => {
+    await mount();
+    expect(checks()).toBe(1);
+
+    await act(async () => { vi.advanceTimersByTime(59 * 60_000); });
+    expect(checks()).toBe(1);
+
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    expect(checks()).toBe(2);
+  });
+
+  it("刚查过时回到前台不重复请求", async () => {
+    await mount();
+    expect(checks()).toBe(1);
+
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(checks()).toBe(1);
   });
 });
 
@@ -352,7 +443,7 @@ describe("事件驱动的状态转移", () => {
  * 「有更新就弹框」（2026-11-26 恢复）。
  *
  * 之前刻意只亮角标 + toast，不打断用户；现在按需求恢复成发现新版本直接弹框。
- * 但必须守住两条去重规则，否则每次 24 小时定时检查都会再弹一次、变成骚扰：
+ * 但必须守住两条去重规则，否则每次定时轮询都会再弹一次、变成骚扰：
  * 1. 同一次运行里同一版本只自动弹一次；关窗 = 「稍后提醒」，下次启动会再提醒；
  * 2. 点过「忽略此版本」后，这个版本即使手动检查也不再弹（跨会话持久化）。
  */
@@ -375,7 +466,7 @@ describe("发现新版本自动弹框", () => {
     await closeDialog();
     expect(dialogOpen()).toBe(false);
 
-    // 24 小时定时检查再次命中同一版本：不应再弹。
+    // 定时轮询再次命中同一版本：不应再弹。
     await emit("update:available", available("99.9.9"));
     expect(dialogOpen()).toBe(false);
   });
@@ -828,7 +919,7 @@ describe("friendlyError", () => {
 /**
  * 「失败该不该打扰用户」（2026-10-22）。
  *
- * 自动检查（启动自检 / 24h 定时）失败曾经会弹红色 toast：用户什么都没点，开机就收到
+ * 自动检查（启动自检 / 定时轮询）失败曾经会弹红色 toast：用户什么都没点，开机就收到
  * 「更新服务器连不上」的警报。在公司网络封了 Gitee/GitHub 的环境里，这是每天一次的噪音。
  * 现在只有用户主动发起的动作（手动检查 / 点下载）才弹，状态本身仍然进 error，
  * 徽章与关于页照常显示「重试」，信息不丢。

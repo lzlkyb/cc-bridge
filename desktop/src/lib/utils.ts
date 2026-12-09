@@ -416,12 +416,14 @@ export function setLastSeenVersion(version: string): void {
 export function compareVersion(a: string, b: string): number {
   // 按段取前导整数（parseInt 容忍 "1-rc1" 之类后缀，取到 1）；真正非数字段安全退化为 0。
   // 旧实现用 Number("1-rc1") 得 NaN、再被 || 0 吞成 0，会静默丢掉该段的真实数字。
+  // 策略文件允许 v 前缀（Rust 侧也接受），这里统一剥掉，避免 "v3.5.0" 被当成 0.5.0。
   const seg = (s: string) => {
     const n = parseInt(s, 10);
     return Number.isNaN(n) ? 0 : n;
   };
-  const pa = a.split(".").map(seg);
-  const pb = b.split(".").map(seg);
+  const clean = (s: string) => s.trim().replace(/^v/i, "");
+  const pa = clean(a).split(".").map(seg);
+  const pb = clean(b).split(".").map(seg);
   for (let i = 0; i < 3; i++) {
     const diff = (pa[i] || 0) - (pb[i] || 0);
     if (diff) return diff;

@@ -32,6 +32,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
+        "https://gitee.com/lzul/cc-bridge/raw/releases/latest/updater-gitee.json",
         "https://gh-proxy.com/https://github.com/lzlkyb/cc-bridge/releases/latest/download/updater.json",
         "https://github.com/lzlkyb/cc-bridge/releases/latest/download/updater.json"
       ],

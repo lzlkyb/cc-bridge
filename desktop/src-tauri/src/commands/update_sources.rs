@@ -17,13 +17,23 @@ pub(super) fn updater(app: &tauri::AppHandle, endpoint: Option<Url>) -> Result<U
     builder.build().map_err(|e| e.to_string())
 }
 
+/// 同一个清单只查一次。Rust 里硬编码的 Gitee mirror 与 `tauri.conf.json` 里配的
+/// 是同一条 URL（2026-12-08 起配置也带上它，让 updater 插件自己走国内源）；
+/// 不去重就会并发查两遍，重复结果还会一路带到 `download_sources`。
+/// 保序：先出现的赢，Gitee 仍排第一。
+fn dedup_endpoints<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    urls.into_iter().filter(|url| seen.insert(*url)).collect()
+}
+
 fn manifest_endpoints(app: &tauri::AppHandle) -> Result<(Vec<Url>, bool), String> {
     let custom = std::env::var("CCBRIDGE_UPDATE_ENDPOINT").unwrap_or_default();
-    let urls: Vec<_> = custom
-        .split(',')
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .collect();
+    let urls: Vec<_> = dedup_endpoints(
+        custom
+            .split(',')
+            .map(str::trim)
+            .filter(|url| !url.is_empty()),
+    );
     if !urls.is_empty() {
         return urls
             .into_iter()
@@ -38,12 +48,15 @@ fn manifest_endpoints(app: &tauri::AppHandle) -> Result<(Vec<Url>, bool), String
     let urls = config
         .get("updater")
         .and_then(|config| config["endpoints"].as_array());
-    std::iter::once(mirror.as_str())
-        .chain(urls.into_iter().flatten().filter_map(|item| item.as_str()))
-        .map(Url::parse)
-        .collect::<Result<_, _>>()
-        .map(|urls| (urls, false))
-        .map_err(|error| format!("更新源配置无效: {error}"))
+    dedup_endpoints(
+        std::iter::once(mirror.as_str())
+            .chain(urls.into_iter().flatten().filter_map(|item| item.as_str())),
+    )
+    .into_iter()
+    .map(Url::parse)
+    .collect::<Result<_, _>>()
+    .map(|urls| (urls, false))
+    .map_err(|error| format!("更新源配置无效: {error}"))
 }
 
 pub(super) type CheckError = (String, &'static str);
@@ -167,6 +180,16 @@ mod tests {
             rank_updates(sources, |version| version).unwrap(),
             ["3.4.10", "3.4.9"]
         );
+    }
+
+    #[test]
+    fn a_configured_gitee_endpoint_is_not_checked_twice() {
+        let mirror =
+            format!("https://gitee.com/{GITEE_REPOSITORY}/raw/releases/latest/updater-gitee.json");
+        let proxy = "https://gh-proxy.com/https://github.com/lzlkyb/cc-bridge/releases/latest/download/updater.json";
+        // 这正是 2026-12-08 配置补上 Gitee 之后的形态：硬编码一条 + 配置一条。
+        let urls = dedup_endpoints([mirror.as_str(), mirror.as_str(), proxy]);
+        assert_eq!(urls, [mirror.as_str(), proxy], "同一清单只查一次，且保序");
     }
 
     #[test]

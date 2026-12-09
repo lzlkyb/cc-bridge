@@ -7,7 +7,16 @@
  */
 import { describe, it, expect } from "vitest";
 import type { SshFileEntry } from "./types";
-import { canReadEntry, globMatch, isEditableTarget, isLoopbackHost, unreadEntryTitle } from "./utils";
+import { canReadEntry, compareVersion, globMatch, isEditableTarget, isLoopbackHost, unreadEntryTitle } from "./utils";
+
+describe("compareVersion", () => {
+  it("按段比较，并兼容策略端允许的 v 前缀", () => {
+    expect(compareVersion("3.5.0", "3.4.9")).toBeGreaterThan(0);
+    expect(compareVersion("v3.5.0", "3.5.0")).toBe(0);
+    expect(compareVersion("3.5.0", "v3.6.0")).toBeLessThan(0);
+    expect(compareVersion(" 3.5.1 ", "3.5.0")).toBeGreaterThan(0);
+  });
+});
 
 describe("isLoopbackHost", () => {
   it("回环写法都算，0.0.0.0 与网卡地址不算", () => {

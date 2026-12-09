@@ -3,6 +3,7 @@ import { usePlatform } from "../hooks/usePlatform";
 import { restartBlockers, meetsUpdateMinimum, type UpdateActivity, type UpdatePresentation } from "../lib/updatePresentation";
 import { createContext, useContext, useState, useCallback, useEffect, useRef, type ReactNode } from "react";
 import { relaunch, exit } from "@tauri-apps/plugin-process";
+import { compareVersion } from "../lib/utils";
 import { invoke } from "../lib/tauri";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { UpdateNotesDialog } from "../components/update/UpdateNotesDialog";
@@ -72,7 +73,7 @@ export interface UpdateState {
   /**
    * 本次失败是否该弹 toast。
    *
-   * 自动检查（启动自检 / 24 小时定时）失败时**只更新徽章与关于页状态**，不弹红 toast ——
+   * 自动检查（启动自检 / 定时轮询）失败时**只更新徽章与关于页状态**，不弹红 toast ——
    * 用户什么都没点，不该在开机时收到「更新服务器连不上」的警报（尤其在公司网络封了
    * Gitee/GitHub 的环境里，那会是每天都来一次的噪音）。用户主动点击的检查、以及
    * 下载安装失败，仍然弹。
@@ -218,8 +219,14 @@ export function useUpdate() {
 
 // ─── 常量 ──────────────────────────────
 
-/** 自动检查间隔：24 小时 */
-const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** 自动检查兜底间隔：1 小时（正常发现主要靠下面的策略哨兵）。 */
+const CHECK_INTERVAL_MS = 60 * 60 * 1000;
+/**
+ * 策略文件每 5 分钟拉一次，里面已带 latestVersion。把它当成轻量哨兵：
+ * 版本号一变就补一次完整清单检查。清单还没传播完时按 10 分钟起指数退避，
+ * 最多退到 1 小时，避免异常发版让所有客户端长期高频请求。
+ */
+const BEACON_RETRY_MS = 10 * 60_000;
 const LAST_CHECK_KEY = "ccbridge_last_update_check";
 const WORK_GRACE_MS = 5 * 60_000;
 function readLastCheck(): number | null {
@@ -285,6 +292,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
   const [portable, setPortable] = useState(false);
   const portableRef = useRef(false);
   const [lastCheckedAt, setLastCheckedAt] = useState(readLastCheck);
+  /** 供 focus/visibility 回调读取，避免把 localStorage 当作唯一真相。 */
+  const lastCheckedRef = useRef<number | null>(lastCheckedAt);
+  /** 策略哨兵上次尝试的版本、时刻与下次等待时长；只记内存，重启后从头判断。 */
+  const beaconRef = useRef<{ version: string; at: number; delay: number } | null>(null);
   const cancelPreparation = useCallback(async () => {
     if (!downloadingRef.current || cancellingRef.current) return;
     cancellingRef.current = true;
@@ -319,7 +330,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
    *
    * 刻意**只存在内存里、不落盘**：
    * - 落盘会让弹框里的「稍后提醒」退化成「这一版永不再提」，与按钮文案不符；
-   * - 只记内存 ⇒ 每次启动最多提醒一次，而同一次运行里 24 小时定时再查到同一版本
+   * - 只记内存 ⇒ 每次启动最多提醒一次，而同一次运行里定时轮询或策略哨兵再查到同一版本
    *   不会反复弹框打扰。
    * 「忽略此版本」是另一套语义，走 `dismissedVersion`（跨会话持久化）。
    */
@@ -485,7 +496,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       console.error("[Update] 检查更新失败:", msg);
       setError(msg);
       setErrorCode(null); // invoke 直接 reject 时没有 code，走字符串启发式
-      // 只有用户主动点击才弹 toast；启动时「超过 24 小时」的那次自动检查也算自动。
+      // 只有用户主动点击才弹 toast；启动时「超过检查间隔」的那次自动检查也算自动。
       setErrorToastAllowed(manualCheckRef.current);
       manualCheckRef.current = false;
       errorSourceRef.current = "check";
@@ -493,11 +504,12 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     } finally {
       checkingRef.current = false;
       const now = Date.now();
+      lastCheckedRef.current = now;
       setLastCheckedAt(now);
       try {
         localStorage.setItem(LAST_CHECK_KEY, String(now));
       } catch {
-        // 同 silentCheck：写不进只丢「24 小时抑制」，不影响检查本身
+        // 同 silentCheck：写不进只丢「检查间隔抑制」，不影响检查本身
       }
     }
   }, []);
@@ -506,6 +518,46 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     void checkForcePolicy();
     await runCheck(true);
   }, [checkForcePolicy, runCheck]);
+
+  // ─── 策略哨兵：策略里出现新版本号时，立刻补一次完整清单检查 ─────────
+  // 策略文件每 5 分钟拉一次且体积很小，里面本来就带 latestVersion。发版后最多
+  // 一个轮询周期（约 5 分钟）就能触发检查，不必等 1 小时的兜底定时器。
+  // 只看 network 结果：离线时用缓存反复重试只会白白失败。
+  useEffect(() => {
+    if (!forceVerdict || forceVerdict.mandatory || forceVerdict.source !== "network") return;
+    const latest = forceVerdict.latestVersion;
+    if (!latest || compareVersion(latest, forceVerdict.currentVersion) <= 0) return;
+    // 已经拿到同版本或更新的清单（或已下载待安装）就不必再查。
+    if (update?.version && compareVersion(update.version, latest) >= 0) return;
+    if (stagedRef.current && compareVersion(stagedRef.current, latest) >= 0) return;
+    // 正在检查/下载时先不记录尝试：否则这次哨兵被 runCheck 直接挡回，
+    // 白白把下一次机会推到 10 分钟后。等它结束，下一次策略轮询会再触发。
+    if (!listenersReadyRef.current || checkingRef.current || downloadingRef.current ||
+        readyRef.current || installingRef.current) return;
+    const now = Date.now(), beacon = beaconRef.current;
+    if (beacon && beacon.version === latest && now - beacon.at < beacon.delay) return;
+    const delay = beacon && beacon.version === latest
+      ? Math.min(beacon.delay * 2, CHECK_INTERVAL_MS) : BEACON_RETRY_MS;
+    beaconRef.current = { version: latest, at: now, delay };
+    void runCheck(false, true);
+  }, [forceVerdict, update?.version, runCheck]);
+
+  // ─── 回到前台补查 ─────────
+  // 窗口最小化后浏览器会节流后台定时器，1 小时的闹钟可能被拖得更久。
+  // 回到前台时只要已经超过检查间隔，就补一次静默检查。
+  useEffect(() => {
+    const refreshAfterResume = () => {
+      if (document.hidden) return;
+      const last = lastCheckedRef.current;
+      if (last === null || Date.now() - last >= CHECK_INTERVAL_MS) checkForUpdate();
+    };
+    window.addEventListener("focus", refreshAfterResume);
+    document.addEventListener("visibilitychange", refreshAfterResume);
+    return () => {
+      window.removeEventListener("focus", refreshAfterResume);
+      document.removeEventListener("visibilitychange", refreshAfterResume);
+    };
+  }, [checkForUpdate]);
 
   // ─── 定时检查（启动自检见下方监听 effect）──────────
 
@@ -663,7 +715,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           if (downloadingRef.current || readyRef.current || installingRef.current) return;
           const manual = manualCheckRef.current;
           // 「手动」标记只对**本次检查**有效，读一次就消费掉。不清掉的话，本次运行里
-          // 24 小时定时检查命中同一版本会被误判成手动，绕过下面的去重再弹一次。
+          // 定时轮询或策略哨兵命中同一版本会被误判成手动，绕过下面的去重再弹一次。
           manualCheckRef.current = false;
           if (stagedRef.current && meetsUpdateMinimum(stagedRef.current, version)) {
             if (manual && !forceActiveRef.current && stagedRef.current !== dismissedRef.current) setShowNotes(true);
@@ -801,7 +853,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
           console.error("[Update] 更新失败:", code ?? "unknown", message);
           setError(message);
           setErrorCode(code ?? null);
-          // 自动检查（启动自检 / 24h 定时）失败只更新状态，不弹红 toast；
+          // 自动检查（启动自检 / 定时轮询）失败只更新状态，不弹红 toast；
           // 用户主动发起的检查与下载失败仍然弹。
           const failedDownload = source === "download" || (source == null && downloadingRef.current);
           errorSourceRef.current = failedDownload ? "download" : "check";
