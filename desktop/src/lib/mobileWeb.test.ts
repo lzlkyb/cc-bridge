@@ -1844,7 +1844,11 @@ it("提交时电脑说「已经结束了」：把电脑给的原因显示在审�
 
 it('审批结果保留原操作，电脑恢复工作后出现的新请求可以继续审批', async () => {
   const {dom,bridge}=openPhone({token:TOKEN,setup:b=>{b.sessions=SESSIONS;}});
-  await wait();await openSession(dom,'编译 NC 补丁');await clickLabel(dom,'查看待审批操作');
+  await wait();await openSession(dom,'编译 NC 补丁');
+  // 审批提交会带「手里那一帧」的编号。切到审批页后终端就不再加载，所以必须等首帧
+  // 真的画出来再切——CI 满负载时固定 60ms 不够，`since` 会一路缺失（真机只是回整帧）。
+  await until(()=>!!dom.window.document.querySelector('.reader-current .term-line'));
+  await clickLabel(dom,'查看待审批操作');
   await click(dom,'确认当前选项');
   bridge.sessions=SESSIONS.map(session=>session.id==='t1' ? {...session,agent:{...session.agent!,state:'working',kind:null,msg:null}} : session);
   await wait(100);
