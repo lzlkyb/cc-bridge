@@ -66,7 +66,10 @@ const DEFAULT_FILTER: &str = concat!(
     // 「手机上没同步过来」只能靠猜（12-05 实测踩到）。
     // 注意两条都要：上报命令在 `commands::mobile_cmds`，不在 `mobile` 前缀下。
     "cc_bridge_desktop::mobile=info,",
-    "cc_bridge_desktop::commands::mobile_cmds=info"
+    "cc_bridge_desktop::commands::mobile_cmds=info,",
+    // 滚轮/界面诊断：前端 `report_ui_diag` 就是为「桌面端到底有没有把这一滚转发出去」
+    // 取证用的。默认过滤放过它才有意义，否则前端调用成功、日志却一行都没有。
+    "cc_bridge_desktop::commands::ui_diag_cmds=info"
 );
 
 /// 本次进程实际写入的目录，供 [`confirm_dir`] 与测试读取。
@@ -441,6 +444,13 @@ mod tests {
             "手机会话上报的条数必须能写进 app.log"
         );
         // 基线不放松：别的模块 info 仍然被挡，error 仍然放行。
+        assert!(
+            logger.matches(&record(
+                "cc_bridge_desktop::commands::ui_diag_cmds",
+                log::Level::Info
+            )),
+            "滚轮诊断上报必须能写进 app.log，否则「前端说发了、日志里没有」无从判断"
+        );
         assert!(!logger.matches(&record(
             "cc_bridge_desktop::commands::other",
             log::Level::Info

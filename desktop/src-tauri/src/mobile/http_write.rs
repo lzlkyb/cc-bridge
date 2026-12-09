@@ -23,7 +23,14 @@ pub(super) fn valid_operation_id(id: &str) -> bool {
     (16..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+#[derive(Default, Deserialize)]
+pub(super) struct WriteFeedback {
+    since: Option<u64>,
+    epoch: Option<String>,
+}
+
 pub(super) struct Submission {
+    pub feedback: WriteFeedback,
     pub channel: Channel,
     pub key: String,
     pub data: String,
@@ -48,6 +55,8 @@ pub(super) enum Channel {
     Insert,
     /// 白名单按键：不串行（连按要跟手），不携带正文。
     Key,
+    /// SGR1006 单元格左键点按：登记结构化目标，由可信执行点生成字节。
+    Mouse,
 }
 
 impl Channel {
@@ -66,6 +75,7 @@ impl Channel {
             Self::Input => "mobile_input",
             Self::Insert => "mobile_insert",
             Self::Key => "mobile_key",
+            Self::Mouse => "mobile_mouse",
         }
     }
 
@@ -77,6 +87,7 @@ impl Channel {
             Self::Input => state.mobile.inputs(),
             Self::Insert => state.mobile.inserts(),
             Self::Key => state.mobile.keys(),
+            Self::Mouse => state.mobile.mice(),
         }
     }
 
@@ -86,6 +97,7 @@ impl Channel {
             Self::Approval => "submitted",
             Self::Input | Self::Insert => "sent",
             Self::Key => "keyed",
+            Self::Mouse => "clicked",
         }
     }
 }
@@ -122,6 +134,7 @@ pub(super) async fn submit(
                 Channel::Approval => super::emit_approval(event),
                 Channel::Input | Channel::Insert => super::emit_input(event),
                 Channel::Key => super::emit_key(event),
+                Channel::Mouse => super::emit_mouse(event),
             }
             match tokio::time::timeout(ACK_TIMEOUT, rx).await {
                 Ok(Ok(outcome)) => (outcome, false),
@@ -130,6 +143,13 @@ pub(super) async fn submit(
         }
         Err(RegisterError::Replay(outcome)) => (outcome, false),
         Err(RegisterError::Busy | RegisterError::Full) => {
+            if submission.channel == Channel::Mouse {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "mouse-busy",
+                    "点按太多，电脑端还没处理完，请稍后再试",
+                );
+            }
             // 键不串行（`serial()`），所以它只可能撞上 `Full`；有了独立表 + 淘汰旧回执，
             // 那也得是「256 条键全悬着没回话」，不是「上一条还没确认」。拿正文那句文案
             // 去回键，用户会跑去电脑上看一个根本不存在的东西。
@@ -168,10 +188,49 @@ pub(super) async fn submit(
         submission.channel.audit(),
         audit_params,
         success,
-        error,
+        // 点按审计只记固定动作；桌面拒绝原因仍回给手机，但不能把屏幕信息带入审计。
+        if submission.channel == Channel::Mouse {
+            error.map(|_| "点按未确认".to_string())
+        } else {
+            error
+        },
         Some(ctx.ip),
     )
     .await;
+    if matches!(outcome, Outcome::Sent) && submission.feedback.since.is_some() {
+        let read = settle_frame(
+            state.mobile.frames(),
+            &session.id,
+            submission.feedback.since,
+            submission.feedback.epoch.as_deref(),
+            Duration::from_millis(120),
+            Duration::from_millis(15),
+        )
+        .await;
+        // The frame is read data: revalidate after waiting so revocation/reconnect cannot leak it.
+        let db = state.db.lock().await;
+        let config = state.config.read().await;
+        let authorized = config.mobile_enabled
+            && store::authenticate(&db, &device.token_hash, store::now_ms())
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.permission == store::PERMISSION_APPROVE);
+        // 只有真的拿到**新**的一屏才带 `frame`。`Unchanged` 时塞一份旧画面会让手机
+        // `applyFrame` 把预测位移收回去——表现就是「按了键，画面弹回原处」。
+        let frame = if authorized {
+            state
+                .mobile
+                .sessions()
+                .with_connected(&session.id, Some(&session.ssh_session_id), || match read {
+                    super::frame::ReadResult::Frame { body, .. } => Some(body),
+                    _ => None,
+                })
+                .flatten()
+        } else {
+            None
+        };
+        return Json(receipt_body(submission.channel, frame)).into_response();
+    }
     response(outcome, submission.channel, timed_out)
 }
 
@@ -195,6 +254,7 @@ fn key_submission(
     label: &str,
 ) -> Submission {
     Submission {
+        feedback: WriteFeedback::default(),
         channel: Channel::Key,
         key: format!("key:{device_id}:{operation_id}"),
         data: bytes.to_string(),
@@ -204,15 +264,25 @@ fn key_submission(
     }
 }
 
+/// 写回执的**唯一**构造点。
+///
+/// `frame` 只有「这一批之后画面确实变了」才带（`settle_frame` 命中新帧且授权仍有效）。
+/// 两条路径（带 `since` 的带帧回执、不带 `since` 的普通回执）共用它，是为了不让
+/// `confirmation` 这类字段在两边各写一遍——写歪一边，审批的「已提交当前选项」就少一句。
+fn receipt_body(channel: Channel, frame: Option<serde_json::Value>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "status": channel.status() });
+    if channel == Channel::Approval {
+        body["confirmation"] = "current-selection".into();
+    }
+    if let Some(frame) = frame {
+        body["frame"] = frame;
+    }
+    body
+}
+
 fn response(outcome: Outcome, channel: Channel, timed_out: bool) -> Response {
     match outcome {
-        Outcome::Sent => {
-            let mut body = serde_json::json!({"status":channel.status()});
-            if channel == Channel::Approval {
-                body["confirmation"] = "current-selection".into();
-            }
-            Json(body).into_response()
-        }
+        Outcome::Sent => Json(receipt_body(channel, None)).into_response(),
         Outcome::Unknown(message) => {
             json_error(StatusCode::CONFLICT, "execution-unknown", &message)
         }
@@ -237,6 +307,8 @@ fn response(outcome: Outcome, channel: Channel, timed_out: bool) -> Response {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ApproveBody {
+    #[serde(flatten)]
+    feedback: WriteFeedback,
     action: ApprovalAction,
     approval_id: String,
 }
@@ -293,6 +365,7 @@ pub(super) async fn session_approval(
         );
     }
     let submission = Submission {
+        feedback: body.feedback,
         channel: Channel::Approval,
         key: format!("approval:{}:{}", id, body.approval_id),
         data: body.action.key().to_string(),
@@ -306,6 +379,8 @@ pub(super) async fn session_approval(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InputBody {
+    #[serde(flatten)]
+    feedback: WriteFeedback,
     text: String,
     operation_id: String,
     #[serde(default)]
@@ -386,6 +461,7 @@ pub(super) async fn session_input(
         );
     }
     let submission = Submission {
+        feedback: body.feedback,
         channel: if body.action == input::InputAction::Insert {
             Channel::Insert
         } else {
@@ -403,9 +479,25 @@ pub(super) async fn session_input(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct KeyBody {
+    #[serde(flatten)]
+    feedback: WriteFeedback,
     /// 符号名，不是字节。合法值见 `input::KEY_NAMES`。
     key: String,
     operation_id: String,
+    #[serde(default = "one_repeat")]
+    repeat: u8,
+}
+
+fn one_repeat() -> u8 {
+    1
+}
+
+fn repeated_key(key: &str, repeat: u8) -> Option<String> {
+    if !(1..=8).contains(&repeat) || repeat > 1 && !matches!(key, "up" | "down" | "left" | "right")
+    {
+        return None;
+    }
+    Some(input::key_bytes(key)?.repeat(repeat as usize))
 }
 
 /// 手机按下一个键（Esc / 方向 / Tab / Ctrl-C / 回车 / 数字）。
@@ -437,25 +529,28 @@ pub(super) async fn session_keys(
     let Ok(Json(body)) = body else {
         return json_error(StatusCode::BAD_REQUEST, "bad-request", "请求格式不对");
     };
-    if !state.mobile.limiter().allow(
-        &format!("key:{}", device.authed.device_id),
-        KEY_PER_MIN,
-        Duration::from_secs(60),
-    ) {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate-limited",
-            "按得太快了，请稍后再试",
-        );
-    }
     // 白名单之外一律 400：这是唯一能把「表外字节」挡在 PTY 外面的地方。
-    let Some(bytes) = input::key_bytes(&body.key) else {
+    let Some(bytes) = repeated_key(&body.key, body.repeat) else {
         return json_error(
             StatusCode::BAD_REQUEST,
             "unknown-key",
             "这个按键不在允许的列表里",
         );
     };
+    // A coalesced arrow counts as the same number of presses as its unbatched form.
+    for _ in 0..body.repeat {
+        if !state.mobile.limiter().allow(
+            &format!("key:{}", device.authed.device_id),
+            KEY_PER_MIN,
+            Duration::from_secs(60),
+        ) {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate-limited",
+                "按得太快了，请稍后再试",
+            );
+        }
+    }
     let Some(session) = state.mobile.sessions().get(&id) else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -470,13 +565,92 @@ pub(super) async fn session_keys(
             "缺少有效的单次操作编号，请刷新手机页面",
         );
     }
-    let submission = key_submission(
+    let mut submission = key_submission(
         &device.authed.device_id,
         &body.operation_id,
         &body.key,
-        bytes,
+        &bytes,
         &session.label,
     );
+    submission.feedback = body.feedback;
+    submit(state, ctx, device, session, submission).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MouseBody {
+    #[serde(flatten)]
+    feedback: WriteFeedback,
+    operation_id: String,
+    target: super::mouse::MouseTarget,
+}
+
+/// 只登记结构化左键点按。重放交给 Waits；实时目标在桌面和唯一执行点验证。
+pub(super) async fn session_mouse(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<ReqCtx>,
+    device: DeviceAuth,
+    Path(id): Path<String>,
+    body: Result<Json<MouseBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if device.authed.permission != store::PERMISSION_APPROVE {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "read-only",
+            "这台设备只有查看权限，不能点按终端画面",
+        );
+    }
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "bad-request", "请求格式不对");
+    };
+    if !body.target.is_valid() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid-target",
+            "点按目标不合法，请刷新后重试",
+        );
+    }
+    if !valid_operation_id(&body.operation_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            "缺少有效的单次操作编号，请刷新手机页面",
+        );
+    }
+    if !state.mobile.limiter().allow(
+        &format!("mouse:{}", device.authed.device_id),
+        KEY_PER_MIN,
+        Duration::from_secs(60),
+    ) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate-limited",
+            "点得太快了，请稍后再试",
+        );
+    }
+    let Some(session) = state.mobile.sessions().get(&id) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "session-not-found",
+            "这个会话已经不在了，请回到列表重新进入",
+        );
+    };
+    let Ok(data) = serde_json::to_string(&body.target) else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "无法登记这次点按",
+        );
+    };
+    let submission = Submission {
+        feedback: body.feedback,
+        channel: Channel::Mouse,
+        key: format!("mouse:{}:{}", device.authed.device_id, body.operation_id),
+        data,
+        approval_id: None,
+        event: serde_json::json!({"label": session.label, "target": body.target}),
+        audit_key: Some("left-click".into()),
+    };
     submit(state, ctx, device, session, submission).await
 }
 
@@ -547,6 +721,7 @@ pub(super) async fn session_wheel(
         WHEEL_PER_MIN,
         Duration::from_secs(60),
     ) {
+        wheel_probe::reject();
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate-limited",
@@ -572,17 +747,22 @@ pub(super) async fn session_wheel(
     // 只等「画面」这一件事，不等终端里发生什么：滚轮写不写 PTY 由桌面端判定，
     // 这里既不确认它有没有滚，也不因为没滚而报错。
     let frames = state.mobile.frames();
-    frame_reply(
-        settle_frame(
-            frames,
-            &id,
-            body.since,
-            body.epoch.as_deref(),
-            WHEEL_SETTLE,
-            WHEEL_SETTLE_POLL,
-        )
-        .await,
+    let settle_started = Instant::now();
+    let read = settle_frame(
+        frames,
+        &id,
+        body.since,
+        body.epoch.as_deref(),
+        WHEEL_SETTLE,
+        WHEEL_SETTLE_POLL,
     )
+    .await;
+    wheel_probe::record(
+        settle_started.elapsed().as_millis() as u64,
+        &read,
+        body.since.is_some(),
+    );
+    frame_reply(read)
 }
 
 /// 等这一滚结算成新的一屏。`since` 之前已经有帧、但一直没变 ⇒ 到点就把「没变化」回上去。
@@ -632,12 +812,249 @@ fn frame_reply(read: super::frame::ReadResult) -> Response {
     }
 }
 
+/// 滚轮诊断埋点（定位「手机滑动不丝滑」用）。
+///
+/// 一次上滑会连发十几条请求，逐条打日志会把 `app.log` 刷穿（`session_wheel` 的注释里
+/// 已经写过「逐条审计只会把审计日志刷穿」），所以这里只做**窗口聚合**：攒够 20 条、
+/// 或空闲 3 秒后由下一条请求触发结算，输出一行。
+///
+/// 判读方法：
+/// - `settle` 是「后端从发 IPC 到拿到结果帧」那一段。它小（几十毫秒）而用户仍觉得卡
+///   ⇒ 瓶颈在隧道 RTT 或手机端渲染，不在服务端。
+/// - `全量帧 / 未变化` 的比例说明桌面端有没有在 350ms 内补采到新画面。全是「未变化」
+///   说明这一滚没有让终端重绘（普通屏、没开鼠标追踪），每次都白等到超时。
+/// - `到达间隔` 明显小于 `settle P50` ⇒ 手机在并发排队，请求叠着等，手感必然滞。
+mod wheel_probe {
+    use crate::mobile::frame::ReadResult;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// 高频保护：连滑时每攒这么多条就结一次账。
+    const BATCH: u32 = 20;
+    /// 空闲这么久之后，下一条请求到来时先把上一批结掉，避免「滑两下就停」永远看不到日志。
+    const IDLE: Duration = Duration::from_secs(3);
+
+    #[derive(Default)]
+    struct Window {
+        count: u32,
+        /// 每次 settle 的耗时（毫秒）。窗口内最多 `BATCH` 条，容得下。
+        settles: Vec<u64>,
+        /// 相邻两条请求的到达间隔（毫秒），用来判断手机是否并发排队。
+        gaps: Vec<u64>,
+        full: u32,
+        unchanged: u32,
+        missing: u32,
+        no_since: u32,
+        rejects: u32,
+        opened: Option<Instant>,
+        last_at: Option<Instant>,
+    }
+
+    static PROBE: LazyLock<Mutex<Window>> = LazyLock::new(|| Mutex::new(Window::default()));
+
+    fn percentile(sorted: &[u64], p: usize) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        sorted[(sorted.len() * p / 100).min(sorted.len() - 1)]
+    }
+
+    /// 一个窗口结算出来的数字。抽出来是为了能直接测——日志本身没法断言。
+    #[derive(Debug, PartialEq, Eq)]
+    struct Summary {
+        handled: u32,
+        span_ms: u64,
+        settle_p50: u64,
+        settle_p95: u64,
+        settle_max: u64,
+        full: u32,
+        unchanged: u32,
+        missing: u32,
+        no_since: u32,
+        rejects: u32,
+        gap_p50: u64,
+    }
+
+    /// 取走窗口里的账并清空。空窗口返回 `None`（不输出一行全零的噪音）。
+    fn summarize(w: &mut Window) -> Option<Summary> {
+        let handled = w.count + w.rejects;
+        if handled == 0 {
+            return None;
+        }
+        // 跨度只算「这批请求实际覆盖的活跃区间」：用首条到末条的差，而不是到结算时刻的差。
+        // 后者会把「滑两下就停、过一会儿才结算」之间的空闲也算进去，看起来像一次请求耗时十几秒。
+        let span_ms = match (w.opened, w.last_at) {
+            (Some(open), Some(last)) => last.duration_since(open).as_millis() as u64,
+            (Some(open), None) => open.elapsed().as_millis() as u64,
+            _ => 0,
+        };
+        let mut settles = std::mem::take(&mut w.settles);
+        settles.sort_unstable();
+        let mut gaps = std::mem::take(&mut w.gaps);
+        gaps.sort_unstable();
+        let summary = Summary {
+            handled,
+            span_ms,
+            settle_p50: percentile(&settles, 50),
+            settle_p95: percentile(&settles, 95),
+            settle_max: settles.last().copied().unwrap_or(0),
+            full: w.full,
+            unchanged: w.unchanged,
+            missing: w.missing,
+            no_since: w.no_since,
+            rejects: w.rejects,
+            gap_p50: percentile(&gaps, 50),
+        };
+        *w = Window::default();
+        Some(summary)
+    }
+
+    fn flush(w: &mut Window) {
+        let Some(s) = summarize(w) else { return };
+        log::info!(
+            "[wheel] 窗口 {} 次/{}ms：settle P50={}ms P95={}ms max={}ms｜全量帧 {} 未变化 {} 无画面 {}｜无since {}｜限流 {}｜到达间隔 P50={}ms",
+            s.handled,
+            s.span_ms,
+            s.settle_p50,
+            s.settle_p95,
+            s.settle_max,
+            s.full,
+            s.unchanged,
+            s.missing,
+            s.no_since,
+            s.rejects,
+            s.gap_p50,
+        );
+    }
+
+    /// 一条成功走到「结算」的滚轮请求。`settle_ms` 是后端那一段的耗时。
+    pub(super) fn record(settle_ms: u64, read: &ReadResult, had_since: bool) {
+        let mut w = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        // 上一批静了一会儿 ⇒ 先结账，这一条算新窗口的头一条。
+        if w.opened.is_some_and(|t| now.duration_since(t) >= IDLE) {
+            flush(&mut w);
+        }
+        w.opened.get_or_insert(now);
+        if let Some(last) = w.last_at {
+            w.gaps.push(now.duration_since(last).as_millis() as u64);
+        }
+        w.last_at = Some(now);
+        w.count += 1;
+        w.settles.push(settle_ms);
+        if !had_since {
+            w.no_since += 1;
+        }
+        match read {
+            ReadResult::Frame { .. } => w.full += 1,
+            ReadResult::Unchanged { .. } => w.unchanged += 1,
+            ReadResult::NotFound => w.missing += 1,
+        }
+        if w.count >= BATCH {
+            flush(&mut w);
+        }
+    }
+
+    /// 被限流挡下的请求：没走到结算，单独计数，否则「滑太快」这件事在日志里看不见。
+    pub(super) fn reject() {
+        let mut w = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+        w.opened.get_or_insert_with(Instant::now);
+        w.rejects += 1;
+        if w.count + w.rejects >= BATCH {
+            flush(&mut w);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn percentile_reads_the_upper_neighbour_and_never_overflows() {
+            let sorted = [10, 20, 30, 40, 50];
+            assert_eq!(percentile(&sorted, 50), 30);
+            assert_eq!(percentile(&sorted, 95), 50);
+            assert_eq!(percentile(&sorted, 100), 50);
+            assert_eq!(percentile(&[], 50), 0);
+        }
+
+        #[test]
+        fn summarize_counts_outcomes_then_clears_the_window() {
+            let mut w = Window {
+                opened: Some(Instant::now()),
+                count: 3,
+                settles: vec![300, 120, 480],
+                full: 2,
+                unchanged: 1,
+                no_since: 1,
+                ..Window::default()
+            };
+            let s = summarize(&mut w).expect("三条样本必须产出一个窗口");
+            assert_eq!(s.handled, 3);
+            assert_eq!(s.full, 2);
+            assert_eq!(s.unchanged, 1);
+            assert_eq!(s.no_since, 1);
+            // 排序后 120/300/480：P50 落在中位，max 取最大。
+            assert_eq!((s.settle_p50, s.settle_p95, s.settle_max), (300, 480, 480));
+            // 清空必须是彻底的：留着上一窗口的样本会污染下一窗口的分位。
+            assert_eq!(
+                (w.count, w.settles.len(), w.full, w.gaps.len()),
+                (0, 0, 0, 0)
+            );
+            assert!(summarize(&mut w).is_none(), "空窗口不该输出一行噪音");
+        }
+
+        #[test]
+        fn rejects_alone_still_produce_a_window() {
+            let mut w = Window {
+                opened: Some(Instant::now()),
+                rejects: 5,
+                ..Window::default()
+            };
+            let s = summarize(&mut w).expect("只有限流也要能看见");
+            assert_eq!((s.handled, s.rejects, s.settle_p50), (5, 5, 0));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mobile::frame::{FrameReport, Frames, ReadResult};
     use axum::body::to_bytes;
     use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn mouse_receipt_and_audit_only_expose_the_fixed_action() {
+        assert_eq!(
+            body_of(response(Outcome::Sent, Channel::Mouse, false)).await,
+            json!({"status": "clicked"})
+        );
+        assert_eq!(
+            audit_params("phone", "terminal", Some("left-click")),
+            json!({
+                "device": "phone", "session": "terminal", "key": "left-click"
+            })
+        );
+        assert!(!Channel::Mouse.serial());
+        let body: MouseBody = serde_json::from_value(json!({
+            "since": 5, "epoch": "frame-epoch", "operationId": "op-0123456789abcdef",
+            "target": {"row": 0, "column": 0, "cols": 1, "rows": 1, "viewport": 0,
+                "buffer": "normal", "revision": 0, "rowToken": "0123456789abcdef"}
+        }))
+        .unwrap();
+        assert_eq!(body.feedback.since, Some(5));
+        assert_eq!(body.feedback.epoch.as_deref(), Some("frame-epoch"));
+        assert!(body.target.is_valid());
+    }
+
+    #[test]
+    fn repeated_keys_are_bounded_and_only_repeat_directions() {
+        assert_eq!(repeated_key("up", 3).as_deref(), Some("\x1b[A\x1b[A\x1b[A"));
+        assert_eq!(repeated_key("enter", 2), None);
+        assert_eq!(repeated_key("up", 9), None);
+        assert_eq!(repeated_key("not-a-key", 1), None);
+    }
 
     #[test]
     fn input_action_defaults_to_submit_and_only_accepts_known_actions() {
@@ -689,6 +1106,37 @@ mod tests {
         );
         let key = body_of(response(Outcome::Sent, Channel::Key, false)).await;
         assert_eq!(key, json!({"status":"keyed"}));
+    }
+
+    /// 「跟手」的核心：只有画面真的动了，回执才带 `frame`。
+    ///
+    /// 坏掉的表现很轻——手机慢半拍、画面偶尔弹回原处——所以必须由单测盯着，
+    /// 而且两段都要钉：`since` 命中时带帧、未命中时**不带**（塞旧画面同样有害）。
+    #[tokio::test]
+    async fn receipt_carries_a_frame_only_when_the_screen_actually_moved() {
+        let frames = Frames::new();
+        frames.apply(report("t1", 1));
+
+        // 命中：手机手里的 seq 落后 ⇒ settle 拿到新帧。
+        let read = settle_frame(&frames, "t1", Some(0), None, Duration::ZERO, Duration::ZERO).await;
+        let frame = match read {
+            ReadResult::Frame { body, .. } => Some(body),
+            _ => None,
+        };
+        let body = receipt_body(Channel::Key, frame);
+        assert_eq!(body["status"], json!("keyed"));
+        assert_eq!(body["frame"]["seq"], json!(1));
+
+        // 未命中：`since` 已是最新 ⇒ Unchanged，回执里绝不能有 `frame`。
+        let read = settle_frame(&frames, "t1", Some(1), None, Duration::ZERO, Duration::ZERO).await;
+        assert!(matches!(read, ReadResult::Unchanged { .. }));
+        assert_eq!(receipt_body(Channel::Key, None), json!({"status":"keyed"}));
+
+        // 审批的状态字与 confirmation 由同一个函数决定，别在两条路径上各写一遍。
+        assert_eq!(
+            receipt_body(Channel::Approval, None),
+            json!({"status":"submitted","confirmation":"current-selection"})
+        );
     }
 
     #[tokio::test]

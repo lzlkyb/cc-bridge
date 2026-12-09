@@ -122,6 +122,8 @@ pub struct MobileRuntime {
     /// 键限流是 [`http::KEY_PER_MIN`]（600/min），共用时持续按键会把
     /// 256 条的表占满，之后正文一律 `Full`——而正文根本没有「上一条」在等。
     keys: Inputs,
+    /// 结构化点按独立登记，不占按键、正文或插字的回执额度。
+    mice: Inputs,
     /// 桌面前端推上来的终端屏幕帧，手机来拉。只在内存里，会话断开即失效。
     frames: Arc<Frames>,
     /// 桌面前端在 `CSI 3J` 之前抢下来的历史屏，手机往上翻。同样只在内存里。
@@ -170,6 +172,7 @@ impl MobileRuntime {
             inserts: Inputs::new(),
             session_actions: super::session_actions::Actions::default(),
             keys: Inputs::new(),
+            mice: Inputs::new(),
             frames,
             history,
         }
@@ -214,6 +217,10 @@ impl MobileRuntime {
     /// 与 `inputs()` 分开的理由见字段上的注释；两条路都由同一个 `mobile_execute` 写 PTY。
     pub fn keys(&self) -> &Inputs {
         &self.keys
+    }
+
+    pub fn mice(&self) -> &Inputs {
+        &self.mice
     }
 
     /// 终端屏幕帧：`mobile_cmds::mobile_terminal_frames_report` 写，`http` 读给手机。
@@ -378,6 +385,7 @@ impl MobileRuntime {
         self.inserts.cancel_pending();
         self.session_actions.cancel_pending();
         self.keys.cancel_pending();
+        self.mice.cancel_pending();
         self.lock_seen().clear();
         self.sessions.clear();
         self.frames.clear();
@@ -580,6 +588,33 @@ async fn firewall_state(state: &Arc<AppState>, port: u16) -> FirewallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mouse_pending_requests_are_cancelled_when_runtime_stops() {
+        let runtime = MobileRuntime::new();
+        let (id, rx) = runtime
+            .mice()
+            .enqueue(
+                "mouse:dev:op-0123456789abcdef".into(),
+                super::super::execution::Execution {
+                    session_id: "t1".into(),
+                    ssh_session_id: "ssh-t1".into(),
+                    token_hash: "hash".into(),
+                    data: "{}".into(),
+                    approval_id: None,
+                    serial: false,
+                },
+            )
+            .unwrap();
+        runtime.stop().await;
+        assert!(matches!(
+            rx.await.unwrap(),
+            super::super::approval::Outcome::Refused(_)
+        ));
+        assert!(!runtime
+            .mice()
+            .execute(&id, |_| panic!("cancelled click must not write")));
+    }
 
     #[test]
     fn lan_urls_follow_the_connection_page_pick_and_skip_virtual_ones() {

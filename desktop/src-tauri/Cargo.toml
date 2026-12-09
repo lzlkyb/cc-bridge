@@ -31,7 +31,7 @@ arboard = "3.7"
 tauri-plugin-dialog = "2"
 
 # HTTP server (MCP protocol handled via axum directly)
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["limit"] }  # E-P0-4: ConcurrencyLimitLayer
 # timeout：手机入口的请求超时层（转录要经 SFTP 读远端文件，首次还要付一次 SSH 握手）。
 tower-http = { version = "0.6", features = ["limit", "compression-gzip", "timeout"] }

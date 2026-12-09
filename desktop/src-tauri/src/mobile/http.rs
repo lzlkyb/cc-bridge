@@ -3,8 +3,8 @@
 //! 与 `mcp/http.rs` 完全分开：那个端口挂着 `/mcp` 与 `/transfer`，是给远端 AI 用的；
 //! 这里只有手机需要的几样，`/mcp*`、`/transfer` 在这个入口上不存在（方案 §16.2）。
 //!
-//! 响应一律带 `Content-Length`：不加压缩层、不返回流式。隧道库对分块 / 流式响应会挂死
-//!（实测，见方案 §17.4），审批提醒因此走短轮询。
+//! 普通响应带 `Content-Length`，不使用分块流。终端长连接单独走 WebSocket，
+//! 隧道的 Upgrade 补丁见 vendor/CC-BRIDGE-PATCHES.md。
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +24,9 @@ use super::frame::ReadResult as FrameRead;
 use super::guard::{self, Entry, GuardInput, GuardPolicy};
 use super::handoff::{self, HandoffError};
 use super::history::Page as HistoryPage;
-use super::http_write::{session_approval, session_input, session_keys, session_wheel};
+use super::http_write::{
+    session_approval, session_input, session_keys, session_mouse, session_wheel,
+};
 use super::pair::PairError;
 use super::store::{self, Authed};
 use super::{runtime, token, web};
@@ -66,8 +68,8 @@ pub(super) const WHEEL_PER_MIN: usize = 300;
 pub(super) const KEY_PER_MIN: usize = 600;
 /// 逐字符插入与整句提交分开计数，外接键盘不消耗命令额度。
 pub(super) const INSERT_PER_MIN: usize = 600;
-/// 有效写令牌的鉴权包络，覆盖插字、按键与提交；不占读取预算。
-const WRITE_AUTH_PER_MIN: usize = INSERT_PER_MIN + KEY_PER_MIN + INPUT_PER_MIN + 30;
+/// 有效写令牌的鉴权包络，覆盖插字、按键、点按与提交；不占读取预算。
+const WRITE_AUTH_PER_MIN: usize = INSERT_PER_MIN + KEY_PER_MIN * 2 + INPUT_PER_MIN + 30;
 /// 令牌长度上限（`mb_` + 64 位十六进制，留点余量）。超长直接拒，不进哈希。
 const MAX_TOKEN_LEN: usize = 128;
 
@@ -220,7 +222,15 @@ async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Resp
         fetch_site: text_header(&headers, "sec-fetch-site"),
         fetch_mode: text_header(&headers, "sec-fetch-mode"),
         fetch_dest: text_header(&headers, "sec-fetch-dest"),
-        upgrade: headers.contains_key(header::UPGRADE),
+        // Only `/api/sessions/<id>/live` may upgrade; it still passes the same Host/Origin
+        // checks. 判定本身在 `http_live::is_live_upgrade`（有单测），这里只负责取头。
+        upgrade: headers.contains_key(header::UPGRADE)
+            && !super::http_live::is_live_upgrade(
+                req.method(),
+                req.uri().path(),
+                text_header(&headers, "upgrade"),
+                text_header(&headers, "origin"),
+            ),
         forwarded_proto: text_header(&headers, "x-forwarded-proto"),
     };
     let rejected = guard::check(&input, &policy).err();
@@ -338,7 +348,8 @@ impl axum::extract::FromRequestParts<std::sync::Arc<AppState>> for DeviceAuth {
             state.mobile.note_seen(&authed.device_id, Instant::now());
             // 有效读取退还鉴权票据，改用设备预算；无效令牌和只读写入仍占来源鉴权预算。
             let path = parts.uri.path();
-            let write_channel = path.ends_with("/key") || path.ends_with("/input");
+            let write_channel =
+                path.ends_with("/key") || path.ends_with("/input") || path.ends_with("/mouse");
             if write_channel && authed.permission == store::PERMISSION_APPROVE {
                 if !limiter.allow(
                     &format!("write-auth:{}", authed.device_id),
@@ -617,7 +628,11 @@ async fn app_state(
         .await
         .map(|port| runtime::lan_urls(&state.cached_lan_ips(), port));
     let query = query.map(|Query(query)| query).unwrap_or_default();
-    let (sessions, activity) = state
+    // 第三个返回值是「快照内容变过几次」。桌面端 `replace` 只在内容真变化时递增（有单测钉住），
+    // 但手机页每轮 `/api/state` 都是整份拉取、拿到就整体替换，没有任何地方需要它——
+    // 所以**不上 wire**。下发过一次，结果没人读；留着只会诱使后来的人拿它当
+    // 「要不要重画」的判据，而那个判据在整份替换的模型下本来就不成立。
+    let (sessions, activity, _revision) = state
         .mobile
         .sessions()
         .state_view(query.activity_after, query.activity_epoch.as_deref());
@@ -639,7 +654,7 @@ struct Known {
 }
 
 #[derive(Deserialize)]
-struct Since {
+pub(super) struct Since {
     /// 手机手里那一帧的 `seq`。第一次拉不传。
     #[serde(default)]
     since: Option<u64>,
@@ -652,7 +667,7 @@ struct Since {
 /// 帧由桌面前端每 500 毫秒推到这里的内存缓存（`mobile_terminal_frames_report`），
 /// 这个接口只负责按 `since` 决定发多少：一样就一个字节不发，落后一帧发增量，落后更多发整屏。
 /// 一台手机盯着看时 2 秒一轮询，静止时每轮只有 `{"seq":N,"unchanged":true}`。
-async fn session_terminal(
+pub(super) async fn session_terminal(
     State(state): State<std::sync::Arc<AppState>>,
     device: DeviceAuth,
     Path(id): Path<String>,
@@ -1070,6 +1085,7 @@ pub fn build_router_tls(
         .route("/api/pair/info", get(pair_info))
         .route("/api/pair", post(pair))
         .route("/api/state", get(app_state))
+        .route("/api/sessions/{id}/live", get(super::http_live::upgrade))
         .route(
             "/api/connections",
             get(super::http_session_actions::connections),
@@ -1090,6 +1106,7 @@ pub fn build_router_tls(
         // 按一个键（Esc / 方向 / Tab / Ctrl-C / 回车 / 数字）。与 input 的唯一区别是正文
         // 换成白名单符号名——控制字节永远由 Rust 决定，手机端构造不出来。
         .route("/api/sessions/{id}/key", post(session_keys))
+        .route("/api/sessions/{id}/mouse", post(session_mouse))
         // 滚轮：手机把「上翻 / 下翻」的意图交给桌面，由桌面按自己的 xterm 状态决定发不发。
         .route("/api/sessions/{id}/wheel", post(session_wheel))
         .route("/api/handoff", post(handoff_issue))
@@ -1591,6 +1608,225 @@ mod wire_tests {
         );
     }
 
+    fn mouse_body() -> serde_json::Value {
+        serde_json::json!({
+            "operationId": "op-mouse-0123456789abcdef",
+            "target": {"row": 0, "column": 1, "cols": 80, "rows": 24,
+                "viewport": 7, "buffer": "normal", "revision": 0,
+                "rowToken": "0123456789abcdef"}
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mouse_http_requires_write_permission_valid_target_and_live_identity() {
+        let server = serve(Entry::Loopback).await;
+        let http = client();
+        let url = format!("{}/api/sessions/t1/mouse", server.base);
+        assert_eq!(
+            http.post(&url)
+                .json(&mouse_body())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (token, device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        {
+            let db = server.state.db.lock().await;
+            store::set_permission(&db, &device, store::PERMISSION_READ).unwrap();
+        }
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&token)
+                .json(&mouse_body())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        {
+            let db = server.state.db.lock().await;
+            store::set_permission(&db, &device, store::PERMISSION_APPROVE).unwrap();
+        }
+        for (field, value) in [
+            ("row", serde_json::json!(24)),
+            ("column", serde_json::json!(80)),
+            ("cols", serde_json::json!(0)),
+            ("rows", serde_json::json!(1001)),
+            ("buffer", serde_json::json!("history")),
+            ("rowToken", serde_json::json!("0123456789abcde\n")),
+            ("data", serde_json::json!("\u{1b}[<0;2;1M")),
+        ] {
+            let mut body = mouse_body();
+            body["target"][field] = value;
+            let response = http
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+        }
+        let mut bad_operation = mouse_body();
+        bad_operation["operationId"] = "old".into();
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&token)
+                .json(&bad_operation)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        server.state.mobile.sessions().replace(vec![]);
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&token)
+                .json(&mouse_body())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut disconnected = report("t1", "c1");
+        disconnected.connected = false;
+        server.state.mobile.sessions().replace(vec![disconnected]);
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&token)
+                .json(&mouse_body())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let mut missing_identity = report("t1", "c1");
+        missing_identity.ssh_session_id.clear();
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![missing_identity]);
+        assert_eq!(
+            http.post(&url)
+                .bearer_auth(&token)
+                .json(&mouse_body())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(server.state.mobile.mice().pending(), 0);
+        assert_eq!(server.state.mobile.keys().pending(), 0);
+        assert_eq!(server.state.mobile.inputs().pending(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mouse_http_replays_original_receipts_and_conflicts_on_changed_targets() {
+        use crate::mobile::execution::Execution;
+        let server = serve(Entry::Loopback).await;
+        let (token, device) = paired(&server).await;
+        server
+            .state
+            .mobile
+            .sessions()
+            .replace(vec![report("t1", "c1")]);
+        let mut body = mouse_body();
+        let target: crate::mobile::mouse::MouseTarget =
+            serde_json::from_value(body["target"].clone()).unwrap();
+        let data = serde_json::to_string(&target).unwrap();
+        let waits = server.state.mobile.mice();
+        let (id, rx) = waits
+            .enqueue(
+                format!("mouse:{device}:{}", body["operationId"].as_str().unwrap()),
+                Execution {
+                    session_id: "t1".into(),
+                    ssh_session_id: "ssh-t1".into(),
+                    token_hash: token::hash(&token),
+                    data,
+                    approval_id: None,
+                    serial: false,
+                },
+            )
+            .unwrap();
+        assert!(waits.execute(&id, |_| Ok(())));
+        assert_eq!(rx.await.unwrap(), approval::Outcome::Sent);
+        // 即使没有可验证的当前帧，旧 operationId 也必须回放原回执，不重新执行或按 seq 拒绝。
+        body["since"] = serde_json::json!(999);
+        body["epoch"] = "old-frame".into();
+        let http = client();
+        let url = format!("{}/api/sessions/t1/mouse", server.base);
+        let response = http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({"status": "clicked"})
+        );
+        body["target"]["column"] = serde_json::json!(2);
+        let response = http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"],
+            "operation-conflict"
+        );
+        assert_eq!(waits.pending(), 0);
+        assert!(!waits.execute(&id, |_| panic!("replay must never write")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mouse_http_rate_limit_is_separate_from_keys_and_reading() {
+        let server = serve(Entry::Loopback).await;
+        let (token, device) = paired(&server).await;
+        let limiter = server.state.mobile.limiter();
+        assert_eq!(KEY_PER_MIN, 600);
+        for _ in 0..KEY_PER_MIN {
+            assert!(limiter.allow(
+                &format!("mouse:{device}"),
+                KEY_PER_MIN,
+                Duration::from_secs(60)
+            ));
+        }
+        let response = client()
+            .post(format!("{}/api/sessions/t1/mouse", server.base))
+            .bearer_auth(&token)
+            .json(&mouse_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limiter.allow(
+            &format!("key:{device}"),
+            KEY_PER_MIN,
+            Duration::from_secs(60)
+        ));
+        assert!(limiter.allow(&api_key(&device), API_PER_MIN, Duration::from_secs(60)));
+        assert_eq!(server.state.mobile.mice().pending(), 0);
+    }
+
     /// 键的登记表被打满时，正文仍然发得出去。
     ///
     /// 这条钉的是 BUG 的核心：键限流 120/min、回执留 600s，共用一张表时连按两分钟就把
@@ -2000,7 +2236,7 @@ mod wire_tests {
     async fn esc_reaches_the_desk_while_the_agent_is_working() {
         let server = serve(Entry::Loopback).await;
         let (token, _device) = paired(&server).await;
-        server.state.mobile.sessions().replace(vec![SessionReport {
+        let _ = server.state.mobile.sessions().replace(vec![SessionReport {
             agent: Some(AgentReport {
                 state: "working".into(),
                 kind: None,
@@ -2107,7 +2343,7 @@ mod wire_tests {
             .expect("navigate");
         assert_eq!(res.status(), StatusCode::OK);
 
-        // 首期没有 WebSocket：带 Upgrade 的一律拒。
+        // 只有 `/api/sessions/<id>/live` 允许 Upgrade；其它路径一律拒。
         let res = client
             .get(format!("{}/pair", server.base))
             .header("connection", "Upgrade")
@@ -2116,6 +2352,41 @@ mod wire_tests {
             .await
             .expect("upgrade");
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "upgrade-unsupported");
+
+        // 豁免真的接在守卫上（不是只有 `is_live_upgrade` 的单测绿）。这里不完成握手——
+        // 没有 `Sec-WebSocket-Key`，提取器会给 400——只要求它**没被守卫 403**。
+        // 这一条坏掉时手机页会静默退回 HTTP 轮询：功能还在，只是慢半拍，没人会报。
+        let res = client
+            .get(format!("{}/api/sessions/t1/live", server.base))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("origin", server.base.trim_end_matches('/'))
+            .send()
+            .await
+            .expect("live upgrade");
+        assert_ne!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "守卫不能拦 /api/sessions/<id>/live 的握手"
+        );
+
+        // 同一个端点，不带 Origin：不是浏览器发起的，仍要 fail-closed。
+        let res = client
+            .get(format!("{}/api/sessions/t1/live", server.base))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .send()
+            .await
+            .expect("live without origin");
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "没有 Origin 的握手不能借 /live 的豁免"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2640,7 +2911,7 @@ mod wire_tests {
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
 
-        server.state.mobile.sessions().replace(vec![
+        let _ = server.state.mobile.sessions().replace(vec![
             SessionReport {
                 agent: Some(AgentReport {
                     state: "blocked".into(),
@@ -2663,6 +2934,10 @@ mod wire_tests {
         let res = get("/api/state").await.expect("state");
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = res.json().await.expect("json");
+        assert!(
+            body.get("sessionRevision").is_none(),
+            "会话快照版本号不上 wire：手机整份替换，没人读它。{body}"
+        );
         let sessions = body["sessions"].as_array().expect("sessions");
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0]["label"], "标签 t1");
@@ -2843,7 +3118,7 @@ mod wire_tests {
         assert_eq!(baseline["activity"]["events"], serde_json::json!([]));
         let mut done = original.clone();
         done.agent = Some(make_agent("idle"));
-        server.state.mobile.sessions().replace(vec![done]);
+        let _ = server.state.mobile.sessions().replace(vec![done]);
         let delta: serde_json::Value = get(Some(0), Some(epoch))
             .await
             .unwrap()
@@ -2910,7 +3185,7 @@ mod wire_tests {
         assert_eq!(read_only["activity"]["events"].as_array().unwrap().len(), 1);
         server.state.mobile.sessions().clear();
         original.agent = Some(make_agent("blocked"));
-        server.state.mobile.sessions().replace(vec![original]);
+        let _ = server.state.mobile.sessions().replace(vec![original]);
         let cleared: serde_json::Value = get(Some(1), Some(epoch))
             .await
             .unwrap()
@@ -3147,7 +3422,7 @@ mod wire_tests {
         assert_eq!(body["error"], "not-waiting");
 
         // 只在等「回答问题 / 重新登录」：手机不能代按。
-        server.state.mobile.sessions().replace(vec![SessionReport {
+        let _ = server.state.mobile.sessions().replace(vec![SessionReport {
             agent: Some(AgentReport {
                 state: "blocked".into(),
                 kind: Some("question".into()),

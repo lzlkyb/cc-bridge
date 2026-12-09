@@ -14,6 +14,7 @@
 //! 同时开两个 Claude Code 时不能证明归属，手机必须将其标为项目参考记录。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,7 @@ pub(super) fn clip(text: &str, max: usize) -> (String, bool) {
 #[derive(Default)]
 pub struct Sessions {
     snapshot: StdMutex<Vec<SessionReport>>,
+    snapshot_revision: AtomicU64,
     activity: StdMutex<super::activity::Activity>,
     cache: StdMutex<TranscriptCache>,
     frames: Arc<super::frame::Frames>,
@@ -347,7 +349,13 @@ impl Sessions {
     }
 
     /// 整份替换前端上报的会话。重复的身份只留第一条。
-    pub fn replace(&self, reports: Vec<SessionReport>) {
+    ///
+    /// 内容与上一份完全相同时返回 `None` 且**什么都不动**。前端已经做了「一个字没变就不发」，
+    /// 但那条只在它自己那一侧成立：组件重挂、需求抖动、同一份快照被重放，都会让同样的内容
+    /// 再进来一次。那时再 bump 版本号，「快照变了才递增」就成了假话——`sessionRevision`
+    /// 退化成「每收到一次上报就 +1」，将来谁拿它判断「要不要重画」都永远失效不了；
+    /// 顺带每来一次还白打一条 info 日志（10 秒一次心跳的旧实现正是这么做的）。
+    pub fn replace(&self, reports: Vec<SessionReport>) -> Option<u64> {
         let mut seen = HashSet::new();
         let sessions: Vec<SessionReport> = reports
             .into_iter()
@@ -355,12 +363,22 @@ impl Sessions {
             .filter(|report| seen.insert(report.id.clone()))
             .take(MAX_SESSIONS)
             .collect();
-        let live: HashSet<String> = sessions.iter().map(|report| report.id.clone()).collect();
         let mut snapshot = self.lock_snapshot();
+        if *snapshot == sessions {
+            // 仍然走一遍 observe：它只在「第一次」置位 initialized，内容相同时一个事件都不产。
+            // 跳过它则「首次上报就是空列表」这条路径永远不初始化，下一次真变化会把
+            // 「空 → 有」整批当成新事件补记。
+            self.activity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .observe(&snapshot, &sessions, super::store::now_ms());
+            return None;
+        }
         self.activity
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .observe(&snapshot, &sessions, super::store::now_ms());
+        let live: HashSet<String> = sessions.iter().map(|report| report.id.clone()).collect();
         for old in snapshot.iter() {
             if !sessions.iter().any(|new| {
                 new.id == old.id && new.connected && new.ssh_session_id == old.ssh_session_id
@@ -370,14 +388,18 @@ impl Sessions {
             }
         }
         *snapshot = sessions;
+        // Bump while holding the snapshot lock so `/api/state` returns a coherent revision.
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         // 已经不存在的会话不该留着上次的结论（`reasons` 否则会随标签来来去去无界增长）。
         self.lock_cache().reasons.retain(|id, _| live.contains(id));
+        Some(revision)
     }
 
     /// 桌面前端没了（窗口销毁）：它报的会话跟着作废，免得手机看到一列已经不存在的终端。
     pub fn clear(&self) {
         let mut snapshot = self.lock_snapshot();
         snapshot.clear();
+        self.snapshot_revision.fetch_add(1, Ordering::Relaxed);
         *self.activity.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         self.frames.clear();
         self.history.clear();
@@ -420,13 +442,14 @@ impl Sessions {
         &self,
         after: Option<u64>,
         epoch: Option<&str>,
-    ) -> (Vec<SessionView>, super::activity::Page) {
+    ) -> (Vec<SessionView>, super::activity::Page, u64) {
         // Keep the snapshot and its journal cursor from the same report, using replace's lock order.
         let snapshot = self.lock_snapshot();
         let activity = self.activity.lock().unwrap_or_else(|p| p.into_inner());
         (
             snapshot.iter().map(SessionReport::view).collect(),
             activity.page(after, epoch),
+            self.snapshot_revision.load(Ordering::Relaxed),
         )
     }
 
@@ -678,7 +701,7 @@ mod tests {
         let frames = Arc::new(super::super::frame::Frames::new());
         let history = Arc::new(super::super::history::History::new());
         let sessions = Sessions::with_screens(Arc::clone(&frames), Arc::clone(&history));
-        sessions.replace(vec![report("t1", "conn-1")]);
+        let _ = sessions.replace(vec![report("t1", "conn-1")]);
         frames.apply(
             serde_json::from_value(serde_json::json!({
                 "id": "t1",
@@ -704,7 +727,7 @@ mod tests {
 
         let mut disconnected = report("t1", "conn-1");
         disconnected.connected = false;
-        sessions.replace(vec![disconnected]);
+        let _ = sessions.replace(vec![disconnected]);
         assert_eq!(
             frames.read("t1", None),
             super::super::frame::ReadResult::NotFound
@@ -717,7 +740,7 @@ mod tests {
 
         let mut reconnected = report("t1", "conn-1");
         reconnected.ssh_session_id = "ssh-new".into();
-        sessions.replace(vec![reconnected]);
+        let _ = sessions.replace(vec![reconnected]);
         assert_eq!(sessions.with_identity("t1", "ssh-t1", || true), None);
         assert_eq!(sessions.with_identity("t1", "ssh-new", || true), Some(true));
     }
@@ -899,8 +922,28 @@ mod tests {
         let many: Vec<SessionReport> = (0..MAX_SESSIONS + 5)
             .map(|i| report(&format!("t{i}"), "c1"))
             .collect();
-        sessions.replace(many);
+        let _ = sessions.replace(many);
         assert_eq!(sessions.views().len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn session_snapshot_revision_advances_only_when_content_changes() {
+        let sessions = Sessions::default();
+        let first = sessions
+            .replace(vec![report("t1", "c1")])
+            .expect("第一份一定是变化");
+        assert_eq!(sessions.state_view(None, None).2, first);
+        // 🔴 同一份内容再来一次：版本号不动、快照不动、返回值是 None。
+        // 旧实现无条件 +1，`sessionRevision` 于是退化成「每收到一次上报就 +1」的假计数，
+        // 谁拿它判断「要不要重画」都永远失效不了。
+        assert_eq!(sessions.replace(vec![report("t1", "c1")]), None);
+        assert_eq!(sessions.state_view(None, None).2, first);
+        let mut changed = report("t1", "c1");
+        changed.label = "改过的名字".into();
+        let second = sessions.replace(vec![changed]).expect("内容变了要递增");
+        assert!(second > first);
+        sessions.clear();
+        assert!(sessions.state_view(None, None).2 > second);
     }
 
     #[test]
@@ -928,7 +971,7 @@ mod tests {
             agent: Some(agent("clear")),
             ..report("cleared", "c1")
         };
-        sessions.replace(vec![
+        let _ = sessions.replace(vec![
             report("t0", "c1"),
             again,
             orphan,
@@ -960,7 +1003,7 @@ mod tests {
         let sessions = Sessions::default();
         let mut titled = report("t1", "secret-connection-id");
         titled.title = Some("✳ 重构导出模块".into());
-        sessions.replace(vec![titled]);
+        let _ = sessions.replace(vec![titled]);
         let json = serde_json::to_value(sessions.views()).unwrap();
         assert_eq!(
             json,
@@ -1281,7 +1324,7 @@ mod tests {
     fn replaced_away_sessions_lose_their_last_reason() {
         let sessions = Sessions::default();
         assert!(sessions.note_unavailable("gone", Unavailable::NotFound));
-        sessions.replace(vec![report("kept", "c1")]);
+        let _ = sessions.replace(vec![report("kept", "c1")]);
         assert!(
             sessions.note_unavailable("gone", Unavailable::NotFound),
             "会话已经不在了，再出现时要重新记一条"

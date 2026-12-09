@@ -1119,6 +1119,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_status,
             // 界面异常上报：release 没有 devtools，前端报错只能靠这条通道进日志。
             commands::report_ui_error,
+            // 前端诊断（info 级）：手机滑动这类「只有跑起来才知道」的链路取证。
+            commands::report_ui_diag,
             // 前端主动推桌面通知（终端 OSC 7501 的 blocked）。受 notify_task_complete 开关控制。
             commands::notify_desktop,
             commands::get_storage_overview,
@@ -1149,6 +1151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mobile_approval_result,
             commands::mobile_input_result,
             commands::mobile_key_result,
+            commands::mobile_mouse_result,
             commands::mobile_terminal_frames_report,
             commands::mobile_terminal_history_report,
             commands::get_audit_export,

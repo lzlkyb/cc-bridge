@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::mouse::MouseTarget;
+
 /// 超过这么久没更新就当会话没了（标签关掉、桌面端重启）。手机再拉会得到「会话已不在」。
 pub const STALE_AFTER: Duration = Duration::from_secs(300);
 /// 最多留这么多个会话的帧。正常用不到这么多标签，只是给意外情况一个上限。
@@ -60,6 +62,13 @@ pub struct FrameUpdateIn {
     pub default_bg: String,
     #[serde(default)]
     pub cursor: Value,
+    /// 每次实际报帧都携带当前能力；缺失或 null 必须关闭点按，不能沿用旧能力。
+    #[serde(default)]
+    pub mouse: Value,
+    #[serde(default)]
+    pub grid: BTreeMap<u16, Value>,
+    #[serde(default)]
+    pub row_tokens: BTreeMap<u16, Value>,
 }
 
 struct Screen {
@@ -77,6 +86,9 @@ struct Screen {
     default_fg: String,
     default_bg: String,
     cursor: Value,
+    mouse: Value,
+    grid: BTreeMap<u16, Value>,
+    row_tokens: BTreeMap<u16, Value>,
     updated: Instant,
 }
 
@@ -112,6 +124,11 @@ impl Frames {
     /// 没有整屏基线时拒绝局部增量，让生产者重新采整屏，不能把缺行的屏冒充完整屏。
     pub fn apply_checked(&self, report: FrameReport) -> Option<bool> {
         let FrameReport { id, update, .. } = report;
+        let mouse = if update.mouse.is_null() {
+            json!({"supported": false})
+        } else {
+            update.mouse
+        };
         let mut guard = self.lock();
         // 顺手清掉过期的：标签都关了还留着人家屏幕内容，既没用也不该留。
         guard.retain(|_, screen| screen.updated.elapsed() < STALE_AFTER);
@@ -148,10 +165,15 @@ impl Frames {
                 if whole {
                     // 整屏替换：不能只合并 `changed` 里的行——尺寸变小后旧行会留在屏上。
                     screen.lines.clear();
+                    screen.grid.clear();
+                    screen.row_tokens.clear();
                 }
                 for (y, spans) in update.lines {
                     screen.lines.insert(y, spans);
                 }
+                screen.grid.extend(update.grid);
+                screen.row_tokens.extend(update.row_tokens);
+                screen.mouse = mouse;
                 screen.seq = screen.seq.wrapping_add(1);
                 screen.cols = if update.cols == 0 {
                     screen.cols
@@ -197,6 +219,9 @@ impl Frames {
                         default_fg: update.default_fg,
                         default_bg: update.default_bg,
                         cursor: update.cursor,
+                        mouse,
+                        grid: update.grid,
+                        row_tokens: update.row_tokens,
                         updated: Instant::now(),
                     },
                 );
@@ -236,6 +261,12 @@ impl Frames {
             .filter(|(y, _)| !delta || screen.changed.contains(y))
             .map(|(y, spans)| (*y, spans.clone()))
             .collect();
+        let selected_rows = |map: &BTreeMap<u16, Value>| -> BTreeMap<u16, Value> {
+            map.iter()
+                .filter(|(y, _)| !delta || screen.changed.contains(y))
+                .map(|(y, value)| (*y, value.clone()))
+                .collect()
+        };
         ReadResult::Frame {
             seq: screen.seq,
             body: json!({
@@ -249,8 +280,36 @@ impl Frames {
                 "defaultFg": screen.default_fg,
                 "defaultBg": screen.default_bg,
                 "cursor": screen.cursor,
+                "mouse": screen.mouse,
+                "grid": selected_rows(&screen.grid),
+                "rowTokens": selected_rows(&screen.row_tokens),
             }),
         }
+    }
+
+    /// 写入前以最新可信帧核对单元格身份；帧序号不作为操作重放的判据。
+    pub fn validate_mouse(&self, id: &str, target: &MouseTarget) -> bool {
+        if !target.is_valid() {
+            return false;
+        }
+        let guard = self.lock();
+        let Some(screen) = guard.get(id) else {
+            return false;
+        };
+        let mouse = &screen.mouse;
+        screen.updated.elapsed() < STALE_AFTER
+            && screen.cols == target.cols
+            && screen.rows == target.rows
+            && mouse["supported"] == true
+            && mouse["encoding"] == "sgr"
+            && mouse["tracking"]
+                .as_str()
+                .is_some_and(|mode| matches!(mode, "vt200" | "drag" | "any"))
+            && mouse["revision"].as_u64() == Some(u64::from(target.revision))
+            && mouse["viewport"].as_u64() == Some(u64::from(target.viewport))
+            && mouse["buffer"].as_str() == Some(target.buffer.as_str())
+            && screen.row_tokens.get(&target.row).and_then(Value::as_str)
+                == Some(target.row_token.as_str())
     }
 
     /// 丢掉一个标签的帧（标签关掉时叫一下，不用等它自己过期）。
@@ -314,6 +373,145 @@ mod tests {
             ssh_session_id: None,
             update: parsed,
         }
+    }
+
+    fn mouse_report(full: bool) -> FrameReport {
+        let mut report = report("t1", &[0, 1], 2, json!({"0": [], "1": []}), full);
+        report.update.mouse = json!({
+            "supported": true, "encoding": "sgr", "tracking": "vt200",
+            "revision": 0, "viewport": 7, "buffer": "normal"
+        });
+        report.update.grid = serde_json::from_value(json!({"0": [1, 1], "1": [2]})).unwrap();
+        report.update.row_tokens = serde_json::from_value(json!({
+            "0": "0123456789abcdef", "1": "fedcba9876543210"
+        }))
+        .unwrap();
+        report
+    }
+
+    fn mouse_target() -> MouseTarget {
+        MouseTarget {
+            row: 0,
+            column: 1,
+            cols: 10,
+            rows: 2,
+            viewport: 7,
+            buffer: "normal".into(),
+            revision: 0,
+            row_token: "0123456789abcdef".into(),
+        }
+    }
+
+    #[test]
+    fn mouse_frame_merges_grid_and_tokens_and_clears_them_on_full_frames() {
+        let frames = Frames::new();
+        frames.apply(mouse_report(true));
+        let mut delta = mouse_report(false);
+        delta.update.changed = vec![1];
+        delta.update.lines.remove(&0);
+        delta.update.grid = serde_json::from_value(json!({"1": [1, 2]})).unwrap();
+        delta.update.row_tokens = serde_json::from_value(json!({"1": "aaaaaaaaaaaaaaaa"})).unwrap();
+        frames.apply(delta);
+        let ReadResult::Frame { body, .. } = frames.read("t1", Some(1)) else {
+            panic!()
+        };
+        assert_eq!(body["grid"], json!({"1": [1, 2]}));
+        assert_eq!(body["rowTokens"], json!({"1": "aaaaaaaaaaaaaaaa"}));
+        let ReadResult::Frame { body, .. } = frames.read("t1", None) else {
+            panic!()
+        };
+        assert_eq!(body["grid"], json!({"0": [1, 1], "1": [1, 2]}));
+        assert_eq!(body["rowTokens"]["0"], "0123456789abcdef");
+        assert!(frames.validate_mouse("t1", &mouse_target()));
+
+        let mut full = report("t1", &[0], 1, json!({"0": []}), true);
+        full.update.mouse = json!({"supported": false});
+        frames.apply(full);
+        let ReadResult::Frame { body, .. } = frames.read("t1", None) else {
+            panic!()
+        };
+        assert_eq!(body["grid"], json!({}));
+        assert_eq!(body["rowTokens"], json!({}));
+        assert!(!frames.validate_mouse("t1", &mouse_target()));
+    }
+
+    #[test]
+    fn mouse_capability_only_frames_keep_rows_and_replace_capability() {
+        let frames = Frames::new();
+        frames.apply(mouse_report(true));
+        let mut delta = report("t1", &[], 2, json!({}), false);
+        delta.update.mouse = json!({"supported": false});
+        frames.apply(delta);
+        let ReadResult::Frame { seq, body } = frames.read("t1", Some(1)) else {
+            panic!()
+        };
+        assert_eq!(seq, 2);
+        assert_eq!(body["changed"], json!([]));
+        assert_eq!(body["mouse"], json!({"supported": false}));
+        assert!(!frames.validate_mouse("t1", &mouse_target()));
+        let ReadResult::Frame { body, .. } = frames.read("t1", None) else {
+            panic!()
+        };
+        assert_eq!(body["grid"]["0"], json!([1, 1]));
+        assert_eq!(body["rowTokens"]["0"], "0123456789abcdef");
+        assert_eq!(body["lines"].as_object().unwrap().len(), 2);
+
+        let mut enabled = report("t1", &[], 2, json!({}), false);
+        enabled.update.mouse = mouse_report(false).update.mouse;
+        frames.apply(enabled);
+        assert!(frames.validate_mouse("t1", &mouse_target()));
+        // 旧桌面报送不含 mouse，与显式 null 一样禁用，不残留上一帧的能力。
+        frames.apply(report("t1", &[], 2, json!({}), false));
+        assert!(!frames.validate_mouse("t1", &mouse_target()));
+        let ReadResult::Frame { body, .. } = frames.read("t1", None) else {
+            panic!()
+        };
+        assert_eq!(body["mouse"], json!({"supported": false}));
+    }
+
+    #[test]
+    fn mouse_validation_rejects_old_identity_and_unsupported_protocols() {
+        let frames = Frames::new();
+        let target = mouse_target();
+        assert!(!frames.validate_mouse("t1", &target));
+        frames.apply(mouse_report(true));
+        assert!(frames.validate_mouse("t1", &target));
+        for (field, value) in [
+            ("viewport", json!(8)),
+            ("revision", json!(1)),
+            ("buffer", json!("alternate")),
+            ("cols", json!(11)),
+            ("rows", json!(3)),
+            ("rowToken", json!("aaaaaaaaaaaaaaaa")),
+            ("row", json!(1)),
+            ("column", json!(10)),
+        ] {
+            let mut stale = serde_json::to_value(&target).unwrap();
+            stale[field] = value;
+            let stale = serde_json::from_value(stale).unwrap();
+            assert!(!frames.validate_mouse("t1", &stale), "{field}");
+        }
+        for (field, value) in [
+            ("supported", json!(false)),
+            ("supported", json!("true")),
+            ("encoding", json!("utf8")),
+            ("encoding", json!("sgr-pixels")),
+            ("tracking", json!("none")),
+            ("tracking", json!("x10")),
+            ("tracking", json!("unknown")),
+            ("tracking", json!(null)),
+            ("tracking", json!("")),
+            ("viewport", json!(null)),
+            ("revision", json!(4294967296u64)),
+        ] {
+            let mut changed = mouse_report(false);
+            changed.update.mouse[field] = value;
+            frames.apply(changed);
+            assert!(!frames.validate_mouse("t1", &target), "{field}");
+        }
+        frames.apply(mouse_report(false));
+        frames.lock().get_mut("t1").unwrap().updated = Instant::now() - STALE_AFTER;
+        assert!(!frames.validate_mouse("t1", &target));
     }
 
     #[test]

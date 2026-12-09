@@ -87,6 +87,10 @@ pub fn notification_worker_live() -> Cow<'static, str> {
 
 /// 页面的内容安全策略。脚本是内联的，所以 `script-src` 只能放开 `'unsafe-inline'`；
 /// 其余一律收紧：不连别的源、不许被套进 iframe、不提交到别处。
+///
+/// `connect-src` 只写 `'self'`：同源 WebSocket 在 CSP3 下由 `'self'` 覆盖（Chrome/Safari
+/// 都按 origin 匹配 ws/wss），不需要 `ws:` 这种**协议白名单**——那个写法等于允许连任意
+/// 主机，而这个页面手里握着设备令牌，一旦被注入就等于把转录内容递出去。
 pub const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; worker-src 'self'; style-src 'unsafe-inline'; \
      connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; \
      frame-ancestors 'none'";
@@ -94,6 +98,21 @@ pub const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; worker-sr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CSP 不能出现「协议白名单」这种宽泛来源。
+    ///
+    /// `connect-src ws: wss:` 曾经出现在这里：它允许连**任意主机**，而这个页面握着设备令牌，
+    /// 一旦有注入，转录内容就能被推到外面。同源 WebSocket 用 `'self'` 就够。
+    #[test]
+    fn csp_does_not_allow_reaching_arbitrary_hosts() {
+        assert!(
+            CSP.contains("connect-src 'self'"),
+            "连接源必须收敛到同源：{CSP}"
+        );
+        for broad in ["ws:", "wss:", "*"] {
+            assert!(!CSP.contains(broad), "CSP 不能出现宽泛来源 {broad}：{CSP}");
+        }
+    }
 
     #[test]
     fn inlined_assets_cannot_close_their_own_tag() {

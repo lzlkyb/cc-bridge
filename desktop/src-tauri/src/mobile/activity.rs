@@ -325,7 +325,7 @@ mod tests {
         assert!(!json.contains("approval-1"));
         sessions.clear();
         sessions.replace(vec![blocked]);
-        let (reports, fresh) = sessions.state_view(Some(page.cursor), Some(&page.epoch));
+        let (reports, fresh, _) = sessions.state_view(Some(page.cursor), Some(&page.epoch));
         assert_eq!(reports.len(), 1);
         assert_ne!(fresh.epoch, page.epoch);
         assert_eq!(fresh.cursor, 0);
@@ -346,7 +346,7 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        let (reports, page) = sessions.state_view(Some(0), Some(&epoch));
+        let (reports, page, _) = sessions.state_view(Some(0), Some(&epoch));
         assert_eq!(reports.len(), 1);
         assert_eq!(page.cursor, 1);
         assert_eq!(page.events.len(), 1);

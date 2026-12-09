@@ -66,15 +66,22 @@ pub fn mobile_sessions_report(state: State<'_, Arc<AppState>>, sessions: Vec<Ses
     if !demand.enabled || !demand.sessions {
         return;
     }
-    // 前端只在状态变化时发（300 ms 节流），所以这条频率很低。手机上看不到会话时，
-    // 先看这里有没有「0 个」——有 0 就是前端没在用这个页面（或没开终端），不是手机侧的事。
+    // 只记录计数与版本，不记录标签、目录或状态正文；这能定位「图标有动、手机却未知」
+    // 是桌面是否带状态、Rust 是否接收到了，以及手机请求看到的是哪版快照。
     let with_cwd = sessions.iter().filter(|s| s.cwd.is_some()).count();
-    log::info!(
-        "[mobile] 前端上报 {} 个会话，其中 {} 个有工作目录",
-        sessions.len(),
-        with_cwd
-    );
-    state.mobile.sessions().replace(sessions);
+    let with_agent = sessions.iter().filter(|s| s.agent.is_some()).count();
+    let working = sessions
+        .iter()
+        .filter(|s| s.agent.as_ref().is_some_and(|a| a.state == "working"))
+        .count();
+    let count = sessions.len();
+    // 内容没变时 `replace` 返回 None 且不动快照：这时候再打一条 info 只是噪音，
+    // 还会让人误以为收到了一份新快照（版本号根本没动）。
+    if let Some(revision) = state.mobile.sessions().replace(sessions) {
+        log::info!(
+            "[mobile] 会话快照 r{revision}：{count} 个会话，{with_cwd} 个有工作目录，{with_agent} 个含程序状态（{working} 个处理中）"
+        );
+    }
 }
 
 /// 桌面前端把「终端当前一屏」推上来（`hooks/useMobileTerminalFrame.ts`，每 500 ms 采样，
@@ -285,6 +292,27 @@ pub fn mobile_key_result(
     );
     if !delivered {
         log::info!("[mobile] 按键回话来晚了，登记已不在：{request_id}");
+    }
+    delivered
+}
+
+/// 点按失败回话只允许拒绝；成功回执只能由 mobile_execute 在写入后产生。
+#[tauri::command]
+pub fn mobile_mouse_result(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+    ok: bool,
+    message: Option<String>,
+) -> bool {
+    if ok {
+        return false;
+    }
+    let delivered = state.mobile.mice().refuse(
+        &request_id,
+        message.unwrap_or_else(|| "电脑端没能完成这次点按".to_string()),
+    );
+    if !delivered {
+        log::info!("[mobile] 点按回话来晚了，登记已不在：{request_id}");
     }
     delivered
 }
@@ -547,7 +575,7 @@ mod demand_tests {
             {"id":"t1","sshSessionId":"ssh-t1","connectionId":"c1","label":"one","server":"host","connected":true},
             {"id":"t2","sshSessionId":"ssh-t2","connectionId":"c1","label":"two","server":"host","connected":true}
         ])).unwrap();
-        state.mobile.sessions().replace(sessions);
+        let _ = state.mobile.sessions().replace(sessions);
         assert!(!report_terminal_frames(&state, vec![frame("t1")], None).active);
         assert_eq!(state.mobile.frames().count(), 0);
         state.mobile.demand().set_enabled(true);

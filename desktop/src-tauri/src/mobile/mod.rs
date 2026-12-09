@@ -8,7 +8,8 @@
 //!   没有桌面批准弹窗，靠「新设备配对通知 + 设备列表 + 撤销」兜底（§16.3）。
 //! - **不碰终端**：不碰 `OutputFlow`、不碰 xterm。会话状态由桌面前端上报，
 //!   审批时由前端核对实时状态后走现有的 `ssh_input`。
-//! - **响应只带 `Content-Length`**：隧道库对分块 / 流式响应会挂死（§17.4）。
+//! - **普通响应只带 `Content-Length`**：长连接使用单独的 WebSocket Upgrade 通道；
+//!   隧道代理对 Upgrade 的逐跳头有本地补丁，普通流式响应仍不使用。
 //!
 //! 模块划分：`guard`（谁来、能不能进）→ `http`（路由与处理器）→ `pair` / `store` / `handoff`
 //! （配对码、设备与令牌、局域网交接票）；`engine` + `tunnel` 管外网入口（起隧道、盯着它活没活）；
@@ -26,9 +27,11 @@ pub mod handoff;
 pub mod history;
 pub mod http;
 pub(super) mod http_files;
+mod http_live;
 pub mod http_session_actions;
 mod http_write;
 pub mod input;
+pub mod mouse;
 pub mod pair;
 pub mod ratelimit;
 pub mod runtime;
@@ -73,6 +76,8 @@ pub const EVENT_WHEEL: &str = "mobile:wheel-request";
 ///
 /// 桌面端必须用 `mobile_key_result` 回话，超 [`approval::ACK_TIMEOUT`] 按「电脑端没有响应」处理。
 pub const EVENT_KEY: &str = "mobile:key-request";
+/// 载荷：{ requestId, sessionId, label, target: MouseTarget }；桌面核对实时目标后调用 mobile_execute。
+pub const EVENT_MOUSE: &str = "mobile:mouse-request";
 pub const EVENT_SESSION_ACTION: &str = "mobile:session-action-request";
 
 /// 桌面端事件句柄。启动时由 main.rs 注入，与审计那份（`audit::set_emit_handle`）
@@ -122,6 +127,11 @@ pub(crate) fn emit_wheel(payload: serde_json::Value) {
 /// 载荷里只有符号名，不含字节——日志里出现一个 `key: "up"` 不会泄露任何东西。
 pub(crate) fn emit_key(payload: serde_json::Value) {
     emit(EVENT_KEY, payload, "手机按键");
+}
+
+/// 目标与行 token 只走内存事件，不记录在日志或审计中。
+pub(crate) fn emit_mouse(payload: serde_json::Value) {
+    emit(EVENT_MOUSE, payload, "手机点按");
 }
 
 pub(crate) fn emit_session_action(payload: serde_json::Value) {

@@ -122,6 +122,27 @@ pub async fn report_ui_error(source: String, message: String, detail: Option<Str
     }
 }
 
+/// 前端**诊断**上报（不是异常）。走 info 级，与 `report_ui_error` 分开：
+///
+/// - `report_ui_error` 是 error 级 + 去重 + 严格限流，用于白屏取证；拿它记「滚轮没转发」
+///   这种正常事件会把异常日志淹掉，而且那条通道的去重会让连续同类事件只留一条。
+/// - 这条只服务于「跑起来才能知道」的场景。首个用户是手机滑动不丝滑（2026-12-08）：
+///   后端 `wheel_probe` 能看到「请求到了、settle 超时、回了未变化」，但看不到
+///   **桌面端到底有没有把这一滚转发出去**。不补这一段，「未变化」到底属于
+///   「终端不接滚轮」还是「补采太慢」永远只能猜。
+///
+/// 安全：只接收固定短标签，不做格式化自由文本；长度硬截断；调用方负责聚合，
+/// 不在这里做限流（高频事件必须先在调用侧合并成窗口）。
+#[tauri::command]
+pub async fn report_ui_diag(tag: String, message: String) {
+    let tag = sanitize(&tag);
+    let message = sanitize(&message);
+    if tag.is_empty() || message.is_empty() {
+        return;
+    }
+    log::info!("[ui-diag:{tag}] {message}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
