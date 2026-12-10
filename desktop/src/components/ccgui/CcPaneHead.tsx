@@ -3,6 +3,7 @@ import { PERMISSION_MODE_RISK, type CcPermissionMode, type CcSession } from "../
 import type { CcView } from "../../lib/ccReducer";
 import { SessionBar } from "./SessionBar";
 import { SessionNotices } from "./SessionNotices";
+import type { TranscriptNavigation } from "../../hooks/useMessageWindow";
 
 /**
  * 一个 pane 的顶段：会话条（目标 / 目录 / 模型 / 权限 / 用量 / 历史）+
@@ -27,7 +28,7 @@ export function CcPaneHead({
   newSessionHint,
   conflict,
   onOpenHistory, onOpenStored, bridgeSessionId,
-  onJumpTo,
+  navigation,
   onDismissError,
   onDismissStderr,
   onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus, unavailable, probing, onRetry, onSettings,
@@ -61,7 +62,7 @@ export function CcPaneHead({
   onOpenHistory: (row: CcHistoryRow) => void;
   onOpenStored?: (rowId: number) => void;
   bridgeSessionId?: number | null;
-  onJumpTo: (messageId: string) => void;
+  navigation: TranscriptNavigation;
   onDismissError: (index: number) => void;
   /** 关 stderr 红条（与 `onDismissError` 分开，见 `SessionNotices`）。 */
   onDismissStderr: () => void;
@@ -89,7 +90,7 @@ export function CcPaneHead({
         onNewSession={onNewSession}
         newSessionHint={newSessionHint}
         onOpenHistory={onOpenHistory} onOpenStored={onOpenStored} bridgeSessionId={bridgeSessionId}
-        onJumpTo={onJumpTo}
+        navigation={navigation}
       />
       {/* 🔴 打开历史后必须把**目标**一起切过去（见 pane 里的 `onOpenHistory`）：
           只灌消息不改 cwd，下一句会被 `cc_start` 判成「换了目录」→ 清 resume id

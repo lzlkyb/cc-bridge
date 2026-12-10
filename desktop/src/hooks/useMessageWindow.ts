@@ -1,24 +1,46 @@
-import { useCallback, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { CcMessage } from "../lib/ccGuiTypes";
 import { MESSAGE_WINDOW, windowStart } from "../lib/ccWindow";
+import { highlightAnchor, scrollToAnchor } from "../lib/scrollMotion";
 
-/**
- * 长会话渲染窗口的 React 外壳（纯计算在 `lib/ccWindow.ts`）。
- *
- * 状态刻意放在**滚动容器的主人**（`ConversationStream`）身上：加载更早时要
- * 「记住旧 scrollHeight、在下一帧补 scrollTop」，只有拿着 `scrollRef` 的地方
- * 做得到。`MessageList` 只收 `start` 去 slice，不持有任何窗口状态。
- *
- * `sessionKey`：切会话（或切 pane 里的另一条记录）时把窗口复位成首屏大小。
- * 不复位的话，在一条 800 轮的会话里翻到全量、再切到另一条 800 轮的会话，
- * 新的那条会直接全量渲染 —— 用户没要求过。
- */
+type JumpOptions = { target?: "tool" | "match"; block?: "start" | "center"; offset?: number };
+export type MessageJump = (id: string, options?: JumpOptions) => void;
+type ReadingPosition = { id: string; offset: number };
+
+export type TranscriptNavigation = {
+  reveal: MessageJump;
+  remember: () => ReadingPosition | null;
+};
+
+function scrollToMessage(root: HTMLDivElement, id: string, options: JumpOptions) {
+  const escaped = CSS.escape(id);
+  const message = root.querySelector<HTMLElement>(`[data-cc-message="${escaped}"]`);
+  const node = options.target === "tool" ? root.querySelector<HTMLElement>(`[data-cc-tool="${escaped}"]`)
+    : options.target === "match" ? root.querySelector<HTMLElement>("[data-cc-hit-cur]") ?? message
+    : message;
+  if (!node) return;
+  // The message may be inside a collapsed tool group.
+  for (let detail = node.closest("details"); detail; detail = detail.parentElement?.closest("details") ?? null) {
+    detail.open = true;
+  }
+  if (options.offset !== undefined) {
+    root.scrollBy({ top: node.getBoundingClientRect().top - root.getBoundingClientRect().top - options.offset, behavior: "instant" });
+  } else if (options.target === "match") {
+    node.scrollIntoView({ block: "nearest", behavior: "instant" });
+  } else {
+    scrollToAnchor(node, options.block ?? "center", root);
+    highlightAnchor(node);
+  }
+}
+
 export function useMessageWindow(
-  total: number,
+  messages: CcMessage[],
   sessionKey: string,
-): { start: number; loadEarlier: () => void; expandAll: () => boolean } {
+  scrollRef: RefObject<HTMLDivElement>,
+) {
   const [state, setState] = useState({ key: sessionKey, size: MESSAGE_WINDOW });
-  // 会话变了就在**渲染期**复位（React 的 derive-state-from-props 写法）：
-  // 用 effect 复位会先白渲染一帧旧窗口，长会话下那一帧就是卡顿本身。
+  const pending = useRef<{ key: string; id: string; options: JumpOptions } | null>(null);
+  const total = messages.length;
   if (state.key !== sessionKey) setState({ key: sessionKey, size: MESSAGE_WINDOW });
 
   const size = state.key === sessionKey ? state.size : MESSAGE_WINDOW;
@@ -28,15 +50,42 @@ export function useMessageWindow(
     setState((s) => ({ ...s, size: s.size + MESSAGE_WINDOW }));
   }, []);
 
-  /**
-   * 一次放到全量（搜索命中在窗口外时用）。返回**是否真的扩了** —— 调用方靠它
-   * 判断要不要再定位一次，不然会在「本来就全量」时反复重试。
-   */
-  const expandAll = useCallback(() => {
-    if (start === 0) return false;
-    setState((s) => ({ ...s, size: total }));
+  const includeIndex = useCallback((index: number) => {
+    if (index < 0 || index >= start) return false;
+    // Keep the chronological tail, with some context above the destination.
+    const needed = Math.min(total, total - index + 40);
+    setState((s) => ({ ...s, size: Math.max(s.size, needed) }));
     return true;
   }, [start, total]);
 
-  return { start, loadEarlier, expandAll };
+  const includeMessage = useCallback((id: string) => includeIndex(messages.findIndex(m => m.id === id)), [messages, includeIndex]);
+
+  const reveal: MessageJump = useCallback((id, options = {}) => {
+    const root = scrollRef.current;
+    if (!root) return;
+    const index = messages.findIndex(m => options.target === "tool" ? m.kind === "tool" && m.tool.id === id : m.id === id);
+    if (index < 0) return;
+    root.dispatchEvent(new Event("cc-reading-jump"));
+    pending.current = null;
+    if (includeIndex(index)) pending.current = { key: sessionKey, id, options };
+    else scrollToMessage(root, id, options);
+  }, [messages, includeIndex, scrollRef, sessionKey]);
+
+  useLayoutEffect(() => {
+    const request = pending.current;
+    pending.current = null;
+    const root = scrollRef.current;
+    if (root && request?.key === sessionKey) scrollToMessage(root, request.id, request.options);
+  }, [scrollRef, start, sessionKey]);
+
+  const remember = useCallback(() => {
+    const root = scrollRef.current;
+    if (!root) return null;
+    const top = root.getBoundingClientRect().top;
+    const message = [...root.querySelectorAll<HTMLElement>("[data-cc-message]")]
+      .find(node => node.getBoundingClientRect().bottom > top);
+    return message?.dataset.ccMessage ? { id: message.dataset.ccMessage, offset: message.getBoundingClientRect().top - top } : null;
+  }, [scrollRef]);
+
+  return { start, loadEarlier, includeMessage, reveal, remember };
 }

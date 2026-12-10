@@ -19,10 +19,9 @@ function click(label: string) { const button = document.querySelector<HTMLButton
 
 it("阅读档位为 14/15/16px，菜单保持完整标签", () => {
   expect(Object.values(CHAT_TYPOGRAPHY).map(v => v.px)).toEqual(["14px", "15px", "16px"]);
-  render(<ReadingOptions />); click("阅读选项");
-  const dialog = document.querySelector('[role="dialog"]')!;
-  expect(dialog.textContent).toContain("舒适"); expect(dialog.textContent).toContain("精简");
-  expect(dialog.querySelectorAll('[role="group"]')).toHaveLength(2);
+  render(<ReadingOptions />);
+  expect(host.textContent).toContain("舒适"); expect(host.textContent).toContain("精简");
+  expect(host.querySelectorAll('[role="group"]')).toHaveLength(2);
 });
 
 it("模型菜单选择下一轮模型并关闭", () => {
@@ -34,12 +33,12 @@ it("模型菜单选择下一轮模型并关闭", () => {
 it("错误分段展示：CLI 输出与界面错误各自保留原序，界面错误逐条可关", () => {
   const retry = vi.fn(); const dismissError = vi.fn(); const dismissStderr = vi.fn();
   render(<ConnectionIssue errors={["Permission denied", "model unavailable"]} stderr={["Permission denied", "host key changed"]} unavailable onRetry={retry} onDismissError={dismissError} onDismissStderr={dismissStderr} />);
-  expect(host.querySelectorAll("section")).toHaveLength(1);
-  // 🔴 不再全局去重：CLI 合法的重复行要保留，两个来源分开呈现。
-  const groups = [...host.querySelectorAll(".cc-connection-issue-group pre")].map(p => p.textContent);
-  expect(groups[0]).toBe("Permission denied\nhost key changed");
-  expect(groups[1]).toBe("Permission denied\nmodel unavailable");
-  const items = host.querySelectorAll(".cc-connection-issue-list li");
+  expect(host.querySelector("pre")).toBeNull();
+  act(() => [...host.querySelectorAll("button")].find(b => b.textContent === "查看详情")!.click());
+  const detail = document.querySelector('[role="dialog"][aria-label="连接与错误详情"]')!;
+  const groups = [...detail.querySelectorAll("pre")].map(p => p.textContent);
+  expect(groups).toEqual(["Permission denied", "model unavailable", "Permission denied\nhost key changed"]);
+  const items = detail.querySelectorAll(".cc-connection-issue-list li");
   expect(items).toHaveLength(2);
   act(() => (items[1].querySelector("button") as HTMLButtonElement).click());
   expect(dismissError).toHaveBeenCalledWith(1);

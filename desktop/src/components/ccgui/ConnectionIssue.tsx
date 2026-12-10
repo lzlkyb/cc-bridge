@@ -1,4 +1,6 @@
+import { useRef, useState } from "react";
 import { Icon } from "../ui/icon";
+import { ChatPopover } from "./ChatPopover";
 
 /**
  * 会话顶部那块错误横幅：**两个来源分开呈现**。
@@ -39,68 +41,63 @@ export function ConnectionIssue({
   /** 清空 CLI 输出（一个整体：它是同一个进程的流水）。 */
   onDismissStderr: () => void;
 }) {
-  if (!errors.length && !stderr.length) return null;
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
+  if (!errors.length && !stderr.length) {
+    if (open) setOpen(false);
+    return null;
+  }
   const combined = [...errors, ...stderr].join("\n");
   const sshAuth = /(?:permission denied \(publickey|SSH[^\n]*(?:authentication failed|认证失败))/i.test(combined);
   const disconnected = /(?:SSH[^\n]*(?:断开|连接失败|timed out|closed)|connection reset by peer)/i.test(combined);
   const pathPermission = !sshAuth && /permission denied|access is denied|EACCES|访问被拒绝/i.test(combined);
   const title = sshAuth ? "SSH 身份验证失败" : disconnected ? "连接已中断" : pathPermission ? "访问权限不足" : unavailable ? "Claude Code 环境暂不可用" : "本次操作未完成";
+  const connectionIssue = unavailable || disconnected || sshAuth;
   return (
     <section className="cc-connection-issue" aria-label={title}>
       <div className="cc-connection-issue-title">
         <Icon name="alertTriangle" size={16} />
-        <strong>{title}</strong>
-        {stderr.length > 0 && (
-          <button className="cc-chat-icon" type="button" onClick={onDismissStderr} aria-label="关闭 Claude Code 输出">
-            <Icon name="close" size={14} />
-          </button>
-        )}
+        <strong title={title}>{title}</strong>
       </div>
-      <p>
-        {sshAuth ? "请检查连接账号、密码或密钥。" : disconnected ? "重新检查连接，确认在线后再发送。" : pathPermission ? "检查工作目录及目标文件的访问权限。" : unavailable ? "请检查 Claude Code 是否已安装并可用。" : "查看错误详情，再决定如何继续。"}
-        你的对话和草稿已保留。
-      </p>
-      {errors.length > 0 && (
-        <ul className="cc-connection-issue-list">
-          {errors.map((message, index) => (
-            // key 用序号 + 文本：`errors` 是追加式列表，被关掉一条之后索引会整体前移，
-            // 用纯序号当 key 会让后面几条跟着换元素（读屏的 aria-live 会重新念一遍）。
-            <li key={`${index}:${message}`}>
-              <span>{message}</span>
-              <button type="button" onClick={() => onDismissError(index)} aria-label="关闭这条错误">
-                <Icon name="close" size={12} />
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
       <div className="cc-connection-issue-actions">
-        {(unavailable || disconnected || sshAuth) && onRetry && (
+        {connectionIssue && onRetry && (
           <button type="button" disabled={retrying} onClick={onRetry}>
             {retrying ? "正在检查…" : "重新检查环境"}
           </button>
         )}
-        {(unavailable || disconnected || sshAuth) && onSettings && (
-          <button type="button" onClick={onSettings}>
-            查看 SSH 连接
-          </button>
-        )}
-        <details>
-          <summary>查看详情</summary>
-          {stderr.length > 0 && (
-            <div className="cc-connection-issue-group">
-              <span>Claude Code 输出</span>
-              <pre>{stderr.join("\n")}</pre>
-            </div>
-          )}
-          {errors.length > 0 && (
-            <div className="cc-connection-issue-group">
-              <span>界面错误</span>
-              <pre>{errors.join("\n")}</pre>
-            </div>
-          )}
-        </details>
+        <button type="button" ref={anchor} aria-expanded={open} onClick={() => setOpen(!open)}>查看详情</button>
       </div>
+      {open && <ChatPopover anchorRef={anchor} label="连接与错误详情" width={440} onClose={() => setOpen(false)}>
+        <div className="cc-chat-section cc-diagnostic-details">
+          <strong>{title}</strong>
+          <p className="cc-chat-note">
+            {sshAuth ? "请检查连接账号、密码或密钥。" : disconnected ? "重新检查连接，确认在线后再发送。" : pathPermission ? "检查工作目录及目标文件的访问权限。" : unavailable ? "请检查 Claude Code 是否已安装并可用。" : "查看错误详情，再决定如何继续。"}
+            你的对话和草稿已保留。
+          </p>
+          {errors.length > 0 && <section>
+            <h3>界面错误</h3>
+            <ul className="cc-connection-issue-list">
+              {errors.map((message, index) => (
+                <li key={`${index}:${message}`}>
+                  <pre>{message}</pre>
+                  <button className="cc-chat-icon" type="button" onClick={() => onDismissError(index)} aria-label="关闭这条错误">
+                    <Icon name="close" size={13} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>}
+          {stderr.length > 0 && <section>
+            <div className="cc-diagnostic-section-heading"><h3>Claude Code 输出</h3>
+              <button className="cc-chat-icon" type="button" onClick={onDismissStderr} aria-label="关闭 Claude Code 输出"><Icon name="close" size={14} /></button>
+            </div>
+            <pre>{stderr.join("\n")}</pre>
+          </section>}
+          {connectionIssue && onSettings && <button className="cc-chat-menu-item" type="button" onClick={() => { setOpen(false); onSettings(); }}>
+            <Icon name="server" size={15} />查看 SSH 连接
+          </button>}
+        </div>
+      </ChatPopover>}
     </section>
   );
 }

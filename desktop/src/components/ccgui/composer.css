@@ -27,8 +27,8 @@ html[data-ui-style="glass"] .cc-completion{background:linear-gradient(var(--glas
 .cc-queue-reveal{display:grid;flex:0 1 auto;min-height:0;grid-template-rows:0fr;opacity:0;transition:grid-template-rows var(--dur-exit) var(--ease-exit),opacity var(--dur-exit) var(--ease-exit)}
 .cc-queue-reveal[data-entered=true]{grid-template-rows:1fr;opacity:1;transition-duration:var(--dur-enter);transition-timing-function:var(--ease)}
 .cc-queue-clip{display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.cc-composer-dock .cc-composer-surface{border-radius:18px;border-color:hsl(var(--border));box-shadow:0 5px 20px hsl(var(--foreground)/.035)}
-.cc-composer-dock .cc-composer-surface:focus-within{border-color:hsl(var(--ring)/.6);box-shadow:0 5px 22px hsl(var(--foreground)/.06)}
+.cc-composer-dock .cc-composer-surface{border-radius:16px;border-color:hsl(var(--border))}
+.cc-composer-dock .cc-composer-surface:focus-within:not(:has(.cc-composer-draft:focus-visible)){border-color:hsl(var(--ring)/.5)}
 .cc-composer-dock .cc-composer-tools{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:6px;padding:4px 12px 12px}
 .cc-composer-dock .cc-composer-config{border:0;margin:0;padding:0;justify-content:flex-end;min-width:0;gap:2px}
 .cc-composer-dock .cc-composer-add>span{display:none}.cc-composer-dock .cc-composer-add{width:32px;padding:5px;justify-content:center}

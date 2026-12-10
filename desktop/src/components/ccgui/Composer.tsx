@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "../ui/toast";
+import { Icon } from "../ui/icon";
 import { isSendKey, isSendNowKey, useSendKey } from "../../lib/ccSendKey";
 import type { CcImage } from "../../lib/ccImage";
 import { useCcMention } from "../../hooks/useCcMention";
@@ -10,9 +11,7 @@ import { useComposerPolish } from "../../hooks/useComposerPolish";
 import { useCcSlashInput } from "../../hooks/useCcSlashInput";
 import { ComposerAttachments, type ComposerAttachHandle } from "./ComposerAttachments";
 import { ComposerDraft } from "./ComposerDraft";
-import { ComposerNotices } from "./ComposerNotices";
-import { ComposerFooter, ComposerTools } from "./ComposerTools";
-import type { QueuedMessage } from "../../hooks/useCcSendQueue";
+import { ComposerFooter, ComposerTools, describeSend } from "./ComposerTools";
 import { ComposerPolishPreview } from "./ComposerPolishPreview";
 import "./composer.css";
 import { useCcDraftInsert } from "../../hooks/useCcDraftInsert";
@@ -21,6 +20,7 @@ import { MentionPanel } from "./MentionPanel";
 import { SlashPanel } from "./SlashPanel";
 import { InputReceipts } from "./InputReceipts";
 import type { CcInputMode, CcInputs } from "../../lib/ccInput";
+import { SLASH_WHITELIST_TEXT } from "../../lib/ccSlash";
 
 /**
  * 输入区（接管 composer 位置，不弹模态）。
@@ -41,17 +41,13 @@ function ComposerImpl({
   sendHint = "Ctrl+Enter",
   queueCount,
   queuePaused,
-  onClearQueue,
-  onResumeQueue,
   onPolish,
   mentionSource,
   prefill,
   draftKey, onUnsentChange,
   controls,
   footer,
-  queueItems,
-  onEditQueue,
-  onRemoveQueue, onMoveQueue, pendingRequests, sendBlocked,
+  sendBlocked,
 }: {
   /**
    * 发一条消息。`images` 是这条消息附的图（可能为空数组）。
@@ -77,9 +73,6 @@ function ComposerImpl({
   queueCount: number;
   /** 队首发送失败、自动发送已暂停（见 `useCcSession`）。 */
   queuePaused?: boolean;
-  onClearQueue: () => void;
-  /** 解除暂停、继续发（暂停时提示条上的「继续」）。 */
-  onResumeQueue?: () => void;
   /** @引用补全的目标与本会话目录（远端目标列远端目录，见 useCcMention）。 */
   mentionSource: { connectionId: string; cwd: string };
   /**
@@ -98,11 +91,6 @@ function ComposerImpl({
   onUnsentChange?: (unsent: "text" | "attachments" | null) => void;
   controls?: ReactNode;
   footer?: ReactNode;
-  queueItems?: QueuedMessage[];
-  onEditQueue?: (id: string, text: string) => boolean;
-  onRemoveQueue?: (id: string) => void;
-  onMoveQueue?: (id: string, direction: -1 | 1) => void;
-  pendingRequests?: ReactNode;
   sendBlocked?: boolean;
 }) {
   const [value, setValue] = useComposerDraft(draftKey, !!onUnsentChange);
@@ -119,6 +107,9 @@ function ComposerImpl({
   useEffect(() => onUnsentChange?.(unsent), [onUnsentChange, unsent]);
   /** 投递档位（补充 / 排队 / 立即调整）。发送本身见 `useComposerSend`。 */
   const [delivery, setDelivery] = useState<CcInputMode>(onSteer ? "steer" : "queue");
+  const effectiveDelivery = command ? "queue" : delivery;
+  const action = describeSend(effectiveDelivery, !!running, !!onSteer, !!queuePaused && queueCount > 0);
+  const quickAdjust = running && !!onSendNow && !command;
   const fileRef = useRef<HTMLInputElement>(null);
   // 润色草稿的备份与忙碌态（2026-10-26 外移到 hooks/useComposerPolish.ts）。
   const polish = useComposerPolish(onPolish);
@@ -158,7 +149,7 @@ function ComposerImpl({
     value,
     setValue,
     attachRef,
-    delivery,
+    delivery: effectiveDelivery,
     setDelivery,
     running,
     onSend,
@@ -193,17 +184,10 @@ function ComposerImpl({
   return (
     <div ref={boxRef} className="cc-composer-dock">
       <InputReceipts inputs={inputs} onRecover={text => { setValue(cur => cur.trim() ? `${cur}\n${text}` : text); areaRef.current?.focus(); }} />
-      {pendingRequests}
-      <ComposerNotices
-        queueCount={queueCount}
-        queuePaused={queuePaused}
-        onClearQueue={onClearQueue}
-        onResumeQueue={onResumeQueue}
-        slashReject={slash.reject}
-        queueItems={queueItems}
-        onEditQueue={onEditQueue}
-        onRemoveQueue={onRemoveQueue} onMoveQueue={onMoveQueue}
-      />
+      {slash.reject && <div className="cc-composer-reject" role="status">
+        <Icon name="alertTriangle" size={14} />
+        <span>未发送 {slash.reject}。支持 {SLASH_WHITELIST_TEXT}，其他命令请到终端运行。引用绝对路径时，请在前面加上说明文字。</span>
+      </div>}
       {/* 复合输入面独立承载材质，避免通用卡片给 textarea 再铺一层背景。 */}
       <div
         data-cc-composer
@@ -221,7 +205,7 @@ function ComposerImpl({
         )}
         <ComposerAttachments ref={attachRef} onHasImages={setHasImages} onBusy={setImagesBusy} />
         <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onChange={event => { attachRef.current?.add(Array.from(event.target.files ?? [])); event.target.value = ""; areaRef.current?.focus(); }} />
-        <ComposerDraft areaRef={areaRef} value={value} placeholder={placeholder}
+        <ComposerDraft areaRef={areaRef} value={value} placeholder={sendBlocked ? placeholder : action.placeholder ?? placeholder}
           onChange={(text, caret) => { setValue(text); mention.syncCaret(caret); slash.onTyped(); polish.reset(); }}
           onCaret={mention.syncCaret}
           onImages={files => attachRef.current?.add(files)}
@@ -230,16 +214,15 @@ function ComposerImpl({
             if (slash.handleKey(event, () => void send())) return;
             // 运行中的「立即调整」。判据在 `isSendNowKey`：`ctrlEnter` 档下
             // Ctrl+Enter 是发送键，不能兼任这个（否则运行中按发送 = 软中断 + 重发）。
-            if (running && onSendNow && isSendNowKey(sendKey, event)) { event.preventDefault(); void send("now"); return; }
+            if (quickAdjust && isSendNowKey(sendKey, event)) { event.preventDefault(); void send("now"); return; }
             if (isSendKey(sendKey, event)) { event.preventDefault(); void send(); }
           }}
         />
         <ComposerTools
-          controls={controls} delivery={command ? "queue" : delivery} onDeliveryChange={onSteer || onSendNow || onStopAndSend ? setDelivery : undefined} steeringEnabled={!!onSteer}
+          controls={controls} delivery={effectiveDelivery} onDeliveryChange={!command && (onSteer || onSendNow || onStopAndSend) ? setDelivery : undefined} steeringEnabled={!!onSteer}
           sending={sending}
           imagesBusy={imagesBusy}
-          queuePaused={queuePaused}
-          queueCount={queueCount}
+          action={action}
           polishing={polish.polishing}
           onPolish={polish.enabled ? () => void runPolish() : undefined}
           running={running}
@@ -272,7 +255,7 @@ function ComposerImpl({
         />
       )}
       </div>
-      <ComposerFooter sendHint={sendHint} steering={running && !!onSendNow && !command}><DraftContextList value={value} onChange={setValue} hasImages={hasImages}/>{footer}</ComposerFooter>
+      <ComposerFooter sendHint={sendHint} action={action} quickAdjust={quickAdjust}><DraftContextList value={value} onChange={setValue} hasImages={hasImages}/>{footer}</ComposerFooter>
       {polish.preview?.source === value && <ComposerPolishPreview anchorRef={areaRef} text={polish.preview.text} onCancel={polish.reset} onApply={() => { setValue(polish.preview!.text); polish.reset(); areaRef.current?.focus(); }} />}
     </div>
   );

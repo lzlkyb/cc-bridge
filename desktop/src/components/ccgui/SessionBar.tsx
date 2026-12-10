@@ -1,10 +1,9 @@
 import { memo } from "react";
 import type { CcPermissionMode, CcMessage, CcSession } from "../../lib/ccGuiTypes";
 import type { CcHistoryRow } from "../../lib/ccEventTypes";
+import type { TranscriptNavigation } from "../../hooks/useMessageWindow";
 import { Icon } from "../ui/icon";
-import { ConversationDirectory } from "./ConversationDirectory";
 import { CwdChip } from "./CwdChip";
-import { ReadingOptions } from "./ReadingOptions";
 import { SessionActions } from "./SessionActions";
 
 export type SessionBarProps = {
@@ -26,7 +25,7 @@ export type SessionBarProps = {
   onOpenHistory: (row: CcHistoryRow) => void;
   onOpenStored?: (rowId: number) => void;
   bridgeSessionId?: number | null;
-  onJumpTo: (messageId: string) => void;
+  navigation: TranscriptNavigation;
   onFind?: () => void;
   onToggleSidebar?: () => void;
   sidebarExpanded?: boolean;
@@ -36,7 +35,7 @@ export type SessionBarProps = {
 
 function SessionBarImpl({ session, messages, resolved, title, targets, targetId, onTargetChange,
   onCwdChange, isRemote, onSwitchTerminal, onNewSession, newSessionHint, onOpenHistory, onOpenStored, bridgeSessionId,
-  onJumpTo, onFind, onToggleSidebar, sidebarExpanded, connectionStatus }: SessionBarProps) {
+  navigation, onFind, onToggleSidebar, sidebarExpanded, compact, connectionStatus }: SessionBarProps) {
   return <header data-cc-rule className="cc-conversation-head">
     {onToggleSidebar && <button type="button" className="cc-chat-icon cc-sidebar-toggle" data-cc-sidebar-toggle aria-label={sidebarExpanded ? "收起会话列表" : "展开会话列表"} aria-expanded={sidebarExpanded} onClick={onToggleSidebar}><Icon name="panelLeft" size={17} /></button>}
     <div className="cc-conversation-heading">
@@ -54,8 +53,7 @@ function SessionBarImpl({ session, messages, resolved, title, targets, targetId,
     </div>
     <div className="cc-conversation-actions">
       <button type="button" className="cc-chat-icon" aria-label="搜索当前对话" title="搜索当前对话 · Ctrl+F" onClick={onFind}><Icon name="search" size={17} /></button>
-      <ConversationDirectory messages={messages} /><ReadingOptions />
-      <SessionActions session={session} messages={messages} resolved={resolved} title={title} modelLabel={session.activeModel || "尚未启动"} newSessionHint={newSessionHint} onOpenHistory={onOpenHistory} onOpenStored={onOpenStored} bridgeSessionId={bridgeSessionId} isRemote={isRemote} onJumpTo={onJumpTo} onNewSession={onNewSession} onSwitchTerminal={onSwitchTerminal} />
+      <SessionActions session={session} messages={messages} resolved={resolved} title={title} modelLabel={session.activeModel || "尚未启动"} newSessionHint={newSessionHint} onOpenHistory={onOpenHistory} onOpenStored={onOpenStored} bridgeSessionId={bridgeSessionId} isRemote={isRemote} compact={compact} navigation={navigation} onNewSession={onNewSession} onSwitchTerminal={onSwitchTerminal} />
     </div>
   </header>;
 }

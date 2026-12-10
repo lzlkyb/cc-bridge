@@ -57,7 +57,6 @@ async function render(props: Partial<ComponentProps<typeof Composer>> = {}) {
         <Composer
           onSend={onSend}
           queueCount={0}
-          onClearQueue={() => {}}
           draftKey="test-pane"
           mentionSource={{ connectionId: "", cwd: "D:\\work" }}
           {...props}
@@ -119,12 +118,30 @@ it("下一轮发送是独立选项，命令始终延后发送", async () => {
   await render({ running: true, onSteer, onSendNow });
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择发送方式"]')!.click());
   await act(async () => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes("下一轮发送"))!.click());
-  await type("下轮单独审查"); await clickSend();
+  const shortcut = () => container.querySelector('[aria-label="设置发送快捷键"]')!.textContent;
+  expect(shortcut()).toContain("Enter 排队 · 本轮结束后发送");
+  expect(area().placeholder).toContain("本轮结束后发送");
+  expect(container.querySelector("[data-cc-send]")?.getAttribute("aria-label")).toBe("排队发送");
+  await type("下轮单独审查"); await key("Enter");
   expect(onSend).toHaveBeenCalledWith("下轮单独审查", []);
   expect(onSteer).not.toHaveBeenCalled();
+  expect(shortcut()).toContain("Enter 补充");
   await type("/compact"); await clickSend();
   expect(onSend).toHaveBeenLastCalledWith("/compact", []);
   expect(onSendNow).not.toHaveBeenCalled();
+});
+
+it("立即调整档的占位、发送按钮和 Enter 指向同一操作", async () => {
+  const onSendNow = vi.fn().mockResolvedValue(true);
+  await render({ running: true, onSteer: vi.fn(), onSendNow });
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择发送方式"]')!.click());
+  await act(async () => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes("立即调整方向"))!.click());
+  expect(area().placeholder).toContain("可能中断");
+  expect(container.querySelector('[aria-label="设置发送快捷键"]')?.textContent).toContain("Enter 立即调整");
+  expect(container.querySelector("[data-cc-send]")?.getAttribute("aria-label")).toBe("立即调整");
+  await type("调整下一步"); await key("Enter");
+  expect(onSendNow).toHaveBeenCalledWith("调整下一步", []);
+  expect(onSend).not.toHaveBeenCalled();
 });
 
 it("补充失败保留草稿，发送期间新草稿不会被完成回调清掉", async () => {
@@ -332,7 +349,6 @@ it("prefill 填入草稿并聚焦，不触发发送", async () => {
           <Composer
             onSend={onSend}
             queueCount={0}
-            onClearQueue={() => {}}
             mentionSource={{ connectionId: "", cwd: "D:\\work" }}
             prefill={prefill}
             draftKey="test-pane"

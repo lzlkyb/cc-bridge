@@ -4,6 +4,7 @@ import type { CcView } from "../../lib/ccReducer";
 import type { CcMark } from "../../lib/ccMarkdown";
 import type { CcTurnStat } from "../../lib/ccTurnStat";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import type { MessageJump } from "../../hooks/useMessageWindow";
 import { buildMessageIndex } from "../../lib/ccMessageIndex";
 import { isClearCommand } from "../../lib/ccSlash";
 import { Icon } from "../ui/icon";
@@ -50,6 +51,7 @@ export function MessageList({
   onRespond,
   onForkMessage,
   onResend,
+  reveal,
   startIndex = 0,
   onLoadEarlier,
 }: {
@@ -74,6 +76,7 @@ export function MessageList({
   stops: string[];
   stopState?: "stopping" | "unconfirmed" | null;
   companionTarget?: string;
+  reveal: MessageJump;
   onRespond: (
     requestId: string,
     decision: "allow" | "deny",
@@ -256,7 +259,9 @@ export function MessageList({
             {message}
             {cleared && <ClearMark />}
             {footers?.map((s, i) => (
-              <Fragment key={`${m.id}#turn${i}`}><TurnFooter stat={s} />{footers.length === 1 && <TurnResults messages={messages} endIndex={index} />}</Fragment>
+              <TurnFooter key={`${m.id}#turn${i}`} stat={s}>
+                {footers.length === 1 && <TurnResults messages={messages} endIndex={index} reveal={reveal} />}
+              </TurnFooter>
             ))}
             {stopped && <StopMark state={stops[stops.length - 1] === m.id ? stopState : null} />}
           </Fragment>

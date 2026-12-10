@@ -1,5 +1,6 @@
 import { useCallback, type RefObject } from "react";
-import { highlightAnchor, scrollToAnchor } from "../lib/scrollMotion";
+import type { CcMessage } from "../lib/ccGuiTypes";
+import type { MessageJump } from "./useMessageWindow";
 
 /**
  * 在「我的提问」之间跳。
@@ -31,7 +32,7 @@ import { highlightAnchor, scrollToAnchor } from "../lib/scrollMotion";
  * 每次点击都卡一帧。**目前在真窗口里没条件验证到底多严重，所以先不动**，
  * 只把这个前提记下来 —— 下次有人反馈「跳的位置不对」，先看这条。
  */
-export function useCcMessageNav(scrollRef: RefObject<HTMLDivElement>): {
+export function useCcMessageNav(scrollRef: RefObject<HTMLDivElement>, messages: CcMessage[], reveal: MessageJump): {
   prev: () => void;
   next: () => void;
 } {
@@ -47,13 +48,15 @@ export function useCcMessageNav(scrollRef: RefObject<HTMLDivElement>): {
       nodes.forEach((n, i) => {
         if (n.getBoundingClientRect().top - top <= 8) cur = i;
       });
-      const target = Math.min(nodes.length - 1, Math.max(0, cur + dir));
-      if (target === cur) return;
-      root.dispatchEvent(new Event("cc-reading-jump"));
-      scrollToAnchor(nodes[target], "start", root);
-      highlightAnchor(nodes[target]);
+      // Use layout to identify the current question, then the full index to cross the rendered boundary.
+      const questions = messages.filter(message => message.kind === "user");
+      const index = questions.findIndex(message => message.id === nodes[Math.max(0, cur)].dataset.ccMsg);
+      if (index < 0) return;
+      const step = cur < 0 && dir > 0 ? 0 : dir;
+      const target = questions[Math.min(questions.length - 1, Math.max(0, index + step))];
+      if (cur < 0 || target.id !== questions[index].id) reveal(target.id, { block: "start" });
     },
-    [scrollRef],
+    [scrollRef, messages, reveal],
   );
 
   return {

@@ -1,22 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import type { CcMessage } from "../lib/ccGuiTypes";
-import { highlightAnchor, scrollToAnchor } from "../lib/scrollMotion";
 /** 距底多近仍算「贴着底」。再大就开始把普通阅读位置误判成贴底，再小滚轮一格就脱钉。 */
 const STICK_GAP = 32;
 
 /**
- * 对话流的两个滚动行为：**贴底**与**跳到某条工具卡**。
- *
- * 它们必须共用同一个滚动节点（pane 持有的 `scrollRef`），所以放同一个 hook：
- * - 贴底是「有新内容就滚到底」—— 但只在用户**本来就在底部附近**时才追：
- *   生成期间上滚回看是最常见的动作，每个流式碎片都把人拽回底部等于不许阅读。
- *   脱钉/回钉全由滚动位置决定，`jumpTo` 的锚点滚动也走同一条路（跳到半中间的
- *   ToolCard 自然脱钉，正是想要的）。
- * - 跳转来自变更集面板（点击「本轮改了哪些文件」里的条目）。
- *
- * 2026-10-25 从 `CcPane` 拆出（3-3 之后 pane 又顶到体量门限）：两块都是对同一个
- * DOM 节点的操作，与消息渲染无关，搬到这里之后 pane 只剩接线。
- *
+ * 流式回复仅在用户贴底时跟随。主动跳转通过 cc-reading-jump 离开底部。
  * `active`（本 pane 是否可见）必须参与：隐藏用 `display:none`，浏览器会把
  * `scrollTop` 归零 —— 切回来时贴底的要补一次贴底，没贴底的要还原到离开时的位置
  * （位置在可见期间的 scroll 事件里持续记录，隐藏期间的归零不记）。
@@ -96,23 +84,4 @@ export function useCcStreamScroll(
     node.scrollTop = pinnedRef.current ? node.scrollHeight : lastTopRef.current;
   }, [scrollRef, deps.active]);
 
-  /**
-   * 跳到流里第一处 diff：锚点是 ToolCard 根节点的 data-cc-tool。高亮复用设置页
-   * 深链的 anchor-highlight，定位后保留短暂的主题色描边。
-   */
-  return useCallback(
-    (messageId: string) => {
-      const root = scrollRef.current;
-      const node = root?.querySelector<HTMLElement>(
-        `[data-cc-tool="${CSS.escape(messageId)}"]`,
-      );
-      if (!node || !root) return;
-      root.dispatchEvent(new Event("cc-reading-jump"));
-      let detail = node.closest("details");
-      while (detail) { detail.open = true; detail = detail.parentElement?.closest("details") ?? null; }
-      scrollToAnchor(node, "center", root);
-      highlightAnchor(node);
-    },
-    [scrollRef],
-  );
 }

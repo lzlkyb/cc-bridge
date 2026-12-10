@@ -80,7 +80,7 @@ export function useComposerSend({
     sendingRef.current = true;
     setSending(true);
     try {
-      const mode = text.startsWith("/") || text.startsWith("!") ? "queue" : forcedMode ?? delivery;
+      const mode = forcedMode ?? delivery;
       const submit =
         !running || mode === "queue"
           ? onSend

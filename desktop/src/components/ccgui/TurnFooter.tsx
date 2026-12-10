@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   cacheHitRatio,
   formatElapsed,
@@ -32,24 +32,24 @@ import { Icon } from "../ui/icon";
  * 速度容易被误读成「整轮跑得多快」。这里的分母**只算模型吐字的时间**，工具执行
  * 与审批等待都不计 —— 不说清楚，用户会拿它和墙钟对不上账。
  */
-export function TurnFooter({ stat }: { stat: CcTurnStat }) {
+export function TurnFooter({ stat, children }: { stat: CcTurnStat; children?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const total = totalTokens(stat);
   const speed = turnSpeed(stat.output, stat.genMs);
   const hit = cacheHitRatio(stat);
 
   // 一行都没有 token 的轮次（纯报错、用户中断）不占位：没有信息量。
-  if (total <= 0 && !stat.isError) return null;
+  if (total <= 0 && !stat.isError && !children) return null;
 
   return (
-    <div className="flex flex-col gap-1 py-1">
-      <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+    <div className="cc-turn-summary">
+      <div className="cc-turn-metrics">
         <Icon
           name={stat.isError ? "alert" : "check"}
           size={10}
           className={stat.isError ? "shrink-0 text-destructive-ink" : "shrink-0 opacity-60"}
         />
-        {stat.isError && <span className="text-destructive-ink">本轮执行失败</span>}
+        {stat.isError ? <span className="text-destructive-ink">本轮执行失败</span> : <span>本轮已完成</span>}
         {total > 0 && <span className="font-mono">{formatTokens(total)} tok</span>}
         {speed !== null && (
           <>
@@ -80,7 +80,7 @@ export function TurnFooter({ stat }: { stat: CcTurnStat }) {
           aria-expanded={open}
           aria-label="用量明细"
           title="用量明细"
-          className="ml-0.5 flex h-4 w-4 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-muted/60 hover:text-foreground"
+          className="cc-chat-icon cc-turn-usage"
         >
           <Icon
             name="chevronDown"
@@ -128,6 +128,7 @@ export function TurnFooter({ stat }: { stat: CcTurnStat }) {
           )}
         </div>
       )}
+      {children}
     </div>
   );
 }

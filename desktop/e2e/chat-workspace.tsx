@@ -38,6 +38,9 @@ let nextId = 0, failedProbe = scene === "error", turn = 0;
 const sequences = new Map<number, number>();
 const timers = new Map<number, ReturnType<typeof setTimeout>>();
 const steeringCalls: Record<string, any>[] = [], steeringPending = new Map<number, string[]>();
+const approvalCalls: string[] = [];
+let approvalRules: string[] = [];
+if (scene === "approval") Object.assign(window, { ccApprovalTest: { calls: () => approvalCalls, rules: () => approvalRules } });
 let failSteering = false;
 const send = async (sessionId: number, event: CcEvent) => {
   const seq = sequences.get(sessionId) ?? 0; sequences.set(sessionId, seq + 1);
@@ -91,7 +94,9 @@ mockIPC(async (command, payload = {}) => {
   }
   if (command === "cc_restore") return args.sessionId === 1 || args.rowId ? { rowId: args.rowId || 1, connectionId: "", cwd: "D:/projects/web-console", model: "opus", permissionMode: "default", sessionId: "review-session", resumeId: "review-session", title: args.rowId ? "梳理 API 错误处理" : "排查登录请求超时", titleLocked: true, messageCount: 2, updatedAt: Date.now() / 1000, events: scene === "empty" ? [] : initial, dropped: 0 } : null;
   if (command === "cc_probe") { const unavailable = failedProbe; failedProbe = false; return { found: !unavailable, path: "C:/tools/claude.exe", version: "2.1", message: unavailable ? "SSH authentication failed: Permission denied (publickey,password)" : "可用", target: "本机" }; }
-  if (command === "get_status") return { platform: "windows", running: true, allowedRoots: ["D:/projects"], ccAutoApproveRules: [] };
+  if (command === "get_status") return { platform: "windows", running: true, allowedRoots: ["D:/projects"], ccAutoApproveRules: approvalRules };
+  if (scene === "approval" && command === "cc_approval_rule") { approvalCalls.push("preview"); return "Edit(src/api/client.ts)"; }
+  if (scene === "approval" && command === "save_config") { approvalCalls.push("save"); approvalRules = args.patch.ccAutoApproveRules; return true; }
   if (command === "ssh_list_connections") return { connections: [{ id: "office", name: "公司", host: "example.invalid" }] };
   if (command === "cc_list_stored") return stored;
   if (command === "cc_context_tax") return null;
@@ -112,7 +117,7 @@ mockIPC(async (command, payload = {}) => {
     return true;
   }
   if (command === "cc_interrupt") { clearTimeout(timers.get(args.sessionId)); return true; }
-  if (command === "cc_respond") { await send(args.sessionId, { kind: "permissionResolved", requestId: args.requestId, decision: args.decision }); return true; }
+  if (command === "cc_respond") { approvalCalls.push("respond"); await send(args.sessionId, { kind: "permissionResolved", requestId: args.requestId, decision: args.decision }); return true; }
   if (command === "cc_archive_session") { if (archiveGate) { await archiveGate; archiveGate = null; } const row = stored.find(row => row.rowId === args.rowId); if (row) row.archivedAt = args.archived ? Date.now() / 1000 : null; return true; }
   if (command === "cc_delete_session") {
     if (failDelete) { failDelete = false; throw new Error("删除失败：数据库暂时不可用"); }

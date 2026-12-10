@@ -6,10 +6,10 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-// Reuse the isolated browser tooling installed for the approved prototype.
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const require = createRequire(path.join(root, 'design/chat-workspace-2026-10-27/.qa/package.json'));
-const { chromium } = require('playwright');
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright-core');
+const base = new URL(process.env.CHAT_VERIFY_URL || 'http://127.0.0.1:1437/');
 const reducedMotion = process.env.CHAT_VERIFY_MOTION === 'reduce' ? 'reduce' : 'no-preference';
 const out = path.resolve(root, process.env.CHAT_VERIFY_OUT || `.impeccable/review/chat-motion-${reducedMotion}`);
 await mkdir(out, { recursive: true });
@@ -21,10 +21,10 @@ const send = p => active(p).locator('[data-cc-send]');
 const stream = p => active(p).locator('[data-cc-stream]');
 const button = (p, name) => p.getByRole('button', { name, exact: true });
 async function pageFor({ width = 1280, height = 840, scene = 'normal', theme = 'light', material = 'glass' } = {}) {
-  const context = await browser.newContext({ viewport: { width, height }, reducedMotion });
+  const context = await browser.newContext({ viewport: { width, height }, reducedMotion, deviceScaleFactor: Number(process.env.CHAT_VERIFY_SCALE || 1) });
   await context.route('**/*', route => {
     const url = route.request().url();
-    if (/^https?:/.test(url) && !url.startsWith('http://127.0.0.1:1437/')) {
+    if (/^https?:/.test(url) && new URL(url).origin !== base.origin) {
       report.externalRequests.push(url); return route.abort();
     }
     return route.continue();
@@ -32,7 +32,7 @@ async function pageFor({ width = 1280, height = 840, scene = 'normal', theme = '
   const p = await context.newPage();
   p.setDefaultTimeout(7000);
   p.on('pageerror', error => report.runtimeErrors.push({ scene, error: error.message }));
-  await p.goto(`http://127.0.0.1:1437/e2e/chat-workspace.html?${new URLSearchParams({ scene, theme, material })}`, { timeout: 45000 });
+  await p.goto(new URL(`e2e/chat-workspace.html?${new URLSearchParams({ scene, theme, material })}`, base).href, { waitUntil: 'commit', timeout: 45000 });
   await p.getByRole('heading', { name: '排查登录请求超时', exact: true }).waitFor({ timeout: 45000 });
   await draft(p).waitFor();
   await p.waitForTimeout(160);
@@ -71,8 +71,25 @@ try {
     await p.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' });
     assert.equal(await draft(p).inputValue(), '保留的审批草稿');
   }, { width: 560, height: 600, scene: 'approval' });
+  await test('长期授权先预览，返回审阅不裁决也不保存', async p => {
+    const card = active(p).locator('.cc-approval-inline');
+    assert.equal(await card.getByRole('button', { name: '允许一次', exact: true }).isVisible(), false);
+    await card.locator('[data-cc-approval-focus]').click();
+    const dialog = p.getByRole('dialog', { name: '专注审阅审批' });
+    const showRule = dialog.getByRole('button', { name: '更多授权操作', exact: true });
+    await showRule.click();
+    await dialog.getByRole('heading', { name: '核对自动放行规则' }).waitFor();
+    assert.equal(await dialog.locator('pre').innerText(), 'Edit(src/api/client.ts)');
+    assert.deepEqual(await p.evaluate(() => window.ccApprovalTest.calls()), ['preview']);
+    await dialog.getByRole('button', { name: '返回审阅' }).click();
+    await showRule.click();
+    await dialog.getByRole('button', { name: '保存规则并允许本次' }).click();
+    await eventually(() => p.evaluate(() => window.ccApprovalTest.calls()), calls => calls.length === 4, '确认后裁决和保存各一次');
+    assert.deepEqual(await p.evaluate(() => window.ccApprovalTest.calls()), ['preview', 'preview', 'respond', 'save']);
+    assert.deepEqual(await p.evaluate(() => window.ccApprovalTest.rules()), ['Edit(src/api/client.ts)']);
+  }, { width: 560, height: 600, scene: 'approval', theme: 'dark' });
   await test('完成轮次展示真实工具结果并定位原记录', async p => {
-    const summary = active(p).locator('.cc-turn-results'); await summary.waitFor();
+    const summary = active(p).locator('.cc-turn-results').last(); await summary.waitFor();
     assert.match(await summary.innerText(), /修改与命令 · 2 项/);
     await summary.locator('summary').click();
     assert.match(await summary.innerText(), /api\/client\.ts/);
@@ -104,6 +121,32 @@ try {
     await button(p, '回到刚才阅读处').click();
     assert.equal(await button(p, '回到刚才阅读处').count(), 0);
   });
+  await test('长会话目录加载旧问题并按消息锚点返回', async p => {
+    const transcript = stream(p);
+    const mark = () => transcript.evaluate(root => {
+      const top = root.getBoundingClientRect().top;
+      const message = [...root.querySelectorAll('[data-cc-message]')].find(node => node.getBoundingClientRect().bottom > top);
+      return { id: message?.dataset.ccMessage, offset: Math.round((message?.getBoundingClientRect().top ?? top) - top) };
+    });
+    assert.equal(await transcript.locator('[data-cc-message]').count(), 200);
+    await transcript.evaluate(root => { root.scrollTop -= 400; });
+    const before = await mark();
+    assert(before.id);
+    await button(p, '问题目录').click();
+    const directory = p.getByRole('dialog', { name: '问题目录', exact: true });
+    await directory.getByRole('searchbox', { name: '筛选提问' }).fill('登录超时的原因');
+    await directory.getByRole('button', { name: /帮我梳理项目的登录流程/ }).click();
+    await directory.waitFor({ state: 'hidden' });
+    const oldQuestion = transcript.locator('[data-cc-user]').filter({ hasText: '帮我梳理项目的登录流程' });
+    await oldQuestion.waitFor();
+    assert(await oldQuestion.evaluate(node => {
+      const question = node.getBoundingClientRect();
+      const viewport = node.closest('[data-cc-stream]').getBoundingClientRect();
+      return question.top < viewport.bottom && question.bottom > viewport.top;
+    }));
+    await button(p, '回到刚才阅读处').click();
+    await eventually(mark, current => current.id === before.id && Math.abs(current.offset - before.offset) <= 2, '加载更早的记录后回到同一条消息位置');
+  }, { scene: 'long' });
   await test('设计升级：上下文引用移除保留其他草稿', async p => {
     await draft(p).fill('保留草稿 @src/api/request.ts');
     await p.getByRole('button', { name: /上下文清单/ }).click();
@@ -115,7 +158,7 @@ try {
   });
   await test('设计升级：真实命令输出追加草稿', async p => {
     await draft(p).fill('保留现有草稿');
-    const summary = active(p).locator('.cc-turn-results'); await summary.locator('summary').click();
+    const summary = active(p).locator('.cc-turn-results').last(); await summary.locator('summary').click();
     await summary.getByRole('button', { name: /执行命令/ }).click();
     await active(p).getByRole('button', { name: '带入对话继续分析', exact: true }).click();
     const value = await draft(p).inputValue(); assert.match(value, /^保留现有草稿/); assert.match(value, /npm run test/);
@@ -190,14 +233,30 @@ try {
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(await trigger.evaluate(e => e === document.activeElement), true);
   });
-  await test('连接失败可查看诊断，重试成功保留草稿', async p => {
+  await test('窄窗诊断浮层保留阅读高度，重试成功保留草稿', async p => {
     await draft(p).fill('网络恢复后继续的草稿');
-    await p.locator('.cc-connection-issue summary').click();
-    assert.match(await p.locator('.cc-connection-issue pre').innerText(), /Permission denied/);
+    const readingHeight = () => stream(p).evaluate(root => root.clientHeight);
+    const before = await readingHeight();
+    assert(before >= 160, `560 × 600 的阅读区只有 ${before}px`);
+    await button(p, '查看详情').click();
+    const diagnostic = p.getByRole('dialog', { name: '连接与错误详情' });
+    assert.match(await diagnostic.innerText(), /Permission denied/);
+    assert.equal(await readingHeight(), before);
+    await p.keyboard.press('Escape');
     await button(p, '重新检查环境').click();
     await eventually(() => p.locator('.cc-connection-issue').count(), value => value === 0, '恢复后错误应消失');
     assert.equal(await draft(p).inputValue(), '网络恢复后继续的草稿');
-  }, { scene: 'error' });
+  }, { scene: 'error', width: 560, height: 600 });
+  await test('窄窗顶栏保留搜索，阅读与历史从同一菜单进入', async p => {
+    const header = active(p).locator('.cc-conversation-actions');
+    assert.equal(await header.getByRole('button').count(), 2);
+    const more = button(p, '更多会话操作');
+    await more.click(); await button(p, '阅读选项').click(); await button(p, '大字').waitFor();
+    await p.keyboard.press('Escape');
+    assert(await more.evaluate(node => document.activeElement === node));
+    await more.click(); await button(p, '历史对话').click();
+    await p.getByRole('textbox', { name: '搜索历史会话' }).waitFor();
+  }, { width: 560, height: 600 });
   await test('审批跳转定位并可作出裁决', async p => {
     const shortcut = button(p, '查看请求');
     if (await shortcut.isVisible()) { await shortcut.click(); await button(p, "审阅 Edit").click(); }

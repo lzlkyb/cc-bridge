@@ -9,6 +9,7 @@ import { useCcPanePrefs } from "../../hooks/useCcPanePrefs";
 import { useCcForkSeedRun } from "../../hooks/useCcFork";
 import { useCcPolish } from "../../hooks/useCcPolish";
 import { useCcStreamScroll } from "../../hooks/useCcStreamScroll";
+import { useMessageWindow } from "../../hooks/useMessageWindow";
 import { useCcTargets } from "../../hooks/useCcTargets";
 import type { CcHistoryRow, CcRestoreReq } from "../../lib/ccEventTypes";
 import type { CcForkSeed } from "../../lib/ccFork";
@@ -21,6 +22,8 @@ import "../ccgui/chatWorkspace.css";
 import { CcPaneComposer } from "../ccgui/CcPaneComposer";
 import { ConversationStream } from "../ccgui/ConversationStream";
 import { CcConversationLayout } from "../ccgui/CcConversationLayout";
+import { ComposerNotices } from "../ccgui/ComposerNotices";
+import { PendingRequests } from "../ccgui/PendingRequests";
 
 /**
  * 一条对话会话的完整界面：会话条/提示条 + 消息流 + 输入区。
@@ -174,12 +177,12 @@ export function CcPane({
    */
   const onPolish = useCcPolish({ connectionId: targetId, cwd, reportError });
 
-  // 新内容贴底 + 跳到某条工具卡（两块共用同一个滚动节点，见 `useCcStreamScroll`）。
-  const jumpTo = useCcStreamScroll(scrollRef, {
+  useCcStreamScroll(scrollRef, {
     active,
     messages: view.messages,
     resolved: view.resolved,
   });
+  const messageWindow = useMessageWindow(view.messages, `${view.rowId ?? ""}:${view.sessionId ?? ""}`, scrollRef);
 
   // 侧栏元信息 / 会话条 / 历史行号 / 分叉切点全在 `useCcPaneViewModel`（2026-11 外移，
   // 那个文件头注写明了三条容易踩的规则）。
@@ -225,14 +228,19 @@ export function CcPane({
         newSessionHint={newSessionHint}
         conflict={conflict}
         onOpenHistory={onOpenHistory} onOpenStored={onOpenStored} bridgeSessionId={session.sessionIdRef.current}
-        onJumpTo={jumpTo}
+        navigation={messageWindow}
         onDismissError={session.dismissError}
         onDismissStderr={session.clearStderr}
       />
 
       <CcConversationLayout><ConversationStream
-        reviewRequest={reviewRequest} findRequest={findRequest} scrollRef={scrollRef}
+        reviewRequest={reviewRequest} findRequest={findRequest} scrollRef={scrollRef} messageWindow={messageWindow}
         view={view}
+        statusActions={<><PendingRequests /><ComposerNotices
+          queueCount={session.queue.length} queuePaused={session.queuePaused} queueItems={session.queue}
+          onClearQueue={session.clearQueue} onResumeQueue={session.resumeQueue}
+          onEditQueue={session.editQueue} onRemoveQueue={session.removeQueue} onMoveQueue={session.moveQueue}
+        /></>}
         sending={session.busy} activityStartedAt={session.activityStartedAt} stopState={session.stopState} onStopTask={(taskId, stopToken) => invoke<string>("cc_stop_task", { sessionId: session.sessionIdRef.current, taskId, stopToken })}
         probe={session.probe}
         probing={probing}

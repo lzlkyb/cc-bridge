@@ -19,7 +19,7 @@ beforeEach(() => {
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   act(() => root.render(<ComposerNotices queueCount={1} queuePaused
     queueItems={[{ id: "keep", text: "保留的消息", images: [] }]}
-    onClearQueue={() => {}} onRemoveQueue={() => {}} slashReject={null} />));
+    onClearQueue={() => {}} onRemoveQueue={() => {}} />));
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 function click(text: string) { act(() => [...host.querySelectorAll("button")].find(button => button.textContent === text)!.click()); }

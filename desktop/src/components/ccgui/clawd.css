@@ -44,22 +44,6 @@
 .cc-clawd-member{display:flex;flex-wrap:wrap;align-items:center;gap:4px}.cc-clawd-member>.cc-clawd-agent{flex:1;min-width:0;width:auto}.cc-clawd-stop{font-size:12px;padding:8px;border-radius:7px;color:hsl(var(--destructive));cursor:pointer}.cc-clawd-stop:hover{background:hsl(var(--muted))}.cc-clawd-stop:disabled{opacity:.6;cursor:wait}.cc-clawd-stop:focus-visible{outline:2px solid hsl(var(--primary));outline-offset:2px}.cc-clawd-stop-note{width:100%;font-size:12px;color:hsl(var(--muted-foreground));padding:0 8px 8px;overflow-wrap:anywhere}
 .cc-clawd-team,.cc-clawd-records{position:static;width:auto;max-height:none;overflow:visible;border:0;padding-top:4px}
 .cc-clawd-preferences{position:relative;font-size:12px;color:hsl(var(--muted-foreground))}.cc-clawd-preferences summary{cursor:pointer;padding:6px 8px;border-radius:7px}.cc-clawd-preferences[open]>button{position:absolute;bottom:100%;right:0;white-space:nowrap;background:hsl(var(--popover));box-shadow:0 4px 16px #0002;z-index:2}
-/* 空闲态收成一条状态行（2026-11 审查 P2-7）。
- *
- * 常驻信息只有「状态一句话 + 执行记录按钮」，而 720px 高的窗口里原来那块占掉
- * 13% 的正文高度。忙时保留完整高度（那时 note 有两三行，信息是真的）。 */
-.cc-clawd-dock[data-busy=false]{padding-top:4px;padding-bottom:4px}
-.cc-clawd-dock[data-busy=false] .cc-clawd-status{min-height:44px}
-.cc-clawd-dock[data-busy=false] .cc-clawd-home{width:44px;height:44px;flex-basis:44px}
-/* 🔴 角色不缩的话 home 槽缩了也没用：`button.cc-clawd-companion` 是 `section.cc-clawd-dock`
- *    的**前兄弟**（`ClawdWorkspace` 里 button 在 section 之前），所以
- *    `.cc-clawd-dock[data-busy=false] .cc-clawd-companion`（后代）**永不匹配** ——
- *    那条规则曾原样写在这里，实测结果是闲态 home 缩到 44 而角色仍是 48
- *    （`clawdSquad.css:44`），溢出 4px。改从共同祖先 `.cc-clawd-stream` 上 `:has()` 取条件。
- *    选择器必须压过 `clawdSquad.css` 的 `.cc-clawd-stream .cc-clawd-companion`（0,2,0），
- *    而 squad 的包序在后 —— 这里的特异性是 0,4,0，与顺序无关。 */
-.cc-clawd-stream:has(.cc-clawd-dock[data-busy=false]) .cc-clawd-companion{width:44px;height:44px}
-.cc-clawd-stream:has(.cc-clawd-dock[data-busy=false]) .cc-clawd-companion>.cc-clawd-character{width:44px;height:44px}
 .cc-clawd-label{font-size:14px}.cc-clawd-note{font-size:12px}.cc-clawd-companion .brows{transition:transform .16s ease-out;transform-origin:48px 34px}
 .cc-clawd-character[data-act=thinking] .body{animation:clawd-consider 3.6s ease-in-out infinite}.cc-clawd-character[data-act=error] .brows{transform:rotate(-5deg)}.cc-clawd-character[data-act=approval] .brows,.cc-clawd-character[data-act=question] .brows{transform:translateY(-2px)}
 .cc-assistant-heading .brows{display:none}

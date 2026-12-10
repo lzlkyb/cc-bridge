@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { CcView } from "../../lib/ccReducer";
 import type { ClawdActivity } from "../../lib/ccClawd";
 import { isAgentTask, taskActive } from "../../lib/ccAgentTasks";
@@ -10,11 +10,13 @@ import { ClawdRosterSlot } from "./CcConversationLayout";
 import { useClawdTaskStop, type StopTask } from "../../hooks/useClawdTaskStop";
 import { useAppHidden } from "../../lib/appVisibility";
 import { lastRecordAge, STALE_SEC } from "./TurnActivity";
+import { scrollToAnchor } from "../../lib/scrollMotion";
 
-export function ClawdWorkspace({ view, activity, scrollRef, rootRef, startedAt, onStopTask }: {
+export function ClawdWorkspace({ view, activity, scrollRef, rootRef, startedAt, onStopTask, statusActions }: {
   view: CcView; activity: ClawdActivity; scrollRef: RefObject<HTMLDivElement>;
   rootRef: RefObject<HTMLDivElement>; startedAt: number | null;
   onStopTask?: StopTask;
+  statusActions?: ReactNode;
 }) {
   const homeRef = useRef<HTMLDivElement>(null), petRef = useRef<HTMLButtonElement>(null);
   const [records, setRecords] = useState(false);
@@ -68,6 +70,14 @@ export function ClawdWorkspace({ view, activity, scrollRef, rootRef, startedAt, 
       wave.current = setTimeout(() => { if (petRef.current) petRef.current.dataset.wave = "false"; }, 1300);
     } else if (activity.pose === "approval" || activity.pose === "question") {
       rootRef.current?.closest("[data-cc-panel]")?.querySelector<HTMLButtonElement>("[data-cc-pending-trigger]")?.click();
+    } else if (activity.pose === "complete" && statusActions) {
+      const stream = scrollRef.current;
+      const summaries = stream?.querySelectorAll<HTMLElement>(".cc-turn-summary");
+      const summary = summaries?.[summaries.length - 1];
+      if (!summary) { locate(); return; }
+      stream?.dispatchEvent(new Event("cc-reading-jump"));
+      scrollToAnchor(summary, "center", stream);
+      summary.querySelector<HTMLElement>("button,summary")?.focus({ preventScroll: true });
     } else locate();
   };
   const agents = Object.values(view.tasks ?? {}).filter(isAgentTask);
@@ -100,14 +110,15 @@ export function ClawdWorkspace({ view, activity, scrollRef, rootRef, startedAt, 
     <section className="cc-clawd-dock" data-busy={activity.busy} data-pose={activity.pose} aria-label="Clawd 工作搭档">
       <div className="cc-clawd-status">
         <div className="cc-clawd-home" ref={homeRef} aria-hidden="true" />
-        <div className="cc-clawd-copy">
+        <div className={activity.pose === "complete" && statusActions ? "cc-clawd-copy sr-only" : "cc-clawd-copy"}>
           <div className="cc-clawd-label" role="status" aria-live="polite">{activity.label}</div>
           {activity.busy || activity.pose === "error" || activity.pose === "stopped" ? <div className="cc-clawd-note" title={activity.note}>{activity.note}</div> : null}
           {activity.busy && startedAt !== null && <div className="cc-clawd-note" aria-hidden="true">本轮 {Math.max(0, Math.floor((now - startedAt) / 1000))} 秒</div>}
           {staleSec !== null && <div className="cc-clawd-note" role="status" aria-live="polite">最近 {staleSec} 秒无新记录，仍在运行</div>}
         </div>
         <div className="cc-clawd-actions">
-          {activity.pose !== "approval" && activity.pose !== "question" && (tools.length > 0 || activity.targetId) && <button type="button" className="cc-clawd-detail" onClick={() => { if (activity.pose === "editing") locate(); else { setRecords(!records); } }}>{activity.pose === "editing" ? "查看修改" : "执行记录"}</button>}
+          {statusActions}
+          {activity.pose !== "approval" && activity.pose !== "question" && !(activity.pose === "complete" && statusActions) && (tools.length > 0 || activity.targetId) && <button type="button" className="cc-clawd-detail" onClick={() => { if (activity.pose === "editing") locate(); else { setRecords(!records); } }}>{activity.pose === "editing" ? "查看修改" : "执行记录"}</button>}
           <details className="cc-clawd-preferences"><summary aria-label="Clawd 动态设置">动态</summary><button type="button" aria-label="减少 Clawd 动态效果" aria-pressed={reduced} onClick={toggle}>{reduced ? "恢复动态" : "减少动态"}</button></details>
         </div>
       </div>

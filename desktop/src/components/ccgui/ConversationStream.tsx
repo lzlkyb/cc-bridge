@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, type CSSProperties, type RefObject } from "react";
+import { useCallback, useMemo, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
 import type { CcProbe } from "../../lib/ccEventTypes";
 import { pendingApprovals, type CcView } from "../../lib/ccReducer";
 import { CHAT_TYPOGRAPHY, useChatTypography } from "../../lib/chatTypography";
@@ -7,7 +7,7 @@ import { useCcConvSearch } from "../../hooks/useCcConvSearch";
 import { useCcMessageNav } from "../../hooks/useCcMessageNav";
 import { useCcScrollAway } from "../../hooks/useCcScrollAway";
 import { useCcFindReveal } from "../../hooks/useCcFindReveal";
-import { useMessageWindow } from "../../hooks/useMessageWindow";
+import type { useMessageWindow } from "../../hooks/useMessageWindow";
 import { CcEmptyState } from "./CcEmptyState";
 import { CcFindBar } from "./CcFindBar";
 import { MessageList } from "./MessageList";
@@ -30,8 +30,10 @@ import type { StopTask } from "../../hooks/useClawdTaskStop";
  */
 export function ConversationStream({
   scrollRef,
+  messageWindow: win,
   findRequest = 0,
   view,
+  statusActions,
   sending = false,
   activityStartedAt = null,
   stopState = null,
@@ -50,7 +52,9 @@ export function ConversationStream({
 }: {
   findRequest?: number;
   scrollRef: RefObject<HTMLDivElement>;
+  messageWindow: ReturnType<typeof useMessageWindow>;
   view: CcView;
+  statusActions?: ReactNode;
   sending?: boolean;
   activityStartedAt?: number | null;
   stopState?: "stopping" | "unconfirmed" | null;
@@ -82,17 +86,8 @@ export function ConversationStream({
   const { hits, occ } = search;
   const { away, toBottom } = useCcScrollAway(scrollRef);
   /** 按轮导航（在「我的提问」之间跳）。读布局定位，见 hook 头注释。 */
-  const nav = useCcMessageNav(scrollRef);
-  /**
-   * 长会话渲染窗口（P0-5）：首屏只画最近 200 条。
-   *
-   * 状态放在这里而不是 `MessageList`：「加载更早」要记住旧 `scrollHeight` 并在下一帧
-   * 补 `scrollTop`，只有拿着 `scrollRef` 的地方做得到。
-   * `sessionKey` 用记录 id：切会话时窗口复位，否则在一条长会话里翻到全量之后，
-   * 换一条会话会直接全量渲染。
-   */
-  const win = useMessageWindow(view.messages.length, `${view.rowId ?? ""}:${view.sessionId ?? ""}`);
-  usePendingRequestReveal(scrollRef, reviewRequest, win.expandAll);
+  const nav = useCcMessageNav(scrollRef, view.messages, win.reveal);
+  usePendingRequestReveal(scrollRef, reviewRequest, win.includeMessage);
   const loadEarlier = useCallback(() => {
     const el = scrollRef.current;
     const before = el?.scrollHeight ?? 0;
@@ -125,9 +120,7 @@ export function ConversationStream({
     "--cc-chat-lh": CHAT_TYPOGRAPHY[typo].lh,
   } as CSSProperties;
 
-  // 搜索的三段副作用（唤起 / 命中滚进视口 / 命中在窗口外时扩窗）都在这个 hook 里，
-  // 连同那两条「不跟着 hits 引用走」「只让可见 pane 响应」的讲究。
-  useCcFindReveal({ scrollRef, findRequest, search, expandAll: win.expandAll });
+  useCcFindReveal({ scrollRef, findRequest, search, reveal: win.reveal });
 
   const closeSearch = useCallback(() => {
     search.close();
@@ -198,6 +191,7 @@ export function ConversationStream({
                 onRespond={onRespond}
                 onForkMessage={onForkMessage}
                 onResend={onResend}
+                reveal={win.reveal}
                 startIndex={win.start}
                 onLoadEarlier={loadEarlier}
               />
@@ -230,7 +224,7 @@ export function ConversationStream({
           </div>
         )}
       </div>
-      <ClawdWorkspace view={view} activity={activity} rootRef={rootRef} scrollRef={scrollRef} startedAt={activityStartedAt} onStopTask={onStopTask} />
+      <ClawdWorkspace view={view} activity={activity} rootRef={rootRef} scrollRef={scrollRef} startedAt={activityStartedAt} onStopTask={onStopTask} statusActions={statusActions} />
       {/*
         播报区：**不挂在 log 内部** —— 挂在里面就成了「日志新增一条」，会被容器
         自己的 `aria-busy` 一起压住（那就永远不播了）。
