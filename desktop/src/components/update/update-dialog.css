@@ -105,8 +105,9 @@
 .update-process[data-status=error] h3,.update-process .update-restart-error { color:hsl(var(--destructive-ink)); }
 .update-process-heading { display:flex;align-items:baseline;justify-content:space-between;gap:12px; }
 .update-process-heading>strong { font-size:27px;font-weight:600;font-variant-numeric:tabular-nums; }
-.update-progress-track { height:6px;overflow:hidden;border-radius:3px;background:hsl(var(--primary)/.13);margin:17px 0 9px; }
-.update-progress-track>span { display:block;width:100%;height:100%;border-radius:3px;background:hsl(var(--primary));transform-origin:left;transition:transform 200ms ease-out; }
+.update-progress-track { height:6px;overflow:hidden;contain:paint;border-radius:3px;background:hsl(var(--primary)/.13);margin:17px 0 9px; }
+/* The downloader reports about every 250ms. Keep the fill moving between reports. */
+.update-progress-track>span { display:block;width:100%;height:100%;border-radius:3px;background:hsl(var(--primary));transform-origin:left;transition:transform 250ms linear;will-change:transform; }
 .update-progress-track>.update-progress-unknown { width:36%;animation:update-progress-travel 1.6s ease-in-out infinite; }
 .update-download-metrics { display:flex;justify-content:space-between;gap:10px;font-size:11px;color:hsl(var(--muted-foreground));font-variant-numeric:tabular-nums; }
 /* Blur is scoped to this surface; generic modals keep their existing containing block. */

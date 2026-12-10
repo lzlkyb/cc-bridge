@@ -14,6 +14,10 @@
 ; - 先 delete 再 add：幂等，重装 / 升级不会堆积重复规则。
 ; - 默认端口 7823；用户在应用内改端口后，由应用自己重建带新端口的规则。
 
+; Tauri generates its .nsi in the build directory, so resolve UI sources from this file.
+!define CCB_INSTALLER_DIR "${__FILEDIR__}"
+Var CcbFirewallPending
+
 !macro NSIS_HOOK_PREINSTALL
   ; The installer is launched before the app exits. Let the normal shutdown
   ; hooks finish before the installer checks for and terminates old processes.
@@ -24,10 +28,15 @@
   ${IfNot} ${Errors}
     System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i r1) p .r0'
     ${If} $0 != 0
+      DetailPrint "$(CcbWaitingForExit)"
+      !insertmacro CcbStage 1 "$(CcbWaitingForExit)"
       System::Call 'kernel32::WaitForSingleObject(p r0, i 15000) i .r1'
       System::Call 'kernel32::CloseHandle(p r0)'
       ${If} $1 != 0
-        Abort "CC Bridge is still closing. Reopen it and retry the update."
+        StrCpy $CcbFailureDetail "$(CcbExitTimeout)"
+        Pop $1
+        Pop $0
+        Abort "$(CcbExitTimeout)"
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -55,6 +64,7 @@
   ${If} $0 == 0
     DetailPrint "防火墙规则已写入。"
   ${Else}
+    StrCpy $CcbFirewallPending 1
     DetailPrint "写入防火墙规则未成功（通常是安装器未提权）。首次启动后在「连接」页点「一键修复」即可。"
   ${EndIf}
 
