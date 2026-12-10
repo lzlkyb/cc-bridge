@@ -3,6 +3,7 @@ import type { Terminal } from "@xterm/xterm";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "../lib/tauri";
 import { parseOsc52 } from "../lib/terminalClipboard";
+import { holdsAutoCopy, noteAppCopy, noteProgram, toastCopied } from "../lib/terminalAppSelection";
 import { observeMobileStatus, forgetMobileStatus } from "../lib/mobileExecutionState";
 import {
   PROGRAM_STATUS_OSC,
@@ -141,6 +142,8 @@ export function useTerminalProtocol({
           return true;
         }
         const parsed = parseProgramStatus(data);
+        // 记下是哪个程序：自带选择的程序（Claude Code）里，拖选要交给它，见 lib/terminalAppSelection.ts。
+        if (parsed) noteProgram(term, parsed.state === "clear" ? null : parsed.app);
         const p = parsed && observeMobileStatus(sessionIdRef.current, parsed);
         if (p !== null) {
           if (lastPayloadRef.current === data) return true; // 原样重复：不重渲染也不重复通知
@@ -174,7 +177,11 @@ export function useTerminalProtocol({
         if (req.kind === "write") {
           // 走 Tauri 插件写系统剪贴板而不是 navigator.clipboard：后台标签收到远端复制请求时，
           // WebView2 的 navigator.clipboard 会因文档未聚焦而静默失败（与 H6 修复同因）。
-          void writeText(req.text).catch(() => {});
+          // 程序松手自动复制、而用户关了「选中即复制」：只记下不写，等右键「复制」或复制快捷键。
+          // 其余照常写，写成功后记下：程序自己的选区不在本地，右键「复制」与复制快捷键靠这份记录。
+          if (holdsAutoCopy(term)) noteAppCopy(term, req.text);
+          // 写成功弹「已复制 N 字」：程序松手自动复制时用户看不到本地选区，全靠这句确认。
+          else void writeText(req.text).then(() => { noteAppCopy(term, req.text); toastCopied(req.text); }).catch(() => {});
         }
         // 🔴 被拒绝的请求也必须 return true，否则序列会继续落到别的 handler / 被渲染成乱码。
         return true;

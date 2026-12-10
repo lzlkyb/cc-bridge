@@ -1,11 +1,12 @@
 import { useEffect, useState, type RefObject } from "react";
 import { SshTerminalMenu, type TerminalMenuPos } from "./SshTerminalMenu";
+import type { CopyAction } from "./useSshTerminalSelect";
 
 interface Props {
   /** 终端容器（右键监听的挂载点）。 */
   containerRef: RefObject<HTMLDivElement>;
   /** 点击时保存复制动作，菜单状态与实际复制的数据共用同一份选区。 */
-  getCopyAction: () => (() => void) | undefined;
+  getCopyAction: () => CopyAction | undefined;
   /** 会话已断开时置灰「粘贴」。 */
   pasteDisabled: boolean;
   onPaste: () => void;
@@ -29,7 +30,7 @@ export function SshTerminalContextMenu({
   onPaste,
   onSelectAll,
 }: Props) {
-  const [menu, setMenu] = useState<{ pos: TerminalMenuPos; copy?: () => void } | null>(null);
+  const [menu, setMenu] = useState<{ pos: TerminalMenuPos; copy?: CopyAction } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -48,6 +49,7 @@ export function SshTerminalContextMenu({
       pos={menu.pos}
       pasteDisabled={pasteDisabled}
       onCopy={menu.copy}
+      copyHint={menu.copy?.fromApp ? "程序选区" : undefined}
       onPaste={onPaste}
       onSelectAll={onSelectAll}
       onClose={() => setMenu(null)}

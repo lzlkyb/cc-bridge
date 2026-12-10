@@ -17,12 +17,12 @@ export function TerminalInteractionSettings({ status, onSaved = noop }: { status
   return <section className="terminal-settings-section" aria-labelledby="terminal-interaction-title">
     <h2 id="terminal-interaction-title">选择与滚动</h2>
     <ToggleRow id="toggle-ssh-drag-select" label="TUI 拖拽即选" sub="远端程序接管鼠标后，仍可直接拖选文字"
-      info="关闭后仍可使用 Shift 拖选或工具栏的选择模式。远端未开启鼠标追踪时，原生拖选本来就可用。"
+      info="关闭后仍可使用 Shift 拖选或工具栏的选择模式。远端未开启鼠标追踪时，原生拖选本来就可用。Claude Code 自带选择（拖到边缘会滚、可跨多屏、松手自动复制），认出是它时普通拖拽总是交给它。"
       checked={status?.sshDragSelectEnabled ?? true} disabled={!status}
       pending={saveState.isPending("ssh-drag-select")} saved={saveState.isSaved("ssh-drag-select")} error={saveState.errorFor("ssh-drag-select")}
       onChange={value => { void saveState.save({ sshDragSelectEnabled: value }, "ssh-drag-select"); }} />
     <ToggleRow id="toggle-ssh-copy-on-select" label="选中即复制" sub="拖选后松手自动复制；关闭后使用菜单或快捷键"
-      info="双击选词、三击选行也会触发自动复制。关闭后使用右键菜单、工具栏或 Ctrl+Shift+C 复制。"
+      info="双击选词、三击选行也会触发自动复制。关闭后使用右键菜单、工具栏或 Ctrl+Shift+C 复制。Claude Code 等程序自己选中、松手自动复制时也听这一项；在程序里用键盘主动复制不受影响。"
       checked={status?.sshCopyOnSelectEnabled ?? true} disabled={!status}
       pending={saveState.isPending("ssh-copy-on-select")} saved={saveState.isSaved("ssh-copy-on-select")} error={saveState.errorFor("ssh-copy-on-select")}
       onChange={value => { void saveState.save({ sshCopyOnSelectEnabled: value }, "ssh-copy-on-select"); }} />

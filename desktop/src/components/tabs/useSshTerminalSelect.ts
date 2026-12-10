@@ -7,6 +7,7 @@ import { mouseTrackingActive } from "../../lib/terminalMouse";
 import { beginSelection, isSynthMouse, replayMouseUp } from "../../lib/terminalSelectGesture";
 import { isSelectHold } from "../../lib/terminalInputHold";
 import { abortPointerGesture, beginDragFromDown, endPointerGesture, finishPlainClick, holdInputAtDown } from "../../lib/terminalPointerGate";
+import { copyAppSelection, forgetAppCopy, noteProgramRelease, noteTitle, ownsSelection, recentAppCopy } from "../../lib/terminalAppSelection";
 import { captureTerminalSelection, copyCapturedTerminalSelection, extendTerminalSelection, rememberSelectionShape, type TerminalSelection } from "../../lib/terminalSelection";
 
 interface Args {
@@ -18,6 +19,9 @@ interface Args {
 }
 
 const REDRAW_SELECTION_MS = 5000;
+
+/** 复制动作；`fromApp` 表示复制的是程序自己选区里的文字（菜单据此换提示）。 */
+export type CopyAction = (() => void) & { fromApp?: boolean };
 
 interface PointerGesture {
   id: number;
@@ -52,13 +56,23 @@ export function useSshTerminalSelect(args: Args) {
     completedSelection.current = null;
     return null;
   }, [termRef]);
-  const getCopyAction = useCallback(() => {
+  /** 没有本地选区时，退到程序（Claude Code）刚经 OSC 52 复制过的文字：它的选区在程序里，本地看不到。 */
+  const appCopyText = useCallback(() => {
+    const term = termRef.current;
+    return term ? recentAppCopy(term) : null;
+  }, [termRef]);
+  const getCopyAction = useCallback((): CopyAction | undefined => {
     const selection = readSelection();
-    return selection ? () => copyCapturedTerminalSelection(selection) : undefined;
-  }, [readSelection]);
+    if (selection) return () => copyCapturedTerminalSelection(selection);
+    const text = appCopyText();
+    return text === null ? undefined : Object.assign(() => copyAppSelection(text), { fromApp: true });
+  }, [readSelection, appCopyText]);
   const copySelection = useCallback(() => {
-    copyCapturedTerminalSelection(readSelection());
-  }, [readSelection]);
+    const selection = readSelection();
+    const text = selection ? null : appCopyText();
+    if (text !== null) copyAppSelection(text);
+    else copyCapturedTerminalSelection(selection);
+  }, [readSelection, appCopyText]);
   const copyRawSelection = useCallback(() => {
     copyCapturedTerminalSelection(readSelection(), { raw: true });
   }, [readSelection]);
@@ -89,6 +103,8 @@ export function useSshTerminalSelect(args: Args) {
       if (e.button !== 0 || isTuiScrollbarTarget(e.target)) return;
       const screen = term.element?.querySelector?.(".xterm-screen");
       if (screen && !screen.contains(e.target as Node)) return;
+      // 新的点按或拖拽：程序上一次复制的内容不再代表「当前选区」。
+      forgetAppCopy(term);
       if (pointer) {
         if (pointer.id !== e.pointerId) return;
         cancel();
@@ -99,7 +115,10 @@ export function useSshTerminalSelect(args: Args) {
       const tracked = mouseTrackingActive(term);
       const force = e.shiftKey || e.altKey || selectModeRef.current;
       pointer = { id: e.pointerId, x: e.clientX, y: e.clientY, column: e.altKey, force,
-        selecting: !tracked || force, deferred: tracked && !force && options.current.dragSelectEnabled };
+        // 自带选择的程序（Claude Code）不拦：它的选择能拖到边缘自动滚、跨多屏，本地选区最多一屏。
+        // Shift / 选择模式仍能强制本地选区。
+        selecting: !tracked || force,
+        deferred: tracked && !force && options.current.dragSelectEnabled && !ownsSelection(term) };
       holdInputAtDown(term, e, force, pointer.deferred);
     };
     const mouseDown = (e: MouseEvent) => {
@@ -126,7 +145,12 @@ export function useSshTerminalSelect(args: Args) {
       const completed = pointer;
       pointer = undefined;
       setDragSelecting(false);
-      if (!completed.selecting) { finishPlainClick(term, completed.x, completed.y, e); return; }
+      if (!completed.selecting) {
+        // 这次手势交给了程序：它若松手自动复制（Claude Code、tmux），是否写剪贴板听「选中即复制」的。
+        if (mouseTrackingActive(term)) noteProgramRelease(term, !options.current.copyOnSelectEnabled);
+        finishPlainClick(term, completed.x, completed.y, e);
+        return;
+      }
       rememberSelectionShape(term, completed.column);
       // Snapshot before releasing the pending fit, which can clear xterm's live range.
       const selection = captureTerminalSelection(term);
@@ -149,6 +173,10 @@ export function useSshTerminalSelect(args: Args) {
       }
     };
     const keyup = (e: KeyboardEvent) => { if (e.key === "Shift") setShiftActive(false); };
+    // 在这个终端里打字：程序上一次复制的内容作废（程序若按 Ctrl+C 复制会再发 OSC 52，重新记下）。
+    const keySub = term.onKey?.(() => forgetAppCopy(term));
+    // 标题开头是 Claude Code 的转圈字符就算认出它：远端没装状态钩子也认得出。
+    const titleSub = term.onTitleChange?.(title => noteTitle(term, title));
     const bufferChange = term.buffer?.onBufferChange(() => {
       completedSelection.current = null;
       rememberSelectionShape(term, false);
@@ -174,6 +202,8 @@ export function useSshTerminalSelect(args: Args) {
       win.removeEventListener("keydown", keydown, true);
       win.removeEventListener("keyup", keyup, true);
       bufferChange?.dispose();
+      keySub?.dispose();
+      titleSub?.dispose();
       detachWheel();
       detachMenu();
       detachKeep();

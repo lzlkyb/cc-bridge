@@ -12,6 +12,8 @@ interface Props {
   /** 会话已断开时置灰「粘贴」。 */
   pasteDisabled: boolean;
   onCopy?: () => void;
+  /** 复制项的提示；不传则显示快捷键。复制的是程序（Claude Code）自己的选区时传「程序选区」。 */
+  copyHint?: string;
   onPaste: () => void;
   onSelectAll: () => void;
   onClose: () => void;
@@ -42,6 +44,7 @@ export function SshTerminalMenu({
   pos,
   pasteDisabled,
   onCopy,
+  copyHint,
   onPaste,
   onSelectAll,
   onClose,
@@ -86,7 +89,7 @@ export function SshTerminalMenu({
           \x03（SIGINT，中断命令）与 \x01（跳行首 / tmux 前缀）——相当于教用户按一个会打断自己任务的键。
           mac 上文案换成 ⌘：功能本来就支持（见 terminalKeymap.ts 的 `ctrlKey || metaKey`），
           但写着 Ctrl+V 会让人真去按 Control+V —— 那个在 shell 里是 quoted-insert。 */}
-      <Item label="复制" hint={onCopy ? terminalClipboardHint("copy") : "无选中"} disabled={!onCopy} primary={!!onCopy} onClick={onCopy ? run(onCopy) : () => {}} />
+      <Item label="复制" hint={onCopy ? (copyHint ?? terminalClipboardHint("copy")) : "无选中"} disabled={!onCopy} primary={!!onCopy} onClick={onCopy ? run(onCopy) : () => {}} />
       <Item label="粘贴" hint={pasteDisabled ? "已断开" : terminalClipboardHint("paste")} disabled={pasteDisabled} onClick={run(onPaste)} />
       <Item label="全选" hint={terminalClipboardHint("selectAll")} onClick={run(onSelectAll)} />
     </div>

@@ -5,12 +5,19 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Terminal } from "@xterm/xterm";
 import { useSshTerminalSelect } from "./useSshTerminalSelect";
 import { isSelectHold, setInputHoldBase } from "../../lib/terminalInputHold";
+import { holdsAutoCopy, noteAppCopy, noteProgram } from "../../lib/terminalAppSelection";
+
+// 程序选区的复制走 Tauri 剪贴板插件（与 OSC 52 同一条路），本地选区走 navigator.clipboard。
+const tauriWrite = vi.hoisted(() => vi.fn(async (_value: string) => {}));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: tauriWrite }));
 
 let api: ReturnType<typeof useSshTerminalSelect>;
 let root: Root, host: HTMLDivElement, container: HTMLDivElement, screen: HTMLDivElement;
 let term: Terminal, dispose: () => void;
 let text: string, dragSelectEnabled: boolean, copyOnSelectEnabled: boolean;
 let bufferChanged: () => void;
+let keyed: () => void;
+let titled: (title: string) => void;
 const clear = vi.fn(() => { text = ""; });
 const write = vi.fn(async (_value: string) => {});
 const focusedRef = { current: true };
@@ -47,6 +54,8 @@ beforeEach(() => {
     element, options: {}, modes: { mouseTrackingMode: "none" },
     getSelection: () => text, hasSelection: () => !!text, clearSelection: clear,
     scrollLines: () => undefined, getSelectionPosition: () => undefined,
+    onKey(cb: () => void) { keyed = cb; return { dispose() {} }; },
+    onTitleChange(cb: (title: string) => void) { titled = cb; return { dispose() {} }; },
     buffer: { active: { type: "normal" }, onBufferChange(cb: () => void) {
       bufferChanged = cb; return { dispose() {} };
     } },
@@ -263,6 +272,78 @@ it("停用拖拽即选时完整放行原生拖动，Shift 仍可临时选字", a
   await settle();
   expect(write).toHaveBeenCalledWith("临时文字");
   expect(api.selectMode).toBe(false);
+});
+
+it("认出 Claude Code：即使开着拖拽即选，普通拖动也完整交给它；Shift 仍可强制本地选区", async () => {
+  tracked();
+  noteProgram(term, "claude-code");
+  dragSelectEnabled = true;
+  act(() => root.render(<Harness/>));
+  const down = vi.fn(), move = vi.fn(), up = vi.fn();
+  screen.addEventListener("mousedown", down);
+  screen.addEventListener("mousemove", move);
+  screen.addEventListener("mouseup", up);
+  act(() => {
+    press({ clientX: 10, clientY: 10 });
+    pointer(screen, "pointermove", { clientX: 40, buttons: 1 });
+    screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1 }));
+    pointer(screen, "pointerup");
+    screen.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  });
+  await settle();
+  expect(down).toHaveBeenCalledOnce(); expect(move).toHaveBeenCalledOnce(); expect(up).toHaveBeenCalledOnce();
+  expect(isSelectHold(term)).toBe(false); expect(write).not.toHaveBeenCalled();
+  act(() => { press({ shiftKey: true }); text = "本地文字"; pointer(window, "pointerup"); });
+  await settle();
+  expect(write).toHaveBeenCalledWith("本地文字");
+  noteProgram(term, null);
+});
+
+it("标题以 ✳ 开头也认得出 Claude Code；关掉选中即复制时，它松手后的自动复制要暂缓写入", async () => {
+  tracked();
+  titled("✳ cc bridge桥工具测试");
+  dragSelectEnabled = true;
+  copyOnSelectEnabled = false;
+  act(() => root.render(<Harness/>));
+  const drag = () => act(() => {
+    press({ clientX: 10, clientY: 10 });
+    pointer(screen, "pointermove", { clientX: 40, buttons: 1 });
+    pointer(screen, "pointerup");
+  });
+  drag();
+  await settle();
+  expect(isSelectHold(term)).toBe(false);
+  expect(holdsAutoCopy(term)).toBe(true);
+  // 打开选中即复制再拖：不暂缓。
+  copyOnSelectEnabled = true;
+  act(() => root.render(<Harness/>));
+  drag();
+  await settle();
+  expect(holdsAutoCopy(term)).toBe(false);
+});
+
+it("没有本地选区时，右键复制与复制快捷键用程序刚复制的文字；新的点按或打字后作废", async () => {
+  expect(api.getCopyAction()).toBeUndefined();
+  noteAppCopy(term, "程序复制的字");
+  const action = api.getCopyAction();
+  expect(action?.fromApp).toBe(true);
+  action?.();
+  expect(tauriWrite).toHaveBeenCalledWith("程序复制的字");
+  tauriWrite.mockClear();
+  api.copySelection();
+  expect(tauriWrite).toHaveBeenCalledWith("程序复制的字");
+  // 本地有选区时以本地为准。
+  text = "本地选中";
+  expect(api.getCopyAction()?.fromApp).toBeUndefined();
+  text = "";
+  // 打字：作废。
+  keyed();
+  expect(api.getCopyAction()).toBeUndefined();
+  // 新的点按：也作废。
+  noteAppCopy(term, "又复制了");
+  act(() => { press(); pointer(window, "pointerup"); });
+  await settle();
+  expect(api.getCopyAction()).toBeUndefined();
 });
 
 it("程序拖动取消补齐抬起，原有菜单选择模式仍可用", () => {
