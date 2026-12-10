@@ -105,6 +105,28 @@ fn rank_updates<T>(
     Ok(updates)
 }
 
+/// 同一个Release下三个官方下载地址发布的是同一份签名字节，但速度差几十倍。
+/// 2026-12-10 实测：gh-proxy 1.69 MB/s；Gitee 附件 13~36 KB/s（且忽略 Range）；GitHub 直连 3.9 KB/s。
+/// 顺序写死在客户端里，慢源一旦排第一就会吃掉整个下载预算，后面的快源根本轮不上。
+fn official_source_rank(url: &Url) -> u8 {
+    let raw = url.as_str();
+    if raw.starts_with(&format!(
+        "https://gh-proxy.com/https://github.com/{GITHUB_REPOSITORY}/releases/download/"
+    )) {
+        0
+    } else if raw.starts_with(&format!(
+        "https://gitee.com/{GITEE_REPOSITORY}/releases/download/"
+    )) {
+        1
+    } else if raw.starts_with(&format!(
+        "https://github.com/{GITHUB_REPOSITORY}/releases/download/"
+    )) {
+        2
+    } else {
+        3
+    }
+}
+
 /// The official mirrors publish identical signed bytes under the same release and file name.
 /// A private endpoint retains full control over its own download URLs.
 fn official_package_urls(url: &Url) -> Vec<Url> {
@@ -136,7 +158,7 @@ fn official_package_urls(url: &Url) -> Vec<Url> {
 
 pub(super) fn download_sources(updates: Vec<Update>, custom: bool) -> Vec<Update> {
     let mut sources: Vec<Update> = Vec::new();
-    // Prefer URLs actually listed in the manifests before deriving equivalent official URLs.
+    // 先收集清单里写明的 URL，再补派生出来的等价官方地址。
     for (add_alternates, candidate) in [false, true]
         .into_iter()
         .flat_map(|alternates| updates.iter().map(move |update| (alternates, update)))
@@ -160,6 +182,11 @@ pub(super) fn download_sources(updates: Vec<Update>, custom: bool) -> Vec<Update
             update.download_url = url;
             sources.push(update);
         }
+    }
+    // 私有端点不参与排序：它自己决定下载 URL。官方端点则按实测速度排，
+    // 这样即便某条清单还写着 Gitee 地址、派生出来的 gh-proxy 也会先被尝试。
+    if !custom {
+        sources.sort_by_key(|source| official_source_rank(&source.download_url));
     }
     sources
 }
@@ -190,6 +217,46 @@ mod tests {
         // 这正是 2026-12-08 配置补上 Gitee 之后的形态：硬编码一条 + 配置一条。
         let urls = dedup_endpoints([mirror.as_str(), mirror.as_str(), proxy]);
         assert_eq!(urls, [mirror.as_str(), proxy], "同一清单只查一次，且保序");
+    }
+
+    #[test]
+    fn fast_mirror_is_tried_before_gitee_and_github() {
+        let direct = Url::parse(&format!(
+            "https://github.com/{GITHUB_REPOSITORY}/releases/download/v3.5.2/app.exe"
+        ))
+        .unwrap();
+        let gitee = Url::parse(&format!(
+            "https://gitee.com/{GITEE_REPOSITORY}/releases/download/v3.5.2/app.exe"
+        ))
+        .unwrap();
+        let proxy = Url::parse(&format!("https://gh-proxy.com/{direct}")).unwrap();
+        let private = Url::parse("https://mirror.example.com/app.exe").unwrap();
+        let mut urls = vec![
+            private.clone(),
+            direct.clone(),
+            gitee.clone(),
+            proxy.clone(),
+        ];
+        urls.sort_by_key(official_source_rank);
+        assert_eq!(urls, [proxy, gitee, direct, private]);
+    }
+
+    #[test]
+    fn download_sources_actually_wires_the_speed_order() {
+        // Update 带私有字段，单测构造不出来；守卫生产函数体，防止有人删掉
+        // 排序调用而上面的 rank 单测照样绿（断言通过 ≠ 断言接上了）。
+        let src = include_str!("update_sources.rs");
+        let body = src
+            .split("pub(super) fn download_sources(")
+            .nth(1)
+            .expect("download_sources missing")
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("test module marker missing");
+        assert!(
+            body.contains("official_source_rank"),
+            "download_sources 必须按实测速度排序，否则慢源排第一会吃光下载预算"
+        );
     }
 
     #[test]

@@ -67,13 +67,16 @@ describe("CI：国内通道只从 GitHub 的 releases 分支出境", () => {
     expect(workflow, "往 Gitee 推分支会被镜像强制对齐/剪掉").not.toMatch(/gitee\.com[^\n]*refs\/heads|refs\/heads[^\n]*gitee\.com/);
   });
 
-  it("安装包不进 raw 分支：URL 模板指向发行版附件，token 只用于发版 API", () => {
+  it("安装包不进 raw 分支：URL 模板指向 gh-proxy 加速的发行版附件，token 只用于发版 API", () => {
     // 实测（2026-11-15）：raw 匿名读 exe 8.08MB 通、mac tar.gz 10.23MB 403
     // `large file require login for access`。客户端没有登录态 ⇒ 模板不许再是 /raw/。
     const templates = [...workflow.matchAll(/UPDATER_URL_TEMPLATE:\s*"([^"]+)"/g)].map((m) => m[1]);
     expect(templates.length, "UPDATER_URL_TEMPLATE 一处都找不到 —— 清单会退回 GitHub 地址").toBeGreaterThan(0);
     for (const t of templates) {
       expect(t, `UPDATER_URL_TEMPLATE 又指回 raw 了：${t}`).not.toMatch(/\/raw\//);
+      // 2026-12-10：Gitee 附件从 1.51MB/s 掉到 13~36KB/s，gh-proxy 同时段 1.69MB/s。
+      // 清单排在国内更新源第一位，写什么 URL 用户就下载什么，模板不许退回 Gitee 附件。
+      expect(t, `国内清单又指回 Gitee 慢速附件了：${t}`).toMatch(/^https:\/\/gh-proxy\.com\/https:\/\/github\.com\//);
       expect(t, `模板没指向发行版附件：${t}`).toMatch(/\/releases\/download\//);
       expect(t).toMatch(/\{filename\}/);
     }
