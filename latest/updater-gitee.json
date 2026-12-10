@@ -5,11 +5,11 @@
   "platforms": {
     "windows-x86_64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUdDJ2c2hVUml2V29CUzYrR3crOFpMUE5sekpmKzhoMVZ4NW11dm1EZE5xQWtaczZrT0ZVZGI2ck16eDIzdHBYUFdXTHdsaDFCSEtxb1E1NDRsVGpwcEJJaUp0RC83ckFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODYwOTg0CWZpbGU6Y2MtYnJpZGdlXzMuNS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjozLjUuMgplaG1CVmRQQ05JckRMS3FMWmhiRnRIcTV4K0l5ZmUzemd4SEJZbDc0VTlOblA4bXlqazBqbFBDMGFFMWViZTNaV1YvajdBdW80WGZ2SFJBaGRMUHlCQT09Cg==",
-      "url": "https://gitee.com/lzul/cc-bridge/releases/download/v3.5.2/cc-bridge_3.5.2_x64-setup.exe"
+      "url": "https://gh-proxy.com/https://github.com/lzlkyb/cc-bridge/releases/download/v3.5.2/cc-bridge_3.5.2_x64-setup.exe"
     },
     "darwin-aarch64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUdDJ2c2hVUml2V3FZZkQ4NzcvRXYxNy9OdlNHbEREcDJyb2lUaXNWUzI1d2h2blM0S0RBTnpYb1FJVjdKUlJWM2FVeHpLRTBzYkw2MXhQdlZ1dDY1Y3duZ2w4R3puNWdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODYwNzg5CWZpbGU6Y2MtYnJpZGdlLmFwcC50YXIuZ3oJdmVyc2lvbjozLjUuMgpUSHdHQjZ1dUpXaHFNVnFLTEZDOGJkVWJGbTFsUS8ydFgyeFBKaGs3Z01HMnhRcXFUQVNvRTlWS0krem1sZnhMWTVXRGRaWTNFVXZydGY3QzErMlpBQT09Cg==",
-      "url": "https://gitee.com/lzul/cc-bridge/releases/download/v3.5.2/cc-bridge.app.tar.gz"
+      "url": "https://gh-proxy.com/https://github.com/lzlkyb/cc-bridge/releases/download/v3.5.2/cc-bridge.app.tar.gz"
     }
   }
 }
