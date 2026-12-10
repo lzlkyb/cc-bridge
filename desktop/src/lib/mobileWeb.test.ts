@@ -399,9 +399,9 @@ function stubRow(row: HTMLElement) {
 }
 async function enableTouch(dom: JSDOM) {
   await clickLabel(dom, "更多会话操作"); await click(dom, "触控点按");
-  const row = dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]');
-  if (!row) throw new Error("触控网格未打开");
-  return stubRow(row);
+  const row = () => dom.window.document.querySelector<HTMLElement>('.touch-grid-row[data-row="1"]');
+  await until(() => !!row());
+  return stubRow(row()!);
 }
 function pointer(dom: JSDOM, target: Pick<EventTarget, "dispatchEvent">, type: string, id = 1, x = 65, y = 110) {
   const win = dom.window as unknown as Window & typeof globalThis;
@@ -1782,6 +1782,21 @@ it("会话在等权限确认：显示要确认的事与两个按钮，点「允�
     body: { action: "allow", approvalId: "approval-A" }
   });
   expect(text(dom)).toContain("已确认当前选项");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("审批页能核对当前画面再返回，核对过程不提交审批", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, "编译 NC 补丁");
+  await clickLabel(dom, "查看待审批操作");
+  const confirm = buttons(dom).find(button => button.textContent === "确认当前选项")!;
+  const scope = dom.window.document.getElementById(confirm.getAttribute("aria-describedby") ?? "");
+  expect(scope?.textContent).toContain("高亮选项");
+  await click(dom, "查看当前画面");
+  expect(dom.window.document.querySelector(".terminal-frame")).not.toBeNull();
+  await clickLabel(dom, "查看待审批操作");
+  expect(dom.window.document.querySelector("#approval-title")?.textContent).toContain("操作确认");
+  expect(bridge.calls.filter(call => call.path.endsWith("/approval"))).toHaveLength(0);
   expect(scriptErrors()).toEqual([]);
 });
 
@@ -3253,6 +3268,23 @@ it("全屏阅读关闭字号后仍可阅读，填入文件路径后返回直接�
   dom.window.history.back(); await wait();
   expect(dom.window.document.querySelector(".conversation")).toBeNull();
   expect(dom.window.document.querySelector("dialog")).toBeNull(); expect(scriptErrors()).toEqual([]);
+});
+
+it.each(["返回目录按钮", "浏览器返回"])("文件操作通过%s回到目录时恢复原位置和焦点", async route => {
+  const { dom } = openPhone({ token: TOKEN, setup: b => { b.sessions = SESSIONS; } });
+  await wait(); await openSession(dom, "检查服务日志");
+  const original = dom.window.fetch as (path: string, init?: unknown) => Promise<ReturnType<typeof reply>>;
+  dom.window.fetch = async (...args: Parameters<typeof original>) => String(args[0]).includes("/files?")
+    ? reply(200, { path: "/srv/app", entries: [{ name: "service.log", isDir: false, size: 5 }], truncated: false }) : original(...args);
+  await clickLabel(dom, "更多会话操作"); await clickLabel(dom, "查看文件");
+  dom.window.document.querySelector<HTMLElement>(".p1-body")!.scrollTop = 240;
+  await clickLabel(dom, "文件：service.log");
+  if (route === "返回目录按钮") await clickLabel(dom, "返回目录");
+  else { dom.window.history.back(); await wait(); }
+  const directory = dom.window.document.querySelector<HTMLElement>(".p1-body")!;
+  expect(directory.scrollTop).toBe(240);
+  expect(dom.window.document.activeElement?.getAttribute("aria-label")).toBe("文件：service.log");
+  expect(scriptErrors()).toEqual([]);
 });
 
 it("平板轮询保留未变化的会话按钮，实际状态变化仍更新列表", async () => {

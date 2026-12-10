@@ -185,12 +185,30 @@
       return state.token;
     }
   });
+  function phoneSheet() {
+    var height = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--app-height")) || window.innerHeight;
+    return window.innerWidth < 768 || height <= 500;
+  }
+  function canAnimateSheet(panel) {
+    return panel.open && typeof panel.animate === "function" && document.visibilityState !== "hidden" &&
+      !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+  function dismissSheet(panel, dismiss) {
+    if (panel && panel.classList.contains("sheet-leaving")) return;
+    if (!panel || !canAnimateSheet(panel)) { dismiss(); return; }
+    var style = getComputedStyle(panel);
+    var transform = style.transform === "none" ? "" : style.transform, opacity = style.opacity;
+    var exit = phoneSheet() ? "translateY(24px)" : "translateX(18px)";
+    panel.classList.add("sheet-leaving");
+    panel.inert = true;
+    panel.animate([{ transform: transform || "none", opacity: opacity }, { transform: transform + " " + exit, opacity: 0 }],
+      { duration: 140, easing: "ease-out", fill: "forwards" }).onfinish = function () {
+      // System Back can remove this panel before its exit finishes.
+      if (panel.isConnected && panel.open) dismiss();
+    };
+  }
   function bindMobileSheet(panel, dismiss) {
-    var gesture = null, settleClick = false;
-    function phoneSheet() {
-      var height = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--app-height")) || window.innerHeight;
-      return window.innerWidth < 768 || height <= 500;
-    }
+    var gesture = null, settleClick = false, settling = null;
     function setExpanded(expanded) {
       panel.classList.toggle("sheet-expanded", !!expanded);
       var grab = panel.querySelector(".p1-grab");
@@ -200,9 +218,44 @@
       }
     }
     var grab = panel.querySelector(".p1-grab");
+    var body = panel.querySelector(".p1-body,.p2-body,.commands-list");
     if (grab) setExpanded(panel.classList.contains("sheet-expanded"));
     // The panel is not in the document yet, so this has to target it directly.
     applySheetMode(panel, sheetMode());
+    function geometry() {
+      var expanded = panel.classList.contains("sheet-expanded"), height = panel.getBoundingClientRect().height;
+      if (expanded) panel.classList.remove("sheet-expanded");
+      var base = expanded ? panel.getBoundingClientRect().height : height;
+      if (expanded) panel.classList.add("sheet-expanded");
+      return { expanded: expanded, height: height, base: base,
+        max: Math.max(height, parseFloat(getComputedStyle(panel).maxHeight) || base) };
+    }
+    function slide(offset) { return "translateY(" + offset + "px)"; }
+    function clearTravel(scrollTop) {
+      panel.style.transform = ""; panel.style.height = "";
+      if (body && scrollTop != null) body.scrollTop = scrollTop;
+    }
+    function stopSettling() {
+      if (!settling) return;
+      settling.onfinish = null; settling.cancel(); settling = null;
+      clearTravel();
+    }
+    function settle(size, expanded, offset, scrollTop) {
+      setExpanded(expanded);
+      var target = expanded ? size.max : size.base;
+      var height = Math.max(size.height, target, parseFloat(panel.style.height) || 0);
+      var from = offset - (size.max - height), to = height - target;
+      if (!canAnimateSheet(panel) || Math.abs(from - to) < 1) { clearTravel(scrollTop); return; }
+      panel.classList.add("sheet-interacted");
+      panel.style.height = height + "px";
+      panel.style.transform = slide(to);
+      settling = panel.animate([{ transform: slide(from) }, { transform: slide(to) }],
+        { duration: 180, easing: "cubic-bezier(.16,1,.3,1)" });
+      settling.onfinish = function () {
+        settling = null;
+        if (!panel.classList.contains("sheet-leaving")) clearTravel(scrollTop);
+      };
+    }
     panel.addEventListener("click", function (event) {
       if (settleClick) { settleClick = false; return; }
       if (event.target !== panel || gesture) return;
@@ -210,51 +263,51 @@
       if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) dismiss();
     });
     panel.addEventListener("pointerdown", function (event) {
-      if (event.button !== 0 || event.isPrimary === false || !phoneSheet() ||
+      if (event.button !== 0 || event.isPrimary === false || panel.classList.contains("sheet-leaving") || !phoneSheet() ||
           !event.target.closest(".p1-header,.p1-grab") || event.target.closest("button:not(.p1-grab)")) return;
-      var expanded = panel.classList.contains("sheet-expanded"), inlineHeight = panel.style.height;
-      panel.classList.remove("sheet-expanded"); panel.style.height = "";
-      var baseHeight = panel.getBoundingClientRect().height;
-      if (expanded) panel.classList.add("sheet-expanded");
-      panel.style.height = inlineHeight;
-      gesture = { id: event.pointerId, y: event.clientY, delta: 0, started: performance.now(), grab: !!event.target.closest(".p1-grab"),
-        height: panel.getBoundingClientRect().height, baseHeight: baseHeight,
-        maxHeight: parseFloat(getComputedStyle(panel).maxHeight) || baseHeight, expanded: expanded };
-      panel.classList.add("sheet-dragging");
+      stopSettling();
+      var size = geometry();
+      gesture = { id: event.pointerId, y: event.clientY, delta: 0, dragged: false, grew: false, started: performance.now(),
+        grab: !!event.target.closest(".p1-grab"), scroll: body ? body.scrollTop : 0, size: size, offset: size.max - size.height };
       if (panel.setPointerCapture) panel.setPointerCapture(event.pointerId);
     });
     panel.addEventListener("pointermove", function (event) {
       if (!gesture || gesture.id !== event.pointerId) return;
       gesture.delta = event.clientY - gesture.y;
-      if (gesture.delta > 0 && !gesture.expanded) {
-        panel.style.transform = "translateY(" + gesture.delta + "px)";
-        panel.style.height = "";
-      } else {
-        var height = Math.max(gesture.baseHeight, Math.min(gesture.maxHeight, gesture.height - gesture.delta));
-        panel.style.transform = "";
-        panel.style.height = height + "px";
+      if (!gesture.dragged) {
+        if (Math.abs(gesture.delta) < 4) return;
+        gesture.dragged = true; panel.classList.add("sheet-interacted");
       }
+      var size = gesture.size, limit = size.expanded ? size.max - size.base : size.max;
+      var restingOffset = size.max - size.height;
+      gesture.offset = Math.max(0, Math.min(limit, restingOffset + gesture.delta));
+      // Only an upward drag needs the taller layout. Growing on a short downward drag clamps a scrolled list.
+      if (!gesture.grew && gesture.offset < restingOffset) {
+        gesture.grew = true; panel.style.height = size.max + "px";
+      }
+      panel.style.transform = slide(gesture.offset - (gesture.grew ? 0 : restingOffset));
     });
     function release(event) {
       if (!gesture || gesture.id !== event.pointerId) return;
       var active = gesture, delta = active.delta, elapsed = Math.max(1, performance.now() - active.started);
+      var size = active.size;
       gesture = null;
-      panel.style.transform = ""; panel.style.height = ""; panel.classList.remove("sheet-dragging");
       if (panel.hasPointerCapture && panel.hasPointerCapture(event.pointerId)) panel.releasePointerCapture(event.pointerId);
-      if (event.type !== "pointerup") return;
-      function settle() {
-        // Collapsing moves the pointer's release point above the shorter sheet; that synthetic
-        // click must not be read as a backdrop tap.
+      if (panel.classList.contains("sheet-leaving")) return;
+      if (event.type !== "pointerup") {
+        clearTravel(active.scroll);
+        return;
+      }
+      if (active.grab || active.dragged) {
+        // The captured release may land above the shorter sheet, where the synthetic click looks like a backdrop tap.
         settleClick = true;
         window.setTimeout(function () { settleClick = false; }, 0);
       }
-      if (active.grab && Math.abs(delta) <= 8) {
-        // Pointer capture retargets the synthetic click to the dialog, so a tap is resolved here.
-        settle();
-        setExpanded(!active.expanded);
-      } else if (delta < -40) setExpanded(true);
-      else if (delta > 40 && active.expanded) { settle(); setExpanded(false); }
-      else if (!active.expanded && (delta > 90 || delta > 28 && delta / elapsed > .65)) dismiss();
+      if (active.grab && Math.abs(delta) <= 8) settle(size, !size.expanded, active.offset);
+      else if (delta < -40) settle(size, true, active.offset);
+      else if (delta > 40 && size.expanded) settle(size, false, active.offset);
+      else if (!size.expanded && (delta > 90 || delta > 28 && delta / elapsed > .65)) dismiss();
+      else if (active.dragged) settle(size, size.expanded, active.offset, active.grew ? active.scroll : undefined);
     }
     panel.addEventListener("pointerup", release);
     panel.addEventListener("pointercancel", release);
@@ -264,7 +317,10 @@
       grab.addEventListener("click", function (event) {
         if (event.detail !== 0) return;
         event.preventDefault();
-        setExpanded(!panel.classList.contains("sheet-expanded"));
+        if (panel.classList.contains("sheet-leaving")) return;
+        stopSettling();
+        var size = geometry();
+        settle(size, !size.expanded, size.max - size.height);
       });
     }
   }
@@ -272,6 +328,7 @@
   var p1 = window.CCBP1({
     state: state, el: el, icon: icon, api: api, operationId: newOperationId, errorText: C.errorText,
     sheetInteractions: bindMobileSheet,
+    dismissSheet: dismissSheet,
     currentSession: currentSession, render: paint, openSession: openSession, closeSession: backToSessions,
     disconnected: disconnected, syncCompose: syncCompose, measureCompose: measureCompose, copy: copyOperation,
     refreshSessions: refreshSessions,
@@ -306,6 +363,7 @@
   var p2 = window.CCBP2({
     state: state, el: el, icon: icon, refreshSessions: refreshSessions, disconnected: disconnected, openSession: openSession,
     sheetInteractions: bindMobileSheet,
+    dismissSheet: dismissSheet,
     openOverlay: openOverlay, dismissOverlay: dismissOverlay,
     openApproval: function (id) { openSession(id, false, true); }, openNotification: queueNotification
   });
@@ -768,12 +826,14 @@
   }
   function sessionRow(session) {
     var info = C.sessionState(session);
+    var pending = awaitingPermission(session);
+    var status = info.text ? el("span", { class: "state " + info.tone + (pending ? " session-pending" : ""), text: info.text }) : null;
     // 标签名通常就是机器名（同机多开时才是「公司 2」），再写一遍机器名只剩噪音。
     var machine = session.server && session.label.indexOf(session.server) !== 0 ? el("small", { text: session.server }) : null;
     return el("button", { type: "button", class: "session", "aria-current": session.id === state.sessionId ? "true" : null, "data-focus": "session:" + session.id, onClick: function () { openSession(session.id, false, state.filter === "pending"); } }, [
       el("span", { class: "session-symbol" }, [icon("terminal", 21)]), el("span", { class: "grow" }, [
-        sessionHeading(session), machine, session.cwd ? el("code", { text: session.cwd }) : null,
-        info.text ? el("span", { class: "state " + info.tone, text: info.text }) : null
+        sessionHeading(session), pending ? status : null, machine, session.cwd ? el("code", { text: session.cwd }) : null,
+        pending ? null : status
       ]), icon("chevronRight", 16)
     ]);
   }
@@ -1133,7 +1193,7 @@
     var operation = (done ? approval.operation : (session.agent || {}).msg) || "Claude Code 请求确认下一步操作，请核对电脑终端。";
     var details = el("ul", { class: "approval-detail-list", "aria-label": "审批详情列表", tabindex: 0 }, [
       el("li", { class: "operation" }, [el("pre", { text: operation }), el("button", { type: "button", "aria-label": "复制操作内容", "data-focus": "copy", onClick: function (event) { copyOperation(operation, event.currentTarget); } }, [icon("copy", 14), el("span", { "aria-live": "polite", text: "复制" })])]),
-      el("li", {}, [el("dl", { class: "approval-scope" }, [kv("执行位置", session.server), kv("工作目录", session.cwd || "未上报"), kv("操作方式", "确认电脑当前高亮选项")])]),
+      el("li", {}, [el("dl", { class: "approval-scope" }, [kv("执行位置", session.server), kv("工作目录", session.cwd || "未上报")])]),
       approval.status === "error" ? el("li", { class: "msg bad", role: "alert", text: approval.error }) : null
     ]);
     return el("section", { class: "approval", "aria-labelledby": "approval-title" }, [
@@ -1141,7 +1201,19 @@
       details,
       done ? el("p", { class: "approval-result", role: "status", text: "已同步到电脑。" }) : el("div", { class: "approval-footer" }, [
         !canApprove ? el("p", { class: "msg warn", text: "只读设备，请在电脑上审批。" }) : state.offline ? el("p", { class: "msg warn", text: "离线，重连后可审批。" }) : null,
-        el("div", { class: "approval-actions" }, [el("button", { type: "button", class: "btn outline", text: "拒绝", disabled: disabled, "data-focus": "deny", onClick: function () { submitApproval("deny"); } }), el("button", { type: "button", class: "btn primary", text: approval.status === "submitting" ? "提交中…" : "确认当前选项", disabled: disabled, "data-focus": "allow", onClick: function () { submitApproval("allow"); } })])
+        el("p", { id: "approval-review-scope", class: "approval-review", text: "请先核对电脑终端的高亮选项。" }),
+        el("div", { class: "approval-actions" }, [
+          el("button", { type: "button", class: "btn outline approval-preview", text: "查看当前画面",
+            disabled: !session.connected || state.offline || approval.status === "submitting",
+            onClick: function () {
+              var screenTab = root.querySelector('[data-focus="screen"]');
+              if (screenTab) screenTab.focus({ preventScroll: true });
+              switchSessionPane("screen");
+            }
+          }),
+          el("button", { type: "button", class: "btn outline", text: "拒绝", disabled: disabled, "data-focus": "deny", onClick: function () { submitApproval("deny"); } }),
+          el("button", { type: "button", class: "btn primary", text: approval.status === "submitting" ? "提交中…" : "确认当前选项", disabled: disabled, "aria-describedby": "approval-review-scope", "data-focus": "allow", onClick: function () { submitApproval("allow"); } })
+        ])
       ])
     ]);
   }
@@ -1606,9 +1678,12 @@
     var h = state.history, panel = root.querySelector(".live-panel"); if (!panel) return;
     var frame = panel.querySelector(".terminal-frame");
     if (stoppedTouch) repaintTerminal(frame, h.active && h.view.rows ? h.view : state.terminal);
-    // 浏览器须在手势开始前知道竖向滚动的归属；历史/只读模式保留原生阅读。
-    // Touch mode is a fixed remote grid: vertical swipes scroll this page, never the remote buffer.
-    frame.classList.toggle("terminal-remote-swipe", (!h.active && !writeReason(false) && !touchMode) || (touchMode && touchWheel));
+    // 浏览器须在手势开始前知道竖向滚动的归属；阅读、历史和只读状态保留本机滚动。
+    var remoteSwipe = (!h.active && !writeReason(false) && !touchMode) || (touchMode && touchWheel);
+    frame.classList.toggle("terminal-remote-swipe", remoteSwipe);
+    var mode = panel.querySelector(".reader-mode");
+    var modeText = remoteSwipe && !p1.reading() ? "远端滚轮" : "本机浏览";
+    if (mode.textContent !== modeText) mode.textContent = modeText;
     frame.querySelectorAll(".reader-snapshot,.reader-error").forEach(function (node) { node.hidden = !h.active; });
     var latest = panel.querySelector(".reader-latest");
     latest.hidden = !h.active;
@@ -1637,7 +1712,7 @@
   function viewScreen() {
     var h = state.history, term = h.active && h.view.rows ? h.view : state.terminal;
     var frame = terminalFrame(term); readerHistory(frame);
-    return el("div", { class: "record-panel live-panel" }, [frame,
+    return el("div", { class: "record-panel live-panel" }, [el("p", { class: "reader-mode", role: "status" }), frame,
       el("div", { class: "touch-status", hidden: !touchMode }, [
         el("span", { class: "touch-message", role: "status", text: touchMessage || "触控点按已开启" }),
         el("button", { type: "button", class: "touch-wheel", "aria-label": "滑动发送远端滚轮", "aria-pressed": "false",
@@ -2740,6 +2815,9 @@
   }
 
   function commandPanel() {
+    function dismiss() {
+      dismissSheet(dialog, function () { if (commandSheet === dialog) closeCommands(); });
+    }
     var search = el("input", {
       type: "search", class: "command-search", placeholder: "搜索命令、别名或用途",
       "aria-label": "搜索常用命令", "data-focus": "command-search", autocomplete: "off",
@@ -2751,11 +2829,11 @@
     });
     var list = el("ul", { class: "commands-list", "aria-label": "Claude Code 常用命令", tabindex: 0, onScroll: function () { state.commandScrollTop = list.scrollTop; } });
     updateCommandList(list);
-    var dialog = el("dialog", { class: "commands-panel command-sheet p1-dialog p1-sheet", "aria-labelledby": "commands-title", onCancel: function (event) { event.preventDefault(); closeCommands(); } }, [
+    var dialog = el("dialog", { class: "commands-panel command-sheet p1-dialog p1-sheet", "aria-labelledby": "commands-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
       el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
       el("header", { class: "commands-heading p1-header" }, [
         el("div", { class: "commands-title" }, [el("h2", { id: "commands-title", tabindex: "-1", text: "Claude Code 命令" }), el("small", { text: "16 个常用命令" })]),
-        el("button", { type: "button", class: "command-close", "aria-label": "关闭常用命令", "data-focus": "command-close", onClick: function () { closeCommands(); } }, [icon("close", 18)])
+        el("button", { type: "button", class: "command-close p1-close", "aria-label": "关闭常用命令", "data-focus": "command-close", onClick: dismiss }, [el("i", { text: "×", "aria-hidden": "true" })])
       ]),
       el("p", { class: "commands-hint", text: "选择后只填入草稿，不会自动发送；可补充参数后手动发送。" }),
       el("label", { class: "command-search-wrap" }, [icon("search", 17), search]),
@@ -2765,9 +2843,9 @@
     // 搜索框会把 Escape 用作清空；命令面板内统一让它先关闭弹层。
     dialog.addEventListener("keydown", function (event) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault(); closeCommands();
+      event.preventDefault(); dismiss();
     }, true);
-    bindMobileSheet(dialog, function () { closeCommands(); });
+    bindMobileSheet(dialog, dismiss);
     return dialog;
   }
 
@@ -3078,6 +3156,21 @@
     });
   }
 
+  function switchSessionPane(pane) {
+    var alreadyHere = state.pane === pane && !state.commandsOpen;
+    state.commandsOpen = false;
+    state.pane = pane;
+    // Explicit navigation cancels history reads and delayed search reveals.
+    closeHistory();
+    if (pane === "screen") startTerminalPoll(); else stopTerminalPoll();
+    rememberRoute(false);
+    viewSession();
+    if (alreadyHere && pane === "approval") {
+      var heading = root.querySelector("#approval-title");
+      if (heading) heading.focus({ preventScroll: true });
+    }
+  }
+
   function viewSession() {
     var session = currentSession();
     if (!session) { closeSession(); return; }
@@ -3094,21 +3187,7 @@
         "aria-label": ariaLabel,
         "aria-pressed": state.pane === pane ? "true" : "false",
         "data-focus": pane,
-        onClick: function () {
-          var alreadyHere = state.pane === pane && !state.commandsOpen;
-          state.commandsOpen = false;
-          state.pane = pane;
-          // Explicit navigation cancels history reads and delayed search reveals.
-          closeHistory();
-          // 画面页自己会先拉一拍（见 `startTerminalPoll`），这里不再重复请求。
-          if (pane === "screen") startTerminalPoll(); else stopTerminalPoll();
-          rememberRoute(false);
-          viewSession();
-          if (alreadyHere && pane === "approval") {
-            var heading = root.querySelector("#approval-title");
-            if (heading) heading.focus({ preventScroll: true });
-          }
-        }
+        onClick: function () { switchSessionPane(pane); }
       }, [glyph, label]);
     }
 

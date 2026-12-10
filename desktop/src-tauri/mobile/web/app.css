@@ -295,7 +295,11 @@ html,body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",
 .reply>b{font-size:12px;margin-bottom:12px}.reply>p{line-height:1.9}.new-messages{border-radius:12px}
 .approval{padding:22px 16px;gap:18px}.approval>h2{font-size:19px}.approval-detail-list{gap:22px}
 .operation{border-radius:14px}.operation pre{padding:16px;font-size:13px;line-height:1.85}.operation>button{min-width:60px;padding-top:12px;align-self:flex-start}
-.approval-scope{gap:13px;font-size:12px}.approval-footer{gap:12px}.approval-actions{gap:10px}
+.approval-scope{gap:13px;font-size:12px}.approval-footer{gap:8px}
+.approval-review{color:var(--muted);font-size:12px;line-height:1.45}
+.approval-actions{grid-template-columns:minmax(0,1fr) minmax(44px,.7fr) minmax(0,1.2fr);gap:8px}
+.approval-actions>.btn{padding-inline:4px}.approval-actions>.approval-preview{font-size:13px}
+.session .session-pending{align-self:flex-start;padding:2px 7px;border-radius:6px;background:var(--warn-bg);color:var(--warn);font-weight:600}
 .device-page{padding:20px 16px;gap:16px;overflow:hidden}.device-page>.offline-banner{margin:-20px -16px 0}.device-details{flex:1;min-height:0;overflow:visible}.computer-intro{gap:12px}.computer-intro h1{font-size:20px}
 .kv{margin-top:14px;font-size:13px}.kv>div{padding-block:9px}.pan-setting{margin-top:16px;gap:10px}
 .pan-choices>button{border-radius:12px;padding:10px 12px;min-height:56px}.appearance-setting{margin-top:16px;padding-top:14px;gap:8px}
@@ -346,7 +350,13 @@ button:not(:disabled):active{filter:brightness(.94)}
 /* 短屏将关闭键与分组同行排列，沿用横屏的单行按键，保留审批按钮和内容空间。 */
 @media(max-height:500px) and (max-width:599px){.keypad{display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:4px 8px}.keypad-head{display:contents}.keypad-head>b,.keypad-head>span{display:none}.keypad-close{grid-column:2;grid-row:1}.keypad-groups{grid-column:1;grid-row:1;margin:0;width:100%}.keyrow{grid-column:1/-1;grid-row:2;margin:0}.keypad-body{grid-column:1/-1;grid-row:3;width:100%}.dpad{grid-template-areas:"up left down right";grid-template-columns:repeat(4,44px);grid-template-rows:44px}.numpad{grid-template-columns:repeat(4,44px);grid-template-rows:44px}body.has-keypad .screen-note{display:none}}
 /* 短屏展开按键时，省下重复标题，把可读空间让给待核对的操作；保留无障碍标题。 */
-@media(max-height:500px) and (max-width:599px){body.has-keypad .approval>h2{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
+@container phone (max-height:480px){body.has-keypad .approval>h2{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
+/* In landscape, the keypad leaves room for details and actions side by side. */
+@container phone (min-width:600px) and (max-height:480px){
+  body.has-keypad .approval{grid-template-rows:minmax(0,1fr);align-items:center}
+  body.has-keypad .approval-detail-list{grid-column:1;grid-row:1;display:flex;align-items:stretch;align-self:stretch;gap:10px}
+  body.has-keypad :is(.approval-footer,.approval-result){grid-row:1}
+}
 
 /* Mobile terminal tools share existing glass surfaces and only expand on request. */
 textarea,select{font:inherit;color:inherit}textarea:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -388,7 +398,7 @@ body.has-keypad .screen-note{display:none}
 .p1-create,.p1-more{flex-shrink:0;min-height:44px;padding:0 12px;border:0;border-radius:10px;background:var(--soft);color:var(--accent);font-weight:600;font-size:13px}
 .section .session-count{margin-right:auto;min-width:0}.section{align-items:center}.top:has(.p1-more){gap:4px}.top:has(.p1-more) .who{flex:1}.top:has(.p1-more) .who b{min-width:0}.top:has(.p1-more) .connection-status{padding-inline:5px}
 .p1-dialog{position:fixed;inset:0;width:min(520px,calc(100% - 24px));max-height:calc(var(--app-height,100dvh) - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom));margin:auto;padding:0;border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--ink);overflow:hidden;box-shadow:0 18px 60px -24px #0007}
-.p1-dialog[open]{display:flex;flex-direction:column}.p1-dialog::backdrop{background:rgb(6 17 34 / .48);backdrop-filter:blur(5px)}
+.p1-dialog[open]{display:flex;flex-direction:column}.p1-dialog::backdrop{background:rgb(6 17 34 / .48)}
 .p1-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);flex-shrink:0}.p1-header h2{font-size:17px}.p1-header .p1-action{width:auto;min-height:44px;padding:6px 10px;font-size:12px}
 .p1-body{display:flex;flex-direction:column;gap:10px;padding:16px;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent}.p1-body>*{flex-shrink:0}.p1-body>label{display:flex;flex-direction:column;gap:6px;font-size:13px}
 .p1-action{width:100%;min-height:46px;padding:10px 12px;text-align:left;border:0;border-radius:10px;background:var(--soft);color:var(--ink);line-height:1.55;overflow-wrap:anywhere;font-size:14px}.p1-action.bad{color:var(--bad)}.p1-action small{display:block;color:var(--muted);font-size:12px;font-weight:400}.p1-action:hover:not(:disabled){filter:brightness(.96)}.p1-action:active:not(:disabled){transform:translateY(1px)}
@@ -436,12 +446,21 @@ body.has-keypad .screen-note{display:none}
 /* 实时终端竖滑控制电脑滚轮；显式历史阅读保留本地滚动。输入工具按需展开。 */
 .session-top{min-height:48px;padding:2px 10px;padding-top:max(2px,env(safe-area-inset-top));gap:3px}
 .session-top .who{flex:1;min-width:0;gap:3px}.session-top .brand{width:20px!important;height:20px!important;margin-right:3px}.session-top .who b{font-size:14px}
-.session-top .back{width:36px;margin-left:-5px}.session-top .connection-status{background:transparent;min-height:44px;padding:0 3px;font-size:10px}.session-top .connection-status>.icon{display:none}
-.session-top .p1-more{width:40px;min-height:44px;padding:0;display:grid;place-items:center;margin:0;background:transparent;border:0}
-.session-tabs{min-height:44px;padding-inline:10px;gap:10px}.session-tabs>button{min-height:44px;font-size:13px;gap:4px}.session-tabs>.session-search-trigger,.session-tabs>.screen-copy,.session-tabs>.screen-full,.session-tabs>.screen-touch{flex:0 0 34px;min-width:34px;justify-content:center;padding:0}
+.session-top .back{width:44px;margin-left:-5px}.session-top .connection-status{background:transparent;min-height:44px;padding:0 3px;font-size:10px}.session-top .connection-status>.icon{display:none}
+.session-top .p1-more{width:44px;min-height:44px;padding:0;display:grid;place-items:center;margin:0;background:transparent;border:0}
+.session-tabs{min-height:44px;padding-inline:10px;gap:6px}.session-tabs>button{min-height:44px;min-width:44px;font-size:13px;gap:4px}.session-tabs>.session-search-trigger,.session-tabs>.screen-copy,.session-tabs>.screen-full,.session-tabs>.screen-touch{flex:0 0 44px;justify-content:center;padding:0}
 .screen-touch-label{display:none}
 @media(min-width:420px){.session-tabs>.screen-touch{flex-basis:auto;padding-inline:9px;gap:4px}.screen-touch-label{display:inline}}
-.session-tabs>.session-tabs-spacer{order:1;margin:0;flex:1}.session-search-trigger,.screen-copy,.screen-full{order:2}.session-tabs>.warn{font-size:12px}
+.session-tabs>.session-tabs-spacer{order:1;margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.session-search-trigger,.screen-copy,.screen-full{order:2}.session-tabs>.warn{font-size:12px}
+@media(max-width:400px){
+  .session-tabs{gap:3px;padding-inline:8px}
+  .session-tabs>:is([data-focus="screen"],[data-focus="record"],[data-focus="approval"]){justify-content:center;padding-inline:3px}
+  .session-tabs>:is([data-focus="screen"],[data-focus="record"],[data-focus="approval"])>.icon{display:none}
+}
+@media(max-width:360px){
+  /* 全屏阅读在会话工具中仍有入口，空间优先给画面、审批和正在使用的点按。 */
+  .session-tabs:has(.screen-touch:not([hidden])):has([data-focus="approval"])>.screen-full{display:none}
+}
 /* 横向滚动统一收在 frame 上：整屏共用一个 scrollLeft，滑一下所有行一起动。
    `pinch-zoom` 故意不在 touch-action 里——双指缩放由 app.js 换算成阅读字号，
    交给浏览器会变成整页缩放（顶栏和输入条一起放大，iOS 独立窗口还不允许）。 */
@@ -455,6 +474,7 @@ body.has-keypad .screen-note{display:none}
 /* Touch mode preserves xterm's cell geometry; the status floats without reserving a row. */
 .terminal-frame.terminal-touch-frame{overflow-x:auto;padding-top:52px;touch-action:pan-x pan-y}
 .terminal-frame.terminal-touch-frame.terminal-remote-swipe{touch-action:pan-x}
+.reader-mode{flex-shrink:0;min-height:22px;padding:2px 12px;border-bottom:1px solid var(--line);background:var(--card);color:var(--muted);font-size:11px;font-weight:600;line-height:17px}
 .terminal-touch-grid{font-variant-ligatures:none;max-width:none;min-width:0}
 .terminal-touch-grid:focus{outline:none}
 .terminal-touch-grid:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
@@ -563,9 +583,8 @@ body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1
 }
 
 /* Tool sheets keep native modal focus and the existing browser-back hierarchy. */
-.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{--sheet-default-height:var(--sheet-half-height,50dvh);--sheet-expanded-height:calc(var(--app-height,100dvh) - 12px - env(safe-area-inset-top));inset:auto 0 var(--compose-bottom,0px);width:100%;max-width:600px;height:var(--sheet-default-height);max-height:var(--sheet-expanded-height);margin:0 auto;border:0;border-radius:24px 24px 0 0;box-shadow:0 -12px 44px -20px #0007;animation:p1-sheet-in 240ms var(--motion-ease-enter);transition:height 220ms var(--motion-ease-enter)}
+.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{--sheet-default-height:var(--sheet-half-height,50dvh);--sheet-expanded-height:calc(var(--app-height,100dvh) - 12px - env(safe-area-inset-top));inset:auto 0 var(--compose-bottom,0px);width:100%;max-width:600px;height:var(--sheet-default-height);max-height:var(--sheet-expanded-height);margin:0 auto;border:0;border-radius:24px 24px 0 0;box-shadow:0 -12px 44px -20px #0007;animation:p1-sheet-in 240ms var(--motion-ease-enter)}
 .p1-dialog.p1-sheet.sheet-expanded,body.tablet-layout .p1-dialog.p1-sheet.sheet-expanded{height:var(--sheet-expanded-height)}
-.p1-dialog.p1-sheet.sheet-dragging,body.tablet-layout .p1-dialog.p1-sheet.sheet-dragging{transition:none}
 .p1-grab{flex-shrink:0;align-self:stretch;width:100%;height:32px;padding:0;border:0;background:transparent;color:inherit;position:relative;touch-action:none;cursor:grab;outline-offset:-2px}.p1-grab:active{filter:none}.p1-grab:focus-visible{outline:2px solid var(--accent);border-radius:8px}
 .p1-grab:before{content:"";position:absolute;top:10px;left:calc(50% - 18px);width:36px;height:4px;border-radius:3px;background:var(--muted);opacity:.45}
 .p1-grab:after{content:"";position:absolute;inset:-6px 0}
@@ -582,8 +601,14 @@ body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1
 .p1-sheet :is(.p1-connection-list,.p1-file-list)>.p1-action{border-radius:0;background:transparent;border-bottom:1px solid var(--line);padding:12px 4px;min-height:54px}
 @keyframes p1-sheet-in{from{transform:translateY(32px);opacity:.5}to{transform:translateY(0);opacity:1}}
 @keyframes p1-side-in{from{transform:translateX(24px);opacity:.5}to{transform:translateX(0);opacity:1}}
+@keyframes p1-backdrop-out{to{opacity:0}}
 @media(min-width:768px) and (min-height:501px){.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{--sheet-default-height:calc(var(--app-height,100dvh) - 24px - env(safe-area-inset-top));--sheet-expanded-height:var(--sheet-default-height);inset:auto max(12px,env(safe-area-inset-right)) calc(var(--compose-bottom,0px) + 12px) auto;width:420px;max-width:calc(100% - 24px);height:var(--sheet-default-height);max-height:var(--sheet-expanded-height);margin:0;border-radius:20px;animation-name:p1-side-in}.p1-sheet .p1-grab{display:none}.p1-sheet .p1-header,body.tablet-layout .p1-sheet .p1-header{padding-top:10px;min-height:64px;touch-action:auto}}
-/* The default mobile sheet stays at half of the live visible viewport on every phone size. */
+:is(.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet):is(.sheet-interacted,.sheet-leaving){animation:none}
+.p1-sheet.sheet-leaving::backdrop{animation:p1-backdrop-out 140ms ease-out forwards}
+/* Short screens need three full tool rows below the fixed sheet header. */
+@media(max-width:767px),(max-height:500px){
+  .p1-dialog.p1-sheet.p1-menu,body.tablet-layout .p1-dialog.p1-sheet.p1-menu{--sheet-default-height:min(max(var(--sheet-half-height,50dvh),300px),var(--sheet-expanded-height))}
+}
 @media(max-height:500px){.p1-sheet .p1-body,body.tablet-layout .p1-sheet .p1-body{padding-top:8px}.p1-menu .p1-body>.p1-action{min-height:44px;padding-block:8px}}
 @media(prefers-reduced-motion:reduce){.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{animation:none}}
 @media(forced-colors:active){.p1-dialog.p1-sheet,body.tablet-layout .p1-dialog.p1-sheet{border:1px solid ButtonText}}
@@ -618,9 +643,11 @@ body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1
 .p1-sheet.p1-rows .p1-body{gap:0}
 /* 关闭入口：原来是与标题同级的「关闭工具面板」文字链，看起来像副标题。改成 44×44 的 × 圆钮，
    aria-label 一字不改（三处测试都按 aria-label/role name 找它）。 */
-.p1-sheet.p1-rows .p1-close{flex-shrink:0;width:44px;height:44px;margin-right:-8px;padding:0;border:0;background:none;display:grid;place-items:center;cursor:pointer;color:var(--muted)}
-.p1-sheet.p1-rows .p1-close>i{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:color-mix(in srgb,var(--ink) 10%,transparent);font-style:normal;font-size:18px;line-height:1}
-.p1-sheet.p1-rows .p1-close:active>i{background:color-mix(in srgb,var(--ink) 16%,transparent)}
+.p1-sheet :is(.p1-close,.p1-back){flex-shrink:0;width:44px;height:44px;padding:0;border:0;background:none;display:grid;place-items:center;color:var(--muted);cursor:pointer}
+.p1-sheet .p1-close{margin-inline-end:-8px}
+.p1-sheet .p1-back{margin-inline-start:-8px;border-radius:8px}
+.p1-sheet .p1-close>i{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:color-mix(in srgb,var(--ink) 10%,transparent);font-style:normal;font-size:18px;line-height:1}
+.p1-sheet .p1-close:active>i,.p1-sheet .p1-back:active{background:color-mix(in srgb,var(--ink) 16%,transparent)}
 
 /* 组标题。右侧可挂一个次要动作（「全部标为已读」这类），不再占一整行 ——
    占一整行时它是整个面板里最大的按钮，而它其实只是个顺手动作。 */
@@ -655,9 +682,9 @@ body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1
 .p1-sheet.p1-rows .ss-switch:after{content:"";position:absolute;top:2px;left:2px;width:25px;height:25px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgb(0 0 0 / .25),0 2px 6px rgb(0 0 0 / .12);transition:transform 180ms cubic-bezier(.25,.8,.25,1)}
 .p1-sheet.p1-rows .ss-row[aria-pressed="true"] .ss-switch{background:var(--accent)}
 .p1-sheet.p1-rows .ss-row[aria-pressed="true"] .ss-switch:after{transform:translateX(19px)}
-/* 步进器：不画中间竖线（两条竖线会让它看起来像三个独立小块），靠 40px 键宽 + 56px 数字区自己分组。 */
-.p1-sheet.p1-rows .ss-stepper{display:flex;align-items:center;flex-shrink:0;height:32px;border-radius:9px;background:var(--ctl);overflow:hidden}
-.p1-sheet.p1-rows .ss-stepper button{width:40px;height:32px;border:0;background:none;color:var(--accent);font-size:18px;line-height:1;cursor:pointer;display:grid;place-items:center;font-weight:500;touch-action:manipulation}
+/* 步进器：靠 44px 键宽 + 56px 数字区自己分组，保留完整的触摸面积。 */
+.p1-sheet.p1-rows .ss-stepper{display:flex;align-items:center;flex-shrink:0;height:44px;border-radius:9px;background:var(--ctl);overflow:hidden}
+.p1-sheet.p1-rows .ss-stepper button{width:44px;height:44px;border:0;background:none;color:var(--accent);font-size:18px;line-height:1;cursor:pointer;display:grid;place-items:center;font-weight:500;touch-action:manipulation}
 .p1-sheet.p1-rows .ss-stepper button:active{background:color-mix(in srgb,var(--ink) 7%,transparent)}
 .p1-sheet.p1-rows .ss-stepper button:disabled{color:var(--muted);opacity:.4;cursor:not-allowed}
 .p1-sheet.p1-rows .ss-stepper output{min-width:56px;text-align:center;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink)}
@@ -741,7 +768,6 @@ body.mobile-wrap .terminal-frame .term-rule{height:0;margin:.62em 0;border-top:1
 }.command-sheet.commands-panel[open]{flex:none;min-width:0;max-width:600px}
 .command-sheet .commands-heading{min-height:60px;border-bottom:1px solid var(--line)}
 .command-sheet .commands-title{align-items:baseline;gap:8px}
-.command-sheet .command-close{width:44px;height:44px;flex-shrink:0;border-radius:10px;color:var(--accent)}
 .command-sheet .commands-hint{margin:0;padding:8px 16px 4px;font-size:12px}
 .command-sheet .command-search-wrap{margin:4px 16px 8px}
 .command-sheet .commands-list{flex:1;min-height:0;margin:0;padding:0 16px 8px;overscroll-behavior:contain}

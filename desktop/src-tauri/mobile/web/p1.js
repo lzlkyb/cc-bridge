@@ -99,26 +99,29 @@
       if (openedAt && openedAt.isConnected) openedAt.focus({ preventScroll: true });
       openedAt = null;
     }
-    function dismiss() { if (env.dismissOverlay) env.dismissOverlay(true); else close(); }
+    function dismiss() {
+      function finishDismiss() { if (env.dismissOverlay) env.dismissOverlay(true); else close(); }
+      if (env.dismissSheet) env.dismissSheet(dialog, finishDismiss); else finishDismiss();
+    }
     function finish(action) {
       close();
       if (env.dismissOverlay) env.dismissOverlay(true, action); else action();
     }
-    /** sheet 外壳。`extra` 追加 class（目前只有「阅读显示」用 sheet-settings 的加高规则）。 */
-    function open(title, reopen, extra) {
+    function open(title, reopen, extra, back) {
       close(); openedAt = document.activeElement;
       if (env.openOverlay) env.openOverlay(reopen);
       body = el("div", { class: "p1-body" });
       // 关闭入口画成 × 圆钮：与标题同级的文字链看起来像副标题。
       var closeControl = el("button", { type: "button", class: "p1-close", "aria-label": "关闭工具面板", onClick: dismiss }, [el("i", { text: "×", "aria-hidden": "true" })]);
+      var backControl = back ? el("button", { type: "button", class: "p1-back", "aria-label": "返回目录", onClick: back }, [env.icon("chevronLeft", 18)]) : null;
       dialog = el("dialog", { class: "p1-dialog p1-sheet p1-rows" + (extra ? " " + extra : ""), "aria-labelledby": "p1-title", onCancel: function (event) { event.preventDefault(); dismiss(); } }, [
         el("button", { type: "button", class: "p1-grab", "aria-label": "展开底部面板", "aria-expanded": "false" }),
-        el("header", { class: "p1-header" }, [el("h2", { id: "p1-title", text: title }), closeControl]), body
+        el("header", { class: "p1-header" }, [backControl, el("h2", { id: "p1-title", text: title }), closeControl]), body
       ]);
       if (env.sheetInteractions) env.sheetInteractions(dialog, dismiss);
       document.body.appendChild(dialog);
       if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
-      dialog.querySelector(".p1-header button").focus({ preventScroll: true });
+      closeControl.focus({ preventScroll: true });
       return body;
     }
     function note(host, message, bad) {
@@ -366,23 +369,21 @@
     function menu(event) {
       if (event && event.currentTarget) event.currentTarget.focus({ preventScroll: true });
       var session = env.currentSession(); if (!session) return;
-      var host = open("会话工具", menu), writable = canWrite();
-      // `check-mobile-sheets.mjs` 按这个 class 等面板出来，改名即假红。
-      host.parentNode.classList.add("p1-menu");
+      var host = open("会话工具", menu, "p1-menu"), writable = canWrite();
       var current = card([]);
       function add(node) { current.appendChild(node); return node; }
       var touch = env.touchStatus ? env.touchStatus() : null;
-      if (env.notifications) add(row("任务提醒", function () { finish(env.notifications); }, { icon: "bell" }));
+      add(row("查看文件", files, { icon: "folder", disabled: !session.connected || state.offline }));
       if (env.openKeys) add(row("特殊按键", function () { close(); env.openKeys(); }, { icon: "keyboard" }));
+      add(row("阅读显示", fontPanel, { icon: "type" }));
+      add(row("全屏阅读", function () { finish(function () { setReading(true); }); }, { icon: "expand" }));
       if (touch) {
         var touchControl = add(row(touch.on ? "关闭触控点按" : "触控点按", function () { finish(env.toggleTouch); },
           { icon: "hand", switch: true, pressed: touch.on, disabled: !touch.on && !!touch.reason && !touch.transient }));
         if (touch.reason) touchControl.title = touch.reason;
       }
-      add(row("查看文件", files, { icon: "folder", disabled: !session.connected || state.offline }));
-      add(row("全屏阅读", function () { finish(function () { setReading(true); }); }, { icon: "expand" }));
-      add(row("阅读显示", fontPanel, { icon: "type" }));
       if (env.remoteScroll) add(row("远端翻页", remoteScrollPanel, { icon: "scroll" }));
+      if (env.notifications) add(row("任务提醒", function () { finish(env.notifications); }, { icon: "bell" }));
       host.appendChild(group("当前会话"));
       host.appendChild(current);
       // 「触控点按」不可点时把原因写出来，不让它变成一条没有解释的灰行。
@@ -401,10 +402,12 @@
 
     function join(dir, name) { return (dir === "/" ? "" : dir.replace(/\/$/, "")) + "/" + name; }
 
-    function files(initialPath, selectedFile) {
+    function files(initialPath, selectedFile, resume) {
       var session = env.currentSession(); if (!session || !session.connected) return;
       var directory = typeof initialPath === "string" ? initialPath : session.cwd || "";
-      var id = session.id, epoch = state.sessionEpoch, token = state.token, host = open("会话文件", function () { files(directory); });
+      var position = resume;
+      var id = session.id, epoch = state.sessionEpoch, token = state.token;
+      var host = open("会话文件", function () { files(directory, null, position); }, resume && resume.expanded ? "sheet-expanded" : "");
       var revision = 0, busyUpload = false, directoryReady = false, lastSuccess = "";
       function current() { return host.isConnected && live(id, epoch, token); }
       function fillInto(where, path) {
@@ -455,11 +458,11 @@
       function parentOf(path) { return path.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/"; }
 
       function fileActions(path, entry) {
-        var target = open("文件操作", function () { files(directory, { path: path, entry: entry }); }), name = entry.name; host = target; revision++;
+        var target = open("文件操作", function () { files(directory, { path: path, entry: entry }, position); }, null, function () {
+          if (env.dismissOverlay) env.dismissOverlay(false);
+          else files(directory, null, position);
+        }), name = entry.name; host = target; revision++;
         target.appendChild(card([row(name, null, { icon: entry.isSymlink ? "alert" : "file", sub: path, value: Math.ceil(entry.size / 1024) + " KB" })]));
-        // 退路只有右上角 × 的话，按下去是把整个工具栈关掉（回到终端），不是回目录列表。
-        // 所以这里单独留一条「返回目录」，它只退这一层。
-        target.appendChild(card([row("返回目录", function () { if (env.dismissOverlay) env.dismissOverlay(false); else load(directory); }, { icon: "folder" })]));
         if (entry.isSymlink) {
           target.appendChild(group("符号链接"));
           target.appendChild(card([row("目标类型尚未确认", null, { icon: "alert", value: "可按目录打开" })]));
@@ -610,14 +613,26 @@
           // 🔴 `.p1-file-list` 是脚本选择器（算滚动位置、等条目出来），类名不能去掉。
           host.appendChild(group("当前目录"));
           var list = el("div", { class: "p1-file-list ss-card", role: "list", "aria-label": "远端文件列表" });
+          var restoreHere = resume && resume.path === directory, previousRow;
           (result.entries || []).forEach(function (entry) {
             var isDir = entry.isDir || entry.linkTargetIsDir, full = join(directory, entry.name);
-            list.appendChild(row((entry.isSymlink ? "链接：" : isDir ? "目录：" : "文件：") + entry.name, function () { if (isDir) load(full); else fileActions(full, entry); },
-              { icon: entry.isSymlink ? "alert" : isDir ? "folder" : "file", sub: entry.isSymlink ? "符号链接" : isDir ? "目录" : Math.ceil(entry.size / 1024) + " KB" }));
+            var item = row((entry.isSymlink ? "链接：" : isDir ? "目录：" : "文件：") + entry.name, function () {
+              if (isDir) { position = null; load(full); return; }
+              // 地址和位置只属于当前目录的历史条目，切换会话时不会串用。
+              position = { path: directory, top: host.scrollTop, entry: entry.name, expanded: host.parentNode.classList.contains("sheet-expanded") };
+              fileActions(full, entry);
+            }, { icon: entry.isSymlink ? "alert" : isDir ? "folder" : "file", sub: entry.isSymlink ? "符号链接" : isDir ? "目录" : Math.ceil(entry.size / 1024) + " KB" });
+            list.appendChild(item);
+            if (restoreHere && entry.name === resume.entry) previousRow = item;
           });
           if (result.entries.length) host.appendChild(list);
           if (!result.entries.length) note(host, "这个目录是空的");
           if (result.truncated) note(host, "条目较多，仅显示前 500 项，可输入更具体的目录。");
+          if (restoreHere) {
+            host.scrollTop = resume.top;
+            if (previousRow) previousRow.focus({ preventScroll: true });
+          }
+          resume = null;
         }).catch(function (err) {
           if (!current() || request !== revision) return;
           // A failed destination must not leave an upload targeting the old directory.

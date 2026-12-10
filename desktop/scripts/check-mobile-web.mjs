@@ -304,7 +304,7 @@ if (process.argv.includes('--serve')) {
     await page.waitForFunction(()=>window.ccbFixture.calls.some(c=>c.path.endsWith('/key')));
     for (const [width,height] of [[320,568],[390,420],[667,375]]) {
       await resize(width,height);await settle();await fit('approval-keypad-'+width);
-      if (width===390) assert(await page.locator('.approval-detail-list').evaluate(e=>e.clientHeight>=44),'短屏打开按键板后仍须留出可读的操作内容');
+      assert(await page.locator('.approval-detail-list').evaluate(e=>e.clientHeight>=44),'短屏打开按键板后仍须留出可读的操作内容：'+width+'×'+height);
     }
     await click('收起按键板');
     await resize(390,844);

@@ -29,7 +29,10 @@
       if (opener && opener.isConnected) opener.focus({ preventScroll: true });
       opener = null;
     }
-    function dismiss() { if (env.dismissOverlay) env.dismissOverlay(); else close(); }
+    function dismiss() {
+      function finishDismiss() { if (env.dismissOverlay) env.dismissOverlay(); else close(); }
+      if (env.dismissSheet) env.dismissSheet(dialog, finishDismiss); else finishDismiss();
+    }
     function removeToast() { clearTimeout(toastTimer); toastTimer = 0; if (toast) toast.remove(); toast = null; }
     function announce(events) {
       removeToast();

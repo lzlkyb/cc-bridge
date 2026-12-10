@@ -44,6 +44,7 @@ try {
       }, { material, mode });
       assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), true);
       assert.equal(await frame.evaluate(node => getComputedStyle(node).touchAction), 'pan-x');
+      assert.equal(await page.locator('.reader-mode').textContent(), '远端滚轮');
       await swipe(true);
       assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.at(-1).body.direction), -1);
       await swipe(false);
@@ -56,6 +57,7 @@ try {
     await page.locator('.reader-snapshot').waitFor();
     assert.equal(await frame.evaluate(node => node.classList.contains('terminal-remote-swipe')), false);
     assert.equal(['pan-x pan-y', 'manipulation'].includes(await frame.evaluate(node => getComputedStyle(node).touchAction)), true);
+    assert.equal(await page.locator('.reader-mode').textContent(), '本机浏览');
     const before = await page.evaluate(() => window.ccbFixture.wheelCalls.length);
     await swipe(false);
     assert.equal(await page.evaluate(() => window.ccbFixture.wheelCalls.length), before);

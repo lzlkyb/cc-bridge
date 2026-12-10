@@ -9,11 +9,11 @@ const CORE = read("src-tauri/mobile/web/core.js");
 const P1 = read("src-tauri/mobile/web/p1.js");
 // Standalone tools receive the same production sheet binder as app.js; do not duplicate its gestures.
 const APP = read("src-tauri/mobile/web/app.js");
-const SHEET_BINDER = / {2}function bindMobileSheet\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
+const SHEET_HELPERS = / {2}function phoneSheet\(\)[\s\S]*?(?=\r?\n\r?\n {2}var p1 =)/.exec(APP)?.[0];
 // The binder sizes the sheet from the same production helpers; inject them instead of faking layout rules.
 const SHEET_MODE = / {2}function sheetMode\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
 const APPLY_SHEET_MODE = / {2}function applySheetMode\([\s\S]*?\r?\n {2}\}\r?\n/.exec(APP)?.[0];
-if (!SHEET_BINDER || !SHEET_MODE || !APPLY_SHEET_MODE) throw new Error("Production sheet binder was not found");
+if (!SHEET_HELPERS || !SHEET_MODE || !APPLY_SHEET_MODE) throw new Error("Production sheet helpers were not found");
 const windows: JSDOM[] = [];
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const deferred = <T,>() => {
@@ -84,10 +84,11 @@ function phone(permission = "approve", connected = true, seed: Record<string, st
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("aria-hidden", "true"); return svg;
   };
+  const sheet = win.eval(SHEET_MODE + "\n" + APPLY_SHEET_MODE + "\n" + SHEET_HELPERS + "\n({ bindMobileSheet, dismissSheet })");
   const env = { state, el, icon, api: apiMock, operationId: () => "operation-" + ++operation, errorText: (error: Error) => error.message,
     currentSession: () => session, render: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), disconnected: vi.fn(),
     syncCompose: vi.fn(), measureCompose: vi.fn(), copy: vi.fn(), refreshSessions: vi.fn(async () => {}), fillPath: vi.fn(),
-    sheetInteractions: win.eval(SHEET_MODE + "\n" + APPLY_SHEET_MODE + "\n(" + SHEET_BINDER + ")") };
+    sheetInteractions: sheet.bindMobileSheet, dismissSheet: sheet.dismissSheet };
   win.eval(P1);
   const tool = win.CCBP1(env);
   const button = (label: string) => {
