@@ -36,12 +36,13 @@
 //! 旧路径在 `ssh_file_cmds::finalize_script` 的远端 python 里做同一件事。
 
 use futures_util::future::join_all;
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::DirEntry as SftpDirEntry;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use std::sync::atomic::AtomicU64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::ssh_cmds::{SshFileEntry, SshLink, TransferHooks, PART_SUFFIX};
+use super::ssh_cmds::{SshFileEntry, SshLink, TransferHooks, ERR_TARGET_EXISTS, PART_SUFFIX};
 use super::ssh_file_cmds::{ERR_FILE_BINARY, ERR_FILE_CONFLICT, MAX_EDIT_BYTES};
 use super::ssh_russh_cmds::{get_russh_session, RusshFileSession};
 use crate::encoding::{decode_panel_text, encode_panel_text};
@@ -599,6 +600,10 @@ async fn stat_after_rename(sess: &RusshFileSession, path: &str) -> RusshWriteRes
 /// 1. 先下到 `<local>.part`，成功才 rename——取消/失败绝不碰用户原有文件；
 /// 2. 进度经 `ssh_transfer_progress` 事件回前端（载荷同 `SshTransferProgress`）；
 /// 3. 取消靠 `hooks.cancel` 轮询，置位即中断并清掉 `.part`。
+///
+/// `overwrite=false` 时**发布不许替换**：预检（`ssh_sftp_get` 的存在性检查、
+/// `ssh_sftp_get_many` 的整批预检）之后仍可能有同名文件出现，`std::fs::rename`
+/// 在 Windows/Unix 上都会静默覆盖。与 scp 路径同一套 `publish_without_replace`。
 pub(super) async fn russh_download(
     state: &AppState,
     link: &SshLink,
@@ -606,6 +611,7 @@ pub(super) async fn russh_download(
     remote: &str,
     local: &std::path::Path,
     hooks: &TransferHooks,
+    overwrite: bool,
 ) -> Result<(), String> {
     let sess = get_russh_session(state, link, creds).await?;
     let size = sess
@@ -663,9 +669,26 @@ pub(super) async fn russh_download(
         .await
         .map_err(|e| format!("刷新本机文件失败：{e}"))?;
     drop(lf);
-    tokio::fs::rename(&part, local)
+    if overwrite {
+        tokio::fs::rename(&part, local)
+            .await
+            .map_err(|e| format!("下载完成但改名失败：{e}"))?;
+    } else {
+        // 不替换式发布放在阻塞线程池：`publish_without_replace` 是同步 std API。
+        let (from, to) = (part.clone(), local.to_path_buf());
+        let published = tokio::task::spawn_blocking(move || {
+            super::ssh_batch_cmds::publish_without_replace(&from, &to)
+        })
         .await
-        .map_err(|e| format!("下载完成但改名失败：{e}"))?;
+        .map_err(|e| format!("下载完成但保存失败：{e}"))?;
+        if let Err(error) = published {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(format!(
+                "{ERR_TARGET_EXISTS}: 目标已存在同名文件，未覆盖：{}（{error}）",
+                local.display()
+            ));
+        }
+    }
     hooks.emit_progress(100);
     Ok(())
 }
@@ -675,6 +698,10 @@ pub(super) async fn russh_download(
 /// 同样先落远端临时名再 rename：取消/失败不会把原文件写成半个。
 /// 返回写入后的 `mtime`/`size`——调用方（内联保存、C 路线回传）要拿新 mtime
 /// 刷新乐观锁基线，让它在这里顺手 stat 一次，比调用方再发一次请求少一个往返。
+///
+/// `overwrite=false` 时目标必须**不存在**才落盘（`CCB_TARGET_EXISTS` 前缀）。
+/// 批量上传靠它守住「用户没确认覆盖就不许覆盖」——原来只有 scp 路径用
+/// `mv --` 保这个语义，russh 这条分支会无条件替换。
 pub(super) async fn russh_upload(
     state: &AppState,
     link: &SshLink,
@@ -682,6 +709,7 @@ pub(super) async fn russh_upload(
     local: &std::path::Path,
     remote: &str,
     hooks: &TransferHooks,
+    overwrite: bool,
 ) -> Result<RusshWriteResult, String> {
     let sess = get_russh_session(state, link, creds).await?;
     let total = tokio::fs::metadata(local)
@@ -696,6 +724,23 @@ pub(super) async fn russh_upload(
     // 路径上的软链替换成普通文件（读早就跟随链接，写也必须跟随）。也要赶在临时
     // 名之前——临时名得跟落点同目录。
     let target = resolve_rename_target(&sess, remote).await?;
+    // 目标是否已存在要在**开临时名之前**判：判晚了，覆盖确认虽仍然成立，
+    // 但会先白写一份几百 MB 的临时文件再报错。
+    let existing = match sess.sftp.symlink_metadata(&target).await {
+        Ok(info) => Some(info),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => None,
+        Err(error) => return Err(map_sftp_err(error)),
+    };
+    if let Some(info) = &existing {
+        // 与 scp 路径 `rename_remote_cmd` 的两条拒绝理由逐条对齐：
+        // 未授权覆盖 → TARGET_EXISTS；目标是目录 → 目录不能被文件覆盖。
+        if !overwrite {
+            return Err(format!("{ERR_TARGET_EXISTS}: 目标已存在同名文件"));
+        }
+        if info.is_dir() {
+            return Err("目标已存在且是一个目录，无法覆盖".into());
+        }
+    }
     // 与 `russh_write_file` 同理：临时名要每次唯一，否则并发上传同一目标会互相截断。
     let tmp = upload_tmp_path(&target, std::process::id(), next_write_seq());
     let mut rf = sess
@@ -743,9 +788,17 @@ pub(super) async fn russh_upload(
         .await
         .map_err(|e| format!("写入收尾失败：{e}"))?;
     drop(rf);
-    if let Err(e) = sess.sftp.rename(&tmp, &target).await {
-        let _ = sess.sftp.remove_file(&tmp).await;
-        return Err(map_sftp_err(e));
+    // 覆盖已确认时才用 posix_rename（服务端替换）；否则用普通 rename——
+    // 与 `ssh_resume_transfer` 同一套取舍：目标若在此刻被别人创建，
+    // 必须失败而不是覆盖（用户确认的是「替换原有那个」，不是「替换任何人的」）。
+    let replaced = overwrite
+        && existing.is_some()
+        && sess.sftp.posix_rename(&tmp, &target).await.unwrap_or(false);
+    if !replaced {
+        if let Err(e) = sess.sftp.rename(&tmp, &target).await {
+            let _ = sess.sftp.remove_file(&tmp).await;
+            return Err(map_sftp_err(e));
+        }
     }
     hooks.emit_progress(100);
     Ok(stat_after_rename(&sess, &target).await)
@@ -754,6 +807,41 @@ pub(super) async fn russh_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 🔴 接线守卫：`russh_download` 在 `overwrite=false` 时**发布不许替换**。
+    ///
+    /// `std::fs::rename` 在 Windows 与 Unix 上都会静默覆盖目标，而「已存在同名文件」
+    /// 的预检发生在传输**之前**：预检与落盘之间用户往同一目录粘进一个同名文件
+    /// （或并行会话写了一份），无条件 rename 就把它吃掉了——这是数据丢失级别，
+    /// 不是体验问题。scp 路径用 `publish_without_replace` 守这一点，russh 分支必须同样守。
+    ///
+    /// 只读源码：这条分支要真跑起来得有台 SFTP 服务器，而「删掉守卫」这种回归
+    /// 恰恰是单测该锁的。
+    #[test]
+    fn download_without_consent_never_replaces_the_target() {
+        let body = include_str!("ssh_russh_file.rs");
+        let start = body
+            .find("pub(super) async fn russh_download(")
+            .expect("找不到 russh_download");
+        // 顶格 `}` 才是函数收尾（函数内部的花括号都带缩进）。
+        let end = body[start..]
+            .find("\n}\n")
+            .map_or(body.len(), |offset| start + offset);
+        let function = &body[start..end];
+        assert!(
+            function.contains("publish_without_replace"),
+            "未授权覆盖时发布必须走 publish_without_replace，否则预检之后冒出来的同名文件会被静默覆盖"
+        );
+        assert!(
+            function.contains("ERR_TARGET_EXISTS"),
+            "拒绝覆盖要带 CCB_TARGET_EXISTS 前缀，前端靠它区分「目标已存在」与真失败"
+        );
+        assert_eq!(
+            function.matches("tokio::fs::rename(&part, local)").count(),
+            1,
+            "直接 rename「只许在 overwrite 分支里出现一次」——多一处就等于有一条无条件覆盖的路径"
+        );
+    }
 
     /// 路径拼接要覆盖根目录 / 空目录 / 末尾斜杠三种形态。
     ///

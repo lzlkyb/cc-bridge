@@ -1058,6 +1058,25 @@ pub(super) struct TransferHooks {
     pub(super) transfer_id: Option<String>,
     pub(super) cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(super) setup_input: Option<String>,
+    /// 本段链路的 0–100 要映射到整批的 `[lo, hi]`；单文件传输为 `None`。
+    ///
+    /// 批量上传只发一个 transfer id（前端只有一个进度条），而每条链路只知道自己
+    /// 这一段的百分比。把换算塞进钩子，比在两个传输实现里各写一遍更不容易走偏。
+    pub(super) span: Option<(u8, u8)>,
+}
+
+/// 把一段链路的百分比映射到整批区间。
+///
+/// 🔴 上界必须**夹到 `hi`**，不能只做加法：scp 打完 100% 之后还有落盘收尾，
+/// 若照搬 100 出去，前端进度条就会停在 100% 却迟迟不收尾——那正是用户看到的
+/// 「卡住」。区间由调用方给，**只有最后一段的 `hi` 才是 100**。
+fn scale_percent(percent: u8, span: Option<(u8, u8)>) -> u8 {
+    let Some((lo, hi)) = span else {
+        return percent.min(100);
+    };
+    let lo = lo.min(100);
+    let hi = hi.min(100).max(lo);
+    lo + (u16::from(percent.min(100)) * u16::from(hi - lo) / 100) as u8
 }
 
 impl TransferHooks {
@@ -1075,7 +1094,7 @@ impl TransferHooks {
             "ssh_transfer_progress",
             SshTransferProgress {
                 transfer_id: tid.clone(),
-                percent,
+                percent: scale_percent(percent, self.span),
             },
         );
     }
@@ -1383,6 +1402,7 @@ pub(super) fn spawn_capture(
         transfer_id,
         cancel,
         setup_input,
+        span,
     } = hooks;
     let stable_setup = setup_input.is_some();
     let progress_target = app.zip(transfer_id);
@@ -1466,7 +1486,7 @@ pub(super) fn spawn_capture(
                                     "ssh_transfer_progress",
                                     SshTransferProgress {
                                         transfer_id: tid.clone(),
-                                        percent: p,
+                                        percent: scale_percent(p, span),
                                     },
                                 );
                             }
@@ -2584,6 +2604,7 @@ pub async fn ssh_sftp_get(
             transfer_id: Some(transfer_id.clone()),
             cancel: Some(cancel),
             setup_input: None,
+            span: None,
         };
         let tried = super::ssh_russh_file::russh_download(
             state.inner(),
@@ -2592,6 +2613,7 @@ pub async fn ssh_sftp_get(
             &remote,
             std::path::Path::new(&local),
             &hooks,
+            overwrite,
         )
         .await;
         state.ssh_transfers.remove(&transfer_id);
@@ -2616,6 +2638,7 @@ pub async fn ssh_sftp_get(
         transfer_id: Some(transfer_id.clone()),
         cancel: Some(cancel),
         setup_input: None,
+        span: None,
     };
     let (scp, c, r, p) = (scp_path, link, remote, part.clone());
     // 丢到阻塞线程池：传输最长 600s，占着 tokio worker 不放会让
@@ -2727,6 +2750,7 @@ pub async fn ssh_sftp_put(
             transfer_id: Some(transfer_id.clone()),
             cancel: Some(cancel),
             setup_input: None,
+            span: None,
         };
         let tried = super::ssh_russh_file::russh_upload(
             state.inner(),
@@ -2735,11 +2759,22 @@ pub async fn ssh_sftp_put(
             std::path::Path::new(&local),
             &remote,
             &hooks,
+            // 非续传入口的覆盖权由调用方（前端覆盖确认）给出；这里如实透传。
+            overwrite.unwrap_or(false),
         )
         .await;
         state.ssh_transfers.remove(&transfer_id);
         if tried.is_ok() {
             return Ok(());
+        }
+        // 未授权覆盖是**结论**，不是可回退的失败：落到下面的 scp 路径会静默覆盖，
+        // 与 russh 刚给出的拒绝自相矛盾（前端正是靠这个前缀弹覆盖确认）。
+        if tried
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains(ERR_TARGET_EXISTS))
+        {
+            return tried.map(|_| ());
         }
         if let Some(c) = &hooks.cancel {
             if c.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2754,6 +2789,7 @@ pub async fn ssh_sftp_put(
         transfer_id: Some(transfer_id.clone()),
         cancel: Some(cancel),
         setup_input: None,
+        span: None,
     };
     let (scp, c, r, l) = (scp_path, link, remote, local);
     let joined = tokio::task::spawn_blocking(move || {
@@ -2788,6 +2824,7 @@ async fn run_resumable_transfer(
         transfer_id: Some(id.clone()),
         cancel: Some(flag),
         setup_input: None,
+        span: None,
     };
     let result = super::ssh_resume_transfer::transfer(state, link, creds, request, &hooks).await;
     state.ssh_transfers.remove(&id);
@@ -3167,6 +3204,40 @@ mod rename_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 进度区间映射（批量传输用）────────────────────────────
+
+    /// 单文件传输（`span` 为 None）必须原样透出，且不允许 >100。
+    #[test]
+    fn scale_percent_passes_single_transfer_through() {
+        assert_eq!(scale_percent(0, None), 0);
+        assert_eq!(scale_percent(37, None), 37);
+        assert_eq!(scale_percent(100, None), 100);
+        assert_eq!(scale_percent(120, None), 100, "越界要夹到 100");
+    }
+
+    /// 🔴 批量里**非最后一段**的 100 必须被夹到区间上界：scp 打完 100% 还有落盘收尾，
+    /// 照搬出去就是「进度条卡在 100% 却不动」——用户报的正是这个。
+    #[test]
+    fn scale_percent_clamps_each_segment_to_its_own_upper_bound() {
+        assert_eq!(scale_percent(100, Some((0, 33))), 33);
+        assert_eq!(scale_percent(50, Some((0, 33))), 16);
+        assert_eq!(scale_percent(100, Some((33, 66))), 66);
+        assert_eq!(
+            scale_percent(100, Some((66, 100))),
+            100,
+            "最后一段才允许到 100"
+        );
+        assert_eq!(scale_percent(0, Some((66, 100))), 66);
+    }
+
+    /// 区间写反 / 越过 100 时不能 panic、不能倒退。
+    #[test]
+    fn scale_percent_survives_bad_spans() {
+        assert_eq!(scale_percent(100, Some((90, 80))), 90);
+        assert_eq!(scale_percent(100, Some((200, 255))), 100);
+        assert_eq!(scale_percent(100, Some((100, 100))), 100);
+    }
 
     // ── ssh 路径挑选 ────────────────────────────────────────
 

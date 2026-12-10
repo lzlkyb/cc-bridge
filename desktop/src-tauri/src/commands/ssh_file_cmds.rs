@@ -980,6 +980,8 @@ pub async fn ssh_file_open_external(
     let part = format!("{}{}", local.display(), PART_SUFFIX);
     // D 方案： russh 长连接优先下载——省掉一次 scp 进程 + 一次 11 秒握手。
     {
+        // 这条链路只下到临时副本 `{local}.part`，随后自己 rename 到正式路径；
+        // 「是否覆盖」由后面的 scp/rename 段决定，这里固定允许替换临时名。
         let tried = super::ssh_russh_file::russh_download(
             state.inner(),
             &link,
@@ -987,6 +989,7 @@ pub async fn ssh_file_open_external(
             &path,
             std::path::Path::new(&part),
             &TransferHooks::default(),
+            true,
         )
         .await;
         if tried.is_ok() {
@@ -1087,6 +1090,8 @@ pub async fn ssh_file_upload_edited(
             std::path::Path::new(&local_path),
             &path,
             &TransferHooks::default(),
+            // C 路线回传本机副本：目标就是用户刚才打开的那个文件，语义是替换。
+            true,
         )
         .await;
         if let Ok(w) = tried {

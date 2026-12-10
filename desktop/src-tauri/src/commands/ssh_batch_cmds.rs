@@ -34,7 +34,7 @@ use crate::state::AppState;
 use super::ssh_cmds::{
     fetch_link, find_scp, find_ssh, is_unknown_option_err, register_transfer, rename_remote_cmd,
     resolve_link_secrets, run_via_helper_blocking, scp_endpoint, shell_quote, spawn_capture,
-    ssh_base_args, SshLink, TransferHooks, ERR_TARGET_EXISTS,
+    ssh_base_args, SshLink, TransferHooks, ERR_CANCELLED, ERR_TARGET_EXISTS,
 };
 
 /// 批量传输的超时。与单文件 `run_scp` 一致（600s）：一次传 N 个文件，总量不可预知。
@@ -524,6 +524,9 @@ pub async fn ssh_prepare_download_folder(
 /// 批量下载。覆盖检查在后端做：`overwrite=false` 时**先全量预检**，把已存在的
 /// 本机文件一次性报给前端（`CCB_TARGET_EXISTS`），由前端弹一次「覆盖 N 个文件」
 /// 确认，而不是传了一半才失败。
+///
+/// 路径顺序与批量上传同构（见 `ssh_sftp_put_many`）：russh 长连接逐条流式 →
+/// 任何**可回退**的失败把剩余条目交给多源 scp。取消与「未授权覆盖」不回退。
 #[tauri::command]
 pub async fn ssh_sftp_get_many(
     state: State<'_, Arc<AppState>>,
@@ -561,33 +564,200 @@ pub async fn ssh_sftp_get_many(
         ));
     }
     let link = fetch_link(&state, &connection_id).await?;
-    // 下载不走远端收尾命令（本地临时目录 + rename），不需要 ssh 路径。
-    let scp_path =
-        find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let cancel = register_transfer(&state, &transfer_id);
+    // 上界先压到 99：`100` 只能在**全部条目落盘之后**发一次（见 `progress_span`）。
     let hooks = TransferHooks {
         app: Some(app),
         transfer_id: Some(transfer_id.clone()),
         cancel: Some(cancel),
         setup_input: None,
+        span: Some((0, 99)),
     };
-    let (scp, l, its) = (scp_path, link, items);
-    let joined =
-        tokio::task::spawn_blocking(move || run_scp_many_down(&scp, &l, &its, creds, hooks)).await;
+    // 终态进度用一份不带区间的钩子：带 (0, 99) 的话 100 会被夹成 99。
+    let finish = |hooks: &TransferHooks| {
+        TransferHooks {
+            span: None,
+            ..hooks.clone()
+        }
+        .emit_progress(100);
+    };
+
+    // ---- russh 长连接优先 ----
+    let (saved, failure) =
+        russh_get_batch(state.inner(), &link, creds.clone(), &items, &hooks).await;
+    if saved == items.len() {
+        state.ssh_transfers.remove(&transfer_id);
+        finish(&hooks);
+        return Ok(saved);
+    }
+    let error = failure.unwrap_or_else(|| "批量下载中断".to_string());
+    if error.contains(ERR_CANCELLED) || error.contains(ERR_TARGET_EXISTS) {
+        state.ssh_transfers.remove(&transfer_id);
+        return Err(error);
+    }
+    eprintln!(
+        "[SSH] 批量下载 russh 路径第 {} 条失败，剩余 {} 条回退 scp：{error}",
+        saved + 1,
+        items.len() - saved
+    );
+
+    // ---- 回退：多源 scp（只下剩下的）----
+    // 下载不走远端收尾命令（本地临时目录 + rename），不需要 ssh 路径。
+    let scp_path =
+        find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
+    let remaining = items.split_off(saved);
+    // 回退段接着已完成的百分比往下走，否则进度条会从 100% 倒回去。
+    let base = progress_span(saved, saved + remaining.len()).0.min(99);
+    let fallback_hooks = TransferHooks {
+        span: Some((base, 99)),
+        ..hooks.clone()
+    };
+    let (scp, l, its) = (scp_path, link, remaining);
+    let joined = tokio::task::spawn_blocking(move || {
+        run_scp_many_down(&scp, &l, &its, creds, fallback_hooks)
+    })
+    .await;
     // 🔴 先注销再 `?`：任务 panic 时取消标志不能永久留在注册表里（与单文件一致）。
     state.ssh_transfers.remove(&transfer_id);
-    joined.map_err(|e| format!("传输任务异常终止：{e}"))?
+    let moved = joined.map_err(|e| format!("传输任务异常终止：{e}"))??;
+    finish(&hooks);
+    Ok(saved + moved)
+}
+
+/// 一条链路在整批里的进度区间 `[lo, hi]`：第 `index` 条（0 起）分到一格。
+///
+/// 🔴 **只有最后一段的上界是 100**。前几段若放到 100，前端会在第一个文件传完时
+/// 显示「100% + 剩余 00:00」，而实际还剩 N−1 个文件——用户报的「卡在 100%」里
+/// 有一部分就是这么来的（scp 打完 100% 之后还有落盘收尾）。
+fn progress_span(index: usize, total: usize) -> (u8, u8) {
+    if total == 0 {
+        return (0, 100);
+    }
+    let lo = (index.saturating_mul(100) / total).min(100) as u8;
+    let hi = ((index + 1).saturating_mul(100) / total).min(100) as u8;
+    (lo, hi.max(lo))
+}
+
+fn cancelled(hooks: &TransferHooks) -> bool {
+    hooks
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// russh 长连接优先的批量上传：**一次会话、逐条流式**，不再起 scp 进程。
+///
+/// 返回 `(已成功条数, 首个错误)`。错误不在这里吞掉：调用方要按成功条数把剩下的
+/// 条目交给 scp 回退，而且必须能分辨「用户取消」与「真失败」。
+///
+/// 🔴 为什么不再一律用 scp（2026-12-10）：批量上传每次都要新起 scp 进程
+/// （= 一次完整 TCP+认证握手，该内网实测 ~11 秒），收尾还有 mkdir / mv / rm
+/// 三条远端命令。用户看到的就是「每次上传都在重新连接」「进度卡在 100%」
+/// 「取消没反应」。这条路径零握手、进度按条推进、取消每 64KB 判一次。
+async fn russh_put_batch(
+    state: &AppState,
+    link: &SshLink,
+    creds: PendingCreds,
+    items: &[BatchItem],
+    hooks: &TransferHooks,
+) -> (usize, Option<String>) {
+    let total = items.len();
+    for (index, item) in items.iter().enumerate() {
+        if cancelled(hooks) {
+            return (index, Some(ERR_CANCELLED.into()));
+        }
+        // 每条链路只知道自己这一段的 0–100，换算成整批区间交给 `TransferHooks`。
+        let file_hooks = TransferHooks {
+            span: Some(progress_span(index, total)),
+            ..hooks.clone()
+        };
+        let result = super::ssh_russh_file::russh_upload(
+            state,
+            link,
+            creds.clone(),
+            std::path::Path::new(&item.local),
+            &item.remote,
+            &file_hooks,
+            item.overwrite,
+        )
+        .await;
+        if let Err(error) = result {
+            // 取消统一成前缀协议：russh 层给的是中文文案「传输已取消」，
+            // 而前端 `isCancelled` 只认 `CCB_CANCELLED`，不归一就会被当成真失败。
+            return (
+                index,
+                Some(if cancelled(hooks) {
+                    ERR_CANCELLED.to_string()
+                } else {
+                    error
+                }),
+            );
+        }
+    }
+    (total, None)
+}
+
+/// russh 长连接优先的批量下载：**一次会话、逐条流式**，不再起 scp 进程。
+///
+/// 与 `russh_put_batch` 同构：返回 `(已成功条数, 首个错误)`，调用方按条数把剩余
+/// 条目交给 scp 回退。每条仍是「先落 `.part` 再发布」，`item.overwrite` 决定发布
+/// 是否允许替换——预检之后同名文件再出现也不会被静默覆盖。
+async fn russh_get_batch(
+    state: &AppState,
+    link: &SshLink,
+    creds: PendingCreds,
+    items: &[BatchItem],
+    hooks: &TransferHooks,
+) -> (usize, Option<String>) {
+    let total = items.len();
+    for (index, item) in items.iter().enumerate() {
+        if cancelled(hooks) {
+            return (index, Some(ERR_CANCELLED.into()));
+        }
+        // 每条链路只知道自己这一段的 0–100，换算成整批区间交给 `TransferHooks`。
+        let file_hooks = TransferHooks {
+            span: Some(progress_span(index, total)),
+            ..hooks.clone()
+        };
+        let result = super::ssh_russh_file::russh_download(
+            state,
+            link,
+            creds.clone(),
+            &item.remote,
+            std::path::Path::new(&item.local),
+            &file_hooks,
+            item.overwrite,
+        )
+        .await;
+        if let Err(error) = result {
+            // 取消统一成前缀协议：russh 层给的是中文文案「传输已取消」，
+            // 而前端 `isCancelled` 只认 `CCB_CANCELLED`，不归一就会被当成真失败。
+            return (
+                index,
+                Some(if cancelled(hooks) {
+                    ERR_CANCELLED.to_string()
+                } else {
+                    error
+                }),
+            );
+        }
+    }
+    (total, None)
 }
 
 /// 批量上传。远端重名由**前端**判定（当前目录 entries 前端手里已有），
 /// 与单文件 `ssh_sftp_put` 的约定一致。
+///
+/// 路径顺序：russh 长连接逐条流式 → 任何**可回退**的失败把剩余条目交给多源 scp。
+/// 「取消」与「未授权覆盖」不回退：前者是用户的结论，后者刚被拒绝，回退等于
+/// 静默覆盖（scp 的 publish 也会再拒一次，白跑一趟）。
 #[tauri::command]
 pub async fn ssh_sftp_put_many(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
     connection_id: String,
-    items: Vec<BatchItem>,
+    mut items: Vec<BatchItem>,
     transfer_id: String,
 ) -> Result<usize, String> {
     if !state.config.read().await.ssh_enabled {
@@ -597,26 +767,69 @@ pub async fn ssh_sftp_put_many(
         return Ok(0);
     }
     let link = fetch_link(&state, &connection_id).await?;
-    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
-    let scp_path =
-        find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let cancel = register_transfer(&state, &transfer_id);
+    // 上界先压到 99：`100` 只能在**全部条目落盘之后**发一次（见 `progress_span`）。
     let hooks = TransferHooks {
         app: Some(app),
         transfer_id: Some(transfer_id.clone()),
         cancel: Some(cancel),
         setup_input: None,
+        span: Some((0, 99)),
     };
-    let (scp, l, its) = (scp_path, link, items);
+    // 终态进度用一份不带区间的钩子：带 (0, 99) 的话 100 会被夹成 99。
+    let finish = |hooks: &TransferHooks| {
+        TransferHooks {
+            span: None,
+            ..hooks.clone()
+        }
+        .emit_progress(100);
+    };
+
+    // ---- D 方案：russh 长连接优先 ----
+    let (uploaded, failure) =
+        russh_put_batch(state.inner(), &link, creds.clone(), &items, &hooks).await;
+    if uploaded == items.len() {
+        state.ssh_transfers.remove(&transfer_id);
+        finish(&hooks);
+        return Ok(uploaded);
+    }
+    let error = failure.unwrap_or_else(|| "批量上传中断".to_string());
+    if error.contains(ERR_CANCELLED) || error.contains(ERR_TARGET_EXISTS) {
+        state.ssh_transfers.remove(&transfer_id);
+        return Err(error);
+    }
+    eprintln!(
+        "[SSH] 批量上传 russh 路径第 {} 条失败，剩余 {} 条回退 scp：{error}",
+        uploaded + 1,
+        items.len() - uploaded
+    );
+
+    // ---- 回退：多源 scp（只传剩下的）----
+    let ssh_path = find_ssh().ok_or_else(|| "未检测到系统 OpenSSH 客户端".to_string())?;
+    let scp_path =
+        find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
+    let remaining = items.split_off(uploaded);
+    // 回退段接着已完成的百分比往下走，否则进度条会从 100% 倒回去。
+    let base = progress_span(uploaded, uploaded + remaining.len())
+        .0
+        .min(99);
+    let fallback_hooks = TransferHooks {
+        span: Some((base, 99)),
+        ..hooks.clone()
+    };
+    let (scp, l, its) = (scp_path, link, remaining);
     // state 是 State<'_>，闭包要 'static：只把里面的 Arc 搬进去。
     let st = state.inner().clone();
     let joined = tokio::task::spawn_blocking(move || {
-        run_scp_many_up(&scp, &ssh_path, &st, &l, &its, creds, hooks)
+        run_scp_many_up(&scp, &ssh_path, &st, &l, &its, creds, fallback_hooks)
     })
     .await;
+    // 先注销再 `?`：任务 panic 时取消标志不能永久留在注册表里（与单文件一致）。
     state.ssh_transfers.remove(&transfer_id);
-    joined.map_err(|e| format!("传输任务异常终止：{e}"))?
+    let moved = joined.map_err(|e| format!("传输任务异常终止：{e}"))??;
+    finish(&hooks);
+    Ok(uploaded + moved)
 }
 
 #[cfg(test)]
@@ -801,5 +1014,95 @@ mod tests {
     fn empty_items_group_to_nothing() {
         assert!(group_items(&[], false).is_empty());
         assert!(group_items(&[], true).is_empty());
+    }
+
+    // ---- 批量上传：进度区间 + russh 优先接线 ----
+
+    /// 整批区间必须**首尾相接、单调、不重叠**，且只有最后一段到 100。
+    ///
+    /// 这条钉的是「第一个文件传完就显示 100%」：任何一段提前到 100，
+    /// 前端进度条都会停在那儿，而后面还有文件在传。
+    #[test]
+    fn progress_spans_tile_the_whole_bar_and_only_the_last_reaches_100() {
+        for total in 1..=9usize {
+            let mut expect_lo = 0u8;
+            for index in 0..total {
+                let (lo, hi) = progress_span(index, total);
+                assert_eq!(lo, expect_lo, "total={total} index={index} 起点不连续");
+                assert!(hi >= lo, "total={total} index={index} 区间倒挂");
+                assert!(
+                    hi < 100 || index + 1 == total,
+                    "total={total} index={index} 不是最后一段却到了 {hi}"
+                );
+                expect_lo = hi;
+            }
+            assert_eq!(expect_lo, 100, "total={total} 最后一段没有到 100");
+        }
+        assert_eq!(progress_span(0, 0), (0, 100), "总数未知时按单条处理");
+        // 超过 100 条的极端批次不能越界
+        assert_eq!(progress_span(400, 400).1, 100);
+    }
+
+    /// 🔴 接线守卫：`ssh_sftp_get_many` 必须**先**走 russh 批量、再考虑 scp 回退。
+    ///
+    /// 与上传同一个坑：批量下载原先也是一次 scp 进程 = 一次完整握手，20 个文件
+    /// 就是 20 次。把 russh 分支整块删掉时，纯函数测试全绿、UI 也「能用」，
+    /// 只有真机才能发现「每次下载都在重新连接」——所以这里直接读源码锁顺序。
+    #[test]
+    fn get_many_calls_russh_batch_before_the_scp_fallback() {
+        let body = include_str!("ssh_batch_cmds.rs");
+        let start = body
+            .find("pub async fn ssh_sftp_get_many(")
+            .expect("找不到 ssh_sftp_get_many");
+        let end = body[start..]
+            .find("#[cfg(test)]")
+            .map_or(body.len(), |offset| start + offset);
+        let command = &body[start..end];
+        let russh = command
+            .find("russh_get_batch(")
+            .expect("批量下载必须接上 russh 长连接路径（否则每次下载都要重新握手）");
+        let scp = command
+            .find("run_scp_many_down(")
+            .expect("scp 回退分支不该被删掉（灰度：russh 失败要还有出路）");
+        assert!(russh < scp, "russh 必须排在 scp 回退之前");
+        assert!(
+            command.contains("ERR_TARGET_EXISTS"),
+            "未授权覆盖是结论，不能落到 scp 回退里静默覆盖"
+        );
+        assert!(
+            command.contains("ERR_CANCELLED"),
+            "取消必须归一成 CCB_CANCELLED，否则前端当它是一次真失败"
+        );
+    }
+
+    /// 🔴 接线守卫：`ssh_sftp_put_many` 必须**先**走 russh 批量、再考虑 scp 回退。
+    ///
+    /// 只测 `progress_span` 这类纯函数盖不住「写完了没接上」——把 russh 分支整块删掉，
+    /// 上面那条测试照样全绿。这里直接读源码，锁住调用点与先后顺序。
+    #[test]
+    fn put_many_calls_russh_batch_before_the_scp_fallback() {
+        let body = include_str!("ssh_batch_cmds.rs");
+        let start = body
+            .find("pub async fn ssh_sftp_put_many(")
+            .expect("找不到 ssh_sftp_put_many");
+        let end = body[start..]
+            .find("#[cfg(test)]")
+            .map_or(body.len(), |offset| start + offset);
+        let command = &body[start..end];
+        let russh = command
+            .find("russh_put_batch(")
+            .expect("批量上传必须接上 russh 长连接路径（否则每次上传都要重新握手）");
+        let scp = command
+            .find("run_scp_many_up(")
+            .expect("scp 回退分支不该被删掉（灰度：russh 失败要还有出路）");
+        assert!(russh < scp, "russh 必须排在 scp 回退之前");
+        assert!(
+            command.contains("ERR_TARGET_EXISTS"),
+            "未授权覆盖是结论，不能落到 scp 回退里静默覆盖"
+        );
+        assert!(
+            command.contains("ERR_CANCELLED"),
+            "取消必须归一成 CCB_CANCELLED，否则前端当它是一次真失败"
+        );
     }
 }
