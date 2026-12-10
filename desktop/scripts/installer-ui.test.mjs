@@ -91,11 +91,34 @@ describe("Windows installer UI wiring", () => {
 
   it("shows firewall recovery only when adding the rule failed", () => {
     const postInstall = stripNsisComments(macroBody(hooks, "NSIS_HOOK_POSTINSTALL"));
-    expect(postInstall).toMatch(/firewall add rule[^\n]*\n\s+Pop \$0\s+\$\{If\} \$0 == 0[^\n]*\n[^\n]*\n\s+\$\{Else\}\s+StrCpy \$CcbFirewallPending 1/);
+    expect(postInstall).toMatch(/CcbNetshCode 'netsh advfirewall firewall add rule[^\n]*\n\s+\$\{If\} \$0 == 0[^\n]*\n[^\n]*\n\s+\$\{Else\}\s+StrCpy \$CcbFirewallPending 1/);
     const finish = functionBody(ui, "CcbShowFinish");
     expect(finish).toMatch(/\$\{If\} \$CcbFirewallPending = 1[\s\S]*?\$\(CcbFirewallHelp\)/);
     expect(template).toContain("!define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary");
     expect(template).toContain('!define MUI_FINISHPAGE_BUTTON "$(CcbFinish)"');
+  });
+
+  it("keeps system command output out of the detail log", () => {
+    // 🔴 nsExec 按安装器进程的 ANSI 代码页解码子进程字节。netsh 写的是控制台代码页，
+    // 机器上「显示语言 ≠ 非 Unicode 程序语言」时就差一两行乱码，其余行（编译期 UTF-16）
+    // 全正常 —— 见 3.5.3「查看更新详情」的反馈。所以禁止 ExecToLog，改为 ExecToStack
+    // 丢弃原文、只留退出码。
+    expect(stripNsisComments(hooks)).not.toContain("ExecToLog");
+    for (const name of ["NSIS_HOOK_POSTINSTALL", "NSIS_HOOK_PREUNINSTALL"]) {
+      const body = stripNsisComments(macroBody(hooks, name));
+      expect(body).not.toMatch(/nsExec::/);
+      expect(body).toContain("CcbNetsh");
+    }
+    // 取退出码要 Pop 到 $0、丢弃输出要 Pop 到别的寄存器：两个都 Pop $0 会把退出码覆盖成
+    // 输出（防火墙判断恒假，线上一律显示「未成功」）。探针实测踩到过。
+    expect(stripNsisComments(macroBody(hooks, "CcbNetshCode"))).toMatch(
+      /ExecToStack[^\n]*\n\s+Pop \$0[^\n]*\n\s+Pop \$1[^\n]*\n\s+Pop \$1/,
+    );
+    // 不关心退出码的调用不能破坏调用方已压栈的寄存器。
+    const quiet = stripNsisComments(macroBody(hooks, "CcbNetshQuiet"));
+    expect(quiet).toMatch(
+      /Push \$0[\s\S]*Push \$1[\s\S]*ExecToStack[\s\S]*Pop \$0[\s\S]*Pop \$1[\s\S]*Pop \$1[\s\S]*Pop \$0/,
+    );
   });
 
   it("continues to bypass choices and handle relaunch for passive or silent updates", () => {

@@ -18,6 +18,33 @@
 !define CCB_INSTALLER_DIR "${__FILEDIR__}"
 Var CcbFirewallPending
 
+; ─── 系统命令一律「不回显原文」 ───
+; 🔴 禁止在这里用 nsExec::ExecToLog。它把子进程的 stdout/stderr 原样写进「安装详情」
+; 日志，而 nsExec 是拿**安装器进程的 ANSI 代码页**解码那些字节；netsh 这类控制台程序
+; 写的是控制台代码页，两者在「显示语言 ≠ 非 Unicode 程序语言」的机器上对不上，
+; 结果就是日志里夹一两行乱码，其余行（全是编译期 UTF-16 中文）正常。
+; 这是 3.5.3 用户反馈的「查看更新详情里有一部分乱码」的根因：
+; 整份日志只有子进程输出这一处文本依赖系统代码页。
+; 现在改为 ExecToStack + 丢弃输出，日志里只剩我们写死的中文和退出码。
+!macro CcbNetshCode command
+  Push $1
+  nsExec::ExecToStack '${command}'
+  Pop $0 ; 退出码（ExecToStack 先压退出码，再压输出）
+  Pop $1 ; 子进程原文：丢弃，绝不进日志
+  Pop $1 ; 还原调用方的 $1
+!macroend
+
+; 同上，但调用方不关心退出码，也不允许破坏调用方已压栈的寄存器。
+!macro CcbNetshQuiet command
+  Push $0
+  Push $1
+  nsExec::ExecToStack '${command}'
+  Pop $0 ; 退出码
+  Pop $1 ; 子进程原文：丢弃
+  Pop $1 ; 还原调用方的 $1
+  Pop $0 ; 还原调用方的 $0
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; The installer is launched before the app exits. Let the normal shutdown
   ; hooks finish before the installer checks for and terminates old processes.
@@ -55,17 +82,14 @@ Var CcbFirewallPending
   ; 为何仍是「先删同名再加」而不是「存在就跳过」：安装器读不出规则里的 program
   ; 是否对得上（解析 netsh 文本太脆），跳过就会把上一版写错的废规则一直留着。
   ; 删+加是幂等的重建，路径正确后对用户已修好的规则无损。
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="cc-bridge" dir=in'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="cc-bridge (7823/TCP)" dir=in'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="cc-bridge (7823/TCP)" dir=in action=allow protocol=TCP localport=7823 profile=any enable=yes program="$INSTDIR\${MAINBINARYNAME}.exe"'
-  Pop $0
+  !insertmacro CcbNetshQuiet 'netsh advfirewall firewall delete rule name="cc-bridge" dir=in'
+  !insertmacro CcbNetshQuiet 'netsh advfirewall firewall delete rule name="cc-bridge (7823/TCP)" dir=in'
+  !insertmacro CcbNetshCode 'netsh advfirewall firewall add rule name="cc-bridge (7823/TCP)" dir=in action=allow protocol=TCP localport=7823 profile=any enable=yes program="$INSTDIR\${MAINBINARYNAME}.exe"'
   ${If} $0 == 0
     DetailPrint "防火墙规则已写入。"
   ${Else}
     StrCpy $CcbFirewallPending 1
-    DetailPrint "写入防火墙规则未成功（通常是安装器未提权）。首次启动后在「连接」页点「一键修复」即可。"
+    DetailPrint "写入防火墙规则未成功（netsh 退出码 $0，通常是安装器未提权）。首次启动后在「连接」页点「一键修复」即可。"
   ${EndIf}
 
   ; ─── 桌面快捷方式显示名：cc-bridge → CC Bridge ───
@@ -102,10 +126,8 @@ Var CcbFirewallPending
 
 !macro NSIS_HOOK_PREUNINSTALL
   DetailPrint "清理 Windows 防火墙入站规则..."
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="cc-bridge (7823/TCP)" dir=in'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="cc-bridge" dir=in'
-  Pop $0
+  !insertmacro CcbNetshQuiet 'netsh advfirewall firewall delete rule name="cc-bridge (7823/TCP)" dir=in'
+  !insertmacro CcbNetshQuiet 'netsh advfirewall firewall delete rule name="cc-bridge" dir=in'
 
   ; 卸载时模板只删 productName 同名的 cc-bridge.lnk；品牌名的那个要自己清掉，
   ; 否则卸载后桌面会留一个指向已删除 exe 的死图标。
