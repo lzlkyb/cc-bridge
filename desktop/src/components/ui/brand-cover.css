@@ -1,0 +1,89 @@
+:root {
+  --brand-cover-surface: var(--classic-inset, #f5f7fb);
+  --brand-cover-ink: #1b2639;
+  --brand-cover-muted: #485976;
+  --brand-cover-accent: #4c41bd;
+  --brand-cover-edge: var(--classic-edge, #dce3ee);
+  --brand-cover-trace: #9cacc9;
+}
+
+:root[data-ui-style="glass"] {
+  --brand-cover-surface: linear-gradient(112deg, rgb(250 252 255 / .95) 20%, rgb(229 245 250 / .92) 67%, rgb(238 234 250 / .91));
+  --brand-cover-edge: #d2deef;
+  --brand-cover-trace: #91a5cc;
+}
+
+:root.dark {
+  --brand-cover-surface: var(--classic-status, #28334a);
+  --brand-cover-ink: #f0f4ff;
+  --brand-cover-muted: #c4d0e7;
+  --brand-cover-accent: #c4cfff;
+  --brand-cover-edge: var(--classic-edge, #344156);
+  --brand-cover-trace: #5f739a;
+}
+
+:root.dark[data-ui-style="glass"] {
+  --brand-cover-surface: linear-gradient(118deg, rgb(26 32 63 / .97), rgb(35 48 76 / .94));
+  --brand-cover-edge: #435576;
+  --brand-cover-trace: #6486ad;
+}
+
+.brand-cover {
+  color: var(--brand-cover-ink);
+  background: var(--brand-cover-surface);
+}
+
+:root.dark[data-ui-style="glass"] .brand-cover {
+  background:
+    radial-gradient(ellipse at var(--brand-cover-focus, 76% 52%), rgb(51 95 137 / .73), transparent 57%),
+    var(--brand-cover-surface);
+}
+
+/* 渐变会即时切换，封面文字和线条也同步换色，避免过渡中对比度不足。 */
+.theme-transition .brand-cover,
+.theme-transition .brand-cover *,
+.theme-transition .brand-cover-art::before,
+.theme-transition .brand-cover-art::after {
+  transition-duration: 0s;
+}
+
+.brand-cover-art {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  width: min(100%, 248px);
+  align-self: center;
+  justify-self: center;
+}
+
+.brand-cover-art img {
+  width: var(--brand-cover-mark-size, 128px);
+  max-width: 92%;
+  height: auto;
+}
+
+/* 连接线只画在封面背景层，缩放时也不会压住图标。 */
+.brand-cover-art::before,
+.brand-cover-art::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 24%;
+  height: 16%;
+  border: solid var(--brand-cover-trace);
+  border-width: 0;
+  transform: skewX(42deg);
+}
+
+.brand-cover-art::before {
+  inset: 23% auto auto 0;
+  border-width: 1px 1px 0 0;
+  transform-origin: left top;
+}
+
+.brand-cover-art::after {
+  inset: auto 0 21% auto;
+  border-width: 0 0 1px 1px;
+  transform-origin: right bottom;
+}

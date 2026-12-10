@@ -1224,6 +1224,32 @@ body {
   background: hsl(var(--card));
 }
 
+.about-brand-cover {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 42%;
+  gap: 12px;
+  align-items: center;
+  min-height: 150px;
+  margin: 4px 18px 0;
+  padding: 16px clamp(16px, 4vw, 36px);
+  border: 1px solid var(--brand-cover-edge);
+  border-radius: var(--r-card);
+}
+.about-brand-cover-name {
+  display: block;
+  font-size: clamp(23px, 3.5vw, 40px);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+}
+.about-brand-cover p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--brand-cover-muted);
+}
+
 /* 更新红点：可点击入口 + 脉冲提示（引导查看更新历史） */
 .changelog-dot { cursor: pointer; transition: transform var(--dur-fast); }
 .changelog-dot:hover { transform: scale(1.12); }
@@ -1782,16 +1808,24 @@ select:focus-visible,
   min-height: 0;
 }
 
-/* 品牌区：兼作窗口拖拽区（decorations:false，无系统标题栏，必须留出可拖区域）
-   无底线（2026-10-17）：品牌区与导航融为一体；顶栏底线从侧栏分界竖线处起笔 */
+/* 品牌区兼作窗口拖拽区，与启动骨架保持同高，分隔线不占布局空间。 */
 .app-side-head {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   flex-shrink: 0;
   height: 52px;
-  padding: 0 12px;
+  padding: 0 16px;
   overflow: hidden;
+}
+.app-side:not([data-collapsed]) .app-side-head::after {
+  content: "";
+  position: absolute;
+  inset: auto 16px 0;
+  height: 1px;
+  background: hsl(var(--border) / .8);
+  pointer-events: none;
 }
 .app-side-logo { flex-shrink: 0; border-radius: 7px; }
 .app-side-brand {
@@ -1804,12 +1838,13 @@ select:focus-visible,
   overflow: hidden;
 }
 .app-side-name {
-  font-size: 13.5px;
+  font-size: 16px;
   line-height: 1.25;
-  font-weight: 600;
-  /* 归零负字距：Latin 名在 13.5px 下负距发挤，微正距更稳 */
+  font-weight: 700;
   letter-spacing: 0.005em;
   color: hsl(var(--foreground));
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 /* 品牌标语（2026-10-17）：muted 色小字，超宽省略；折叠态随 .app-side-brand 整体隐藏。

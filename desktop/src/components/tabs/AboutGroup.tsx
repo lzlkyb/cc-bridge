@@ -16,6 +16,7 @@ import { ChangelogView } from "./ChangelogView";
 import { ReleaseNotes } from "../update/UpdateNotesDialog";
 import { SponsorCard } from "./SponsorCard";
 import { AboutInfoModal } from "./AboutInfoModal";
+import { AboutBrandCover } from "./AboutBrandCover";
 
 /** 技术栈数据 */
 const TECH_STACK = [
@@ -99,17 +100,17 @@ export function AboutGroup({ status, unreadCount, onMarkSeen, changelogOpenToken
   return (
     <>
       <Card id="set-about" className="about-card overflow-hidden">
-        {/* ═══ 收起态头部（始终可见） ═══ */}
         <button
           type="button"
           className="about-collapsed flex w-full cursor-pointer items-center gap-3 px-[18px] py-3.5 text-left select-none"
+          aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >
-          <img src="/icon.png" alt="" className="h-10 w-10 shrink-0 rounded-lg object-contain" />
+          {!expanded && <img src="/icon.png" alt="" className="h-10 w-10 shrink-0 rounded-lg object-contain" />}
 
           {/* 名称 + 版本 + 状态 */}
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <span className="ui-h-section text-foreground">关于 {APP_INFO.name}</span>
+            <span className="ui-h-section text-foreground">{expanded ? "关于" : `关于 ${APP_INFO.name}`}</span>
             <span
               className="version-chip inline-flex items-center rounded-md px-2 py-0.5 font-mono text-[11px] font-bold tracking-wide text-white"
               style={STYLE_VERSION_BADGE}
@@ -164,10 +165,9 @@ export function AboutGroup({ status, unreadCount, onMarkSeen, changelogOpenToken
           </div>
         </button>
 
-        {/* ═══ 展开态内容 ═══ */}
         <Collapse open={expanded}>
           <div className="about-expanded">
-            <div className="about-divider h-px bg-border" />
+            <AboutBrandCover />
 
             {/* ═══ 本次更新内容（有新版本时内联展示，可点开弹窗看完整说明） ═══ */}
             {updateStatus === "available" && update && (

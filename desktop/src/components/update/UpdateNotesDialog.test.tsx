@@ -167,6 +167,7 @@ describe("update dialog behavior", () => {
 
   it("标语和摘要来自目标版本，标签沿用设置样式，历史按需挂载", async () => {
     await mount({ version: "99.0.0", currentVersion: "2.9.1", body: "### 更新标语\n本版专属标语\n### 更新摘要\n本版摘要只出现一次\n### 新增\n- **新功能**：说明\n### 修复\n- 修复内容\n### 兼容性\n- 未知标签保留" });
+    expect(document.querySelector('.update-brand.brand-cover img')?.getAttribute("src")).toBe("/icon.png");
     expect(document.querySelector('.update-brand-caption')?.textContent).toBe("本版专属标语");
     expect(document.body.textContent?.split("本版摘要只出现一次")).toHaveLength(2);
     expect(document.querySelector('.update-note-row .cl-badge-feat')?.textContent).toBe("新增");

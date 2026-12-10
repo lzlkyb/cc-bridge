@@ -76,8 +76,6 @@ html.dark[data-ui-style="glass"] .app-boot-fade {
   box-shadow: none;
   backdrop-filter: none;
 }
-.app-shell .app-side-head { padding-inline: 16px; }
-.app-shell .app-side[data-collapsed] .app-side-head { padding-inline: 0; }
 .app-shell .app-side-foot { padding-bottom: 12px; }
 
 /* Put breathing room inside each scrolling page, rather than in a fixed colored strip. */

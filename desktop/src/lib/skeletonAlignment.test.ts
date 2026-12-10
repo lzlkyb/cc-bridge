@@ -33,6 +33,7 @@ const count = (hay: string, needle: string) => hay.split(needle).length - 1;
 
 const HTML = readHtml();
 const INDEX_CSS = readSrc("index.css");
+const SIDE_NAV = readSrc("components/layout/SideNav.tsx");
 const TAB_FALLBACK = readSrc("components/layout/TabFallback.tsx");
 const RECENT = readSrc("components/tabs/filecontrol/RecentAiChanges.tsx");
 const CONV = readSrc("components/tabs/settings/ConversationUsageSection.tsx");
@@ -50,11 +51,20 @@ describe("首帧骨架（desktop/index.html）", () => {
     expect(HTML).not.toContain("boot-tab ");
   });
 
-  it("尺寸取真实布局：侧栏 200 / 品牌区 52 / 顶栏 52 / logo 28", () => {
+  it("尺寸取真实布局：侧栏 200 / 品牌区 52 / 顶栏 52", () => {
     expect(HTML).toContain("width: 200px");
     expect(count(HTML, "height: 52px")).toBeGreaterThanOrEqual(2);
-    expect(HTML).toContain("width: 28px");
-    expect(HTML).toContain("border-radius: 7px");
+  });
+
+  it("首帧和正式侧栏显示同一张小鲸，图标盒子保持同尺寸", () => {
+    const logo = SIDE_NAV.match(/<img\s+src="([^"]+)"[^>]*width=\{(\d+)\}[^>]*height=\{(\d+)\}[^>]*className="app-side-logo"/);
+    expect(logo).not.toBeNull();
+    const [, src, width, height] = logo!;
+    const bootLogo = HTML.match(/\.boot-logo\s*\{[^}]*\}/)?.[0];
+    expect(bootLogo).toContain(`width: ${width}px`);
+    expect(bootLogo).toContain(`height: ${height}px`);
+    expect(bootLogo).toContain("border-radius: 7px");
+    expect(HTML).toContain(`<img src="${src}" alt="" width="${width}" height="${height}"`);
   });
 
   it("渲染前就同步材质，否则玻璃用户先看到实色白壳", () => {

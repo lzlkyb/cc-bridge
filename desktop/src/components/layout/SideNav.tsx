@@ -142,15 +142,14 @@ function SideNavImpl({
       >
         <img
           src="/icon.png"
-          alt={APP_INFO.name}
-          width={28}
-          height={28}
+          alt={collapsed ? APP_INFO.name : ""}
+          width={32}
+          height={32}
           className="app-side-logo"
           draggable={false}
         />
         <div className="app-side-brand">
           <span className="app-side-name">{APP_INFO.name}</span>
-          <span className="app-side-tagline">{APP_INFO.tagline}</span>
         </div>
       </div>
 

@@ -55,6 +55,20 @@ describe("关于页玻璃适配：版本胶囊", () => {
   });
 });
 
+it("关于卡的展开区展示原版小鲸和品牌标语，收起后保留紧凑标题", async () => {
+  await act(async () => root.render(<AboutGroup />));
+  const toggle = host.querySelector<HTMLButtonElement>(".about-collapsed")!;
+  const cover = host.querySelector(".about-brand-cover");
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(cover?.querySelector("img")?.getAttribute("src")).toBe("/icon.png");
+  expect(cover?.textContent).toBe("CC Bridge连接有桥，访问有界");
+
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle.textContent).toContain("关于 CC Bridge");
+  expect(cover?.closest(".ui-collapse")?.getAttribute("aria-hidden")).toBe("true");
+});
+
 describe("关于页玻璃适配：更新历史", () => {
   it("版本条 / 版本胶囊 / 最新标记各带变量回退", async () => {
     await act(async () => root.render(<ChangelogView />));

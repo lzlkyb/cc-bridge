@@ -10,12 +10,24 @@ vi.mock("./UpdateCollapsedDot", () => ({ UpdateCollapsedDot: () => null }));
 vi.mock("../../hooks/usePrefersReducedMotion", () => ({ usePrefersReducedMotion: () => true }));
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root, container: HTMLDivElement;
-function Harness({ tab }: { tab: string }) {
+function Harness({ tab, collapsed = false }: { tab: string; collapsed?: boolean }) {
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  return <><SideNav activeTab={tab} navItems={visibleNav(true)} onNavigate={() => {}} unreadCount={0} collapsed={false} onTerminalSidebarReady={setHost}/>{host && createPortal(<input aria-label="连接搜索" defaultValue="保留搜索"/>, host)}</>;
+  return <><SideNav activeTab={tab} navItems={visibleNav(true)} onNavigate={() => {}} unreadCount={0} collapsed={collapsed} onTerminalSidebarReady={setHost}/>{host && createPortal(<input aria-label="连接搜索" defaultValue="保留搜索"/>, host)}</>;
 }
 beforeEach(() => { container = document.createElement("div"); document.body.append(container); root = createRoot(container); });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
+
+it("侧栏使用现版小鲸和单行品牌名，折叠时图标提供应用名称", async () => {
+  await act(async () => root.render(<Harness tab="connect" />));
+  const header = container.querySelector(".app-side-head")!;
+  const logo = header.querySelector("img")!;
+  expect(logo.getAttribute("src")).toBe("/icon.png");
+  expect(logo.alt).toBe("");
+  expect(header.textContent).toBe("CC Bridge");
+  await act(async () => root.render(<Harness tab="connect" collapsed />));
+  expect(logo.alt).toBe("CC Bridge");
+});
+
 it("切换其他页面只隐藏连接区域，保留 portal 节点及输入状态", async () => {
   await act(async () => root.render(<Harness tab="terminal"/>));
   const input = container.querySelector("input")!; input.value = "生产";

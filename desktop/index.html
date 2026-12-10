@@ -48,7 +48,7 @@
            - 网格 gap 12，卡圆角 14          index.css:518-550
            - 指标卡行高 149、下方卡 231      实测（状态卡跨两行会被拉伸，故 149>min-height:118）
            - 状态卡 padding 16 / 其余 12-16  index.css:775、826、550
-           - 品牌 52 + logo 28×28 圆角 7     index.css:1799、SideNav.tsx:134
+           - 品牌 52 + logo 32×32 圆角 7     .app-side-head、SideNav.tsx
 
          ⚠ 只画到「卡内分几行、每行多高」为止：真实文字随 status/横幅变化，画死必错。
          但卡片外壳（白底/靛蓝底 + 1px 边框 + 圆角）是确定的，必须保留 ——
@@ -194,25 +194,30 @@
         border-right: 1px solid var(--sk-border);
       }
       .boot-side-head {
+        position: relative;
         flex: none;
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 12px;
         height: 52px;
         padding: 0 16px;
       }
+      .boot-side-head::after {
+        content: "";
+        position: absolute;
+        inset: auto 16px 0;
+        height: 1px;
+        background: var(--sk-border);
+      }
       .boot-logo {
-        width: 28px;
-        height: 28px;
+        width: 32px;
+        height: 32px;
         flex: none;
         border-radius: 7px;
       }
       .boot-brand {
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-        min-width: 0;
-        overflow: hidden;
+        width: 78px;
+        height: 16px;
       }
       .boot-nav {
         flex: 1 1 auto;
@@ -565,12 +570,9 @@
                  外层保留 .sk 作底（不带 live，不流光）：万一图没加载出来，看到的还是个灰方块，
                  不会变成浏览器的破图标。旁边的应用名仍用骨架块：那是文字，字体未就绪时画出来会跳。 -->
             <div class="sk boot-logo">
-              <img src="/icon.png" alt="" width="28" height="28" style="display: block; border-radius: 7px" />
+              <img src="/icon.png" alt="" width="32" height="32" style="display: block; border-radius: 7px" />
             </div>
-            <div class="boot-brand">
-              <div class="sk live" style="width: 96px; height: 13px"></div>
-              <div class="sk live" style="width: 150px; height: 9px"></div>
-            </div>
+            <div class="sk live boot-brand"></div>
           </div>
           <div class="boot-nav">
             <div class="boot-item on">
