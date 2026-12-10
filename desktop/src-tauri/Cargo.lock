@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "cc-bridge-desktop"
-version = "3.5.2"
+version = "3.5.3"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.10.3",
