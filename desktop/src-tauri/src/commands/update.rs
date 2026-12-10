@@ -5,12 +5,12 @@ use std::sync::{atomic::AtomicBool, Arc, LazyLock, Mutex};
 use tauri::{Emitter, State};
 
 use super::update_cache::{
-    cached_package, download_verified_package, package_path, persist_package, read_metadata,
-    save_metadata, PackageDownloadError, PreparedUpdate,
+    cached_package, package_path, persist_package, read_metadata, save_metadata, PreparedUpdate,
 };
+use super::update_download::prepare_download;
 use super::update_policy::parse_version;
 use super::update_safety::{judge_install_logged, read_update_activity, InstallDecision};
-use super::update_sources::{check_sources, download_sources, updater, CheckError};
+use super::update_sources::{check_sources, updater};
 use crate::state::AppState;
 
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -26,7 +26,7 @@ struct UpdateSession {
     installed: Option<tauri_plugin_updater::Update>,
 }
 
-fn update_notice(update: &tauri_plugin_updater::Update) -> serde_json::Value {
+pub(super) fn update_notice(update: &tauri_plugin_updater::Update) -> serde_json::Value {
     serde_json::json!({
         "version": update.version,
         "body": update.body,
@@ -50,11 +50,11 @@ fn report_pending_restart(app: &tauri::AppHandle) -> bool {
     true
 }
 
-fn meets_minimum(version: &str, minimum: Option<(u64, u64, u64)>) -> bool {
+pub(super) fn meets_minimum(version: &str, minimum: Option<(u64, u64, u64)>) -> bool {
     minimum.is_none_or(|min| parse_version(version).is_some_and(|version| version >= min))
 }
 
-async fn wait_until_obsolete(
+pub(super) async fn wait_until_obsolete(
     minimum: &mut tokio::sync::watch::Receiver<Option<String>>,
     version: &str,
 ) {
@@ -171,51 +171,6 @@ impl Drop for SingleFlight {
     }
 }
 
-/// 指数退避重试辅助函数。
-///
-/// `should_retry` 决定某个错误是否值得再试一次。**不能无条件重试**：更新源返回
-/// "没有可用 manifest" 这类确定性结论时，重试 N 次只会让用户多等 N 次退避
-/// （2026-10-22 实测：Gitee 源的 releases 分支失效后 404，旧逻辑每次检查白等
-/// 1s+2s 共 3.5 秒才回退到 ghproxy，用户感知就是"点更新要转半天"）。
-async fn retry_with_backoff<F, Fut, T, E>(
-    max_retries: u32,
-    operation_name: &str,
-    should_retry: impl Fn(&E) -> bool,
-    f: F,
-) -> Result<T, E>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
-{
-    let mut attempt = 0u32;
-    loop {
-        match f().await {
-            Ok(val) => return Ok(val),
-            Err(e) => {
-                if !should_retry(&e) {
-                    log::info!("[Update] {operation_name} 遇到不可重试错误，立即换源: {e}");
-                    return Err(e);
-                }
-                attempt += 1;
-                if attempt > max_retries {
-                    return Err(e);
-                }
-                let delay_secs = 1u64 << (attempt - 1);
-                log::warn!(
-                    "[Update] {} 失败（第 {}/{} 次），{} 秒后重试: {}",
-                    operation_name,
-                    attempt,
-                    max_retries,
-                    delay_secs,
-                    e
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-            }
-        }
-    }
-}
-
 /// 给更新失败打一个**机器可读**的原因标签，随 `update:error` 一起发给前端。
 ///
 /// 为什么不用字符串判断：前端原先靠 `includes("fetch")` 之类猜原因，而插件的错误文案
@@ -295,75 +250,6 @@ fn emit_error(app: &tauri::AppHandle, message: String, code: &str, source: &str)
         "update:error",
         serde_json::json!({ "message": message, "code": code, "source": source }),
     );
-}
-
-fn retry_download(error: &PackageDownloadError) -> bool {
-    matches!(error, PackageDownloadError::Updater(tauri_plugin_updater::Error::Reqwest(e))
-        if e.is_connect() || e.is_timeout() || e.is_body())
-}
-
-async fn prepare_download(
-    app: &tauri::AppHandle,
-    path: &std::path::Path,
-    preferred: Option<&str>,
-    live_minimum: &mut tokio::sync::watch::Receiver<Option<String>>,
-) -> Result<Option<(tauri_plugin_updater::Update, Vec<u8>, bool)>, CheckError> {
-    let (mut candidates, custom) = check_sources(app).await?;
-    let minimum = preferred
-        .and_then(parse_version)
-        .max(live_minimum.borrow().as_deref().and_then(parse_version));
-    candidates.retain(|update| meets_minimum(&update.version, minimum));
-    let Some(newest) = candidates
-        .first()
-        .map(|candidate| candidate.version.clone())
-    else {
-        return Err((
-            "更新源暂未提供所需版本，请重新检查或手动下载".into(),
-            "stale",
-        ));
-    };
-    // Once selected, a slower mirror may supply bytes only for this same version.
-    candidates.retain(|update| update.version == newest);
-    let mut last_error = ("没有可用的下载地址".into(), "manifest");
-    for update in download_sources(candidates, custom) {
-        let _ = app.emit("update:available", update_notice(&update));
-        let candidate = update.clone();
-        let cache_path = path.to_owned();
-        let local = tokio::task::spawn_blocking(move || {
-            cached_package(
-                &cache_path,
-                &candidate.version,
-                &candidate.signature,
-                |bytes| candidate.verify(bytes).is_ok(),
-            )
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(bytes) = local {
-            return Ok(Some((update, bytes, true)));
-        }
-        let preparation = retry_with_backoff(1, "下载更新", retry_download, || {
-            download_verified_package(app, update.clone(), path)
-        });
-        let result = tokio::select! {
-            biased;
-            _ = wait_until_obsolete(live_minimum, &update.version) => return Ok(None),
-            result = preparation => result,
-        };
-        match result {
-            Ok(bytes) => return Ok(Some((update, bytes, false))),
-            Err(error) => {
-                let code = match &error {
-                    PackageDownloadError::TooLarge => "package_size",
-                    PackageDownloadError::Updater(error) => classify_update_error(error),
-                    PackageDownloadError::InvalidRange => "network",
-                };
-                last_error = (format!("下载或校验更新失败: {error}"), code);
-            }
-        }
-    }
-    Err(last_error)
 }
 
 /// Prepare one package. Installation always requires a separate user action.
@@ -650,8 +536,6 @@ pub async fn check_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use tauri_plugin_updater::Error as UpdaterError;
 
     #[tokio::test]
@@ -707,55 +591,5 @@ mod tests {
         );
         // 未知错误走 unknown，前端回退到字符串启发式（不会把原因说死）。
         assert_eq!(classify_update_error(&UpdaterError::FormatDate), "unknown");
-    }
-
-    /// 不可重试错误必须**只调用一次**（改动前是 3 次，本测试即失败）。
-    #[tokio::test]
-    async fn non_retryable_error_is_attempted_once() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let result: Result<(), UpdaterError> = retry_with_backoff(
-            2,
-            "检查更新",
-            |_| false,
-            || {
-                let counter = counter.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Err(UpdaterError::ReleaseNotFound)
-                }
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "404 类确定性错误不应重试（每次重试都要白等一轮退避）"
-        );
-    }
-
-    /// 可重试错误保留原有语义：`max_retries=1` ⇒ 首次 + 重试 1 次 = 2 次调用。
-    #[tokio::test]
-    async fn retryable_error_is_attempted_again() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let result: Result<(), UpdaterError> = retry_with_backoff(
-            1,
-            "检查更新",
-            |_| true,
-            || {
-                let counter = counter.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Err(UpdaterError::Network("connection reset".into()))
-                }
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "可重试错误应再试一次");
     }
 }

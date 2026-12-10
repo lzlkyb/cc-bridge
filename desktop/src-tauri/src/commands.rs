@@ -91,9 +91,13 @@ pub(crate) mod terminal_history_cmds;
 mod ui_diag_cmds;
 pub(crate) mod update;
 pub(crate) mod update_cache;
+mod update_download;
 mod update_policy;
+mod update_race;
+mod update_race_policy;
 mod update_safety;
 mod update_sources;
+mod update_transfer;
 #[cfg(windows)]
 mod update_windows;
 
