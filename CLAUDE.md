@@ -326,6 +326,8 @@ cd desktop && npm run release -- --patch      # 或 --minor / --major / version 
 >
 > 发版要推两次（main，再 tag）。第二次是**只推 tag 且 tag 指向 `origin/main` 历史里的提交**时，钩子跳过 `cargo clippy` 与 `cargo test`（省 5~6 分钟），其余六项照跑——那两条在几分钟前的 main push 里刚验过同一个提交。tag 指向未合并的提交（开发分支上打 tag）或本地没 fetch 过 main 时会退回全量，不会因此漏检。实现在钩子顶部，判定逻辑有注释。
 >
+> ⏭ **只改文档不用跑门禁**：`*.md` / `.gitignore` / `.gitattributes` / `LICENSE` 的 push 由钩子识别，跳过 1~7 项，只跑第 8 项更新日志校验；tag 发版、新分支找不到基线、或混入任何一个代码/配置改动时自动恢复全量。判断基于本次 push 的实际 diff，不靠 commit message。
+>
 > 🔴 改完 `.githooks/pre-push` 要确认生效：`git config core.hooksPath` 应输出 `.githooks`（实际生效的是它，不是 `.git/hooks/`）。仓库里那份 `.git/hooks/pre-push` 是早期残留，`core.hooksPath` 一旦被重置就会回落到它，届时两边内容会不一致——`cp .githooks/pre-push .git/hooks/pre-push` 一下最省事。
 >
 > 为什么从两项扩到七项（2026-09-02 起）：一条规则要么由机器把关，要么就会烂掉。当时的实情是——

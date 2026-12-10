@@ -12,6 +12,10 @@
 #
 #  顺序按「失败越快越靠前」排：fmt 瞬完、tsc/vitest 几秒、clippy 与 test 最慢。
 #
+#  ⏭ 只改文档（*.md / .gitignore / .gitattributes / LICENSE）的 push 跳过 1~7 项，
+#     只跑第 8 项更新日志校验——文档改动跑不出任何代码问题，只会拖慢提交。
+#     tag 发版、新分支找不到基线、或混入任何一个代码/配置改动时自动恢复全量。
+#
 #  ⚠️ 本钩子自己要跑两次 cargo（clippy + test），push 前不要另外手动起
 #     独立的 cargo test，否则会争抢 target/ 构建锁导致钩子失败。
 # ──────────────────────────────────────────────────
@@ -38,6 +42,7 @@ echo ""
 # 前端五项同样留着：tag 里最可能出问题的恰恰是 CHANGELOG 与发布说明。
 PUSH_REFS=$(cat 2>/dev/null || true)
 SKIP_RUST_TESTS=0
+DOCS_ONLY=0
 if [ -n "$PUSH_REFS" ]; then
   # 落成文件再读，不用 here-doc：`<<EOF` 会对内容再做一次参数展开，
   # ref 名里合法出现的 `$` / 反引号会被当成变量或命令替换而变形。
@@ -74,6 +79,43 @@ if [ -n "$PUSH_REFS" ]; then
     done < "$REFS_FILE"
     [ "$ALL_IN_MAIN" = 1 ] && SKIP_RUST_TESTS=1
   fi
+
+  # ── 只改文档的 push ─────────────────────────────────────────────────────
+  # 文档改动跑 cargo/tsc/vitest 抓不到任何代码问题，只是白白拖慢提交。但判断必须
+  # 严：只认 *.md / .gitignore / .gitattributes / LICENSE；混入任何一个代码或配置
+  # 文件就恢复全量。tag 永远全量（发版不能靠推断），新分支找不到基线也按全量。
+  DOCS_ONLY=1
+  while IFS=' ' read -r local_ref local_sha _remote_ref remote_sha; do
+    [ -z "$local_ref" ] && continue
+    case "$local_sha" in
+      *0000000000000000000000000000000000000000) continue ;;   # 删除分支：没有提交可检
+    esac
+    case "$local_ref" in
+      refs/heads/*) ;;
+      *) DOCS_ONLY=0; continue ;;                                # 推 tag：发版必须全量
+    esac
+    commit=$(git rev-parse -q --verify "${local_sha}^{commit}" 2>/dev/null) || { DOCS_ONLY=0; continue; }
+    base=""
+    case "$remote_sha" in
+      *0000000000000000000000000000000000000000|"") ;;
+      *) base=$remote_sha ;;
+    esac
+    if [ -z "$base" ]; then
+      # 新分支没有旧远端提交：以它和 origin/main 的分叉点为基线；找不到就不省。
+      base=$(git merge-base "$commit" refs/remotes/origin/main 2>/dev/null) || { DOCS_ONLY=0; continue; }
+    fi
+    changed=$(git diff --name-only "$base" "$commit" 2>/dev/null) || { DOCS_ONLY=0; continue; }
+    while IFS= read -r file; do
+      [ -z "$file" ] && continue
+      case "$file" in
+        *.md|.gitignore|.gitattributes|LICENSE) ;;
+        *) DOCS_ONLY=0; break ;;
+      esac
+    done <<EOF
+$changed
+EOF
+    [ "$DOCS_ONLY" = 1 ] || break
+  done < "$REFS_FILE"
 fi
 
 if [ "$SKIP_RUST_TESTS" = 1 ]; then
@@ -81,6 +123,13 @@ if [ "$SKIP_RUST_TESTS" = 1 ]; then
   echo "     → 跳过 clippy 与 cargo test（CI 会用 release profile 全量跑一遍）"
   echo ""
 fi
+
+if [ "$DOCS_ONLY" = 1 ]; then
+  echo "  ⏭  本次只改了文档（*.md / .gitignore / .gitattributes / LICENSE）"
+  echo "     → 跳过组件体量、fmt、eslint、tsc、vitest、clippy、cargo test"
+  echo "     更新日志校验仍会跑；混入任何代码会自动恢复全量"
+  echo ""
+else
 
 # ── 组件体量（纯读文件，最快，放最前）──
 # 规则 7 的机器执行版：行数 + 单文件里的 useState/useEffect 总数。
@@ -140,6 +189,8 @@ else
   echo "  ✅ Rust 测试通过"
   echo ""
 fi
+
+fi  # DOCS_ONLY
 
 # ── 更新日志用户向门禁 ──
 # 纯读文件，放在最后不抢 target 构建锁。发布说明会原样流到 Release 页面和
