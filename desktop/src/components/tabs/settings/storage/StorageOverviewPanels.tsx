@@ -13,9 +13,11 @@ interface Props {
   showHistory: () => void;
   showDetail: (usage: StorageUsage) => void;
   openBackups: () => void;
+  exportDiagnostics: () => void;
+  exporting: boolean;
 }
 
-export function StorageOverviewPanels({ overview, platform, scanning, rescan, preview, showPolicy, showHistory, showDetail, openBackups }: Props) {
+export function StorageOverviewPanels({ overview, platform, scanning, rescan, preview, showPolicy, showHistory, showDetail, openBackups, exportDiagnostics, exporting }: Props) {
   const { groups, history, policy, volume } = overview;
   const total = groups.reduce((sum, group) => sum + group.usedBytes, 0);
   const releasable = groups.reduce((sum, group) => sum + group.eligibleBytes, 0);
@@ -48,6 +50,7 @@ export function StorageOverviewPanels({ overview, platform, scanning, rescan, pr
       <div className="sm-summary-actions"><span className="sm-meta"><Icon name="monitor" size={14} />本机{platform === "windows" ? " Windows" : platform === "macos" ? " macOS" : ""}</span>
         <Button variant="outline" size="sm" onClick={rescan} isLoading={scanning} loadingText="扫描中…"><Icon name="refresh" size={14} />重新扫描</Button>
         <Button size="sm" disabled={!releasable || scanning} onClick={preview}><Icon name="eye" size={15} />预览清理</Button>
+        <Button variant="outline" size="sm" onClick={exportDiagnostics} isLoading={exporting} loadingText="导出中…"><Icon name="download" size={14} />导出诊断</Button>
       </div>
     </section>
 

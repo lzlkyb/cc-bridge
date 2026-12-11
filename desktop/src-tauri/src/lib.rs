@@ -13,6 +13,7 @@ pub mod config;
 pub mod connection_access;
 pub mod connection_tray;
 pub mod db;
+pub mod diagnostics;
 pub mod diff_utils;
 pub mod encoding;
 pub mod firewall;

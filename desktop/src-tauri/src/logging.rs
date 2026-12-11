@@ -69,7 +69,10 @@ const DEFAULT_FILTER: &str = concat!(
     "cc_bridge_desktop::commands::mobile_cmds=info,",
     // 滚轮/界面诊断：前端 `report_ui_diag` 就是为「桌面端到底有没有把这一滚转发出去」
     // 取证用的。默认过滤放过它才有意义，否则前端调用成功、日志却一行都没有。
-    "cc_bridge_desktop::commands::ui_diag_cmds=info"
+    "cc_bridge_desktop::commands::ui_diag_cmds=info,",
+    // 导出诊断包：用户点过一次就该留一条。没有它，「我导出了但找不到文件」时
+    // 分不清是没导出、还是导到了别处 —— 路径就在这条记录里。
+    "cc_bridge_desktop::commands::diagnostics_cmds=info"
 );
 
 /// 本次进程实际写入的目录，供 [`confirm_dir`] 与测试读取。
@@ -224,6 +227,17 @@ pub fn install_panic_hook() {
 
         default_hook(info);
     }));
+}
+
+/// 本次进程实际写入的日志目录，供诊断包显示。
+///
+/// 未初始化时给出 `（未初始化）` 而不是空串：诊断包里「路径是空的」会让人以为拼接
+/// 出错，而真相是日志压根没初始化 —— 那本身就是要查的问题。
+pub fn active_dir_display() -> String {
+    match ACTIVE_DIR.get() {
+        Some(dir) => dir.display().to_string(),
+        None => "（未初始化）".to_string(),
+    }
 }
 
 /// 用 `setup` 里拿到的真实 `app_data_dir()` 复核目录推导是否正确。
@@ -573,6 +587,13 @@ mod tests {
                 log::Level::Info
             )),
             "滚轮诊断上报必须能写进 app.log，否则「前端说发了、日志里没有」无从判断"
+        );
+        assert!(
+            logger.matches(&record(
+                "cc_bridge_desktop::commands::diagnostics_cmds",
+                log::Level::Info
+            )),
+            "导出诊断包的记录必须能写进 app.log，否则「导出到哪了」无从查起"
         );
         assert!(!logger.matches(&record(
             "cc_bridge_desktop::commands::other",

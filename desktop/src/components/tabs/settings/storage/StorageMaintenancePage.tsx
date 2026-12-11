@@ -35,6 +35,13 @@ export function StorageMaintenancePage({ platform, onNavigate }: {
       toast("自动维护设置已保存", "success");
     },
   });
+  // 导出诊断包：把版本 / 系统 / WebView2 状态 / 日志尾部拼成一份文本放桌面。
+  // 反馈问题时用户只需把这个文件发过来，省去教他翻 AppData 目录。
+  const exportDiag = useMutation({
+    mutationFn: () => invoke<string>("export_diagnostics"),
+    onSuccess: path => toast(`诊断包已保存到桌面\n${path}`, "success"),
+    onError: error => toast(`导出失败：${String(error)}`, "error"),
+  });
   useEffect(() => {
     if (!active) return;
     let disposed = false;
@@ -57,7 +64,8 @@ export function StorageMaintenancePage({ platform, onNavigate }: {
     {data?.warnings.map(warning => <div className="sm-warning" role="status" key={warning}><Icon name="info" size={16} /><b>{warning}</b></div>)}
     {data && <StorageOverviewPanels overview={data} platform={platform} scanning={overview.isFetching} rescan={() => void overview.refetch()}
       preview={() => open({ mode: "cleanup" })} showPolicy={() => { save.reset(); open({ mode: "policy" }); }} showHistory={() => open({ mode: "history" })}
-      showDetail={usage => open({ mode: "detail", usage })} openBackups={() => navigate?.("security", "set-backup")} />}
+      showDetail={usage => open({ mode: "detail", usage })} openBackups={() => navigate?.("security", "set-backup")}
+      exportDiagnostics={() => exportDiag.mutate()} exporting={exportDiag.isPending} />}
 
     {view?.mode === "cleanup" && <StorageCleanupDialog initialKinds={view.kinds} close={close} changed={changed} />}
     {view?.mode === "policy" && data && <StoragePolicyDialog policy={data.policy} saving={save.isPending} error={save.error ? String(save.error) : null} close={close} save={policy => save.mutate(policy)} />}

@@ -642,6 +642,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::create_dir_all(&data_dir)
                 .map_err(|e| std::io::Error::other(format!("无法创建应用数据目录：{e}")))?;
 
+            // 白屏看门狗：前端活着就每 15 秒报一声，这里发现「窗口可见却很久没报」
+            // 就记一条。tauri / wry 都没有渲染进程崩溃回调（已核对依赖源码），
+            // 所以这是唯一能覆盖「渲染进程静默消失」的办法。
+            commands::spawn_watchdog(handle.clone());
+
             let db_conn = db::init_database(&data_dir)
                 .map_err(|e| std::io::Error::other(format!("初始化数据库失败：{e}")))?;
             let mut bridge_config = config::load_config(&db_conn)
@@ -1226,6 +1231,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::report_ui_error,
             // 前端诊断（info 级）：手机滑动这类「只有跑起来才知道」的链路取证。
             commands::report_ui_diag,
+            // 界面心跳：白屏时前端已死，只能靠「活着就报一声」反推它死了。
+            commands::ui_heartbeat,
+            // 反馈用诊断包：版本 / 系统 / WebView2 状态 / 日志尾部，一次导出成文本。
+            commands::export_diagnostics,
             // 前端主动推桌面通知（终端 OSC 7501 的 blocked）。受 notify_task_complete 开关控制。
             commands::notify_desktop,
             commands::get_storage_overview,

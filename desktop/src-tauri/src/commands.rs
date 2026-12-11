@@ -35,9 +35,13 @@ mod cc_steer_cmds;
 /// 会话用量账：对话侧真实 token / 成本，按 session id 读。
 mod cc_usage_cmds;
 mod config_cmds;
+/// 诊断：导出反馈用诊断包、界面心跳（白屏检测的地基）。
+mod diagnostics_cmds;
 mod firewall_cmds;
 mod forward_context_cmds;
 mod forward_takeover;
+#[cfg(any(target_os = "macos", test))]
+mod macos_autostart;
 /// 外挂 MCP 桥（名字带 `_cmds`：`crate::mcp::bridge` 下已有同名概念）。
 mod mcp_bridge_cmds;
 /// 手机连接（名字带 `_cmds`：`crate::mobile` 下已有同名模块）。
@@ -134,6 +138,7 @@ pub use ssh_probe::*;
 pub use terminal_history_cmds::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；
 // 调用方（ssh_file_cmds / ssh_cmds）用 `super::ssh_russh_file::xxx` 访问。
+pub use diagnostics_cmds::*;
 pub use ssh_russh_cmds::*;
 pub use ssh_tunnel_cmds::*;
 pub use stable_connect_cmds::*;

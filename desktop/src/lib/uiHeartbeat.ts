@@ -1,0 +1,66 @@
+import { invoke } from "@tauri-apps/api/core";
+
+/**
+ * 界面心跳：让后端能判断「前端是不是已经死了」。
+ *
+ * ## 为什么方向是反的
+ *
+ * 白屏时前端已经不能执行代码，它没法上报「我死了」。所以只能由活着的这一侧持续
+ * 报「我还在」，后端发现该报却没报，就记一条。tauri 2.12 / wry 0.57 都没有暴露
+ * 渲染进程崩溃回调（已核对依赖源码），这是唯一可行的办法。
+ *
+ * ## 三条约束
+ *
+ * 1. **不能抛错**：心跳失败要静默。它每 15 秒一次，抛一次就是一次全局异常，
+ *    会反过来污染 `ui.log`。
+ * 2. **窗口隐藏时不发**：WebView2 对后台窗口降频定时器，后端已按「可见且未最小化」
+ *    门控，但前端也不该在隐藏时无谓地唤醒主线程。
+ * 3. **只发信号，不携带任何数据**：后端只做计数，不需要知道任何界面状态。
+ */
+
+/** 心跳间隔。与后端 `SILENT_LIMIT`（60s）配合：连丢 4 次才判定白屏。 */
+const BEAT_MS = 15_000;
+
+let timer: number | undefined;
+let started = false;
+
+/** 当前是否应当发心跳：页面可见且未被隐藏。 */
+function shouldBeat(): boolean {
+  // `document.hidden` 在窗口最小化 / 切到后台时为 true。
+  return document.visibilityState === "visible";
+}
+
+async function beat(): Promise<void> {
+  if (!shouldBeat()) return;
+  try {
+    await invoke("ui_heartbeat");
+  } catch {
+    // 心跳失败不代表界面坏了（可能只是 IPC 忙），下一次会补上。
+  }
+}
+
+/**
+ * 启动心跳。重复调用是安全的（只装一次定时器）。
+ *
+ * 必须在 `installGlobalErrorReporting()` 之后调用：如果这里本身出错，
+ * 要能走既有的上报通道。
+ */
+export function startHeartbeat(): void {
+  if (started) return;
+  started = true;
+  // 立刻先报一次：否则启动后的前 15 秒窗口是「静默」状态，若那时正好白屏，
+  // 后端要多等一个完整周期才发现。
+  void beat();
+  timer = window.setInterval(() => void beat(), BEAT_MS);
+  // 从后台切回前台立即补一拍：否则用户切回来看到的可能是「已静默 15 分钟的旧账」。
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void beat();
+  });
+}
+
+/** 仅测试用：停掉定时器，重置状态。 */
+export function __stopHeartbeatForTests(): void {
+  if (timer !== undefined) window.clearInterval(timer);
+  timer = undefined;
+  started = false;
+}
