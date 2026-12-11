@@ -10,19 +10,56 @@
 > 一座**双向 MCP 桥**：装在**文件所在的那台机器**上（Windows / macOS 桌面应用），Claude Code / Codex / WorkBuddy 等任意 MCP 客户端从**任何地方**接入——
 > **模式 A**：远程 Linux 上的 Claude Code 直接读写你本地 Windows/macOS 的文件（免 scp、免 SSHFS）；
 > **模式 B**：你本地 AI 的工具接进家里 NAS / 公司 Windows 工作机的文件与环境（跨公网走内置 HTTPS 自签）。
-> 全程有路径白名单、审计日志、自动备份、一键还原。安装包 **4.5MB**（Windows）/ **5.7MB**（macOS）。
+> 全程有路径白名单、审计日志、自动备份、一键还原。安装包 **11.8MB**（Windows `.exe`）/ **15.2MB**（macOS `.zip`）。
+>
+> 同一个应用里还带着四件顺手的工具：**SSH 工作台**（多标签终端 / 分屏 / SFTP / 远端文件编辑 / 端口转发）、**CC 对话页**（图形化 Claude Code）、**手机扫码连桥**（手机上批审批、发消息）、**模型中转**（把你的模型服务转给远端用）。详见[一个应用，四件事](#一个应用四件事)。
 
 ### 界面一览
 
-| 连接页 | 安全页 | 设置页 | 日志 / 审计页 |
-|---|---|---|---|
-| ![连接页](docs/images/connect.png) | ![安全页](docs/images/security.png) | ![设置页](docs/images/settings.png) | ![日志页](docs/images/logs.png) |
+> 以下均为 **v3.5.3 正式版** 实拍（Windows，浅色主题），未做美化处理。路径、主机名、用户名已打码。
 
-> 以上为 v2.10.0 Windows 实际界面：连接工作台、安全与白名单、设置（关于页）、审计日志。原图存放于 `docs/images/`。
+**连接工作台** —— 左边讲清这条链路通不通，右边是指标与健康度；下面是接入向导。
+
+![连接页](docs/images/ui-connect.png)
+
+**SSH 工作台** —— 左边连接列表（可分组、可导入），右边终端 / 文件面板 / 分屏。
+
+![SSH 工作台](docs/images/ui-terminal.png)
+
+**CC 对话页** —— 图形化的 Claude Code，多会话并列，审批时直接看 diff。
+
+![CC 对话页](docs/images/ui-chat.png)
+
+**安全与白名单** —— 白名单目录、只读模式、命令执行三道闸，危险项当场标红。
+
+![安全页](docs/images/ui-security.png)
+
+**审计日志** —— 每次调用都留痕（工具、参数摘要、来源、耗时、状态），可按操作和状态筛。
+
+![日志页](docs/images/ui-logs.png)
+
+**网络与接入（设置）** —— 中转开关、监听地址、端口、MCP 传输协议、HTTPS 远程访问、防火墙状态都在这一张卡。
+
+![设置页](docs/images/ui-settings.png)
 
 ## 这是什么
 
 **cc-bridge** 是一个运行在「文件所在机器」上的 MCP（Model Context Protocol）桥接服务，以原生桌面应用形式运行（Tauri 2）。**支持 Windows 10/11 与 macOS（Apple Silicon）**，同一套 Rust 代码，两个平台功能一致（防火墙一键放行等 Windows 专属功能除外，详见 [已知差异](#已知差异与-windows-版相比)）。任意支持 MCP 的 AI 工具（Claude Code / Codex / WorkBuddy / 通用客户端）通过 MCP 端点接入后，可以直接操作这台机器上白名单内的文件与环境——**同一个软件，两个方向都能用**。
+
+## 一个应用，四件事
+
+只把它当 MCP 桥也能用，但装上之后你会拿到四样东西：
+
+| | 做什么 | 谁在用 |
+|---|---|---|
+| **① MCP 桥** | 25 个工具：读写文件、搜索、跑命令、直传大文件、看图片、批量合并往返。远程 AI 直接操作本机白名单内的一切 | 云主机 / 远程 Linux 上的 Claude Code |
+| **② SSH 工作台** | 多标签终端、左右/上下分屏、SFTP 文件管理器、**远端文件编辑器**（直接在面板里改服务器上的代码）、端口转发（`-L`/`-D`/`-R`）、从 Xshell / FinalShell / MobaXterm / SecureCRT / WinSCP / WindTerm / electerm / Tabby / Termius / mRemoteNG / OpenSSH 配置一键导入连接 | 你自己 |
+| **③ CC 对话页** | 图形化的 Claude Code：多会话并列、Markdown 渲染、`@` 引用文件、审批时直接看 diff、会话中断可续 | 你自己 |
+| **④ 手机扫码连桥** | 手机浏览器扫一下就进来：看会话在等什么、**在手机上允许或拒绝审批**、发消息、看终端画面。离开工位也能放行 | 你不在电脑前时 |
+
+外加一个**模型中转**：把你自己（或公司）的模型服务转给远端使用，选一家服务商就自动填好地址与验证方式，配置可一键写到对方服务器。
+
+> 四件事共用一套安全模型：路径白名单、审计日志、写前自动备份、按组还原。②③④ 都只走本机 Tauri IPC，**不经 MCP、远端 AI 碰不到**。
 
 ## 背景 / 解决的问题
 
@@ -57,7 +94,7 @@
 
 第一种具体是这样跑起来的（五步，都在一分钟内）：
 
-1. **文件所在的本机**装 cc-bridge（4.5MB，双击装完即启动）；
+1. **文件所在的本机**装 cc-bridge（11.8MB，双击装完即启动）；
 2. 连接页给出 MCP 端点和 Bearer 令牌，在**云主机的 Claude Code** 里加一条 MCP 配置（内网直连，或走内置 HTTPS 自签）；
 3. 之后你在 CC 里说「读一下 `src/app.tsx`」「把这三处改掉」，这些工具调用落在**你本机**——代码从来没有上传到云上，编辑器里能立刻看到改动；
 4. 每次写入都有审计记录与自动备份，改错了可以按组还原；
@@ -78,7 +115,7 @@
 > [gitee.com/lzul/cc-bridge 的 releases 分支](https://gitee.com/lzul/cc-bridge/tree/releases/latest)（发版时由 CI 自动同步到 `latest/` 目录）。
 > 注意那里只有 Windows 的 `.exe` 与 mac 的 `.app.tar.gz`（自动更新用的包，解开也能用），
 > **没有** mac 的 `.zip`——mac 首次安装请从 GitHub Releases 拿。
-> 安装后的**自动更新**也是 Gitee 优先，失败才退回 ghproxy / GitHub，无需手动配置。
+> 安装后的**自动更新**按「加速镜像 → Gitee → GitHub」的顺序起第一个源，边下边在后台试其他通道，剩余耗时明显更低才接管（已下进度不丢）；主源卡住或明显变慢也会另开一条去试。无需手动配置。
 
 > 暂无 Intel Mac（x86_64）和 Linux 构建。
 
@@ -95,7 +132,7 @@
 >
 > **服务器上的 Claude Code（推荐隧道连接）**：在「连接 → 接入 Claude Code」选择「隧道连接」和服务器，一键配置固定地址。VPN 断网后，旧会话失联约 45 秒会释放监听；网络恢复后自动重连原端口，无需重加 MCP。服务器需要 Linux 5.3 以上及 Python 3.9 以上，无需安装服务或修改 SSH 配置。
 >
-> **跨网络**（本机在 NAT 后、没有 VPN、租的 VPS 回不来）：在[SSH 终端](#ssh-终端本地人操作非-mcp-工具)里点这条连接的「端口转发」按钮，在 **「服务器 → 本机」** 表里加一条：**服务器端口** `7823`（或你实际用的端口）、**本机目标地址** `127.0.0.1`、**本机目标端口** `7823`；再把命令里的地址换成 `http://127.0.0.1:7823/mcp`。本机不开入站端口、不需要公网 IP、不需要自签证书，流量走 SSH 加密。
+> **跨网络**（本机在 NAT 后、没有 VPN、租的 VPS 回不来）：在[SSH 工作台](#ssh-工作台本地人操作非-mcp-工具)里点这条连接的「端口转发」按钮，在 **「服务器 → 本机」** 表里加一条：**服务器端口** `7823`（或你实际用的端口）、**本机目标地址** `127.0.0.1`、**本机目标端口** `7823`；再把命令里的地址换成 `http://127.0.0.1:7823/mcp`。本机不开入站端口、不需要公网 IP、不需要自签证书，流量走 SSH 加密。
 >
 > ⚠️ 这不是通用内网穿透：无中继，**两端都在 NAT 后无效**；`-R` 默认只绑服务器回环地址，那台机器上其他用户仍可访问（靠 token 兜底）；要绑 `0.0.0.0` 取决于 sshd 的 `GatewayPorts`。
 >
@@ -103,7 +140,7 @@
 
 ### 模式 B：本地 AI → 接入远程机器的文件（跨公网）
 
-3. 在 cc-bridge 的「设置 › 安全 › HTTPS 远程访问」**一键开启 HTTPS**：自动生成自签证书（绑定本机网卡 IP），显示 SHA-256 指纹。
+3. 在 cc-bridge 的「设置 › 网络 › HTTPS 远程访问」**一键开启 HTTPS**：自动生成自签证书（绑定本机网卡 IP），显示 SHA-256 指纹。
 4. 在**装桥那台机器**的面板「连接」页选你的 AI 工具，复制对应的配置片段（URL 已自动切 `https://`）；再把 URL 与 token 抄进你本地 AI 工具的配置里。
 5. **核对指纹**：把设置页显示的证书指纹与你本地记录的比对一致后再连，防中间人。
 6. 接入方式按工具不同——Claude Code 用 CLI 命令（配 `NODE_EXTRA_CA_CERTS` 信任自签证书）、Codex 写 `~/.codex/config.toml`、WorkBuddy 写 `~/.workbuddy/mcp.json`，详见 [兼容性矩阵](docs/client-compatibility.md)。
@@ -128,14 +165,17 @@
 │       ├─ 嵌入式 axum HTTP(S) 服务器 ── MCP JSON-RPC + 25 个工具 │
 │       │        + 安全校验 + 自动备份 + 限流 + 401 封禁 + 审计      │
 │       ├─ SQLite 配置存储 ── 原子更新，无竞态                     │
+│       ├─ 内置 SSH（russh + PTY）── 终端 / SFTP / 端口转发        │
 │       └─ React 前端 ── Tauri IPC 通信，管理面板                 │
+│            本地专用（不经 MCP、远端碰不到）：                     │
+│            SSH 工作台 · CC 对话页 · 手机连桥 · 模型中转           │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 同一个安装包、同一个端口、同一套安全模型——方向只取决于 **AI 在哪一侧、文件在哪一侧**。模式 A 的链路可以是同内网 / VPN 直连，也可以经 SSH 反向隧道跨网络（见上「模式 A」）。
 
 **关键架构决策**：
-- **纯 Rust 后端**编译进 Tauri 二进制，不再有 Node.js sidecar（安装包 4.5MB / mac zip 5.7MB）
+- **纯 Rust 后端**编译进 Tauri 二进制，不再有 Node.js sidecar（安装包 11.8MB / mac zip 15.2MB）
 - **单一代码库跑两个平台**：平台差异用 `cfg(windows)` / `cfg(target_os = "macos")` 在 Rust 侧切开，前端按后端下发的平台信息隐藏不适用的开关，CI 在 windows-latest 与 macos-latest 上各跑一遍 clippy + 测试
 - **axum 嵌入 Tauri 进程**：对外暴露 HTTP 端口供远程 AI 工具连接
 - **前端走 Tauri IPC**：不走 HTTP，token 只用于远程认证
@@ -204,7 +244,7 @@ cc-bridge 内部有两条独立的通信路径，共享同一个 `AppState`：
                                         │                        ▼  │      │
                                         │   ┌─ Rust 后端 ───────┐   │      │
                                         │   │ #[tauri::command] │   │      │
-                                        │   │ 23 个 IPC 命令    │◀──┘      │
+                                        │   │ 173 个 IPC 命令   │◀──┘      │
                                         │   │                  │          │
                                         │   │ AppState ◀───────┼── 共享    │
                                         │   │ (DB/Config/Stats)│          │
@@ -377,23 +417,55 @@ AI 工具对话中触发工具调用:
 | `mcp_list_servers` | 列出经桥接入的**外挂 MCP server**（本机已装的工具，如代码索引、文档检索）及其暴露的工具清单；默认返回紧凑索引，可按 server/tool 展开完整 inputSchema |
 | `mcp_proxy` | 调用某个外挂 MCP server 上的工具（先用 `mcp_list_servers` 发现）。⚠️ 外挂 server 是独立进程，**不受路径白名单约束**、桥无法审计其文件操作，仅审计转发调用本身；只读模式下整体禁用 |
 
-### SSH 终端（本地人操作，非 MCP 工具）
+### SSH 工作台（本地人操作，非 MCP 工具）
 
-第 4 个 Tab「终端」提供一个真正的**交互式终端**，让你在 cc-bridge 面板里直接连远端 Linux 敲命令——**这是给人手动用的，不是给 AI 用的 MCP 工具**（所以不计入上面的 25 个 MCP 工具）。
+侧栏「终端」（Ctrl+2）是一个完整的 SSH 工作台，让你在 cc-bridge 面板里直接连远端 Linux——**这是给人手动用的，不是给 AI 用的 MCP 工具**（所以不计入上面的 25 个 MCP 工具）。
 
-- **后端**：调用本机系统自带 OpenSSH（Windows 10/11 自带 `C:\Windows\System32\OpenSSH\ssh.exe`，macOS 永远有），用 `portable-pty` 开本地 PTY（Windows = ConPTY / Unix = pty）把 ssh 的输入输出接到 xterm.js。零新网络协议、零重依赖，体积代价可忽略（portable-pty 0.9 只引 `windows-sys` 0.61.2 等小库）。
+- **终端**：调用本机系统自带 OpenSSH（Windows 10/11 自带 `C:\Windows\System32\OpenSSH\ssh.exe`，macOS 永远有），用 `portable-pty` 开本地 PTY（Windows = ConPTY / Unix = pty）把 ssh 的输入输出接到 xterm.js。零新网络协议、零重依赖。
 - **连接**：支持两种认证方式——
   - **密码**：名称 / 主机 / 端口 / 用户名 / 密码，可勾「记住密码」——密码用 aes-gcm 加密后落盘（密钥在 `data_dir/ssh_key.bin`，明文不出本地进程；编辑连接时点密码框右侧的眼睛会按需解密并显示已保存的那一份）。
   - **密钥**：选「密钥」认证后填私钥路径（`id_rsa` / `id_ed25519` 等）+ 可选密码短语（passphrase）。有 passphrase 时同样经 aes-gcm 加密落盘，ssh 握手时由 PTY 自动填充。后端在 key 模式下给 `ssh` 加 `-i <keyfile>`，并用 `IdentitiesOnly=yes` 避免 agent 干扰。
 - **交互**：xterm.js 渲染，`TERM=xterm-256color` + 中文 UTF-8；窗口缩放走 PTY `resize`；`ServerAliveInterval=30 / ServerAliveCountMax=3` 保活防断；复制粘贴走 WebView 剪贴板。
-- **多标签终端**：每个 SSH 连接一个独立 xterm 实例 + 会话标签（顶部可切换/关闭），后台连接保持不断开；点连接自动新建标签，断线后标签标红。
-- **SFTP 文件管理**：每个连接带「文件」按钮，弹出文件浏览器抽屉——列目录（解析 `ls -la`）、进入上级/子目录、上传/下载（走 `scp -t` / `scp -f` 子协议）、新建目录、删除。本地路径用输入框（不引原生文件选择器插件，零新增 Rust crate）。
+- **多标签 + 分屏**：每个 SSH 连接一个独立 xterm 实例 + 会话标签（顶部可切换/关闭），后台连接保持不断开；支持左右 / 上下分屏，一边 `tail -f` 一边敲命令。点连接自动新建标签，断线后标签标红，重连不清空之前的输出。
+- **文件传输走 russh 长连接**：Windows 自带的 OpenSSH 没有 ControlMaster，每起一个 `ssh.exe` / `scp.exe` 就等于付一次完整握手（本机实测单次约 11 秒，慢在服务器端 PAM）。所以文件面板内置 **russh 长连接 + SFTP subsystem**，一条连接上多路复用列目录 / 读写 / 上传 / 下载，零握手；russh 与某台老服务器协商失败、或服务器禁了 sftp 子系统时，自动回退到原来的 helper / scp 路径（灰度策略，旧路不删）。
+- **SFTP 文件管理器**：每个连接带「文件」面板——列目录、进出目录、上传 / 下载（带进度条、可取消；批量传输走同一条长连接，不再每个文件重连一次）、新建目录、删除、重命名。拖文件到终端会直接落到远端当前目录。
+- **远端文件编辑器**：不用先下载到本地再改——双击服务器上的源码，直接在面板里用 CodeMirror 编辑并保存（编码探测、保存前备份）。
+- **导入已有连接**：启动时自动探测本机装过哪些客户端——Xshell / FinalShell / MobaXterm / SecureCRT / WinSCP / WindTerm / electerm / Tabby / Termius / mRemoteNG / OpenSSH 配置，勾选即可导入（含分组与顺序、连密码一起解出来），不用重敲一遍。PuTTY 的会话存在注册表里，需先在 PuTTY 里导出 `.reg`，再用「从文件导入」选它。
 - **端口转发**：每条连接可配 `-L`（本机 → 服务器）/ `-D`（本机 SOCKS5 代理）/ `-R`（服务器 → 本机）规则，由独立的 `ssh -N` 进程承载，**不开终端也能跑**。跨网络用模式 A 靠的就是 `-R`：远程 Claude Code 连自己的 `127.0.0.1:7823`，流量经 SSH 隧道回到本机。断线按 2s→60s 退避重连，认证失败或服务器要求交互式输入（2FA、改密）时直接停住，不会反复撞认证；监听在非回环地址时界面会提示暴露风险。用户主动的开启/停止会各写一条审计（含连接名与规则摘要，自动重连不记）——这是一条长期驻留的网络通道，事后要能查「什么时候开的、从哪到哪」。
 - **安全闸**：`ssh_enabled` 总开关默认关，首次进终端页弹启用确认（锁图标 + 风险说明）。凭据仅经 Tauri IPC 写入本机，明文字段绝不经通用 `save_config` 补丁，也不经 MCP 暴露给远端。SFTP 与终端共用同一开关与连接池。
 - **连接池**：复用 `AppState` 的 `DashMap` 管理 SSH 会话，60s GC 回收已退出的僵尸会话（含 SFTP 用的无屏 PTY 子进程）。
-- **新增 13 个 Tauri IPC 命令**（终端 8 + SFTP 5）：`ssh_check` / `ssh_list_connections` / `ssh_save_connection` / `ssh_delete_connection` / `ssh_connect` / `ssh_input` / `ssh_resize` / `ssh_disconnect` + `ssh_sftp_list` / `ssh_sftp_get` / `ssh_sftp_put` / `ssh_sftp_mkdir` / `ssh_sftp_remove`（见上「Tauri IPC 命令」表）。
+- **IPC 边界**：终端与文件面板共 34 个 `ssh_*` 命令，注册点在 `src-tauri/src/main.rs`，分组见上「Tauri IPC 命令」。
 
 > ⚠️ Windows 极少数精简镜像 / 旧 Win10 可能没装 OpenSSH。`ssh_check` 返回 absent 时前端弹降级卡，按提示用 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`（需管理员）安装即可。
+
+### CC 对话页（本地人操作）
+
+侧栏「对话」（Ctrl+5）是 **Claude Code 的图形界面**——和终端并列，不是替代品（原「终端」页一行未动，只是多一个入口）。
+
+- **多会话并列**：侧栏列出本机所有 Claude Code 会话，可开多个窗格并排看，切换不丢上下文。
+- **消息渲染**：Markdown、代码块高亮、`@` 引用文件（选中的文件直接进上下文）、长会话窗口化。
+- **审批看 diff**：工具调用要你确认时，弹窗里直接给出改动 diff，而不是让你猜这行命令要干什么。
+- **变更集**：一轮改过哪些文件、各改了什么按组汇总；配合 `change_sets` 工具，其他程序也能按需求审查。
+- **中断可续**：会话跑飞了按中断，之前的对话与工具结果都还在。
+
+> 协议层是自己实现的（见 `docs/CC对话协议探针报告-2026-10-24.md`），不依赖 Claude Code 的 TUI。
+
+### 手机扫码连桥
+
+手机扫一下二维码，用浏览器看桥上 Claude Code 的会话并处理审批。**不需要装 App**。
+
+- **扫码即配对**：电脑端出二维码，手机扫一次；配对码 60 秒一次性，每台设备另有自己的令牌（只存哈希）。新设备配对会发通知，可在设备列表里撤销。
+- **看会话、批审批**：会话停在等你确认时，手机上能看清要做什么并直接允许 / 拒绝；终端画面也能看（长行按屏幕宽度折行），支持鼠标点击与虚拟按键。
+- **发消息**：在手机上往当前会话补一句，不用跑回电脑。
+- **入口最小化**：手机专用入口只带手机要的东西——`/mcp`、`/transfer` 不在这个入口上，隧道指向它也不会把 MCP 端口暴露到公网。
+
+### 模型中转
+
+把**你自己的（或公司的）模型服务**转给远端使用，远端只要地址和名字：
+
+- **多厂商适配**：选一家服务商就自动填好地址与验证方式，模型名一键拉取；只认通用 OpenAI 格式的也能接。
+- **一键部署**：配置可一键写到对方服务器，部署完能直接打开远端终端验证。
+- **出问题说人话**：遇到不认识的参数会先自己调好再发，出错时把对方的原话显示出来，不吞成「未知错误」。
 
 ### 安全机制
 
@@ -410,7 +482,7 @@ AI 工具对话中触发工具调用:
 ### 传输安全（模式 B 必读）
 
 - **默认 HTTP + Bearer**：明文传输，**只适合内网 / VPN**，不要暴露公网（经 SSH 反向隧道接入时由 SSH 加密，桥仍只监听回环地址，不算公网暴露）。
-- **内置 HTTPS 自签**（「设置 › 安全 › HTTPS 远程访问」一键开启）：rcgen 自签证书（825 天，SAN 绑定全部网卡 IP + 127.0.0.1），跨公网全程 TLS。接入侧务必**核对设置页显示的 SHA-256 指纹**防中间人；各 AI 工具对自签证书的信任路径见 [兼容性矩阵](docs/client-compatibility.md)。
+- **内置 HTTPS 自签**（「设置 › 网络 › HTTPS 远程访问」一键开启）：rcgen 自签证书（825 天，SAN 绑定全部网卡 IP + 127.0.0.1），跨公网全程 TLS。接入侧务必**核对设置页显示的 SHA-256 指纹**防中间人；各 AI 工具对自签证书的信任路径见 [兼容性矩阵](docs/client-compatibility.md)。
 - **反向代理 + Let's Encrypt**（有域名时推荐）：桥只出 HTTP，由 Caddy / nginx 终结 TLS，模板见 [reverse-proxy.md](docs/reverse-proxy.md)。
 - **公网底线组合**：强 token 强制轮换 + 401 封禁 + 路径白名单 fail-closed（空名单拒绝一切）+ 写类工具可关 + 命令执行默认关。
 
@@ -425,41 +497,36 @@ AI 工具对话中触发工具调用:
 
 ### Tauri IPC 命令（前端 → 后端）
 
-| 命令 | 作用 |
-|---|---|
-| `get_status` | 版本/运行时间/配置/统计/连接命令 |
-| `save_config` | 局部更新配置，检测 host/port 变更返回 restartRequired |
-| `regenerate_token` | 重新生成 token |
-| `get_audit_log` | 最近 N 条审计日志 |
-| `browse_directory` | 全盘目录浏览（不受白名单限制，用于目录选择器） |
-| `restart_mcp_server` | 杀旧 axum task + 按新配置重启 |
-| `get_lan_ips` | 获取局域网 IP 列表 |
-| `get_autostart` / `set_autostart` | 读取 / 设置开机自动启动（tauri-plugin-autostart） |
-| `ssh_check` | 检测本机是否装有 OpenSSH 客户端（Windows 查 `System32`/`SysWOW64\OpenSSH\ssh.exe`，mac 永远有） |
-| `ssh_list_connections` | 列出已保存的 SSH 连接（名称 / user@host:port，不含密码） |
-| `ssh_save_connection` | 新增 / 更新连接；密码由后端用 aes-gcm 加密后落盘（明文不经过通用 `save_config` 补丁） |
-| `ssh_delete_connection` | 删除一个已保存的连接（含其加密密码） |
-| `ssh_reveal_credential` | 只读：把某条连接已保存的密码/密码短语解密给本机面板看（编辑弹框里点眼睛时按需调用）。**不进 MCP、不写审计日志**，明文只落在本机 WebView 内存 |
-| `ssh_connect` | 用系统 ssh + 本地 PTY 建立交互会话，reader 线程把输出经 `ssh_output` 事件推给前端，检测 `password:` 提示自动填记住的密码 |
-| `ssh_input` | 把 xterm 的按键转发进 PTY（密码在本地 typed，不回显） |
-| `ssh_resize` | PTY 跟随窗口缩放（`resize`） |
-| `ssh_disconnect` | 关闭会话，杀掉 ssh 子进程 |
-| `ssh_sftp_list` | 列远程目录（走 `ssh` + `ls -la` PTY 子进程，解析为结构化条目：名称/大小/权限/mtime/类型） |
-| `ssh_sftp_get` | 下载远程文件到本地（scp `-f` 协议，PTY 自动填密码/密码短语，含超时与错误输出收集） |
-| `ssh_sftp_put` | 上传本地文件到远程（scp `-t` 协议，同上） |
-| `ssh_sftp_mkdir` | 远程新建目录（`mkdir -p`） |
-| `ssh_sftp_remove` | 远程删除文件/目录（`rm -rf`，危险操作，前端二次确认） |
+共 **173 个** `#[tauri::command]`，注册点只有 `src-tauri/src/main.rs` 的 `generate_handler!` 一处。按职责分组（只列代表，全量以 `main.rs` 为准）：
+
+| 分组 | 代表命令 | 干什么 |
+|---|---|---|
+| 服务与配置 | `get_status` / `save_config` / `restart_mcp_server` / `regenerate_token` / `export_config` / `import_config` | 状态、配置读写、启停服务、令牌轮换、配置导入导出 |
+| 白名单 | `create_root_profile` / `switch_root_profile` / `delete_root_profile` / `browse_directory` | 多套白名单目录的增删切换；目录选择器不受白名单限制 |
+| 备份与审计 | `list_backups` / `diff_backups` / `restore_file` / `get_audit_log` / `get_audit_export` / `cleanup_backups` | 备份浏览、逐文件对比、按组还原、审计查询与导出 |
+| SSH 终端 | `ssh_connect` / `ssh_input` / `ssh_resize` / `ssh_output_attach` / `ssh_output_detach` | 系统 ssh + PTY 建会话，输出经 `ssh_output` 事件推给前端，滚动缓冲支持重连后回看 |
+| SSH 文件 | `ssh_sftp_list` / `ssh_sftp_get` / `ssh_sftp_put` / `ssh_sftp_put_many` / `ssh_file_write` / `ssh_sftp_cancel` | 列目录、批量上传下载（russh 长连接优先，失败回退 helper / scp）、远端文件读写、取消传输 |
+| SSH 连接管理 | `ssh_save_connection` / `ssh_delete_connection` / `ssh_decrypt_secret` / `ssh_import_read` / `ssh_import_decode_file` | 连接与分组、凭据（aes-gcm 加密落盘；解密只给本机面板看，不进 MCP）、第三方客户端会话导入 |
+| 端口转发 | `ssh_tunnel_list` / `ssh_tunnel_stop` / `stable_connect_start` / `stable_connect_cancel` | `-L`/`-D`/`-R` 规则的生命周期与断线重连 |
+| CC 对话 | `cc_start` / `cc_send` / `cc_respond` / `cc_interrupt` / `cc_snapshot` / `cc_history_list` | 启会话、发消息、审批应答、中断、会话快照与历史 |
+| 手机连桥 | `mobile_pair_code` / `mobile_sessions_report` / `mobile_approval_result` / `mobile_device_revoke` / `mobile_set_default_permission` | 出配对码、上报会话、回传审批结果、设备撤销与默认审批策略 |
+| 模型中转 | `relay_save` / `relay_start` / `relay_stop` / `relay_list_models` / `relay_test_upstream` / `relay_deploy_config` | 厂商配置、启停、拉模型名、连通性测试、把配置写到远端 |
+| 外挂 MCP | `mcp_bridge_scan` / `mcp_bridge_import` / `mcp_bridge_probe` / `mcp_bridge_set_enabled` | 发现本机已装 MCP、导入、跑一次看它提供什么工具、逐个启用 |
+| 更新 | `check_update` / `start_update` / `cancel_update` / `install_prepared_update` / `get_tls_status` | 检查 / 下载 / 取消 / 安装，以及 HTTPS 证书状态 |
+| 其他 | `get_lan_ips` / `get_firewall_diagnosis` / `open_firewall_port` / `get_token_usage` / `get_storage_overview` | 网卡枚举、防火墙诊断与放行、用量统计、磁盘占用 |
 
 ### 管理面板（React 前端）
 
-界面采用 shadcn/ui 设计语言，顶部 Tab 分页布局，共 5 个页面：
+界面采用 shadcn/ui 设计语言，左侧导航分页布局（`Ctrl+1~N` 切换，N 随可见项自动跟随），支持 **classic / modern 双主题**（浅色与深色各一套，localStorage 持久化）：
 
-- **连接**：状态概览（请求数/错误数/运行时间，运行时间精确到秒且平滑跳秒）+ 高对比启停服务按钮（loading 态 + 失败内联报错）+ `claude mcp add` 命令一键复制 + 全局/项目级 scope 选择 + Token 掩码显示/重新生成
-- **安全**：白名单根目录 CRUD + 目录浏览器弹窗；扩展名/文件大小/限流/备份目录/备份保留，全部即时保存（防抖 800ms + 失焦）
-- **设置**：网络（host/port，改后一键保存并重启）+ 应用（开机自启开关）+ 审计（日志保留天数）
-- **日志**：审计日志表，6 列（时间 / 操作 / 参数摘要 / 来源 / 耗时 / 状态）；操作列显示中文名（如「读取文件」）+ 原始工具名；支持按操作/状态下拉筛选 + 关键字搜索（匹配参数与错误）+ 一键导出 JSON；点击行展开结构化详情（参数 KV + 格式化 JSON + 复制 + 错误块）
-- **终端**：SSH 终端（第 4 个 Tab，Ctrl+4）。人在面板里手动操作远端 Linux 的终端——左栏 SSH 连接列表（名称 + user@host:port + 在线/离线点），右栏 xterm.js 深色终端（复制 / 清屏 / 断开）。支持密码登录、记住密码（aes-gcm 加密落盘）、窗口缩放、`ServerAliveInterval` 保活；总开关 `ssh_enabled` 默认关，首次进入弹启用确认（遵循「默认关 + 多层闸」）。**仅本地 Tauri IPC 调用，不经过 MCP，远端 AI 工具无法用它**
-- 深色/浅色主题切换（localStorage 持久化）
+- **连接**（Ctrl+1）：状态概览（请求数/错误数/运行时间，运行时间精确到秒且平滑跳秒）+ 高对比启停服务按钮（loading 态 + 失败内联报错）+ `claude mcp add` 命令一键复制 + 全局/项目级 scope 选择 + Token 掩码显示/重新生成
+- **终端**（Ctrl+2）：SSH 工作台——终端、SFTP 文件面板、远端编辑、端口转发，细节见上文「SSH 工作台」。**仅本地 Tauri IPC 调用，不经过 MCP，远端 AI 工具无法用它**
+- **安全**（Ctrl+3）：白名单根目录 CRUD + 目录浏览器弹窗；扩展名/文件大小/限流/备份目录/备份保留，全部即时保存（防抖 800ms + 失焦）
+- **日志**（Ctrl+4）：审计日志表，6 列（时间 / 操作 / 参数摘要 / 来源 / 耗时 / 状态）；操作列显示中文名（如「读取文件」）+ 原始工具名；支持按操作/状态下拉筛选 + 关键字搜索（匹配参数与错误）+ 一键导出 JSON；点击行展开结构化详情（参数 KV + 格式化 JSON + 复制 + 错误块）
+- **对话**（Ctrl+5）：Claude Code 图形界面——多会话并列、Markdown、审批看 diff、变更集，细节见上文「CC 对话页」。同样只走本地 IPC
+- **中转**（默认隐藏）：在 设置 › 网络 › 服务监听 里打开开关后，侧栏才出现这一项，细节见上文「模型中转」
+- **设置**（`Ctrl+,`）：左侧目录按簇分组——「关于」（置顶）；「开始使用」含安装与快捷方式 / 网络 / 防火墙；「安全与接入」含安全 / 外挂 MCP 桥；「数据与记录」含备份与审计 / Token 用量；「体验」含通知 / 终端 / 应用；「高级」含高级 / 配置
+- 托盘常驻：关窗后继续在后台服务，托盘菜单可查看状态、复制连接命令、快速启停
 
 ## 技术栈
 
@@ -469,103 +536,67 @@ AI 工具对话中触发工具调用:
 | 后端语言 | Rust |
 | HTTP 服务器 | axum 0.8 + tower-http |
 | 异步运行时 | tokio |
-| 配置存储 | SQLite（rusqlite bundled） |
+| 配置存储 | SQLite（rusqlite 0.32 bundled） |
 | 并发控制 | DashMap 6 |
-| PTY | portable-pty 0.9（Windows ConPTY / Unix pty，SSH 终端用） |
-| 加密/安全 | subtle 2 + rand 0.8 + aes-gcm 0.10（SSH 密码落盘加密） |
-| 前端框架 | React 18 + TypeScript |
+| 内置 SSH 协议栈 | russh 0.63 + russh-sftp 4（文件面板长连接，替代每文件一次 `scp` 握手） |
+| PTY | portable-pty 0.8（Windows ConPTY / Unix pty，SSH 终端用） |
+| 加密/安全 | subtle 2 + rand + aes-gcm 0.10（SSH 密码落盘加密）+ rcgen 0.13（HTTPS 自签） |
+| 前端框架 | React 18 + TypeScript 5 |
 | 构建工具 | Vite 6 |
 | 样式 | TailwindCSS 4 + shadcn/ui 设计语言（手写基础组件） |
 | 数据获取 | TanStack Query 5（5s 轮询） |
-| 终端渲染 | xterm.js 5 + xterm-addon-fit（SSH 终端） |
+| 终端渲染 | xterm.js 6 + fit / webgl / search / unicode11 插件 |
+| 代码编辑器 | CodeMirror 6（远端文件编辑，含 15 种语言的语法高亮） |
 | 打包 | Windows：NSIS 安装包；macOS：`.app` + `ditto` 打的 zip |
 | 平台 | Windows 10/11、macOS（Apple Silicon） |
 
 ## 目录结构
 
+只列主干，细节以源码为准。
+
 ```
 cc-bridge/
-├── README.md                           # 本文档
-└── desktop/                            # 完整 Tauri 2 桌面应用
-    ├── package.json                    # 前端依赖 + tauri CLI
-    ├── vite.config.ts                  # Vite 配置（端口 1420）
-    ├── tsconfig.json
-    ├── index.html
-    ├── src/                            # React 前端源码
-    │   ├── main.tsx
-    │   ├── App.tsx                     # 主应用 + TanStack Query
-    │   ├── index.css                   # TailwindCSS + 主题变量
-    │   ├── lib/
-    │   │   ├── tauri.ts                # invoke() 类型封装
-    │   │   └── types.ts                # TypeScript 类型定义
-    │   └── components/
-    │       ├── layout/Header.tsx       # 状态指示/版本/运行时间/主题切换
-    │       ├── ui/                     # 手写 shadcn 风格基础组件
-    │       │   ├── button.tsx / input.tsx / label.tsx
-    │       │   ├── card.tsx / badge.tsx / alert.tsx
-    │       │   ├── tabs.tsx / dialog.tsx / table.tsx / separator.tsx
-│       ├── tabs/                   # 5 个 Tab 页面 + 拆分子组件
-│       │   ├── ConnectTab.tsx
-│       │   ├── ConnectHero.tsx     # 连接页 Hero 卡（状态/指标/启停按钮）
-│       │   ├── SecurityTab.tsx
-│       │   ├── SettingsTab.tsx     # 网络 + 应用(开机自启) + 审计
-│       │   ├── SettingsToggles.tsx # 设置页功能开关卡
-│       │   ├── LogTab.tsx
-│       │   ├── TerminalTab.tsx      # 第 4 个 Tab：SSH 终端（连接列表 + xterm）
-│       │   ├── SshTerminal.tsx      # xterm.js 终端组件（输入/输出/缩放/复制清空）
-│       │   └── SshConnectionDialog.tsx # 新建/编辑 SSH 连接弹框
-    │       └── modals/
-    │           └── DirectoryBrowser.tsx # 目录浏览器弹窗
-    └── src-tauri/                      # Rust 后端
-        ├── Cargo.toml
-        ├── tauri.conf.json
-        ├── capabilities/default.json
-        ├── icons/                      # 占位图标（发布前用 tauri icon 替换）
+├── README.md / README.en.md          # 中文（详细）/ 英文
+├── CHANGELOG.md                      # 版本历史（[Unreleased] 在顶部，发版前脚本硬查文案）
+├── CONTRIBUTING.md / SECURITY.md
+├── docs/                             # 设计稿与排障记录（按日期命名，如「手机扫码连桥接入方案」）
+└── desktop/                          # 完整 Tauri 2 桌面应用
+    ├── scripts/                      # 门禁与发版脚本（版本同步、组件体量、更新日志、安装器守卫）
+    ├── src/                          # React 前端
+    │   ├── components/tabs/          # 各页面：连接 / 安全 / 设置 / 日志 / 终端 / 对话
+    │   │   ├── ConnectTab.tsx        # 连接工作台（服务链路、指标卡、接入向导）
+    │   │   ├── SshTerminal.tsx       # xterm.js 终端
+    │   │   ├── TerminalPanes.tsx     # 终端分屏容器
+    │   │   ├── SshFileBrowser.tsx    # SFTP 文件面板
+    │   │   ├── SshFileEditor.tsx     # 远端文件编辑器（CodeMirror）
+    │   │   ├── SshImportWizard.tsx   # 从 11 种客户端导入会话
+    │   │   ├── TerminalForwardPanel.tsx # 端口转发
+    │   │   └── CcGuiTab.tsx          # CC 对话页
+    │   ├── components/ccgui/         # 对话页子组件（会话侧栏、待审批、变更集）
+    │   ├── hooks/  lib/  contexts/   # 状态逻辑与纯函数（体量门禁同时管 hooks）
+    │   └── ...
+    └── src-tauri/                    # Rust 后端
+        ├── installer*.{nsi,nsh,cpp}  # Windows 安装器（自绘 UI + 防火墙钩子）
         └── src/
-            ├── main.rs                 # Tauri 入口 + 系统托盘 + 窗口管理
-            ├── lib.rs                  # 模块声明
-            ├── state.rs                # AppState（DB/Config/Locks/Stats）
-            ├── db.rs                   # SQLite 初始化 + config.json 迁移
-            ├── config.rs               # BridgeConfig 结构体 + 读写
-            ├── commands.rs             # #[tauri::command] IPC 接口聚合（含开机自启 + SSH 终端）
-            ├── commands/               # IPC 命令按职责拆分，commands.rs 用 `pub use` 聚合
-            │   └── ssh_cmds.rs         # SSH 终端 8 个命令：ssh_check/list/save/delete/connect/input/resize/disconnect
-            ├── ssh_crypto.rs          # SSH 密码 aes-gcm 加密/解密（落盘用，密钥在 data_dir/ssh_key.bin）
-            ├── backup.rs               # 文件备份 + 自动清理
-            ├── audit.rs                # JSONL 审计日志
-            ├── browse.rs               # 全盘目录浏览（Windows 枚举盘符 / macOS 从 / 起）
-            ├── network.rs              # LAN IP 检测 + connect 命令
-            ├── security/               # 安全模块
-            │   ├── mod.rs
-            │   ├── path.rs             # 路径校验 + canonicalize
-            │   ├── extension.rs        # 扩展名白名单
-            │   ├── filesize.rs         # 文件大小限制
-            │   ├── auth.rs             # 常量时间 token 校验
-            │   └── ratelimit.rs        # 滑动窗口限流
-            └── mcp/                    # MCP 协议实现
-                ├── mod.rs
-                ├── http.rs             # axum 路由 + JSON-RPC dispatch
-                ├── transfer.rs         # 文件直传：一次性票据 + PUT|GET /transfer/{ticket}
-                └── tools/              # 25 个工具处理器
-                    ├── mod.rs
-                    ├── list_allowed_roots.rs
-                    ├── list_directory.rs
-                    ├── read_files.rs
-                    ├── write_files.rs
-                    ├── edit_files.rs
-                    ├── delete_files.rs
-                    ├── move_files.rs
-                    ├── copy_files.rs
-                    ├── create_directory.rs
-                    ├── remove_directory.rs
-                    ├── search_files.rs
-                    ├── analyze_file.rs
-                    ├── run_command.rs
-                    ├── get_command_output.rs
-                    ├── wait_command.rs
-                    ├── view_image.rs
-                    └── stop_command.rs
+            ├── main.rs  lib.rs  state.rs  config.rs  db.rs
+            ├── commands/             # #[tauri::command]，按职责拆分
+            │   ├── ssh_cmds.rs       # 终端 PTY 与会话池
+            │   ├── ssh_russh_*.rs    # 内置 SSH/SFTP 长连接（russh）
+            │   ├── ssh_batch_cmds.rs # 批量上传 / 下载（russh 优先，scp 兜底）
+            │   ├── ssh_import*.rs    # 第三方客户端会话导入
+            │   ├── update*.rs        # 检查 / 下载 / 竞速换源 / 安装
+            │   └── relay_*.rs        # 模型中转与隧道
+            ├── relay/                # 多厂商模型服务适配
+            ├── mobile/               # 手机扫码连桥（配对、审批、会话快照、外网隧道）
+            ├── security/             # 路径 / 扩展名 / 大小 / 令牌 / 限流
+            ├── backup.rs  audit.rs
+            └── mcp/                  # MCP 协议实现
+                ├── http.rs           # axum 路由 + JSON-RPC dispatch
+                ├── transfer.rs       # 一次性票据直传
+                └── tools/            # 25 个工具（registry.rs 是单一注册点）
 ```
+
+> `tools/` 下每个文件对应一个 MCP 工具：新增工具 = 写 handler + 在 `registry.rs` 加一行 `register_tool!`。
 
 ## 部署流程
 
@@ -585,7 +616,7 @@ npm install
 npm run build     # cargo tauri build → 产出 NSIS 安装包
 ```
 
-产出路径：`src-tauri/target/release/bundle/nsis/cc-bridge_<版本>_x64-setup.exe`（v2.4.0 为 4.48MB）
+产出路径：`src-tauri/target/release/bundle/nsis/cc-bridge_<版本>_x64-setup.exe`（v3.5.3 为 11.8MB）
 
 **macOS**：
 
@@ -731,7 +762,7 @@ xattr -dr com.apple.quarantine /你的路径/cc-bridge.app
 - 后台命令（`run_command(background=true)`）注册表由周期任务按 `command_cleanup_secs`（默认 120s）自动回收；`stop_command` **只打终止标记、不删条目**，被杀进程的输出在宽容期内仍可取回。kill 未生效的顽固进程也会在宽容期后被清理（否则永久占用并发名额）。
 - `run_command` 前台模式超时后仍会强杀命令（不会自动转后台继续跑）；但超时前已产生的输出会连同 `timedOut: true` 一起返回（默认超时 120s）。长任务请用 `background: true`。
 - **端口转发的监听地址可以填 `0.0.0.0` / `*`**：界面只给一行暴露提示，**不阻断**（本项目不做二次确认弹窗，安全靠白名单 + 全审计 + 事后还原）。`-L` / `-D` 填非回环地址意味着**同网段任何人都能连到那个本机端口**；`-R` 能不能对服务器网段开放还取决于远端的 `GatewayPorts`。默认值是 `127.0.0.1`，不主动改就是安全的。
-- **SSH 终端**是本地人操作的交互终端（第 4 个 Tab），**不是**给远程 AI 工具的 MCP 工具，远端无法用它；它需要本机装有 OpenSSH 客户端（Windows 10/11 / macOS 均自带，极少数精简镜像需 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` 安装）。
+- **SSH 终端**是本地人操作的交互终端（侧栏「终端」，Ctrl+2），**不是**给远程 AI 工具的 MCP 工具，远端无法用它；它需要本机装有 OpenSSH 客户端（Windows 10/11 / macOS 均自带，极少数精简镜像需 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` 安装）。
 
 ## 版本历史
 
