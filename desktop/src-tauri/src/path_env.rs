@@ -36,6 +36,7 @@
 //! - 只在 macOS 调用。Windows 的 GUI 进程本来就从 `explorer.exe` 继承完整用户环境，
 //!   不存在这个问题。
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::time::{Duration, Instant};
 
 /// 登录 shell 探测的超时上限。
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 /// 典型 zsh + oh-my-zsh 约 80~300ms。**必须有上限**：rc 里 `read`、连不上的网络挂载、
 /// 交互式 `sudo` 提示都会把这个子进程挂住，而它跑在 `main()` 的开头——超时就把应用
 /// 启动一起拖死，用户看到的是「双击图标没反应」。
+#[cfg(target_os = "macos")]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// 合并两段 `PATH`：`login` 在前，`current` 里未被覆盖的条目追加在后。
@@ -120,7 +122,7 @@ pub fn fallback_dirs(home: Option<&str>) -> Vec<String> {
 ///
 /// 全程静默失败：这一步是「锦上添花」，任何异常都不该影响启动。成功/失败都记一条
 /// info，因为 mac 上「找不到 claude」只能靠这份日志定位。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 pub fn hydrate_from_login_shell() {
     let started = Instant::now();
     let current = std::env::var("PATH").unwrap_or_default();
@@ -154,53 +156,139 @@ pub fn hydrate_from_login_shell() {
 ///
 /// `-i` 读 `~/.zshrc`（nvm / volta 通常写这里），`-l` 读 `~/.zprofile`
 /// （Apple Silicon 的 Homebrew `shellenv` 多数落这里），两个都要，缺一个就少一半目录。
-///
-/// 超时后 `kill` 掉子进程再返回——否则那个卡住的 shell 会成为僵尸，而它的子孙
-/// （rc 里起的后台任务）还会继续跑。
+#[cfg(target_os = "macos")]
 fn read_login_path(shell: &str, timeout: Duration) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(shell)
-        .args(["-ilc", "printf '%s' \"$PATH\""])
-        // stdin 必须给 null：`-i` 在有 tty 时会尝试交互，卡在等输入上。
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // rc 里的告警（job control、找不到 terminfo）全部丢掉，不污染日志。
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    log::warn!("登录 shell 探测超时（{timeout:?}），改用兜底目录");
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                log::warn!("登录 shell 探测失败：{e}");
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let mut command = std::process::Command::new(shell);
+    command.args(["-ilc", "printf '%s' \"$PATH\""]);
+    match capture_login_output(&mut command, timeout) {
+        Ok(output) => parse_login_path(std::str::from_utf8(&output).ok()?),
+        Err(error) => {
+            log::warn!("登录 shell 探测失败，改用兜底目录：{error}");
+            None
         }
     }
+}
 
-    let mut buf = String::new();
-    child.stdout.take()?.read_to_string(&mut buf).ok()?;
-    parse_login_path(&buf)
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn capture_login_output(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::process::Stdio;
+
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = drain_login_output(&mut child, deadline);
+    if result.is_err() && child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        // Reap asynchronously so an uninterruptible shell cannot extend the startup deadline.
+        let _ = std::thread::Builder::new()
+            .name("login-shell-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    result
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn drain_login_output(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+
+    const MAX_OUTPUT: usize = 1024 * 1024;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("没有登录 shell 输出管道"))?;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: stdout owns the open descriptor for the duration of fcntl and the read loop.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "登录 shell 探测超时",
+            ));
+        }
+        // Check exit first so all output written by the shell is available for this read.
+        let exited = child.try_wait()?.is_some();
+        match stdout.read(&mut chunk) {
+            Ok(0) => {}
+            Ok(n) => {
+                if output.len() + n > MAX_OUTPUT {
+                    return Err(io::Error::other("登录 shell 输出超过探测上限"));
+                }
+                output.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        if exited {
+            // A background job may still own the pipe. The shell's bytes are already drained.
+            return Ok(output);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_job_holding_stdout_does_not_delay_path_detection() {
+        let started = Instant::now();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 3 & printf '%s' '/usr/bin:/bin'"]);
+        let output = capture_login_output(&mut command, Duration::from_millis(900)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            parse_login_path(std::str::from_utf8(&output).unwrap()).as_deref(),
+            Some("/usr/bin:/bin")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_shell_respects_the_deadline() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 3"]);
+        let started = Instant::now();
+        let error = capture_login_output(&mut command, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_startup_banners_before_the_shell_exits() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "awk 'BEGIN { for (i = 0; i < 10000; i++) print \"startup banner\" }'; printf '%s' '/usr/bin:/bin'"]);
+        let output = capture_login_output(&mut command, Duration::from_secs(2)).unwrap();
+        assert!(output.len() > 64 * 1024);
+        assert_eq!(
+            parse_login_path(std::str::from_utf8(&output).unwrap()).as_deref(),
+            Some("/usr/bin:/bin")
+        );
+    }
 
     #[test]
     fn merge_puts_login_first_and_dedupes() {
