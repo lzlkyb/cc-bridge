@@ -155,6 +155,7 @@ export type UpdateErrorCode =
 
 /** code → 用户文案。键必须与 Rust 侧 `classify_update_error` 的返回值一一对应。 */
 const ERROR_TEXT: Record<string, string> = {
+  incomplete: "部分更新源不可用，暂无法确认最新版本，请稍后重试。",
   package_size: "更新包超出支持大小，请稍后重试或手动下载安装包",
   manifest: "更新服务器上暂时没有可用的更新信息，请稍后重试",
   network: "无法连接更新服务器，请检查网络或代理设置",

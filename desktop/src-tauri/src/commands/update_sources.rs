@@ -84,7 +84,7 @@ fn rank_updates<T>(
     results: Vec<Result<Option<T>, CheckError>>,
     version: impl Fn(&T) -> &str,
 ) -> Result<Vec<T>, CheckError> {
-    let mut last_error = ("没有可用更新源".into(), "manifest");
+    let mut last_error = None;
     let mut successful = false;
     let mut updates = Vec::new();
     for result in results {
@@ -93,11 +93,19 @@ fn rank_updates<T>(
                 successful = true;
                 updates.extend(update);
             }
-            Err(error) => last_error = error,
+            Err(error) => last_error = Some(error),
         }
     }
     if !successful {
-        return Err(last_error);
+        return Err(last_error.unwrap_or_else(|| ("没有可用更新源".into(), "manifest")));
+    }
+    if updates.is_empty() {
+        if let Some((message, _)) = last_error {
+            return Err((
+                format!("部分更新源不可用，暂无法确认最新版本。{message}"),
+                "incomplete",
+            ));
+        }
     }
     updates.sort_by_cached_key(|update| {
         std::cmp::Reverse(super::update_policy::parse_version(version(update)))
@@ -199,6 +207,35 @@ pub(super) fn download_sources(updates: Vec<Update>, custom: bool) -> Vec<Update
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_mirror_and_unreachable_sources_cannot_confirm_latest() {
+        let result = rank_updates::<&str>(
+            vec![Ok(None), Err(("主源连接超时".to_string(), "timeout"))],
+            |version| version,
+        );
+        let (message, code) = result.expect_err("检查不完整时不能判为已是最新");
+        assert_eq!(code, "incomplete");
+        assert!(message.contains("暂无法确认最新版本"));
+    }
+
+    #[test]
+    fn all_responsive_sources_can_confirm_latest() {
+        assert!(
+            rank_updates::<&str>(vec![Ok(None), Ok(None)], |version| version)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn all_failed_sources_keep_the_underlying_error() {
+        let error = ("连接超时".to_string(), "timeout");
+        assert_eq!(
+            rank_updates::<&str>(vec![Err(error.clone())], |version| version),
+            Err(error)
+        );
+    }
 
     #[test]
     fn stale_or_failed_mirror_does_not_hide_the_newer_release() {

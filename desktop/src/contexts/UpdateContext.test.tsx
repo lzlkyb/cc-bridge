@@ -927,6 +927,16 @@ describe("friendlyError", () => {
     expect(fe.raw).toContain("Could not fetch");
   });
 
+  it("检查不完整时说明暂无法确认最新版本", async () => {
+    await mount();
+    await emit("update:checking");
+    await emit("update:error", { message: "部分更新源连接超时", code: "incomplete", source: "check" });
+
+    expect(state().status).toBe("error");
+    expect(state().errorCode).toBe("incomplete");
+    expect(friendlyError(state().error ?? "", state().errorCode).friendly).toContain("暂无法确认最新版本");
+  });
+
   it("按 code 出文案：network / timeout / signature 各自可辨", () => {
     expect(friendlyError("x", "network").friendly).toContain("网络");
     expect(friendlyError("x", "timeout").friendly).toContain("超时");
