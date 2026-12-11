@@ -757,6 +757,14 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       track(
         await listen("update:downloading", () => {
           if (installingRef.current || readyRef.current) return;
+          // 已在下载态还收到这个事件，说明是后端换源接管（update_download.rs 的
+          // `active != Some(index)` 分支）或验证失败后回到下载态。接管是接着已下载的
+          // 字节继续写，进度必须原地保持——清零会让进度条闪回 0% 再跳回来。
+          // 进入下载态的首次重置由 requestPreparation 负责，那里才有完整的初始化。
+          if (downloadingRef.current) {
+            setStatus("downloading");
+            return;
+          }
           downloadingRef.current = true;
           setStatus("downloading");
           setProgress(0);

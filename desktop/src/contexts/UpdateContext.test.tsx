@@ -361,6 +361,43 @@ describe("事件驱动的状态转移", () => {
     expect(state().progress).toBe(50);
   });
 
+  it("下载中重复收到 update:downloading 不清零进度（换源接管）", async () => {
+    // 后端在候选源接管主下载时会重发 update:downloading（update_download.rs 的
+    // `active != Some(index)` 分支）。接管是接着已下载的字节继续写，不是从头开始，
+    // 所以进度必须原地保持；清零会让进度条闪回 0% 再跳回来。
+    await mount();
+    await emit("update:available", available());
+    await act(async () => {
+      void state().downloadAndInstall();
+    });
+    await emit("update:progress", { downloaded: 4 * 1024 * 1024, total: 10 * 1024 * 1024, bytesPerSec: 1024 * 1024 });
+    expect(state().progress).toBe(40);
+
+    await emit("update:downloading");
+
+    expect(state().status).toBe("downloading");
+    expect(state().progress).toBe(40);
+    expect(state().progressIndeterminate).toBe(false);
+    expect(state().downloadedBytes).toBe(4 * 1024 * 1024);
+  });
+
+  it("首次 update:downloading 仍从零进入不确定态（不能因幂等丢掉重置）", async () => {
+    // 反向守卫：幂等分支只该在「已在下载」时生效。上一轮失败/取消后残留的进度
+    // 必须被首次 update:downloading 清掉，否则新一次下载会从旧百分比起跳。
+    await mount();
+    await emit("update:downloading");
+    await emit("update:progress", { downloaded: 8 * 1024 * 1024, total: 10 * 1024 * 1024 });
+    expect(state().progress).toBe(80);
+
+    // 回到可更新态（模拟取消），再重新开始：这时的 downloading 是「首次」。
+    await emit("update:cancelled");
+    await emit("update:downloading");
+
+    expect(state().progress).toBe(0);
+    expect(state().progressIndeterminate).toBe(true);
+    expect(state().downloadedBytes).toBe(0);
+  });
+
   it("下载进行中收到 update:checking / update:available 不回退状态", async () => {
     await mount();
     await emit("update:available", available());

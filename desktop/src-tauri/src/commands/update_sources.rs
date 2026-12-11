@@ -105,9 +105,16 @@ fn rank_updates<T>(
     Ok(updates)
 }
 
-/// 同一个Release下三个官方下载地址发布的是同一份签名字节，但速度差几十倍。
-/// 2026-12-10 实测：gh-proxy 1.69 MB/s；Gitee 附件 13~36 KB/s（且忽略 Range）；GitHub 直连 3.9 KB/s。
-/// 顺序写死在客户端里，慢源一旦排第一就会吃掉整个下载预算，后面的快源根本轮不上。
+/// 同一个 Release 下三个官方下载地址发布的是同一份签名字节，速度却可能差一个数量级，
+/// 而且排序本身会随网络状况反复翻转（2026-12-11 四轮实测：GitHub 直连 287–574 KB/s、
+/// gh-proxy 87–260 KB/s 且出现过一整轮零字节、Gitee 679–1304 KB/s 但不理会 Range，
+/// 每次都整包重传）。任何写死的测速快慢都会很快过期，所以这里的 rank 只负责给
+/// 第一个源定个起点，真正的取舍交给 `update_race`：边下边在后台试其他通道，
+/// 剩余耗时明显更低才接管。改这里的顺序不需要重测，能启动就行。
+///
+/// 已知缺口：主源「连上了但一个字节都不来」时不会被判定为慢（速度样本恒为 0，
+/// 不满足软切的前置条件），只能等 `read_timeout` 20 秒后按硬故障换源。
+/// 也就是说 rank 把某个偶尔卡住的源排在第一位，用户仍会白等这一段。
 fn official_source_rank(url: &Url) -> u8 {
     let raw = url.as_str();
     if raw.starts_with(&format!(
@@ -183,8 +190,9 @@ pub(super) fn download_sources(updates: Vec<Update>, custom: bool) -> Vec<Update
             sources.push(update);
         }
     }
-    // 私有端点不参与排序：它自己决定下载 URL。官方端点则按实测速度排，
-    // 这样即便某条清单还写着 Gitee 地址、派生出来的 gh-proxy 也会先被尝试。
+    // 私有端点不参与排序：它自己决定下载 URL。官方端点只定一个起点顺序，
+    // 这样即便某条清单还写着 Gitee 地址、派生出来的 gh-proxy 也会先被尝试；
+    // 实际快慢由 update_race 边下边比，不需要在这里追求「最优次序」。
     if !custom {
         sources.sort_by_key(|source| official_source_rank(&source.download_url));
     }
@@ -220,7 +228,8 @@ mod tests {
     }
 
     #[test]
-    fn fast_mirror_is_tried_before_gitee_and_github() {
+    fn official_source_rank_puts_proxy_first_then_gitee_then_direct() {
+        // 只锁「起点顺序」，不锁「谁真的快」——实测速率会翻转，见 official_source_rank 的注释。
         let direct = Url::parse(&format!(
             "https://github.com/{GITHUB_REPOSITORY}/releases/download/v3.5.2/app.exe"
         ))
@@ -255,7 +264,7 @@ mod tests {
             .expect("test module marker missing");
         assert!(
             body.contains("official_source_rank"),
-            "download_sources 必须按实测速度排序，否则慢源排第一会吃光下载预算"
+            "download_sources 必须按 rank 排出起点顺序，否则清单里写的源会盖掉派生出来的更可用通道"
         );
     }
 
