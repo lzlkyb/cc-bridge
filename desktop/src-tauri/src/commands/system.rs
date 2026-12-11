@@ -15,15 +15,59 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+static MAC_AUTOSTART: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+pub fn repair_macos_autostart(app: &tauri::AppHandle) -> Result<bool, String> {
+    let _guard = MAC_AUTOSTART
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reconcile_macos_autostart(app)
+}
+
+#[cfg(target_os = "macos")]
+fn reconcile_macos_autostart(app: &tauri::AppHandle) -> Result<bool, String> {
+    use tauri::Manager;
+    let name = &app.package_info().name;
+    // Match the paths used by tauri-plugin-autostart's LaunchAgent backend.
+    let agent = app
+        .path()
+        .home_dir()
+        .map_err(|error| error.to_string())?
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{name}.plist"));
+    let current = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .map_err(|error| error.to_string())?;
+    super::macos_autostart::reconcile(&agent, name, &current)
+}
+
 #[tauri::command]
 pub fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
-    use tauri_plugin_autostart::ManagerExt;
-    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        repair_macos_autostart(&app)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
 pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
+    #[cfg(target_os = "macos")]
+    let _guard = MAC_AUTOSTART
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(target_os = "macos")]
+    if enabled && reconcile_macos_autostart(&app)? {
+        return Ok(());
+    }
     let manager = app.autolaunch();
     if enabled {
         manager.enable().map_err(|e| e.to_string())

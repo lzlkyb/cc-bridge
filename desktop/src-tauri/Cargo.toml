@@ -264,8 +264,18 @@ libc = "0.2"
 # （`process-group = []`）、不拉任何额外依赖。
 process-wrap = { version = "=8.0.2", default-features = false, features = ["process-group"] }
 
-# 托盘图标的 PNG 解码只服务 `build_tray_icon`，而 mac 走 `tray_shape` 的形状图标、
-# 不解码 PNG。放通用 dependencies 会让 mac 上的 clippy 输出
+[target.'cfg(target_os = "macos")'.dependencies]
+# AppKit 全屏完成通知用于给关闭/最小化排序。复用 Tauri 已锁定的 objc2 依赖。
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSButton", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSNotification", "NSOperation", "NSString", "block2"] }
+plist = "1"
+tempfile = "3"
+
+# `png` 解码器只服务 `build_tray_icon`，macOS 的彩色菜单栏图标复用已有的 `image` 依赖。
+# 放通用 dependencies 会让 mac 上的 clippy 输出
 #   `cc-bridge-desktop` (manifest) generated 1 warning: unused_dependencies
 # —— 这类 **cargo 级**警告不受 `-D warnings` 管（所以那份 job 仍是绿的），
 # 而 Windows 上 png 有人用、永远看不见，只能在依赖声明层修。
@@ -290,6 +300,7 @@ png = "0.17"
 # 测试会直接 panic（实测踩过）。
 [dev-dependencies]
 axum = "0.8"
+plist = "1"
 # `test-util` 曾被唯一的 `start_paused` 用例使用；2026-11-24 那个用例已改回真实
 # 时钟（`src/relay/mod.rs` 里 `restart_still_starts_after_unclean_stop` 的注释
 # 有完整事故记录：paused 时钟的 auto-advance 会在 park 没等到 I/O 事件时把时钟
