@@ -150,6 +150,13 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         log::error!("tauri.conf.json 里找不到 label=main 的窗口配置，无法重建窗口");
         return;
     };
+    // 重建前必须**再清一次**机器级变量。WebView2 的 loader 每创建一个环境都会重新
+    // 读它，而 `main()` 里那次清理只作用于首次启动；这里新建的 webview 是另一个
+    // 环境。白屏后用户点托盘走的正是这条分支 —— 不补这一步，就是在最需要自救的
+    // 时候再踩一次同一个坑，表现成「点托盘还是白屏，只能退出重开」。
+    // `remove_var` 幂等，变量本来就不存在时是空操作。
+    pin_webview_data_dir();
+
     match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
         // 配置里 visible=false（防启动闪烁），所以重建后需显式 show。
         Ok(builder) => match builder.build() {
@@ -530,6 +537,32 @@ mod webview_data_dir_tests {
         assert!(
             std::env::var_os(VAR).is_none(),
             "劫持变量必须被清掉，否则 WebView2 仍会用别人的 profile"
+        );
+    }
+
+    /// 重建窗口也是「新建一个 WebView2 环境」，所以清理必须在那之前再发生一次。
+    ///
+    /// 这条守的是白屏自救路径：`main()` 里的那次清理只覆盖首次启动，而用户看到
+    /// 白屏后点托盘走的正是 `show_or_create_main_window` 的兜底分支。漏掉这一步
+    /// 的后果是「点托盘没反应、只能退出重开」，本次线上反馈就是这个表现。
+    #[test]
+    fn rebuild_clears_the_variable_before_creating_a_webview() {
+        let body = SRC
+            .split("fn show_or_create_main_window(app: &tauri::AppHandle) {")
+            .nth(1)
+            .expect("show_or_create_main_window 不见了")
+            .split("fn apply_window_decorations")
+            .next()
+            .expect("函数边界标记不见了");
+        let clear = body
+            .find("pin_webview_data_dir()")
+            .expect("重建分支必须先清劫持变量，否则新环境仍会用别人的 profile");
+        let create = body
+            .find("WebviewWindowBuilder::from_config")
+            .expect("重建分支不见了");
+        assert!(
+            clear < create,
+            "清理必须发生在创建 webview 之前（loader 会在创建时读该变量）"
         );
     }
 
