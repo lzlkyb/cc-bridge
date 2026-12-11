@@ -592,6 +592,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 必须在 `Builder::build()`（它按 tauri.conf.json 创建主窗口）之前。
     pin_webview_data_dir();
 
+    // 紧跟日志之后、任何业务代码之前：setup 里的数据库 / 配置初始化若 panic，
+    // 那一行必须先有地方落盘。放在这里也保证钩子捕获的是本进程全部线程。
+    logging::install_panic_hook();
+
     // macOS：从 Finder / Dock / 启动台启动时，进程是 launchd 拉起来的，`PATH` 只有
     // `/usr/bin:/bin:/usr/sbin:/sbin`。用户装的 claude（`~/.local/bin`）、Homebrew、
     // nvm 目录一个都不在里面 —— 表现是「终端里能跑，双击图标就报找不到 claude」，

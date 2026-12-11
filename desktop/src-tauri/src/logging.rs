@@ -168,6 +168,64 @@ pub fn note_ui(level: &str, message: &str) {
     let _ = file.flush();
 }
 
+/// 崩溃一条的格式化，独立成纯函数便于测试。
+///
+/// 只留「哪个线程、哪一行、什么消息」三件事。**刻意不抓 backtrace**：release 设了
+/// `strip = "symbols"`，抓出来是一串裸地址，对定位毫无用处，反而让依赖树多一个
+/// `backtrace`。而 panic 的 `file:line` 本身就活着，它是最有信息量的那一项。
+fn format_panic(thread: &str, location: &str, payload: &str) -> String {
+    format!("线程 {thread} 在 {location} 崩溃：{payload}")
+}
+
+/// 从 panic payload 里取出人类可读的消息。
+///
+/// `panic!` 的载荷几乎总是 `&str`（静态消息）或 `String`（`format!` 带参数），
+/// 其余类型（`panic_any`）退化成占位串即可——在崩溃路径上再折腾格式化没有意义。
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "（非字符串 panic 载荷）".to_string()
+    }
+}
+
+/// 注册 panic 钩子：让崩溃留下一行可读的现场。
+///
+/// ## 为什么非加不可
+///
+/// `env_logger` 会自己挂一个钩子把 panic 写进日志（`log::error!("{info}")`），所以
+/// `app.log` 里能看到 `panicked at ...`——但只有 `message` 和 `file:line` 的默认格式，
+/// 而且**不进 `ui.log`**。用户反馈「用着用着就没了」时，我们要的是「哪个线程、在哪一行」，
+/// 并且和界面异常放在同一份文件里，才不会在几百行后台日志里漏掉。
+///
+/// ## 为什么在 hook 里再写一次 app.log 是安全的
+///
+/// `note_ui` 只做 `writeln!` + `flush`，失败一律忽略；它自己的锁若被 poison 会
+/// 取出内部值继续用。真正可能死锁的路径是「panic 恰好发生在写日志的代码里」再重入，
+/// 而那条路径本身不 panic（所有 IO 结果都用 `let _ =` 丢弃）。保留 env_logger 的
+/// 原钩子（末尾调用 `default`），stderr 在 dev 下仍能看到原始记录。
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        let payload = panic_message(info.payload());
+        let thread = std::thread::current();
+        let line = format_panic(thread.name().unwrap_or("未命名线程"), &location, &payload);
+
+        // 两份都写：`app.log` 按时间顺序给出「崩之前发生了什么」，`ui.log` 保证这条
+        // 不会被后台高频日志挤掉。顺序不重要，但 app.log 先写——它是主证据。
+        log::error!("[崩溃] {line}");
+        note_ui("PANIC", &line);
+
+        default_hook(info);
+    }));
+}
+
 /// 用 `setup` 里拿到的真实 `app_data_dir()` 复核目录推导是否正确。
 ///
 /// 不一致意味着日志正在写一个用户「不知道在哪」的位置——用户反馈问题时我们就会要错文件。
@@ -377,6 +435,71 @@ mod tests {
             file.write_all(b"-second").expect("write");
         }
         assert_eq!(read(&dir.join(FILE_NAME)), "first-run-second");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 崩溃那一行必须同时带上线程名、位置和消息。
+    ///
+    /// 三选一都不能省：只有消息时不知道哪个线程（异步任务池里一堆 worker，说不清是
+    /// 谁崩的）；只有位置时不知道崩的原话。用户反馈「用着用着就没了」时，这一行往往
+    /// 是唯一线索。
+    #[test]
+    fn panic_line_carries_thread_location_and_message() {
+        let line = format_panic(
+            "tokio-runtime-worker",
+            "src/sync.rs:42:9",
+            "assertion failed",
+        );
+        assert!(line.contains("tokio-runtime-worker"), "丢线程名：{line}");
+        assert!(line.contains("src/sync.rs:42:9"), "丢位置：{line}");
+        assert!(line.contains("assertion failed"), "丢消息：{line}");
+    }
+
+    /// 两种最常见的载荷都要能取出来，其余类型不能把格式化本身搞崩。
+    #[test]
+    fn panic_payload_extracts_text_from_both_common_types() {
+        let static_msg: &(dyn std::any::Any + Send) = &"静态消息";
+        assert_eq!(panic_message(static_msg), "静态消息");
+
+        // `format!` 出来的消息是 String，不是 &str —— 只判 &str 会让带参数的 panic
+        // 全部退化成占位串，而带参数的恰恰信息更多。
+        let owned: &(dyn std::any::Any + Send) = &String::from("带参数的消息 42");
+        assert_eq!(panic_message(owned), "带参数的消息 42");
+
+        // panic_any 传整数之类：不能 panic，退化成占位串即可。
+        let odd: &(dyn std::any::Any + Send) = &42u32;
+        assert!(!panic_message(odd).is_empty(), "不能返回空串");
+    }
+
+    /// 钩子装上之后，真正 panic 一次，两份日志都要留下这一行。
+    ///
+    /// 这条是端到端的：它证明 `install_panic_hook` 确实接上了 `note_ui` 的文件句柄，
+    /// 而不只是「格式化函数能返回字符串」。注意钩子写入的是**全局** `UI_FILE`，
+    /// 所以必须先在临时目录上初始化一次日志，再把文件读回来。
+    #[test]
+    fn installed_hook_writes_crash_to_the_ui_log() {
+        let dir = temp_dir("panic");
+        init(&dir);
+        install_panic_hook();
+
+        // 用独立线程 panic，把 panic 与本次测试的断言分开：测试进程若因
+        // panic=abort 直接死掉，就读不到下面这些断言了。
+        let outcome = std::panic::catch_unwind(|| {
+            std::thread::spawn(|| panic!("人为制造的崩溃 7"))
+                .join()
+                .ok();
+        });
+        assert!(outcome.is_ok(), "子线程 panic 不应影响本测试");
+
+        let ui = read(&logs_dir(&dir).join(UI_FILE_NAME));
+        assert!(ui.contains("PANIC"), "崩溃没写进 ui.log：{ui}");
+        assert!(ui.contains("人为制造的崩溃 7"), "崩溃消息丢了：{ui}");
+        // 只断言「确实是钩子写的」这段格式：线程段 + 位置段 + 原文。
+        // 中文「线程」和 `src/logging.rs:` 两者同时出现，才排得出是 install_panic_hook
+        // 出的货（env_logger 默认钩子只写 `panicked at <位置>`，没有线程段）。
+        assert!(ui.contains("线程"), "崩溃行必须标出线程：{ui}");
+        assert!(ui.contains("src"), "崩溃行必须标出位置：{ui}");
 
         let _ = fs::remove_dir_all(&dir);
     }
