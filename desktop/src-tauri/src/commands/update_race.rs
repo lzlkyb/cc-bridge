@@ -1,7 +1,7 @@
 //! 最多一个主下载 + 一个有预算的候选；所有网络 future 隶属本调用，drop 即取消。
 use super::{
     update_cache::PackageDownloadError,
-    update_race_policy::{worth_switching, Meter, Policy},
+    update_race_policy::{is_silent, worth_switching, Meter, Policy},
     update_transfer::{open_partial, Source, Transfer},
 };
 use futures_util::future::BoxFuture;
@@ -90,6 +90,8 @@ where
             let mut trial_start = Instant::now();
             let mut meter = Meter::default();
             let mut primary_rate = 0.0;
+            // 主连接建立时刻：用来判断「连上了但一个字节都不来」，见下方 silent。
+            let mut opened_at = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             progress(index, primary.bytes.len(), primary.total, 0.0);
@@ -165,17 +167,34 @@ where
                         if primary.first_byte.is_some() {
                             if let Some(speed) = meter.observe(now, primary.received, policy.window) { primary_rate = speed; }
                         }
+                        // 「连上了但一个字节都不来」：read_timeout 是硬故障兜底，要白等十几秒；
+                        // 这里提前把状态判成慢，走同一条软切通道去试别的源。
+                        // 首字节一到就作废，避免把正常但慢的连接误判成卡死。
+                        let silent = is_silent(primary.first_byte, opened_at, now, policy.silent_grace);
                         progress(index, primary.bytes.len(), primary.total, rate(&primary));
                         if let Some(Trial::Streaming(candidate)) = trial.as_ref() {
                             let sampled = candidate.first_byte.is_some_and(|start| start.elapsed() >= policy.sample);
-                            if sampled && trial_start.elapsed() < policy.probe_time
-                                && budget_time + trial_start.elapsed() < policy.total_time && worth_switching(
-                                (primary.bytes.len(), primary.total, primary_rate),
-                                (candidate.bytes.len(), candidate.total, rate(candidate).min(candidate.received as f64 / policy.sample.as_secs_f64().max(0.001))), policy.min_saving,
-                            ) {
+                            // 主源零字节时不比剩余耗时（它的速率是 0，`worth_switching` 直接拒绝）：
+                            // 候选只要真的在吐字节就值得换。两边都没数据时保持原状，不白折腾。
+                            let switch = if silent {
+                                candidate.first_byte.is_some() && rate(candidate) > 0.0
+                            } else {
+                                worth_switching(
+                                    (primary.bytes.len(), primary.total, primary_rate),
+                                    (candidate.bytes.len(), candidate.total, rate(candidate).min(candidate.received as f64 / policy.sample.as_secs_f64().max(0.001))), policy.min_saving,
+                                )
+                            };
+                            if sampled && switch
+                                && trial_start.elapsed() < policy.probe_time
+                                && budget_time + trial_start.elapsed() < policy.total_time
+                            {
                                 let Some(Trial::Streaming(mut winner)) = trial.take() else { unreachable!() };
                                 budget_time += trial_start.elapsed();
-                                log::warn!("[Update] 候选 {} 的剩余耗时明显更低，接管源 {}", trial_index + 1, index + 1);
+                                if silent {
+                                    log::warn!("[Update] 源 {} 连上了但没有数据，换用候选 {}", index + 1, trial_index + 1);
+                                } else {
+                                    log::warn!("[Update] 候选 {} 的剩余耗时明显更低，接管源 {}", trial_index + 1, index + 1);
+                                }
                                 drop(primary); // 先关闭旧响应及文件句柄，再接续写缓存。
                                 winner.persist(path, &sources[trial_index].id).await;
                                 winner.first_byte = None;
@@ -186,6 +205,7 @@ where
                                 attempts[index] = 1; // 不再挑战回旧主源。
                                 meter = Meter::default();
                                 primary_rate = 0.0;
+                                opened_at = Instant::now(); // 新主源重新给一段首字节宽限期。
                                 progress(index, primary.bytes.len(), primary.total, 0.0);
                             }
                         }
@@ -196,9 +216,10 @@ where
                             budget_time += trial_start.elapsed();
                             trial = None;
                         }
-                        if trial.is_none() && primary_rate > 0.0 && primary_rate < policy.slow_rate
+                        if trial.is_none() && primary_rate < policy.slow_rate
                             && budget_time < policy.total_time && budget_bytes < policy.total_bytes
                             && primary.total.is_none_or(|total| (primary.bytes.len() as u64) < total)
+                            && (primary_rate > 0.0 || silent)
                         {
                             if let Some(next) = sources.iter().enumerate().position(|(i, item)|
                                 attempts[i] == 0 && !challenged[i] && item.id == sources[index].id) {

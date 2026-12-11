@@ -135,9 +135,13 @@ impl Server {
         }
     }
     fn sources(&self) -> Vec<Source> {
+        self.sources_with_read_timeout(Duration::from_millis(800))
+    }
+    /// 读超时可调：用来区分「主动挑战」与「等 read_timeout 兜底」两条路径。
+    fn sources_with_read_timeout(&self, timeout: Duration) -> Vec<Source> {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .read_timeout(Duration::from_millis(800))
+            .read_timeout(timeout)
             .build()
             .unwrap();
         self.calls
@@ -163,6 +167,7 @@ fn policy() -> Policy {
         total_time: Duration::from_millis(1500),
         total_bytes: 64 * 1024,
         min_saving: 0.1,
+        silent_grace: Duration::from_millis(300),
     }
 }
 async fn verify(_: usize, bytes: Vec<u8>) -> Result<Vec<u8>, PackageDownloadError> {
@@ -328,6 +333,58 @@ async fn different_package_identity_is_never_probed_with_main_prefix() {
     .unwrap();
     assert_eq!(result.0, 0);
     assert_eq!(server.count(1), 0);
+}
+
+#[tokio::test]
+async fn primary_that_connects_but_sends_nothing_is_challenged_before_read_timeout() {
+    // 真实场景：gh-proxy 偶尔连得上、响应头也回，但 body 一个字节都不来。
+    // 此时速度样本恒为 0，软切的前置条件（primary_rate > 0）不成立，候选永远不会被
+    // 挑战，只能干等 read_timeout 再按硬故障换源。这里把读超时拉到 6 秒，
+    // 断言「必须在 2 秒内开始用别的源」——靠 read_timeout 兜底一定超时。
+    let mut silent = spec(1);
+    silent.stall_at = Some(0);
+    let server = Server::new(vec![silent, spec(1)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p");
+    let sources = server.sources_with_read_timeout(Duration::from_secs(6));
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        download(&sources, &path, policy(), |_, _, _, _| {}, verify),
+    )
+    .await
+    .expect("必须在读超时之前自行挑战其他源，而不是干等")
+    .unwrap();
+    assert_eq!(result.0, 1, "零字节的主源要被换掉");
+    assert_eq!(result.1.len(), 256 * 1024);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "换源不能等到 read_timeout 兜底，实际耗时 {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.count(1), 1);
+}
+
+#[tokio::test]
+async fn a_primary_still_sending_bytes_is_not_treated_as_silent() {
+    // 反向守卫：已经出过首字节的源，无论之后多慢或断流，都不能被判成零字节。
+    // 端到端测不出来（硬故障回退会让最终结果看起来一样，见 is_silent 的注释），
+    // 所以直接对判定函数断言；这里保留端到端的一层，只锁「最终仍能下完」。
+    let mut dripped = spec(20);
+    dripped.stall_at = Some(4 * 1024);
+    let server = Server::new(vec![dripped, spec(1)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p");
+    let mut config = policy();
+    config.silent_grace = Duration::from_millis(100);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        download(&server.sources(), &path, config, |_, _, _, _| {}, verify),
+    )
+    .await
+    .expect("硬故障回退会结束这次下载");
+    assert!(outcome.is_ok(), "断流后由既有回退换源，最终仍应下完");
+    assert_eq!(outcome.unwrap().1.len(), 256 * 1024);
 }
 
 #[tokio::test]

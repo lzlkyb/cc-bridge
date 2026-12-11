@@ -14,6 +14,9 @@ pub(super) struct Policy {
     pub total_time: Duration,
     pub total_bytes: u64,
     pub min_saving: f64,
+    /// 主连接已建立却一个字节都没来，超过这个时长就当作卡死，主动去试其他源。
+    /// 不能只靠 `read_timeout` 兜底：那是硬故障路径，用户要白等十几秒。
+    pub silent_grace: Duration,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -26,8 +29,26 @@ impl Default for Policy {
             total_time: Duration::from_secs(12),
             total_bytes: 4 * 1024 * 1024,
             min_saving: 3.0,
+            silent_grace: Duration::from_secs(2),
         }
     }
+}
+
+/// 主连接是否已经「连上了但一个字节都不来」。
+///
+/// 判据必须同时满足两条，缺一条都会误伤：
+/// - **首字节还没到**：已经开始出数据的源再慢也不是卡死，要交给按速率比较的软切；
+/// - **已超过宽限期**：刚建连的那一两百毫秒本来就不该有数据，那是正常握手。
+///
+/// 单独抽成纯函数是因为端到端用例分不清这两条：把首字节条件去掉后，硬故障回退
+/// 也能让最终结果看起来一样，守卫就成了假绿。
+pub(super) fn is_silent(
+    first_byte: Option<Instant>,
+    opened_at: Instant,
+    now: Instant,
+    grace: Duration,
+) -> bool {
+    first_byte.is_none() && now.saturating_duration_since(opened_at) >= grace
 }
 
 #[derive(Default)]
@@ -99,6 +120,33 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn silent_requires_both_no_first_byte_and_an_expired_grace() {
+        let opened = Instant::now();
+        let grace = Duration::from_secs(2);
+        // 首字节已到：多久都不算零字节。
+        assert!(!is_silent(
+            Some(opened),
+            opened,
+            opened + Duration::from_secs(30),
+            grace
+        ));
+        // 首字节没有，但还在宽限期内：正常握手，不算。
+        assert!(!is_silent(
+            None,
+            opened,
+            opened + Duration::from_millis(1999),
+            grace
+        ));
+        // 首字节没有，宽限期已过：这才是卡死。
+        assert!(is_silent(
+            None,
+            opened,
+            opened + Duration::from_secs(2),
+            grace
+        ));
+    }
+
     #[test]
     fn rolling_meter_detects_a_later_slowdown_without_counting_old_bytes() {
         let start = Instant::now();
