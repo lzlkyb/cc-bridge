@@ -39,13 +39,17 @@ on:
     paths:
       - '.github/workflows/mac-window-geometry.yml'
       - '.github/scripts/mac-window-geometry.sh'
+      - '.github/scripts/mac-window-fullscreen.sh'
       - '.github/scripts/mac-ax-*.sh'
       - 'desktop/src-tauri/src/window_guard.rs'
+      - 'desktop/src-tauri/src/mac_window.rs'
+      - 'desktop/src-tauri/src/mac_window/**'
       - 'desktop/src-tauri/src/main.rs'
       - 'desktop/src-tauri/tauri.conf.json'
       - 'desktop/src/components/layout/TitleBarControls.tsx'
       - 'desktop/src/hooks/useWindowSizePersistence.ts'
       - 'desktop/src/lib/windowArea.ts'
+      - 'desktop/src/lib/macWindow.ts'
       - 'desktop/src/lib/windowState.ts'
 
 # GitHub 的 mac runner 有自动登录的 Aqua 会话，AX 能穿进 WKWebView 点到自绘标题栏
@@ -179,6 +183,9 @@ jobs:
 
       - name: 窗口几何验证
         run: bash .github/scripts/mac-window-geometry.sh "$APP_PID"
+
+      - name: 全屏关闭、最小化与恢复
+        run: bash .github/scripts/mac-window-fullscreen.sh "$APP_PID" "$APP_BIN" "$RUNNER_TEMP/shots"
 
       - name: 截图与日志存档
         if: always()

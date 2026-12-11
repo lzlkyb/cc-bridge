@@ -24,6 +24,8 @@ pub mod ip_watch;
 pub mod journal;
 /// 主程序日志落盘（release 下没有控制台，日志必须自己写文件）。
 pub mod logging;
+#[cfg(any(target_os = "macos", test))]
+pub mod mac_window;
 pub mod mcp;
 /// 手机扫码连桥：手机专用入口、配对码、设备令牌、隧道引擎。
 pub mod mobile;
@@ -55,5 +57,5 @@ pub mod tray_shape;
 /// 托管隧道的本地转发中继：统计双向字节，供接入卡片展示实时流量。
 mod tunnel_traffic;
 pub mod utf8_stream;
-/// macOS 主窗口几何自愈（`decorations: false` 下最大化后可能越出工作区）。
+/// macOS 主窗口几何自愈（切换 Space 或工作区后可能越界）。
 pub mod window_guard;

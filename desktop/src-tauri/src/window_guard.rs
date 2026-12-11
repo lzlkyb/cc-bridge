@@ -290,6 +290,10 @@ fn guard_now(window: &tauri::Window, trigger: Trigger) {
     // 表现为「按了 Ctrl+Cmd+F 闪一下就退出来」。菜单项来自 tauri 的默认菜单
     // （`Menu::default` 的 View 子菜单里有 `PredefinedMenuItem::fullscreen`），
     // 我们没关 `enable_macos_default_menu`，所以这条路径在 mac 上是通的。
+    #[cfg(target_os = "macos")]
+    if !crate::mac_window::is_windowed() {
+        return;
+    }
     if window.is_fullscreen().unwrap_or(false) {
         return;
     }
@@ -316,22 +320,25 @@ fn guard_now(window: &tauri::Window, trigger: Trigger) {
         Err(poison) => *poison.into_inner() = Some(Instant::now()),
     };
 
-    let Some(monitor) = window.current_monitor().ok().flatten() else {
+    let work_area = |monitor: tauri::window::Monitor| {
+        let area = monitor.work_area();
+        (area.size.width != 0 && area.size.height != 0).then_some(Rect {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+        })
+    };
+    // Unplugging a display can leave AppKit without a current screen for this window.
+    let Some(area_rect) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .and_then(work_area)
+        .or_else(|| window.primary_monitor().ok().flatten().and_then(work_area))
+    else {
         return;
     };
-
-    let area = monitor.work_area();
-    let area_rect = Rect {
-        x: area.position.x,
-        y: area.position.y,
-        width: area.size.width,
-        height: area.size.height,
-    };
-    // 工作区读成 0 说明 Monitor 还没准备好（窗口刚建、正在换屏），此时任何夹取
-    // 都会把窗口压成一个点，必须直接放弃这次。
-    if area_rect.width == 0 || area_rect.height == 0 {
-        return;
-    }
 
     // `outer_size` 是 frame（含边框），而 tauri 的 `set_size` 在 macOS 上落到
     // `setContentSize:`（content）。无边框窗口两者通常相等，但只要差 1px，
@@ -355,21 +362,15 @@ fn guard_now(window: &tauri::Window, trigger: Trigger) {
         height: outer.height,
     };
 
-    // 兜住全屏的漏网时刻：进入全屏的动画期间 tao 的 `fullscreen` 状态还没置位
-    // （它在 `windowDidEnterFullScreen` 才更新），`is_fullscreen()` 仍是 false，
-    // 而 frame 已经在往整屏长。全屏 frame 覆盖整块屏幕（含菜单栏与 Dock），所以
-    // 「宽和高都够整屏」只可能是全屏态；用户报的那种溢出量远小于菜单栏 + Dock，
-    // 不会被这条放过。
-    let screen = monitor.size();
-    if rect.width >= screen.width && rect.height >= screen.height {
-        return;
-    }
-
     let Some(fixed) = clamp_rect(rect, area_rect, trigger.allow_snap()) else {
         return;
     };
 
     // 只有真的要写才占用冷却窗口：纯检查不该影响后续事件。
+    #[cfg(target_os = "macos")]
+    if !crate::mac_window::is_windowed() {
+        return;
+    }
     if is_cooling() {
         return;
     }
@@ -388,6 +389,26 @@ fn guard_now(window: &tauri::Window, trigger: Trigger) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normal_window_larger_than_the_new_display_in_both_dimensions_is_recovered() {
+        let old_frame = Rect {
+            x: 1350,
+            y: -100,
+            width: 1440,
+            height: 900,
+        };
+        let smaller_work_area = Rect {
+            x: 0,
+            y: 25,
+            width: 1280,
+            height: 723,
+        };
+        assert_eq!(
+            clamp_rect(old_frame, smaller_work_area, false),
+            Some(smaller_work_area)
+        );
+    }
 
     /// 典型 14 寸 MacBook：菜单栏 25pt、Dock 在下方。
     const AREA: Rect = Rect {

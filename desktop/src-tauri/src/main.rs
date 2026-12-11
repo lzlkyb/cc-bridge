@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-// PNG 解码只服务于 `build_tray_icon`，而 mac 走 `tray_shape` 的形状图标，
-// 那边不解码 PNG —— 不加 cfg 就是未使用导入，`clippy -D warnings` 在 mac CI 上会红。
 #[cfg(not(target_os = "macos"))]
 use png::Decoder;
 use tauri::tray::TrayIconBuilder;
@@ -127,14 +125,20 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
     // 先复位「不可见」标记：窗口可能已被销毁并重建，那一刻同样要复位，否则上一次
     // 收起留下的 true 会把下一次收起当成「没有翻转」吞掉，前端再也不会恢复。
     // 边沿触发，所以对「本来就可见」的情况是空操作，不会多发一次 IPC。
+    #[cfg(not(target_os = "macos"))]
     set_main_window_hidden(app, false);
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        mac_window::show(&w, set_main_window_hidden);
         // 最小化时 show() 只是 SW_SHOW，还原不了最小化，必须先 unminimize()。
         // 少了这一步，从任务栏 / 托盘点开会「没有反应」：窗口明明活着，却仍旧缩在
         // 任务栏里——而 is_visible() 在这种情况下依然返回 true，更难看出来。
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
         return;
     }
     // 从配置重建，保证尺寸 / 装饰 / 居中等与首次启动完全一致（不手写一份参数，
@@ -160,12 +164,7 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
     match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
         // 配置里 visible=false（防启动闪烁），所以重建后需显式 show。
         Ok(builder) => match builder.build() {
-            Ok(w) => {
-                // 圆角要在 show 前打上，否则能看到一帧直角
-                apply_window_decorations(&w);
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            Ok(w) => show_new_main_window(&w),
             Err(e) => log::error!("重建主窗口失败: {e}"),
         },
         Err(e) => log::error!("从配置构造窗口 builder 失败: {e}"),
@@ -178,6 +177,7 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
 /// 那个窗口。窗口若被重建（`show_or_create_main_window` 的兜底分支），重建路径
 /// 没补这一步 —— 于是窗口从圆角变成直角，同一个应用出现两种窗口外观。
 /// 现在启动与重建两条路径共用它。
+#[cfg(not(target_os = "macos"))]
 fn apply_window_decorations(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -203,13 +203,19 @@ fn apply_window_decorations(window: &tauri::WebviewWindow) {
     let _ = window;
 }
 
-/// 生成托盘图标：透明底 + 居中状态色圆点（运行时绿、停止灰）。
-/// 用代码绘制，避免额外打包二进制图标资源。两份图标缓存在 static 中，
-/// 仅泄露一次 4KB 数据，后续所有刷新都 clone 复用。
-///
-/// 仅非 mac：mac 菜单栏要求模板图标（只取 alpha、系统上色），这套彩色图标在那里
-/// 会被压成一团纯色剪影，连「绿点 = 在跑」的语义都会丢掉。mac 走 [`tray_icon`] 的
-/// 形状版本（实心/空心圆环），见 `tray_shape` 模块。
+fn show_new_main_window(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    mac_window::show(window, set_main_window_hidden);
+    #[cfg(not(target_os = "macos"))]
+    {
+        // 圆角要在 show 前打上，否则能看到一帧直角。
+        apply_window_decorations(window);
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// 非 macOS 的彩色小鲸托盘图标，右下角绿点表示运行，灰点表示停止。
 #[cfg(not(target_os = "macos"))]
 fn build_tray_icon(running: bool) -> tauri::image::Image<'static> {
     const S: u32 = 64;
@@ -309,24 +315,19 @@ fn fallback_dot(running: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::new(leaked, S, S)
 }
 
-/// 托盘图标。mac 走形状版，其余平台走彩色版。
-///
-/// mac 为什么不能用彩色版：菜单栏图标必须是模板图标（`setTemplate:`，系统只取 alpha、
-/// 自己按浅色/深色/高亮上色），彩色图会被压成纯色剪影，「绿点 = 在跑」的语义直接丢失。
-/// 所以那边另画一对用**形状**表达状态的图标：运行 = 实心圆 ●，停止 = 空心圆环 ○
-/// （见 `tray_shape`）。
+/// 缓存 macOS 彩色小鲸的两种状态，避免更新托盘时重复解码。
 #[cfg(target_os = "macos")]
 fn tray_icon(running: bool) -> tauri::image::Image<'static> {
-    /// 菜单栏图标是 22pt，@2x 取 44px。
-    const S: u32 = 44;
-    static ICONS: std::sync::OnceLock<(&'static [u8], &'static [u8])> = std::sync::OnceLock::new();
-    let icons = ICONS.get_or_init(|| {
+    static ICONS: std::sync::OnceLock<(image::RgbaImage, image::RgbaImage)> =
+        std::sync::OnceLock::new();
+    let (running_icon, stopped_icon) = ICONS.get_or_init(|| {
         (
-            Box::leak(tray_shape::mac_status_rgba(S, true).into_boxed_slice()),
-            Box::leak(tray_shape::mac_status_rgba(S, false).into_boxed_slice()),
+            tray_shape::mac_status_image(true),
+            tray_shape::mac_status_image(false),
         )
     });
-    tauri::image::Image::new(if running { icons.0 } else { icons.1 }, S, S)
+    let icon = if running { running_icon } else { stopped_icon };
+    tauri::image::Image::new(icon.as_raw(), icon.width(), icon.height())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -352,13 +353,8 @@ fn refresh_tray(
     if g.0 == running && g.1 == tip {
         return; // 无变化，跳过重设（防高频重绘闪烁）
     }
-    let _ = tray.set_icon(Some(tray_icon(running)));
-    // 必须在每次 set_icon 后重新声明模板属性：它是挂在 NSImage 上的（setTemplate:），
-    // set_icon 会换一个全新的 NSImage，于是建托盘时 icon_as_template 的设置被抹掉。
-    // 这个 bug 是 CI 在真实 macOS 上截图才发现的：代码写了模板化，实际菜单栏里仍是
-    // 彩色图标（启动时的首次状态刷新就把它抹了）。
-    #[cfg(target_os = "macos")]
-    let _ = tray.set_icon_as_template(true);
+    // 更新 macOS 托盘时会替换 NSImage，明确保留位图的品牌色。
+    let _ = tray.set_icon_with_as_template(Some(tray_icon(running)), false);
     let _ = tray.set_tooltip(Some(tip));
     *g = (running, tip.to_string());
 }
@@ -586,6 +582,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 目录在这里只能按平台规则自己推导（拿不到 AppHandle），`setup` 里会用真实的
     // `app_data_dir()` 复核一次（见 `logging::confirm_dir`）。
     let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut context = context;
+        mac_window::configure(&mut context);
+        context
+    };
     let log_hint = logging::default_app_data_dir(context.config().identifier.as_str());
     logging::init(&log_hint);
 
@@ -633,6 +635,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "macos")]
+            if let Err(error) = commands::repair_macos_autostart(&handle) {
+                log::warn!("检查 macOS 登录项失败：{error}");
+            }
             let data_dir = handle
                 .path()
                 .app_data_dir()
@@ -834,12 +840,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            // Show main window (config: visible=false, decorations=false)
+            // 设置窗口外观与原生事件后再显示（配置初始为 visible=false）。
             if let Some(window) = app.get_webview_window("main") {
-                // 与重建路径共用同一份装饰逻辑（见 `apply_window_decorations`）
-                apply_window_decorations(&window);
-                let _ = window.show();
-                let _ = window.set_focus();
+                show_new_main_window(&window);
             }
 
             // System tray
@@ -854,18 +857,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .tooltip(branding::APP_DISPLAY_NAME)
                 .menu(&menu)
                 .icon(tray_icon(tray_initial_running))
-                // macOS 菜单栏要求**模板图标**：系统只取 alpha 通道、自己上色，以适配
-                // 浅色/深色菜单栏与高亮选中态。我们的图标是代码绘制的**彩色状态圆点**
-                // （运行绿 / 停止灰），不声明为 template 在 mac 上会显得很突兀。
-                //
-                // 取舍：声明为 template 后颜色会被系统抹掉，于是「绿/灰表示运行状态」在 mac 上
-                // 失效——但菜单栏图标本来就不该用颜色传达状态（系统惯例），且 tooltip
-                // 与菜单仍会显示运行状态。彻底的做法是给 mac 另做一对“实心/空心圆环”
-                // 形状图标用形状而非颜色区分，待真机验证后再做（清单 N5 / N13）。
-                //
-                // 注意：只在这里设一次**不够**——`refresh_tray` 里的 `set_icon` 会换掉
-                // NSImage、连带抹掉模板属性，那边已补上 `set_icon_as_template(true)`。
-                .icon_as_template(cfg!(target_os = "macos"))
+                // macOS 直接显示彩色小鲸资源。
+                .icon_as_template(false)
                 // **必须显式设它**：Tauri 的 `show_menu_on_left_click` 默认为 `true`，
                 // 而我们又在 `on_tray_icon_event` 里自己接了左键——于是左键会**同时**
                 // 弹菜单（Tauri 默认行为）+ 切换窗口（我们的 handler）。
@@ -1226,6 +1219,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            mac_window::mac_main_window_action,
+            #[cfg(target_os = "macos")]
+            mac_window::mac_main_window_mode,
             commands::get_status,
             // 界面异常上报：release 没有 devtools，前端报错只能靠这条通道进日志。
             commands::report_ui_error,
@@ -1467,6 +1464,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                #[cfg(target_os = "macos")]
+                mac_window::detach();
                 // WebView 销毁不会保证送达前端 cleanup；释放额度等待，但保留 SSH 会话。
                 let state = window.app_handle().state::<Arc<state::AppState>>();
                 for session in state.ssh_sessions.iter() {
@@ -1479,12 +1478,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // 一律只隐藏：销毁的代价（重载前端 + 终端断流）远大于那 80MB。
                 // 托盘左键与这里是同一条路径，用户从哪个入口收起行为都一致。
                 api.prevent_close();
+                #[cfg(target_os = "macos")]
+                if window.label() == "main" {
+                    mac_window::hide();
+                    return;
+                }
                 let _ = window.hide();
                 set_main_window_hidden(window.app_handle(), true);
             }
-            // OS 级最小化 / 还原。**仅 Windows 有效**——mac 上最小化到 Dock 尺寸不变，
-            // tao 不会发 `Resized`（也没有 miniaturize / 遮挡事件），详见
-            // `sync_window_visibility` 头注释；mac 的暂停由那个 5s 状态复核兜底。
+            // Windows 通过 Resized 感知最小化。macOS 缩到 Dock 时尺寸不变，由
+            // AppKit 的 miniaturize / deminiaturize 通知同步可见性。
             // 为何还要保留这条事件路径：它在 Windows 上是 0 延迟的，兜底要等下一个 tick。
             // 1. Windows 上最小化只会触发 `Resized`，Tauri 没有独立的 Minimized 事件；
             // 2. WebView2 在宿主窗口最小化时**不发** visibilitychange（实测最小化前后
@@ -1495,11 +1498,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Resized 在拖动窗口边框时高频触发，所以不能在这里直接发事件 ——
                 // 边沿判断统一收在 set_main_window_hidden 里（原因见 MAIN_HIDDEN
                 // 的注释：几处各写一个 static 会互相抢状态）。
-                let minimized = window.is_minimized().unwrap_or(false);
-                set_main_window_hidden(window.app_handle(), minimized);
-                // macOS：无边框窗口没有系统级最大化状态，tao 把 frame 硬设成
-                // visibleFrame；Dock 显隐 / 台前调度改掉 visibleFrame 之后窗口
-                // 可能比工作区还大，自绘标题栏按钮被推出屏幕。这里复核并夹回。
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    set_main_window_hidden(window.app_handle(), minimized);
+                }
+                // Dock 显隐或台前调度改变 visibleFrame 后，复核窗口仍在工作区内。
                 // 详见 `window_guard` 头注释；防抖在 guard 内部。
                 //
                 // `Trigger::Resize` 只「收尺寸 / 救回整块跑丢」，**不**把「铺满但
@@ -1514,6 +1518,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     #[cfg(target_os = "macos")]
                     window_guard::guard(window, window_guard::Trigger::Resize);
                 }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                if window.label() == "main" =>
+            {
+                window_guard::guard(window, window_guard::Trigger::Resize);
             }
             // macOS：切回前台时系统可能已经改过 frame，而这一步不一定补发
             // Resized（台前调度/切 Space 时尤其），所以焦点回来也复核一次。
@@ -1537,14 +1547,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 不处理的后果：窗口收在托盘里（隐藏态）时，Dock 上图标还在但点下去
             // 什么都不发生——用户只能从菜单栏图标唤回，而他很可能以为应用已经死了。
             //
-            // `has_visible_windows` 为 true 时不管：系统自己会把窗口提到前面。
+            // 窗口还在屏幕上时由系统提到前面，同时取消未执行的关窗/最小化。
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } = event
             {
-                show_or_create_main_window(app_handle);
+                let minimized = app_handle
+                    .get_webview_window("main")
+                    .is_some_and(|window| window.is_minimized().unwrap_or(false));
+                if !has_visible_windows || minimized {
+                    show_or_create_main_window(app_handle);
+                } else {
+                    mac_window::cancel_pending();
+                }
                 return;
             }
             // 真退出时把外挂 MCP 子进程关干净。

@@ -16,7 +16,7 @@ import type { SettingsSection } from "./lib/settingsSections";
 import { SETTINGS_CATEGORIES } from "./lib/settingsCategories";
 import { settingsSectionForAnchor } from "./lib/settingsNavigation";
 import { transitionPage } from "./lib/pageTransition";
-import { isWindows } from "./lib/platform";
+import { isMacRuntime, isWindows } from "./lib/platform";
 import { Header } from "./components/layout/Header";
 import { SideNav, visibleNav } from "./components/layout/SideNav";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -70,6 +70,14 @@ function AppContent() {
   useAppHiddenFlag();
   // 窗口尺寸持久化：启动恢复上次尺寸 + resize 防抖落盘（纯前端方案）
   useWindowSizePersistence();
+  useEffect(() => {
+    if (!isMacRuntime(navigator.userAgent)) return;
+    const unlisten = listen("app:mac-window-transition-delayed", () => {
+      toast("全屏切换耗时较长，可再次点击重试。", "info");
+    });
+    void unlisten.catch(() => {});
+    return () => { void unlisten.then((stop) => stop()).catch(() => {}); };
+  }, []);
   const handleScrollActivity = useScrollActivity();
   usePageInertia();
   // 窗口不可见时停掉全部定时轮询（本层 5s / 日志 10s / 防火墙 30s / 后台命令 3s）。

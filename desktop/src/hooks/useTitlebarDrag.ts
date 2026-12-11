@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { shouldStartDrag } from "../lib/titlebarDrag";
+import { requestMacWindowAction } from "../lib/macWindow";
+import { isMacRuntime } from "../lib/platform";
 
 /**
  * 顶栏拖拽接管（H8）。用法：顶栏根元素设 `data-tauri-drag-region="false"`
@@ -81,7 +83,11 @@ export function useTitlebarDrag() {
 
     const win = tryWin();
     if (!win) return;
-    if (e.detail === 2) void win.toggleMaximize().catch(() => {});
-    else void win.startDragging().catch(() => {});
+    if (e.detail === 2) {
+      const mac = isMacRuntime(navigator.userAgent);
+      void (mac ? requestMacWindowAction("toggle-maximize") : win.toggleMaximize()).catch(() => {});
+    } else {
+      void win.startDragging().catch(() => {});
+    }
   }, []);
 }

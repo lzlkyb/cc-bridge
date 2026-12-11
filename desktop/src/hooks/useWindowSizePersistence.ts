@@ -13,17 +13,18 @@ import {
 } from "../lib/windowState";
 import { readCurrentMonitorArea } from "../lib/windowArea";
 import { isMacRuntime } from "../lib/platform";
+import { readMacWindowMode } from "../lib/macWindow";
 
 /** 拖拽缩放时 onResized 每像素都触发，防抖后再写 localStorage */
 const SAVE_DEBOUNCE_MS = 400;
 
 /**
- * 窗口尺寸持久化：启动恢复上次尺寸 + resize 防抖落盘（纯前端，零 Rust 改动）。
+ * 窗口尺寸持久化：启动恢复上次尺寸 + resize 防抖落盘。
  * 设计边界见 lib/windowState.ts 顶部注释。
  *
  * macOS 走另一套口径（见 `lib/windowState.ts` 的「按系统工作区夹取」一节）：
  * - 恢复时用 `Monitor.workArea`（= NSScreen.visibleFrame）夹取，并补 `setPosition`；
- * - 落盘时用「尺寸是否铺满工作区」判断，不再依赖 `isMaximized()`。
+ * - 落盘时只读已经退出全屏、未最大化的窗口尺寸。
  *
  * 🔴 为什么不能全平台共用一套：Windows 现有口径已经稳定，`workArea` 在
  * Windows 上虽然也排除了任务栏，但会改变已经验收过的启动尺寸；这次只修
@@ -54,7 +55,6 @@ export function useWindowSizePersistence(): void {
         // 1280x840，而 13 寸 MacBook 的默认逻辑分辨率是 1280x800——窗口一出生就
         // 比屏幕高，底部那条（含终端底部工具条）永远露在屏幕外。CI 的 1024x768
         // runner 上实测同样溢出（2026-12-03，窗口 1280x840 @ -128,-52）。
-        // 这里也不拿 `isMaximized()` 当开关：它对无边框窗口只是尺寸比对，不可信。
         if (mac) {
           await restoreOnMac(win, saved);
           return;
@@ -95,33 +95,29 @@ export function useWindowSizePersistence(): void {
     void win
       .onResized(async ({ payload }) => {
         try {
-          // mac 上 `isMaximized()` 对无边框窗口只是「尺寸是否恰好等于
-          // visibleFrame」的猜测（tao-0.37.2/.../window.rs:960-966），Dock 显隐
-          // 或台前调度改一下 visibleFrame 它就翻成 false。那一翻就会把整屏尺寸
-          // 当普通尺寸存下来，下次启动窗口比屏幕还大。所以 mac 只信工作区比对。
           if (!mac && (await win.isMaximized())) return;
-          const logical = payload.toLogical(window.devicePixelRatio || 1);
+          if (cancelled) return;
           clearTimeout(timer);
           timer = setTimeout(async () => {
+            if (cancelled) return;
             try {
-              if (mac) {
-                const monitor = await readCurrentMonitorArea();
-                if (monitor) {
-                  // 🔴 mac 分支必须用 monitor 自己的 scale 重新折算一次，
-                  // 不能复用上面用 devicePixelRatio 算出的 logical：
-                  // `readCurrentMonitorArea` 的 area 是按 monitor.scaleFactor
-                  // 折出来的，两者不同源的话（页面 zoom 会让 DPR 偏移）比较
-                  // 就是在拿两把不同的尺子量同一个距离。
-                  const exact = payload.toLogical(monitor.scale);
-                  if (isWorkAreaSize(exact, monitor.area)) return;
-                  saveSize(exact.width, exact.height);
-                  return;
-                }
+              if (!mac) {
+                const size = payload.toLogical(window.devicePixelRatio || 1);
+                saveSize(size.width, size.height);
+                return;
               }
-              saveSize(logical.width, logical.height);
+              if (await readMacWindowMode() !== "windowed") return;
+              // 退出全屏后的定时器可能来自最后一帧动画，落盘时读取窗口实况。
+              const [monitor, inner, outer, maximized] = await Promise.all([
+                readCurrentMonitorArea(), win.innerSize(), win.outerSize(), win.isMaximized(),
+              ]);
+              if (maximized || await readMacWindowMode() !== "windowed" || cancelled) return;
+              const scale = monitor?.scale ?? (window.devicePixelRatio || 1);
+              if (monitor && isWorkAreaSize(outer.toLogical(scale), monitor.area)) return;
+              const size = inner.toLogical(scale);
+              saveSize(size.width, size.height);
             } catch {
-              // 读工作区失败：退回保存，宁可多存一次也不丢用户尺寸
-              saveSize(logical.width, logical.height);
+              // 无法确认普通窗口尺寸时保留上次记录。
             }
           }, SAVE_DEBOUNCE_MS);
         } catch {
@@ -202,10 +198,10 @@ async function restoreOnMac(
   const sizeChanged = fit.size.width !== base.width || fit.size.height !== base.height;
   // 不写成「无条件 setSize」：尺寸本来就合规时再写一次同值，会在每次启动都
   // 触发一轮 Resized（进而惊动窗口守卫），白白多一次几何复核。
-  if (sizeChanged) {
+  if (sizeChanged && await readMacWindowMode() === "windowed") {
     await win.setSize(new LogicalSize(fit.size.width, fit.size.height));
   }
-  if (overflows) {
+  if (overflows && await readMacWindowMode() === "windowed") {
     await win.setPosition(new LogicalPosition(fit.position.x, fit.position.y));
   }
 }
