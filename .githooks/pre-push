@@ -188,6 +188,54 @@ else
   (cd desktop/src-tauri && cargo test --no-default-features)
   echo "  ✅ Rust 测试通过"
   echo ""
+
+  # ── 平台盲区提醒（不判定，只提示）──
+  # 2026-12-13 实测的真事：`show_or_create_main_window` 里一个无条件绑定
+  # `let (hijacked, data_dir) = ...` 在 Windows 上 clippy 干净得很，推上去
+  # 却被 CI 的 macOS clippy 判死（`hijacked` 只在 `cfg(windows)` 块里被读，
+  # 在 mac 上就是 unused variable），连带把后面的打包 job 全 skip 掉。
+  #
+  # 根因是结构性的：本钩子（以及开发机）只能验 Windows 那一侧，而
+  # `cfg(target_os)` 分支的另一半**只有 mac CI 能验**。这里不去假装能验，
+  # 只在改动碰到这类文件时明确说一句，让人知道「绿了也还不算绿」。
+  #
+  # 为什么不设成失败：Windows 上无法交叉编译 mac（缺 SDK，objc2 build script
+  # 会先挂），本地根本给不出结论；拿一个给不出结论的东西拦 push 只会被绕过。
+  #
+  # 🔴 范围必须按「本次要推的提交」算，不能用 `git diff HEAD`：pre-push 在提交
+  # 之后才跑，那时工作区已干净，`git diff HEAD` 永远为空 —— 第一版就是这么写的，
+  # 结果这段提示一次都没打印过（2026-12-13 自查发现，等于一行死代码）。这里复用
+  # 上面算 DOCS_ONLY 时用的 base/commit 口径。
+  OS_BLIND=""
+  if [ -n "${PUSH_REFS:-}" ]; then
+    while IFS=' ' read -r local_ref local_sha _remote_ref remote_sha; do
+      [ -z "$local_ref" ] && continue
+      case "$local_sha" in
+        *0000000000000000000000000000000000000000) continue ;;
+      esac
+      commit=$(git rev-parse -q --verify "${local_sha}^{commit}" 2>/dev/null) || continue
+      base=""
+      case "$remote_sha" in
+        *0000000000000000000000000000000000000000|"") ;;
+        *) base=$remote_sha ;;
+      esac
+      [ -z "$base" ] && base=$(git merge-base "$commit" refs/remotes/origin/main 2>/dev/null)
+      [ -z "$base" ] && continue
+      OS_BLIND="$OS_BLIND$(git diff --name-only "$base" "$commit" 2>/dev/null \
+        | grep -E '\.rs$' \
+        | while read -r f; do
+            [ -f "$f" ] && grep -qE 'cfg\((not\()?target_os' "$f" 2>/dev/null && echo "$f"
+          done)
+"
+    done < "$REFS_FILE"
+    OS_BLIND=$(printf '%s\n' "$OS_BLIND" | grep -v '^$' | sort -u)
+  fi
+  if [ -n "$OS_BLIND" ]; then
+    echo "  ⚠️  这些文件里有 cfg(target_os) 分支，本地只验了当前平台："
+    printf '%s\n' "$OS_BLIND" | sed 's/^/      /'
+    echo "     另一侧（尤其 clippy -D warnings 的 unused/dead_code）只有 CI 的 mac job 能验。"
+    echo ""
+  fi
 fi
 
 fi  # DOCS_ONLY

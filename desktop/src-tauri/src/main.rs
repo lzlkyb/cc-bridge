@@ -133,7 +133,15 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
     // 窗口也没被销毁，`get_webview_window` 照样返回 `Some`，于是走下面「只 show
     // 不重建」的分支并直接 return。WebView2 的 loader 每次建环境都重读变量，所以
     // 「把已存在的窗口显示出来」这一步同样在碰它。
+    //
+    // 🔴 绑定本身要按平台分开：`hijacked` 只喂给下面的 Windows 自救分支，
+    // 非 Windows 上它永远是 `false` 且没人读。写成无条件绑定就会在 macOS 的
+    // clippy `-D warnings` 下报 `unused variable`（2026-12-13 实测，Windows 侧
+    // 看不出来，这个 Build job 因此红了一次）。用 `_` 模式取掉，结构上就不可能出现。
+    #[cfg(target_os = "windows")]
     let (hijacked, data_dir) = prepare_webview_environment(app);
+    #[cfg(not(target_os = "windows"))]
+    let (_, data_dir) = prepare_webview_environment(app);
     if let Some(w) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         mac_window::show(&w, set_main_window_hidden);
@@ -545,6 +553,11 @@ where
 /// 调用方据此写一条日志：它把「白屏的病因」变成可观测的事实，而不是事后猜。
 #[cfg(target_os = "windows")]
 fn pin_webview_data_dir() -> bool {
+    // 被第三方软件（腾讯游戏管家 / GameViewer 等）写入的机器级变量名。
+    //
+    // 常量放在函数体内而不是模块级：它只被这一个 Windows-only 函数使用，
+    // 放外面在 macOS 上就是 `never used` 的 dead_code（2026-12-13 clippy 实测）。
+    const WEBVIEW2_DATA_VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
     // WebView2 的 loader 在创建环境时才读它，所以 `Builder::build()` 之前删掉即可。
     let hijacked = std::env::var_os(WEBVIEW2_DATA_VAR).is_some();
     std::env::remove_var(WEBVIEW2_DATA_VAR);
@@ -555,9 +568,6 @@ fn pin_webview_data_dir() -> bool {
 fn pin_webview_data_dir() -> bool {
     false
 }
-
-/// 被第三方软件（腾讯游戏管家 / GameViewer 等）写入的机器级变量名。
-const WEBVIEW2_DATA_VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
 /// 创建 webview 前的统一准备动作：清劫持变量 + 取出去要钉的数据目录。
 ///
@@ -616,8 +626,27 @@ mod webview_data_dir_tests {
     const SRC: &str = include_str!("main.rs");
     const VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
+    /// 这些用例读写的是**进程级**环境变量，而 `cargo test` 默认多线程并行。
+    ///
+    /// 不加这把锁就会互相踩：A 刚 `set_var`，B 的 `remove_var` 把它清掉，
+    /// 于是 A 看到 `false` 并断言失败。2026-12-13 的 pre-push 就是这么红的
+    /// （单独跑 `cargo test webview_data_dir_tests` 却是绿的，因为只有这几条
+    /// 用例在同一个进程里、且并行窗口更窄）。
+    ///
+    /// 用测试模块内的静态锁而不是引入 `serial_test`：只为几条用例加一个依赖
+    /// 不划算，锁在这里也更容易看懂「为什么必须串行」。
+    ///
+    /// 拿锁的写法统一用 `let _guard = lock();`，别写成 `let _ = ...` ——
+    /// 后者会立刻 drop，等于没锁（这是 Rust 里最容易写错的一处）。
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // 前一条用例若 panic 会毒化锁；这里不关心数据，直接取回内部值。
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn clears_machine_wide_override() {
+        let _guard = lock();
         // 模拟被 GameViewer 之类写坏的机器级变量。
         std::env::set_var(VAR, r"C:\ProgramData\GameViewer\EBWebView");
         let hijacked = super::pin_webview_data_dir();
@@ -637,6 +666,7 @@ mod webview_data_dir_tests {
     /// 淹掉，比不记更糟。
     #[test]
     fn absent_variable_is_not_reported_as_hijack() {
+        let _guard = lock();
         std::env::remove_var(VAR);
         assert!(!super::pin_webview_data_dir(), "变量不存在时不该报劫持");
     }
@@ -644,6 +674,7 @@ mod webview_data_dir_tests {
     /// `pin_webview_data_dir` 必须幂等：连续调用第二次不能报劫持。
     #[test]
     fn second_call_does_not_report_again() {
+        let _guard = lock();
         std::env::set_var(VAR, r"C:\SomeWhere\EBWebView");
         assert!(super::pin_webview_data_dir(), "第一次应当报劫持");
         assert!(
