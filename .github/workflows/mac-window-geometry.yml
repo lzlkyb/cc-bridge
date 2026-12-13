@@ -41,6 +41,9 @@ on:
       - '.github/scripts/mac-window-geometry.sh'
       - '.github/scripts/mac-window-fullscreen.sh'
       - '.github/scripts/mac-ax-*.sh'
+      # 判据模块本身。它只在本地 vitest 里跑，但改了它就等于改了「什么叫隐藏」，
+      # 必须让真机再验一次 —— 2026-12-11 那次红就是这个判据错了。
+      - 'desktop/scripts/window-state-verdict.mjs'
       - 'desktop/src-tauri/src/window_guard.rs'
       - 'desktop/src-tauri/src/mac_window.rs'
       - 'desktop/src-tauri/src/mac_window/**'
