@@ -231,11 +231,22 @@ else
       esac
       [ -z "$base" ] && base=$(git merge-base "$commit" refs/remotes/origin/main 2>/dev/null)
       [ -z "$base" ] && continue
+      # 🔴 末尾必须兜 `|| true`（2026-12-13 实测踩到，代价是三次 push 白跑 8 分钟）。
+      #
+      # 原因：`while read` 的循环体是 `[ -f ] && grep -q && echo`，当这一批 .rs 文件
+      # **一条都没命中**（比如只改了不含 cfg(target_os) 的文件），循环体一次都没执行
+      # `echo`，而 `while` 的退出码取「最后一次循环体的退出码」= 1。这个 1 顺着管道
+      # 冒泡成命令替换的退出码，在 `set -e` 下**直接终止整个钩子**。
+      #
+      # 症状极具误导性：`[7/8] ✅ Rust 测试通过` 之后什么都没有，`[8/8]` 不打印，
+      # git 只回一句 `failed to push some refs`，看起来像网络问题，实际是钩子自己
+      # 在半路退出了（远端 ref 一动不动）。第一版还以为跟管道 SIGPIPE 有关。
+      # 纯提示性的代码绝不能有权力拦下 push。
       OS_BLIND="$OS_BLIND$(git diff --name-only "$base" "$commit" 2>/dev/null \
         | grep -E '\.rs$' \
         | while read -r f; do
             [ -f "$f" ] && grep -qE 'cfg\((not\()?target_os' "$f" 2>/dev/null && echo "$f"
-          done)
+          done || true)
 "
     done < "$REFS_FILE"
     OS_BLIND=$(printf '%s\n' "$OS_BLIND" | grep -v '^$' | sort -u)
