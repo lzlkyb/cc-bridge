@@ -81,6 +81,18 @@ fn should_prevent_exit(code: Option<i32>, window_alive: bool) -> bool {
 /// 5s 复核那条路会每次都把自己判成「刚翻转」，重复给前端发同一方向的 IPC。
 static MAIN_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 「主窗口销毁后要按劫持自救重建一次」的待办标志。
+///
+/// 只由 `show_or_create_main_window` 在检测到 WebView2 劫持变量时置位，
+/// 由 `run` 事件回调里的 `Destroyed` 分支消费。
+///
+/// **为什么要这个标志，而不是 destroy 之后 sleep 再判窗口**：`destroy()` 是异步投递
+/// （见该调用点的长注释），在主线程上 sleep 会连自己要等的那条消息一起堵住。
+/// 用「事件到了再重建」代替「轮询等它消失」，既不用阻塞任何线程，也不依赖时序假设。
+#[cfg(target_os = "windows")]
+static REBUILD_AFTER_DESTROY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 统一改写「主窗口对用户不可见」：只在边沿翻转时通知前端暂停 / 恢复轮询与动画。
 ///
 /// 四个写入点都走这里，一个都不许多：任何一处自己 `emit`，都会和别处的边沿判断
@@ -161,25 +173,37 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         //
         // 注意这里**不做自动重试**：只在「确实检测到劫持」时动作，且最多一次。
         // 没检测到劫持就只 show，与改造前完全一致，不给正常用户引入任何新行为。
+        //
+        // 🔴 **不能在 destroy() 之后 sleep 再判窗口还在不在**（2026-12-13 修）：
+        // `Window::destroy()` 只是往事件循环投一条 `WindowMessage::Destroy`
+        //（`tauri-runtime-wry` 的 `dispatcher.destroy()`），Windows 上真正摘除窗口是在
+        // 主线程处理 `WM_DESTROY` 时（tao `event_loop.rs` 的 WM_DESTROY 分支）。
+        // 这个函数绝大多数调用点**就在主线程**（托盘事件、`RunEvent::Reopen`、
+        // `run_on_main_thread` 里），此时 sleep 只是把主线程自己堵住 —— 消息一条都
+        // 没机会处理，紧接着的 `get_webview_window` 必然仍返回 `Some`，于是代码
+        // 走进「保持原样返回」，自救分支等于空转，白屏依旧。非主线程那条路
+        // （Windows 单实例的 WM_COPYDATA 回调）反而是正常的，所以这个 bug 只在
+        // 用户真正点托盘时暴露。
+        //
+        // 正确做法是**挂一个待重建标志**，等 `Destroyed` 事件真的到了再重建：
+        // 那时 manager 已经摘掉窗口，同 label 可以安全重建，且没有任何线程被阻塞。
         #[cfg(target_os = "windows")]
         if hijacked {
             log::warn!(
                 "[WebView2] 劫持变量仍在被写入，销毁现有窗口后重建，让新环境用自己的 profile"
             );
+            // 先置标志再 destroy：`Destroyed` 可能在 destroy 返回前就投递到回调，
+            // 顺序反过来会漏掉这一次。
+            REBUILD_AFTER_DESTROY.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Err(e) = w.destroy() {
+                // 销毁没投出去，标志必须撤掉，否则下一次「真正」的销毁会被误当成劫持自救。
+                REBUILD_AFTER_DESTROY.store(false, std::sync::atomic::Ordering::SeqCst);
                 log::error!("[WebView2] 销毁待重建的窗口失败：{e}");
-            } else {
-                // destroy 走的是窗口消息队列，不是同步摘除；不等它摘干净直接建同 label
-                // 的窗口会撞上 label 冲突。给一小段让位时间，失败也只是走重建分支。
-                std::thread::sleep(std::time::Duration::from_millis(150));
             }
         }
-        // 销毁成功就落下去重建；销毁失败（窗口还在）就保持原样返回，避免 label 冲突。
-        #[cfg(target_os = "windows")]
-        if !hijacked || app.get_webview_window("main").is_some() {
-            return;
-        }
-        #[cfg(not(target_os = "windows"))]
+        // 本次到此为止。非 Windows 平台本来就只有「显示已有窗口」这一条语义
+        // （没有劫持这个概念）；Windows 上即使真的投递了销毁，重建也由 `Destroyed`
+        // 事件接手 —— 绝不能在这里往下走，否则会和尚未摘除的窗口撞 label 冲突。
         return;
     }
     // 从配置重建，保证尺寸 / 装饰 / 居中等与首次启动完全一致（不手写一份参数，
@@ -195,8 +219,10 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         log::error!("tauri.conf.json 里找不到 label=main 的窗口配置，无法重建窗口");
         return;
     };
-    // 重建前**再清一次**：`destroy()` 之后到这里还有一小段路，期间别的线程（或多个
-    // 托盘点击）可能又把变量带回来。`remove_var` 幂等，多清一次是空操作。
+    // 重建前**再清一次**：这条路径既可能是 `Destroyed` 回来后的自救重建，也可能是
+    // 窗口早就没了（比如用户点托盘时窗口已被别处销毁）。两种情况下都可能有第三方
+    // 软件在别的线程把变量写了回来，而 WebView2 的 loader 每建一个环境都重读它。
+    // `remove_var` 幂等，变量本来就不存在时是空操作。
     pin_webview_data_dir();
 
     match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
@@ -626,6 +652,34 @@ mod webview_data_dir_tests {
     const SRC: &str = include_str!("main.rs");
     const VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
+    /// 本文件里**测试模块之外**的那部分（生产代码）。
+    ///
+    /// 🔴 为什么要切掉测试模块：`include_str!` 会把包含本文件在内的整份源码读进来，
+    /// 于是一条断言里写的字符串字面量（比如 `contains("tauri::RunEvent::WindowEvent {")`）
+    /// 本身就会出现在 `SRC` 里，而且往往**排在真实代码之前**。用 `split(..).nth(1)`
+    /// 取片段时会先命中这个字面量，切出一段只有断言、没有实现的文本 —— 守卫于是
+    /// 在语义上跑偏：要么莫名失败，要么更糟，把「什么都不含」当成「已经满足」放过去。
+    ///
+    /// 2026-12-13 实测踩到：`self_heal_never_blocks_waiting_for_destroy` 一开始就是这么
+    /// 红的。所有「按字符串找位置」的断言都应改用这份切片，别再直接扫 `SRC`。
+    ///
+    /// ⚠️ 测试模块夹在中间，**后面还有 `fn main()`**。所以这里要把「测试模块之前」
+    /// 和「`fn main()` 之后」两段拼起来，不能只取 `next()` —— 否则 `.run()` 回调
+    /// （`Destroyed` 的消费端就在里面）会被整段丢掉，守卫退化成永远找不到锚点。
+    fn prod_src() -> String {
+        let head = SRC
+            .split("#[cfg(all(test, target_os = \"windows\"))]\nmod webview_data_dir_tests {")
+            .next()
+            .expect("split 至少产出一段");
+        let tail = SRC
+            .split_once("\nfn main() -> Result<(), Box<dyn std::error::Error>> {")
+            .expect("main 不见了");
+        format!(
+            "{head}\nfn main() -> Result<(), Box<dyn std::error::Error>> {{\n{}",
+            tail.1
+        )
+    }
+
     /// 这些用例读写的是**进程级**环境变量，而 `cargo test` 默认多线程并行。
     ///
     /// 不加这把锁就会互相踩：A 刚 `set_var`，B 的 `remove_var` 把它清掉，
@@ -691,7 +745,8 @@ mod webview_data_dir_tests {
     ///    环境变量优先级高于代码传参，见微软 WebView2 文档。
     #[test]
     fn both_actions_are_paired_and_run_before_any_webview_is_created() {
-        let body = SRC
+        let src = prod_src();
+        let body = src
             .split("fn show_or_create_main_window(app: &tauri::AppHandle) {")
             .nth(1)
             .expect("show_or_create_main_window 不见了")
@@ -711,7 +766,7 @@ mod webview_data_dir_tests {
         );
 
         // 配对性：准备函数体内两件事都要有。
-        let prep = SRC
+        let prep = src
             .split("fn prepare_webview_environment(")
             .nth(1)
             .expect("prepare_webview_environment 不见了")
@@ -741,7 +796,7 @@ mod webview_data_dir_tests {
     #[test]
     fn never_appends_the_profile_subdirectory() {
         assert!(
-            !SRC.contains(".join(\"EBWebView\")"),
+            !prod_src().contains(".join(\"EBWebView\")"),
             "路径由 tauri 与 WebView2 决定，不要在 main.rs 里拼 profile 子目录名"
         );
     }
@@ -750,9 +805,78 @@ mod webview_data_dir_tests {
     fn never_writes_the_variable_back() {
         // 只判「有没有出现写的动作」，不判路径怎么拼：路径归 tauri，我们不参与。
         assert!(
-            !SRC.contains("env::set_var(\"WEBVIEW2_USER_DATA_FOLDER\""),
+            !prod_src().contains("env::set_var(\"WEBVIEW2_USER_DATA_FOLDER\""),
             "这里只允许删除该变量；自己写回去会顶掉 tauri 的 data_directory，\
              WebView2 再叠一层目录就把老用户的 profile 换成空的了"
+        );
+    }
+
+    /// 自救分支**只能**靠 `Destroyed` 事件重建，不许在 destroy 之后阻塞等待。
+    ///
+    /// 这不是风格问题，是 2026-12-13 的实测缺陷：`Window::destroy()` 只往事件循环
+    /// 投一条 `WindowMessage::Destroy`（`tauri-runtime-wry` 的 `dispatcher.destroy()`），
+    /// Windows 上真正摘除窗口发生在主线程处理 `WM_DESTROY` 时（tao `event_loop.rs`）。
+    /// 而这个函数绝大多数调用点就在主线程（托盘事件、`RunEvent::Reopen`、
+    /// `run_on_main_thread`），于是 `thread::sleep` 会把「自己要等的那条消息」
+    /// 一起堵住：醒来时窗口还在，`get_webview_window("main")` 仍返回 `Some`，
+    /// 代码走进「保持原样返回」—— 自救空转，白屏照旧。
+    ///
+    /// 所以这里用源码断言把两类写法钉死：函数体里不许 sleep，重建必须由
+    /// `REBUILD_AFTER_DESTROY` + `Destroyed` 这条链驱动。
+    #[test]
+    fn self_heal_never_blocks_waiting_for_destroy() {
+        let src = prod_src();
+        let body = src
+            .split("fn show_or_create_main_window(app: &tauri::AppHandle) {")
+            .nth(1)
+            .expect("show_or_create_main_window 不见了")
+            .split("fn apply_window_decorations")
+            .next()
+            .expect("函数边界标记不见了");
+
+        assert!(
+            !body.contains("thread::sleep"),
+            "自救分支不能 sleep 等窗口消失：destroy 是异步投递，在主线程 sleep 会把\
+             处理销毁消息的循环一起堵住，醒来时窗口还在，重建被跳过"
+        );
+        assert!(
+            body.contains("REBUILD_AFTER_DESTROY.store(true"),
+            "必须挂待重建标志，由 Destroyed 事件驱动重建"
+        );
+        assert!(
+            body.contains("w.destroy()"),
+            "检测到劫持时仍要真的销毁旧窗口，否则新 profile 起不来"
+        );
+        // 标志必须在 destroy **之前**置位：Destroyed 有可能在 destroy 返回前就被
+        // 回调消费，顺序反了会白丢一次自救。
+        let flag = body
+            .find("REBUILD_AFTER_DESTROY.store(true")
+            .expect("待重建标志不见了");
+        let destroy = body.find("w.destroy()").expect("destroy 不见了");
+        assert!(
+            flag < destroy,
+            "待重建标志必须先于 destroy 置位，否则可能漏掉紧随其后的 Destroyed"
+        );
+
+        // 消费端：Destroyed 事件里必须真的重建，且只消费一次。
+        let consumer = src
+            .split("tauri::RunEvent::WindowEvent {")
+            .nth(1)
+            .expect("RunEvent::WindowEvent 分支不见了")
+            .split("真退出时把外挂 MCP 子进程关干净")
+            .next()
+            .expect("消费端边界标记不见了");
+        assert!(
+            consumer.contains("tauri::WindowEvent::Destroyed"),
+            "必须在 Destroyed 上处理，而不是别的事件"
+        );
+        assert!(
+            consumer.contains("swap(false"),
+            "标志必须原子取反：否则重建后再次触发的 Destroyed 会把进程拖进循环"
+        );
+        assert!(
+            consumer.contains("show_or_create_main_window(app_handle)"),
+            "消费端要真的触发重建"
         );
     }
 }
@@ -1724,9 +1848,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(context)?
         .run(|app_handle, event| {
-            // 只有 macOS 分支用得上 app_handle，其它平台不能让它变成未使用参数
-            // （CI 的 clippy 带 -D warnings）。
-            #[cfg(not(target_os = "macos"))]
+            // macOS 的 Reopen 与 Windows 的「劫持自救重建」都要用 app_handle，
+            // 只有 Linux 一个分支用不上——别让它变成未使用参数（CI 的 clippy 带 -D warnings）。
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let _ = app_handle;
             // macOS：点 Dock 图标。
             //
@@ -1749,6 +1873,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mac_window::cancel_pending();
                 }
                 return;
+            }
+            // 白屏自救的第二步：主窗口刚被销毁，且是「检测到劫持」时主动销毁的。
+            //
+            // 放在 `Destroyed` 而不是 `destroy()` 之后：只有走到这里，manager 才真的
+            // 摘掉了窗口（`on_window_close`），同 label 重建才不会撞冲突。这一步跑在
+            // 事件循环里，不阻塞任何线程；`show_or_create_main_window` 会重新清变量、
+            // 并把 `data_directory` 钉到 `app_local_dir`。
+            //
+            // 只消费一次：标志先原子取反，避免重建过程中再次触发的 `Destroyed`
+            // （例如重建失败后窗口又被销毁）把我们拖进循环。
+            #[cfg(target_os = "windows")]
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+            {
+                if label == "main"
+                    && REBUILD_AFTER_DESTROY.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    log::info!("[WebView2] 旧窗口已销毁，按自救流程重建主窗口");
+                    show_or_create_main_window(app_handle);
+                    return;
+                }
             }
             // 真退出时把外挂 MCP 子进程关干净。
             //
