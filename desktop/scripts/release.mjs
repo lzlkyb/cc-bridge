@@ -119,6 +119,34 @@ function run(cmd, cwd = ROOT, inherit = true) {
   console.log(`\x1b[35m$ ${cmd}\x1b[0m  (cwd: ${path.relative(ROOT, cwd) || "."})`);
   return execSync(cmd, { cwd, stdio: inherit ? "inherit" : "pipe" });
 }
+
+/**
+ * Rust 测试的并发上限，与 CI runner 同量级。
+ *
+ * 🔴 为什么不能裸跑 `cargo test`（2026-12-13 发版实测被拦下）：
+ * 本机 16 核 ⇒ cargo 默认开 16 个测试线程；而 GitHub Actions 的 runner 是 4 vCPU，
+ * CI 天然只跑 4 个。这批测试里有若干**负载敏感**的用例（`child_proc` 的大输出要
+ * 20s 内收完、`update_race` 的换源判定靠毫秒级测速、还有几个固定 sleep 后读结果），
+ * 16 路并发下它们会随机超时或测错速率 —— 实测 13 轮里 4 轮各挂一条，且**每次挂的
+ * 用例都不同**（child_proc / update_race / mobile::tunnel / mcp::run_command）。
+ *
+ * 这不是新 bug，项目记忆里早就记着「负载敏感假红，单跑均过，--test-threads=8 全绿」。
+ * 所以解法是**把本地并发降到与 CI 同一水平**，而不是去逐个调大那些用例的超时：
+ * 那会把真实的产品超时值改成只为测试服务，属于拿实现迁就测法。
+ *
+ * 注意用 `RUST_TEST_THREADS` 环境变量而不是 `-- --test-threads=N`：后者要写在
+ * `--` 之后，而这条命令同时还要跑 clippy（不接受该参数），分开写更不容易错。
+ */
+const RUST_TEST_ENV = { ...process.env, RUST_TEST_THREADS: process.env.RUST_TEST_THREADS || "4" };
+
+function runRustTest(cwd) {
+  const cmd = "cargo test --no-default-features";
+  console.log(
+    `\x1b[35m$ ${cmd}\x1b[0m  (cwd: ${path.relative(ROOT, cwd) || "."}, RUST_TEST_THREADS=${RUST_TEST_ENV.RUST_TEST_THREADS})`,
+  );
+  return execSync(cmd, { cwd, stdio: "inherit", env: RUST_TEST_ENV });
+}
+
 function readCargoVersion() {
   const txt = fs.readFileSync(CARGO_PATH, "utf-8");
   const m = txt.match(/^version\s*=\s*"([^"]+)"/m);
@@ -318,7 +346,9 @@ async function main() {
   // 导致 test 二进制 0xc0000139（与 CI/pre-push 钩子保持一致）
   if (!SKIP_TESTS) {
     console.log("\x1b[35m[门禁] cargo test --no-default-features\x1b[0m");
-    run("cargo test --no-default-features", path.join(DESKTOP, "src-tauri"));
+    // 并发压到与 CI 同量级，见 RUST_TEST_ENV 的注释：裸跑会用满本机核数，
+    // 把负载敏感的用例随机压红（发版就此中止在半成品状态）。
+    runRustTest(path.join(DESKTOP, "src-tauri"));
     console.log("\x1b[35m[门禁] cargo clippy --no-default-features\x1b[0m");
     run("cargo clippy --no-default-features", path.join(DESKTOP, "src-tauri"));
   }

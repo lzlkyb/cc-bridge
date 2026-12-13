@@ -184,8 +184,18 @@ else
   echo ""
 
   # ── Rust 测试 ──
+  #
+  # 🔴 并发必须压到与 CI 同量级（2026-12-13 实测）。裸跑 `cargo test` 会用满本机
+  # 核数（这台 16），而 GitHub Actions runner 是 4 vCPU。测试里有若干负载敏感用例
+  # （child_proc 大输出要 20s 内收完、update_race 靠毫秒测速决断换源、几个固定
+  # sleep 后读结果的），16 路并发下会随机红，且**每次红的用例都不同**——实测 13 轮
+  # 挂 4 轮（child_proc / update_race / mobile::tunnel / mcp::run_command 各一次）。
+  # 项目记忆里早有这条：「负载敏感假红，单跑均过，--test-threads=8 全绿」。
+  #
+  # 解法是降并发，**不是**去调大那些用例的超时：那等于把产品超时改成只为测试服务。
+  # 已被 RUST_TEST_THREADS 覆盖时尊重调用方的值（想全速跑就自己设大）。
   echo "[7/8] Rust cargo test ..."
-  (cd desktop/src-tauri && cargo test --no-default-features)
+  (cd desktop/src-tauri && RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --no-default-features)
   echo "  ✅ Rust 测试通过"
   echo ""
 
