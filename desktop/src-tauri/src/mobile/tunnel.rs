@@ -56,7 +56,18 @@ pub struct TunnelStatus {
 
 /// 监督任务写、请求线程与桌面快照读的那一格。`None` = 没有在监督（手机连接没开）。
 #[derive(Debug, Default)]
-pub struct TunnelCell(StdMutex<Option<TunnelStatus>>);
+pub struct TunnelCell {
+    slot: StdMutex<Option<TunnelStatus>>,
+    /// 测试专用：按时间顺序记下每一份**变过的**状态。
+    ///
+    /// 为什么需要它：监督任务的重试中间态窗口很短（单测把退避压到 10ms / 20ms 一档），
+    /// 而测法原本是每 2ms 采样 `get()` 看有没有经过某个状态。全量并行跑、机器一忙，
+    /// 采样线程被抢占就会**整个窗口都错过**，然后永远等不到 —— 表现为「10 秒后超时，
+    /// 而现在明明是 Ready」。这是测法对调度器做了时序假设，不是被测逻辑有问题。
+    /// 记历史之后，断言只关心「发生过没有」，与采样时机无关。
+    #[cfg(test)]
+    history: StdMutex<Vec<TunnelStatus>>,
+}
 
 impl TunnelCell {
     pub fn get(&self) -> Option<TunnelStatus> {
@@ -69,8 +80,24 @@ impl TunnelCell {
         if *slot == status {
             return false;
         }
+        #[cfg(test)]
+        if let Some(snapshot) = &status {
+            self.history
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(snapshot.clone());
+        }
         *slot = status;
         true
+    }
+
+    /// 测试专用：到目前为止**出现过**的所有状态（按时间顺序，只含变化）。
+    #[cfg(test)]
+    fn history(&self) -> Vec<TunnelStatus> {
+        self.history
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     /// 立刻撤下状态。停止路径上不等监督任务自己收尾：撤了之后不能再有人拿着旧地址去连。
@@ -80,7 +107,7 @@ impl TunnelCell {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<TunnelStatus>> {
         // 锁里只有一次 Option 比较，毒化也只能是别处 panic 的余波；数据本身仍然完整。
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.slot.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -637,6 +664,57 @@ mod tests {
 
     // ── 任务循环（假引擎 + 毫秒级节奏）────────────────────────────
 
+    /// 状态翻得比采样快时，只有历史能救回来 —— 这是本文件 2026-12-13 那次偶发红的根因。
+    ///
+    /// 刻意做成**确定性**用例：直接连发三份状态，中间不给任何 await 让出执行权，
+    /// 使「当前值」在最后一刻已经是终态。随后断言历史里前两份仍在。
+    ///
+    /// 🔴 这条用例的价值就在于它能红：若把 `TunnelCell::set` 里写历史那段删掉，
+    /// `history()` 只会剩最后一份，`position(..)` 找 `Retry` 找不到，本用例立即失败。
+    /// 不要因为它「只测了测试基础设施」而删掉 —— 它锁住的正是那个我踩过一次的坑。
+    #[test]
+    fn history_keeps_states_that_flip_faster_than_any_sampler() {
+        let cell = TunnelCell::default();
+        let retry = |attempt: u32| TunnelStatus {
+            state: TunnelState::Retry,
+            host: None,
+            ready_at_ms: None,
+            retry_at_ms: Some(1),
+            attempt,
+            last_error: Some("限流".into()),
+        };
+
+        // 三份状态一口气写完，中间不让出线程：任何「只看当前值」的观测者都只能看到最后一份。
+        assert!(cell.set(Some(retry(1))));
+        assert!(cell.set(Some(retry(2))));
+        assert!(cell.set(Some(connecting(0, None))));
+
+        assert_eq!(
+            cell.get().map(|s| s.state),
+            Some(TunnelState::Connecting),
+            "当前值应当已经是终态 —— 这就是「采样会漏」的现场"
+        );
+        let history = cell.history();
+        assert_eq!(history.len(), 3, "三份变化都应被记下，实际：{history:?}");
+        assert!(
+            history
+                .iter()
+                .any(|s| s.state == TunnelState::Retry && s.attempt == 1),
+            "被翻过去的 attempt=1 必须在历史里，否则采样漏掉就再也等不到：{history:?}"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|s| s.state == TunnelState::Retry && s.attempt == 2),
+            "attempt=2 同样要留下：{history:?}"
+        );
+
+        // 同一份状态重复写入不该重复入账（`set` 返回 false 时就该什么都不做）。
+        let before = cell.history().len();
+        assert!(!cell.set(Some(connecting(0, None))), "没变就该返回 false");
+        assert_eq!(cell.history().len(), before, "没变就不该往历史里塞");
+    }
+
     fn cadence() -> Cadence {
         Cadence {
             backoff: small(),
@@ -644,18 +722,46 @@ mod tests {
         }
     }
 
-    async fn wait_for(cell: &TunnelCell, met: impl Fn(&TunnelStatus) -> bool) -> TunnelStatus {
+    /// 等某个状态**出现过**（不要求此刻仍然是它）。
+    ///
+    /// 先扫历史再轮询当前值：中间态只存在一档退避那么久（单测里 10~30ms），
+    /// 而全量并行跑时这个线程随时可能被抢占一整个窗口。只采样当前值会漏，
+    /// 漏了之后就再也等不到 —— 实测表现为「超时，而现在明明已经 Ready」。
+    /// 改成查历史后，断言与调度时机无关，只依赖「监督任务确实发布过这份状态」。
+    ///
+    /// 🔴 必须带游标：历史是累积的，同一个形状的状态会出现多次（三次 `Retry` 的
+    /// `host` 都是 `None`）。不带游标就会在第二次等待时立刻命中**上一阶段**的记录，
+    /// 断言随即张冠李戴（实测会把 attempt=1 当成 attempt=3 判过去）。
+    struct Cursor(usize);
+
+    impl Cursor {
+        fn new() -> Self {
+            Self(0)
+        }
+    }
+
+    async fn wait_for(
+        cell: &TunnelCell,
+        cursor: &mut Cursor,
+        met: impl Fn(&TunnelStatus) -> bool,
+    ) -> TunnelStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(status) = cell.get() {
-                if met(&status) {
-                    return status;
-                }
+            let history = cell.history();
+            if let Some(offset) = history.iter().skip(cursor.0).position(&met) {
+                cursor.0 += offset + 1;
+                return history[cursor.0 - 1].clone();
             }
             assert!(
                 Instant::now() < deadline,
-                "等不到预期的隧道状态，现在是 {:?}",
-                cell.get()
+                "等不到预期的隧道状态，现在 {}；已消费 {} / 共 {} 份历史，最后一份是 {:?}",
+                match cell.get() {
+                    Some(s) => format!("{s:?}"),
+                    None => "None".to_string(),
+                },
+                cursor.0,
+                history.len(),
+                history.last()
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -680,13 +786,20 @@ mod tests {
             cadence(),
         ));
 
-        let first = wait_for(&cell, |s| s.state == TunnelState::Retry && s.attempt == 1).await;
+        let mut cursor = Cursor::new();
+        let first = wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Retry && s.attempt == 1
+        })
+        .await;
         assert_eq!(first.last_error.as_deref(), Some("被限流"));
         assert!(first.retry_at_ms.is_some() && first.host.is_none());
-        let second = wait_for(&cell, |s| s.state == TunnelState::Retry && s.attempt == 2).await;
+        let second = wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Retry && s.attempt == 2
+        })
+        .await;
         assert_eq!(second.last_error.as_deref(), Some("还是被限流"));
 
-        let ready = wait_for(&cell, |s| s.state == TunnelState::Ready).await;
+        let ready = wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Ready).await;
         assert_eq!(ready.host.as_deref(), Some("abc-123.trycloudflare.com"));
         assert!(ready.ready_at_ms.is_some(), "设备列表靠它判断谁要重扫");
         assert_eq!(ready.last_error, None, "连上之后不再挂着旧错误");
@@ -694,7 +807,10 @@ mod tests {
 
         // 库的重连预算用完：隧道死了。它没站稳，所以接着上一档数。
         tunnel.alive.store(false, Ordering::SeqCst);
-        let lost = wait_for(&cell, |s| s.state == TunnelState::Retry && s.host.is_none()).await;
+        let lost = wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Retry && s.host.is_none()
+        })
+        .await;
         assert_eq!(lost.attempt, 3);
         assert_eq!(engine.starts(), 3, "死掉之后还没到下一轮重试的时刻");
 
@@ -719,7 +835,8 @@ mod tests {
             rx,
             cadence(),
         ));
-        wait_for(&cell, |s| s.state == TunnelState::Connecting).await;
+        let mut cursor = Cursor::new();
+        wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Connecting).await;
 
         stop.send(true).expect("signal");
         tokio::time::timeout(Duration::from_secs(5), task)
