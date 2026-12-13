@@ -127,6 +127,13 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
     // 边沿触发，所以对「本来就可见」的情况是空操作，不会多发一次 IPC。
     #[cfg(not(target_os = "macos"))]
     set_main_window_hidden(app, false);
+    // 🔴 两个分支都要先做准备，**不能**只放在重建分支。
+    //
+    // 历史上清理逻辑只写在重建分支里，而那条路在白屏现场根本执行不到：进程活着、
+    // 窗口也没被销毁，`get_webview_window` 照样返回 `Some`，于是走下面「只 show
+    // 不重建」的分支并直接 return。WebView2 的 loader 每次建环境都重读变量，所以
+    // 「把已存在的窗口显示出来」这一步同样在碰它。
+    let (hijacked, data_dir) = prepare_webview_environment(app);
     if let Some(w) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         mac_window::show(&w, set_main_window_hidden);
@@ -139,6 +146,32 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
             let _ = w.show();
             let _ = w.set_focus();
         }
+        // 本次进来时确实清掉了一个仍在的劫持变量，说明有第三方软件**刚刚**还在写它。
+        // 这个 webview 是在污染环境下建的，界面已经回不来（环境建失败时它就是一堵白墙，
+        // `reload()` 也救不了——没有可重载的页面）。此时销毁重建才是真自救：重建会
+        // 重新清变量、并显式钉住自己的 profile。
+        //
+        // 注意这里**不做自动重试**：只在「确实检测到劫持」时动作，且最多一次。
+        // 没检测到劫持就只 show，与改造前完全一致，不给正常用户引入任何新行为。
+        #[cfg(target_os = "windows")]
+        if hijacked {
+            log::warn!(
+                "[WebView2] 劫持变量仍在被写入，销毁现有窗口后重建，让新环境用自己的 profile"
+            );
+            if let Err(e) = w.destroy() {
+                log::error!("[WebView2] 销毁待重建的窗口失败：{e}");
+            } else {
+                // destroy 走的是窗口消息队列，不是同步摘除；不等它摘干净直接建同 label
+                // 的窗口会撞上 label 冲突。给一小段让位时间，失败也只是走重建分支。
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        // 销毁成功就落下去重建；销毁失败（窗口还在）就保持原样返回，避免 label 冲突。
+        #[cfg(target_os = "windows")]
+        if !hijacked || app.get_webview_window("main").is_some() {
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
         return;
     }
     // 从配置重建，保证尺寸 / 装饰 / 居中等与首次启动完全一致（不手写一份参数，
@@ -154,16 +187,13 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         log::error!("tauri.conf.json 里找不到 label=main 的窗口配置，无法重建窗口");
         return;
     };
-    // 重建前必须**再清一次**机器级变量。WebView2 的 loader 每创建一个环境都会重新
-    // 读它，而 `main()` 里那次清理只作用于首次启动；这里新建的 webview 是另一个
-    // 环境。白屏后用户点托盘走的正是这条分支 —— 不补这一步，就是在最需要自救的
-    // 时候再踩一次同一个坑，表现成「点托盘还是白屏，只能退出重开」。
-    // `remove_var` 幂等，变量本来就不存在时是空操作。
+    // 重建前**再清一次**：`destroy()` 之后到这里还有一小段路，期间别的线程（或多个
+    // 托盘点击）可能又把变量带回来。`remove_var` 幂等，多清一次是空操作。
     pin_webview_data_dir();
 
     match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
         // 配置里 visible=false（防启动闪烁），所以重建后需显式 show。
-        Ok(builder) => match builder.build() {
+        Ok(builder) => match with_webview_data_dir(builder, &data_dir).build() {
             Ok(w) => show_new_main_window(&w),
             Err(e) => log::error!("重建主窗口失败: {e}"),
         },
@@ -510,14 +540,75 @@ where
 ///
 /// 所以这里只**删**不**写**：路径规则永远归 tauri，将来它改规则我们自动跟随；
 /// 没被劫持的机器上变量本来就不存在，删除是空操作（零行为变化）。
+///
+/// 返回 `true` 表示这次调用**确实清掉了一个存在的变量**，也就是机器正被劫持。
+/// 调用方据此写一条日志：它把「白屏的病因」变成可观测的事实，而不是事后猜。
 #[cfg(target_os = "windows")]
-fn pin_webview_data_dir() {
+fn pin_webview_data_dir() -> bool {
     // WebView2 的 loader 在创建环境时才读它，所以 `Builder::build()` 之前删掉即可。
-    std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
+    let hijacked = std::env::var_os(WEBVIEW2_DATA_VAR).is_some();
+    std::env::remove_var(WEBVIEW2_DATA_VAR);
+    hijacked
 }
 
 #[cfg(not(target_os = "windows"))]
-fn pin_webview_data_dir() {}
+fn pin_webview_data_dir() -> bool {
+    false
+}
+
+/// 被第三方软件（腾讯游戏管家 / GameViewer 等）写入的机器级变量名。
+const WEBVIEW2_DATA_VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
+
+/// 创建 webview 前的统一准备动作：清劫持变量 + 取出去要钉的数据目录。
+///
+/// **为什么两件事必须一起做**（这是本次调研得出的关键约束）：
+///
+/// 1. 光清变量、不传 `data_directory`：路径规则完全交给 tauri。tauri 在 Windows 上
+///    一定会传 `%LOCALAPPDATA%\<identifier>`（见 tauri `manager/webview.rs` 的
+///    「in `windows`, we need to force a data_directory」），所以行为正确，但**依赖
+///    上游实现**——它哪天改规则我们就跟着漂。
+/// 2. 光传 `data_directory`、不清变量：**无效**。wry 建环境时把 `data_directory` 作为
+///    `userDataFolder` 传下去，而环境变量的优先级高于它（微软 WebView2 文档：环境变量
+///    → 注册表策略 → 代码传参）。变量还在，传什么都不作数。
+///
+/// 所以两个动作是配对的，缺一个就白费。这里把它们锁在同一个函数里，让调用方没有
+/// 「只做一半」的机会。
+///
+/// 🔴 目录口径以 tauri 为准：传的是 `app_local_data_dir()`，**不带 `EBWebView` 这层**。
+/// wry 自己会在它下面建 profile 根目录。v3.5.1 手动拼过 `…\EBWebView`，结果 WebView2
+/// 又在下面叠了一层，老用户升级后 profile 变空、重新弹首次引导 —— 这里不要重犯。
+#[cfg(target_os = "windows")]
+fn prepare_webview_environment(app: &tauri::AppHandle) -> (bool, Option<std::path::PathBuf>) {
+    let hijacked = pin_webview_data_dir();
+    if hijacked {
+        let line = "检测到 WEBVIEW2_USER_DATA_FOLDER 被第三方软件写入，已在本进程内清除";
+        log::warn!("[WebView2] {line}");
+        crate::logging::note_ui("HIJACK", line);
+    }
+    // 拿不到应用目录时返回 None，让 tauri 自己决定（与改造前行为一致，不阻断启动）。
+    let dir = app.path().app_local_data_dir().ok();
+    (hijacked, dir)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn prepare_webview_environment(_app: &tauri::AppHandle) -> (bool, Option<std::path::PathBuf>) {
+    (false, None)
+}
+
+/// 把显式数据目录装到 builder 上。
+///
+/// 只在拿到目录时调用 `data_directory`：`None` 时原样返回，交给 tauri 的默认规则。
+/// 生命周期参数要显式写出——`WebviewWindowBuilder<'a, R, M>` 的 `'a` 来自
+/// `from_config(manager: &'a M, ..)`，省略后编译器无法推断返回值该借谁。
+fn with_webview_data_dir<'a>(
+    builder: tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle>,
+    dir: &Option<std::path::PathBuf>,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    match dir {
+        Some(dir) => builder.data_directory(dir.clone()),
+        None => builder,
+    }
+}
 
 #[cfg(all(test, target_os = "windows"))]
 mod webview_data_dir_tests {
@@ -529,20 +620,46 @@ mod webview_data_dir_tests {
     fn clears_machine_wide_override() {
         // 模拟被 GameViewer 之类写坏的机器级变量。
         std::env::set_var(VAR, r"C:\ProgramData\GameViewer\EBWebView");
-        super::pin_webview_data_dir();
+        let hijacked = super::pin_webview_data_dir();
         assert!(
             std::env::var_os(VAR).is_none(),
             "劫持变量必须被清掉，否则 WebView2 仍会用别人的 profile"
         );
+        assert!(
+            hijacked,
+            "确实清掉了变量就必须如实返回 true，日志要靠它留痕"
+        );
     }
 
-    /// 重建窗口也是「新建一个 WebView2 环境」，所以清理必须在那之前再发生一次。
+    /// 变量本来就不存在时（没被劫持的正常机器）不能报成劫持。
     ///
-    /// 这条守的是白屏自救路径：`main()` 里的那次清理只覆盖首次启动，而用户看到
-    /// 白屏后点托盘走的正是 `show_or_create_main_window` 的兜底分支。漏掉这一步
-    /// 的后果是「点托盘没反应、只能退出重开」，本次线上反馈就是这个表现。
+    /// 这条守的是「别把日志搞成噪音」：正常机器每次启动都写一条 HIJACK，等于把真现场
+    /// 淹掉，比不记更糟。
     #[test]
-    fn rebuild_clears_the_variable_before_creating_a_webview() {
+    fn absent_variable_is_not_reported_as_hijack() {
+        std::env::remove_var(VAR);
+        assert!(!super::pin_webview_data_dir(), "变量不存在时不该报劫持");
+    }
+
+    /// `pin_webview_data_dir` 必须幂等：连续调用第二次不能报劫持。
+    #[test]
+    fn second_call_does_not_report_again() {
+        std::env::set_var(VAR, r"C:\SomeWhere\EBWebView");
+        assert!(super::pin_webview_data_dir(), "第一次应当报劫持");
+        assert!(
+            !super::pin_webview_data_dir(),
+            "已经把变量清掉了，第二次不该再报"
+        );
+    }
+
+    /// 清理与「钉目录」两个动作必须在**同一个入口**里，且该入口早于窗口创建。
+    ///
+    /// 这条同时守两个曾经的缺口：
+    /// 1. 清理只写在重建分支，而白屏现场走的是「窗口还在」的分支，永远执行不到；
+    /// 2. 只清变量不传 `data_directory`（或反过来），二者缺一都无效 ——
+    ///    环境变量优先级高于代码传参，见微软 WebView2 文档。
+    #[test]
+    fn both_actions_are_paired_and_run_before_any_webview_is_created() {
         let body = SRC
             .split("fn show_or_create_main_window(app: &tauri::AppHandle) {")
             .nth(1)
@@ -550,15 +667,51 @@ mod webview_data_dir_tests {
             .split("fn apply_window_decorations")
             .next()
             .expect("函数边界标记不见了");
-        let clear = body
-            .find("pin_webview_data_dir()")
-            .expect("重建分支必须先清劫持变量，否则新环境仍会用别人的 profile");
-        let create = body
-            .find("WebviewWindowBuilder::from_config")
-            .expect("重建分支不见了");
+
+        let prepare = body
+            .find("prepare_webview_environment(app)")
+            .expect("必须走统一入口 prepare_webview_environment");
+        let branch = body
+            .find("if let Some(w) = app.get_webview_window(\"main\")")
+            .expect("窗口存在分支不见了");
         assert!(
-            clear < create,
-            "清理必须发生在创建 webview 之前（loader 会在创建时读该变量）"
+            prepare < branch,
+            "准备动作必须在分叉之前，否则「窗口还在」那条路又跳过了清理"
+        );
+
+        // 配对性：准备函数体内两件事都要有。
+        let prep = SRC
+            .split("fn prepare_webview_environment(")
+            .nth(1)
+            .expect("prepare_webview_environment 不见了")
+            .split("#[cfg(not(target_os = \"windows\"))]")
+            .next()
+            .expect("函数边界标记不见了");
+        assert!(
+            prep.contains("pin_webview_data_dir()"),
+            "必须清掉劫持变量：环境变量优先级高于代码传的目录，不清就传了也白传"
+        );
+        assert!(
+            prep.contains("app_local_data_dir()"),
+            "必须取出显式目录：只清变量会让路径规则完全依赖上游实现"
+        );
+
+        // 重建路径要把目录真的装到 builder 上。
+        assert!(
+            body.contains("with_webview_data_dir(builder, &data_dir)"),
+            "重建时要把 data_directory 装上，否则第二道保险没生效"
+        );
+    }
+
+    /// 显式目录必须用 tauri 的口径（`app_local_data_dir()`），**不带** `EBWebView`。
+    ///
+    /// v3.5.1 手动拼了 `…\EBWebView`，WebView2 又在下面叠一层，落到
+    /// `…\EBWebView\EBWebView` —— 一个全新的空 profile，老用户升级后重新弹首次引导。
+    #[test]
+    fn never_appends_the_profile_subdirectory() {
+        assert!(
+            !SRC.contains(".join(\"EBWebView\")"),
+            "路径由 tauri 与 WebView2 决定，不要在 main.rs 里拼 profile 子目录名"
         );
     }
 
@@ -569,10 +722,6 @@ mod webview_data_dir_tests {
             !SRC.contains("env::set_var(\"WEBVIEW2_USER_DATA_FOLDER\""),
             "这里只允许删除该变量；自己写回去会顶掉 tauri 的 data_directory，\
              WebView2 再叠一层目录就把老用户的 profile 换成空的了"
-        );
-        assert!(
-            !SRC.contains(".join(\"EBWebView\")"),
-            "路径由 tauri 决定，不要在 main.rs 里拼 profile 子目录名"
         );
     }
 }
@@ -592,7 +741,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init(&log_hint);
 
     // 必须在 `Builder::build()`（它按 tauri.conf.json 创建主窗口）之前。
-    pin_webview_data_dir();
+    // 启动这一次也要留痕：被劫持的机器上，这条日志是判断「白屏是不是又被打回原形」
+    // 的第一手证据。没有它，用户反馈白屏时我们只能靠猜。
+    if pin_webview_data_dir() {
+        let line = "启动时检测到 WEBVIEW2_USER_DATA_FOLDER 被第三方软件写入，已在本进程内清除";
+        log::warn!("[WebView2] {line}");
+        crate::logging::note_ui("HIJACK", line);
+    }
 
     // 紧跟日志之后、任何业务代码之前：setup 里的数据库 / 配置初始化若 panic，
     // 那一行必须先有地方落盘。放在这里也保证钩子捕获的是本进程全部线程。

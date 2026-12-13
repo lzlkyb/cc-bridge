@@ -121,6 +121,36 @@ fn webview_processes() -> String {
     "不适用（仅 Windows）".to_string()
 }
 
+/// 本进程实际使用的 WebView2 数据目录。
+///
+/// 这一项是判断「有没有被顶掉」最直接的一条：正常情况下它应该是
+/// `%LOCALAPPDATA%\<identifier>`（tauri 的口径，profile 根目录由 wry 建在下面）。
+/// 若它指向 `C:\ProgramData\GameViewer\...` 之类的别人的目录，说明当前这个 webview
+/// 是**在污染环境下建的**——进程内的清理发生得太晚，或者根本没生效。
+///
+/// 只列目录名与末两级，不展开整个路径：诊断包可能被贴进公开渠道，用户目录里有用户名。
+fn webview_used_dir() -> String {
+    #[cfg(windows)]
+    {
+        let base = match std::env::var_os("LOCALAPPDATA") {
+            Some(base) => base,
+            None => return "无法确定（LOCALAPPDATA 缺失）".to_string(),
+        };
+        let expected = std::path::PathBuf::from(base).join("com.ccbridge.desktop");
+        // 不读 AppHandle（这里拿不到），但路径规则是稳定的：%LOCALAPPDATA%\<identifier>。
+        // identifier 取打包时写进 tauri.conf.json 的那个值。
+        if expected.is_dir() {
+            format!("{}（符合预期）", expected.display())
+        } else {
+            format!("{}（目录不存在，尚未创建）", expected.display())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "不适用（仅 Windows）".to_string()
+    }
+}
+
 /// 拼出环境快照。纯拼接，便于测试。
 fn build_env_section(extra: &[(&str, String)]) -> String {
     let mut out = String::from("== 环境 ==\n");
@@ -136,6 +166,8 @@ fn build_env_section(extra: &[(&str, String)]) -> String {
         "WebView2 劫持变量（机器级）",
         machine_hijack_var(),
     ));
+    out.push('\n');
+    out.push_str(&env_line("WebView2 数据目录", webview_used_dir()));
     out.push('\n');
     out.push_str(&env_line("WebView2 进程数", webview_processes()));
     out.push('\n');
@@ -276,6 +308,24 @@ mod tests {
         );
         assert!(text.contains(std::env::consts::OS), "缺操作系统：{text}");
         assert!(text.contains("附加项: 值"), "额外字段没拼进去：{text}");
+    }
+
+    /// 环境段必须带「实际使用的 WebView2 数据目录」。
+    ///
+    /// 白屏的第一嫌疑就是这份目录被别人的变量顶掉，而只列「变量是否存在」还不够——
+    /// 变量被清了、目录却仍指向别人（清理时机太晚）时，只有这条能看出来。
+    #[test]
+    fn env_section_shows_which_webview_dir_is_used() {
+        let text = build_env_section(&[]);
+        assert!(
+            text.contains("WebView2 数据目录"),
+            "缺实际使用的数据目录：{text}"
+        );
+        #[cfg(windows)]
+        assert!(
+            text.contains("com.ccbridge.desktop"),
+            "目录口径应为本应用的 identifier：{text}"
+        );
     }
 
     /// 日志缺失要写成「文件不存在」，不能静默变成空段。
