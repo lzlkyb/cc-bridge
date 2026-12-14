@@ -308,6 +308,201 @@ pub(crate) mod testutil {
         };
         Arc::new(AppState::new(conn, cfg, dir))
     }
+
+    /// 轮询 `get_command_output` 直到 `outputComplete`（进程已退出 **且** 两路管道都读到
+    /// EOF），返回那一刻的完整返回体。
+    ///
+    /// 🔴 为什么不能固定 `sleep(N)` 再读：那个 N 隐含「本机一定能在 N 毫秒内把管道读空」，
+    /// 而全量并行跑（本机 16 核、CI 4 vCPU、机器同时在跑别的构建）时读者线程可能整段被
+    /// 抢占，600ms 读到的 stdout 就是空串 —— 实测发版门禁上偶发红过。
+    ///
+    /// 🔴 为什么 `outputComplete` 不是「代理指标」而是**前提本身**：它由
+    /// `get_command_output` 内部按 `exit_code.is_some() && stdout_done && stderr_done`
+    /// 算出，成立即等于「读线程已把管道里所有字节推进缓冲」。所以它一旦为真，断言要看的
+    /// 内容必然已经在缓冲里；而它自己又顺带守住了 `exit ≠ close`（进程退了但管道还有残余）
+    /// 这个真实陷阱 —— 不需要测试另外知道这件事。
+    ///
+    /// ⚠️ 副作用：这个辅助会走 `get_command_output`，而它在拿到结束状态时会把
+    /// `result_read` 置真（影响 `cleanup_finished_commands` 的保留期）。测试里不跑清理，
+    /// 无影响；要测清理保留期就别用它。
+    ///
+    /// 注：async fn 上加 `#[track_caller]` 是空操作（clippy 会拦），所以超时 panic 会指向
+    /// 本函数而不是调用点 —— 断言消息里带了 handle 与最后观测值，定位够用。
+    pub(crate) async fn read_output_until_complete(
+        state: &Arc<AppState>,
+        handle: &str,
+        timeout: std::time::Duration,
+    ) -> serde_json::Value {
+        use crate::mcp::tools::get_command_output::{self, GetCommandOutputArgs};
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let raw = get_command_output::handle(
+                GetCommandOutputArgs {
+                    handle: handle.to_string(),
+                    stdout_offset: 0,
+                    stderr_offset: 0,
+                    include: None,
+                    exclude: None,
+                    tail_lines: None,
+                },
+                state,
+            )
+            .await
+            .expect("get_command_output 应能读到自己刚建的后台条目");
+            let text = raw["content"][0]["text"]
+                .as_str()
+                .expect("get_command_output 返回 content[0].text");
+            let info: serde_json::Value =
+                serde_json::from_str(text).expect("get_command_output 的正文应是 JSON");
+            if info["outputComplete"] == serde_json::json!(true) {
+                return info;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等不到 outputComplete（超时 {timeout:?}）。最后一次观测：\
+                 exitCode={} running={} stdoutTotalBytes={} stderrTotalBytes={} stdout={:?}",
+                info["exitCode"],
+                info["running"],
+                info["stdoutTotalBytes"],
+                info["stderrTotalBytes"],
+                info["stdout"].as_str().unwrap_or("")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod wait_output_helper_tests {
+    //! `testutil::read_output_until_complete` 的行为守卫。
+    //!
+    //! 它替代的是「固定 sleep 再读一次」，所以必须证明两件事，否则改回去也没人发现：
+    //! ① 它**会等**：第一次读到 outputComplete=false 时不返回，继续轮询；
+    //! ② 它**读的是最终缓冲**：等到之后 stdout 里是该命令的全部输出。
+    //!
+    //! 用一条输出慢、且总量分多次写入的命令（cmd 逐行 echo + 末尾回显标记）来测：
+    //! 若实现退化成「读一次就返回」，①会立刻红。
+
+    use super::run_command::{self, RunCommandArgs};
+    use super::testutil::make_state;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waits_until_output_is_complete_instead_of_reading_once() {
+        let (state, dir) = make_state(|c| {
+            c.shell_enabled = true;
+            c.whitelist_enabled = true;
+        });
+        // 先 sleep 一点再输出，制造「调用时缓冲还是空的」的时间窗。
+        // Windows 没有 sleep 命令，用 ping 的等待替代（与项目其它测试同做法）。
+        let cmd = if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL && echo LATE_PAYLOAD"
+        } else {
+            "sleep 0.3 && echo LATE_PAYLOAD"
+        };
+        let started = run_command::handle(
+            RunCommandArgs {
+                command: cmd.into(),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                session_id: None,
+                background: true,
+                timeout_ms: 60_000,
+                max_output_bytes: 1024 * 1024,
+                include: None,
+                exclude: None,
+                tail_lines: None,
+                format: Some("json".into()),
+                env: None,
+                description: None,
+            },
+            &state,
+        )
+        .await
+        .expect("后台启动应成功");
+        let handle = started["content"][0]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            .and_then(|v| v["handle"].as_str().map(str::to_string))
+            .expect("应返回 handle");
+
+        let info =
+            super::testutil::read_output_until_complete(&state, &handle, Duration::from_secs(30))
+                .await;
+
+        assert_eq!(
+            info["outputComplete"],
+            serde_json::json!(true),
+            "返回时必须已完整：{info}"
+        );
+        let stdout = info["stdout"].as_str().unwrap_or("");
+        assert!(
+            stdout.contains("LATE_PAYLOAD"),
+            "延迟产出的内容必须已经等在缓冲里（说明确实轮询到了结束，而不是读了一次）：{info}"
+        );
+        assert!(
+            info["exitCode"].is_i64(),
+            "完整输出意味着进程已退出，exitCode 不该是 null：{info}"
+        );
+    }
+
+    /// 等不到就必须**失败**，不能挂死。
+    ///
+    /// 变异验证发现的空白：把辅助里的 deadline 断言去掉后，上面那条测试照样绿
+    /// （正常路径永远碰不到超时分支），于是一个写成死循环的实现会静静挂住整次
+    /// `cargo test` 直到外层的几分钟超时 —— 报错位置还指向「测试超时」，不指向辅助。
+    /// 这条守住「有硬 deadline」这件事本身。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[should_panic(expected = "等不到 outputComplete")]
+    async fn panics_instead_of_hanging_when_condition_never_holds() {
+        let (state, dir) = make_state(|c| {
+            c.shell_enabled = true;
+            c.whitelist_enabled = true;
+        });
+        // 永远不结束的命令：outputComplete 永远为 false。
+        let cmd = if cfg!(windows) {
+            "ping -n 120 127.0.0.1 >NUL"
+        } else {
+            "sleep 120"
+        };
+        let started = run_command::handle(
+            RunCommandArgs {
+                command: cmd.into(),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                session_id: None,
+                background: true,
+                timeout_ms: 120_000,
+                max_output_bytes: 4096,
+                include: None,
+                exclude: None,
+                tail_lines: None,
+                format: Some("json".into()),
+                env: None,
+                description: None,
+            },
+            &state,
+        )
+        .await
+        .expect("后台启动应成功");
+        let handle = started["content"][0]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            .and_then(|v| v["handle"].as_str().map(str::to_string))
+            .expect("应返回 handle");
+
+        // 极短超时：立刻就该抛，证明 deadline 真的在起作用（而不是靠外层测试超时兜）。
+        let _ = super::testutil::read_output_until_complete(
+            &state,
+            &handle,
+            Duration::from_millis(150),
+        )
+        .await;
+
+        // 收尾：不留一个跑 120s 的子进程给后面的测试。
+        let _ =
+            super::stop_command::handle(super::stop_command::StopCommandArgs { handle }, &state)
+                .await;
+    }
 }
 
 #[cfg(test)]

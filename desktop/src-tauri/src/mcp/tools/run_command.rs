@@ -2054,7 +2054,6 @@ mod tests {
     /// 然后我们用这个 handle 调 get_command_output 验证它能取到状态。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn background_registers_with_handle() {
-        use crate::mcp::tools::get_command_output;
         let (state, dir) = make_state_with_config(|c| {
             c.shell_enabled = true;
             c.whitelist_enabled = true;
@@ -2103,30 +2102,15 @@ mod tests {
             "注册表应含 handle={handle}"
         );
 
-        // 给足时间让 cmd 把 stdout 写到管道并被读取线程捕获，再读。
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-
-        let out = get_command_output::handle(
-            get_command_output::GetCommandOutputArgs {
-                handle: handle.clone(),
-                stdout_offset: 0,
-                stderr_offset: 0,
-                include: None,
-                exclude: None,
-                tail_lines: None,
-            },
+        // 等到「进程退出 + 两路管道读到 EOF」再断言，不等固定时长。
+        // 原来的 `sleep(600ms)` 把「本机够快」写进了测试，满载时会读到空 stdout
+        // （2026-12-13 发版门禁上真红过一次）。见 read_output_until_complete 的注释。
+        let info = crate::mcp::tools::testutil::read_output_until_complete(
             &state,
+            &handle,
+            Duration::from_secs(10),
         )
-        .await
-        .expect("get_command_output should succeed");
-        let text = out
-            .get("content")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|x| x.get("text"))
-            .and_then(|x| x.as_str())
-            .unwrap();
-        let info: serde_json::Value = serde_json::from_str(text).unwrap();
+        .await;
         let stdout = info.get("stdout").and_then(|s| s.as_str()).unwrap_or("");
         assert!(
             stdout.contains("background_test_payload"),

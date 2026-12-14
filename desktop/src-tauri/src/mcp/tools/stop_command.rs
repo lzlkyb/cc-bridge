@@ -244,17 +244,28 @@ mod tests {
         let handle = info["handle"].as_str().unwrap().to_string();
 
         // 等标记行真的落到缓冲里（reader 线程与 stop 之间有竞争）。
-        let mut waited = 0;
+        //
+        // 🔴 原来这里是 `if has || waited > 100 { break; }` —— 等不到就静默往下跑，
+        // 后面 `r.output_complete || r.stdout_bytes > 0` 照样能过，于是「标记行压根没
+        // 进缓冲」这种真实退化会被读成通过（假绿）。现在等不到就让断言失败，并把
+        // 最后一次观测到的字节数带出去。
+        let mut waited = 0u32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             // 不持 DashMap Ref 跨 await：先 clone 出 Arc 再锁。
             let buf = {
                 let entry = state.running_commands.get(&handle).expect("条目应在");
                 entry.stdout.clone()
             };
-            let has = buf.lock().await.text().contains("BEFORE_KILL_MARKER");
-            if has || waited > 100 {
+            if buf.lock().await.text().contains("BEFORE_KILL_MARKER") {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "标记行没进缓冲（等了 {waited} 轮），stdout 现有 {} 字节 —— \
+                 这条测的是「kill 前输出已可读」，前提不成立就不能算通过",
+                buf.lock().await.total_bytes()
+            );
             tokio::time::sleep(Duration::from_millis(30)).await;
             waited += 1;
         }
