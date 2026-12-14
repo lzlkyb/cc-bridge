@@ -29,10 +29,8 @@ export function useSshFileView(entries: SshFileEntry[], path: string) {
     setPrevPath(path);
     setQuery("");
   }
-  const items = useMemo(
-    () => filterEntries(sortEntries(entries, sort), query),
-    [entries, sort, query],
-  );
+  const sorted = useMemo(() => sortEntries(entries, sort), [entries, sort]);
+  const items = useMemo(() => filterEntries(sorted, query), [sorted, query]);
   const toggleSort = useCallback((key: SortKey) => setSort((cur) => nextSortState(cur, key)), []);
   return { items, sort, toggleSort, query, setQuery };
 }

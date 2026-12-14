@@ -168,6 +168,7 @@ pub async fn save_config(
 ) -> Result<ConfigSaveResult, String> {
     let db = state.db.lock().await;
     let mut config = state.config.write().await;
+    let old_backup_dir = config.backup_dir.clone();
     let mut changed = Vec::new();
     let mut restart_required = false;
 
@@ -213,6 +214,10 @@ pub async fn save_config(
         &patch.rate_limit_window_ms
     );
     apply_field!(backup_dir, "backup_dir", &patch.backup_dir);
+    if config.backup_dir != old_backup_dir {
+        crate::backup::invalidate_backup_stats(&state.data_dir.join(old_backup_dir));
+        crate::backup::invalidate_backup_stats(&state.data_dir.join(&config.backup_dir));
+    }
     apply_field!(
         backup_retention,
         "backup_retention",
@@ -934,16 +939,20 @@ pub(crate) async fn import_config_inner(
     // 文件面板的删除操作打在旧机器上；导入一份 `ssh_enabled: false` 也不会触发断路器
     // （save_config 那条有专门逻辑，导入路径漏了）。
     let new_ssh_enabled = incoming.ssh_enabled;
-    let (stale_ids, old_ssh_enabled) = {
+    let new_backup_dir = incoming.backup_dir.clone();
+    let (stale_ids, old_ssh_enabled, old_backup_dir) = {
         let db = state.db.lock().await;
         let mut cur = state.config.write().await;
         restore_relay_credentials(&mut incoming, &cur);
         crate::config::save_full_config(&db, &incoming)?;
         let stale_ids = stale_ssh_helper_ids(&cur.ssh_connections, &incoming.ssh_connections);
         let old_ssh_enabled = cur.ssh_enabled;
+        let old_backup_dir = cur.backup_dir.clone();
         *cur = incoming;
-        (stale_ids, old_ssh_enabled)
+        (stale_ids, old_ssh_enabled, old_backup_dir)
     };
+    crate::backup::invalidate_backup_stats(&state.data_dir.join(old_backup_dir));
+    crate::backup::invalidate_backup_stats(&state.data_dir.join(new_backup_dir));
 
     // 先拆受影响的 helper，再按总开关决定要不要整体断路。
     for id in &stale_ids {

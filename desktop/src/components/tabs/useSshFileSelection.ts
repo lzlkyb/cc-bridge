@@ -31,7 +31,10 @@ export function useSshFileSelection({ entries, onDownload, onDownloadMany, busy,
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const names = useMemo(() => entries.map((e) => e.name), [entries]);
-  const chosen = useMemo(() => entries.filter((e) => selected.includes(e.name)), [entries, selected]);
+  const chosen = useMemo(() => {
+    const names = new Set(selected);
+    return entries.filter(e => names.has(e.name));
+  }, [entries, selected]);
   /** 只有普通文件参与批量删除（目录是递归删，不能混在批量里）。 */
   const deletable = useMemo(() => chosen.filter((e) => !e.isDir), [chosen]);
 

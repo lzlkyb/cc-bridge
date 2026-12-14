@@ -70,12 +70,18 @@ describe("设置目录滚轮切换", () => {
 
   it("小幅输入累计、换方向或停顿后丢弃旧余额", async () => {
     await render("set-terminal");
-    await wheel(40); now = 20; await wheel(-30);
+    await wheel(2, {deltaMode:1}); now = 20; await wheel(-2, {deltaMode:1});
     expect(select).not.toHaveBeenCalled();
-    now = 250; await wheel(-40);
+    now = 250; await wheel(-2, {deltaMode:1});
     expect(select).not.toHaveBeenCalled();
-    now = 270; await wheel(-20);
+    now = 270; await wheel(-2, {deltaMode:1});
     expect(select).toHaveBeenCalledExactlyOnceWith("set-app");
+  });
+
+  it("触控板惯性到达边缘时不误切设置分类", async () => {
+    await render();
+    for (const deltaY of [26.5, 18.25, 34]) await wheel(deltaY);
+    expect(select).not.toHaveBeenCalled();
   });
 
   it("兼容按行和按页报告的滚轮单位", async () => {

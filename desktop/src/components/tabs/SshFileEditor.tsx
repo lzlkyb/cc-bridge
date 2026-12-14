@@ -46,21 +46,22 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
   });
 
   const busy = edit.phase !== "ready";
-  const canSave = !edit.readOnly && edit.phase === "ready";
+  const canSave = !edit.readOnly && edit.phase === "ready" && !uploading;
+  const saveDocument = edit.save;
 
   const save = useCallback(
     (force: boolean) => {
       if (!canSave) return;
-      void edit.save(force);
+      void saveDocument(force);
     },
-    [canSave, edit],
+    [canSave, saveDocument],
   );
 
   // Ctrl+S / ⌘S：编辑器聚焦时由 CodeMirror 的 keymap 处理，这里兜住
   // 「焦点在别处（刚点过工具栏）」的情况，两个入口行为一致。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         save(false);
       }
@@ -149,8 +150,15 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
         onOpenExternal={() => void edit.openExternal()}
       />
 
-      <SshFileConflictReview connectionId={conn.id} path={path} content={edit.content} conflict={edit.conflict} canRestore={!edit.readOnly && !busy && !edit.dirty} onRestore={edit.onChange}/>
-      {edit.phase === "loading" && !edit.content ? (
+      <SshFileConflictReview
+        connectionId={conn.id}
+        path={path}
+        getDoc={edit.getDoc}
+        conflict={edit.conflict}
+        canRestore={canSave && !edit.dirty}
+        onRestore={edit.onChange}
+      />
+      {edit.phase === "loading" && !edit.meta ? (
         <div className="min-h-0 flex-1 animate-pulse space-y-2 overflow-hidden p-4" aria-busy="true">
           {Array.from({ length: SKELETON_ROWS }, (_, i) => (
             <div
@@ -163,9 +171,9 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
       ) : (
         <CodeMirrorHost
           className="min-h-0 flex-1 overflow-hidden"
-          value={edit.content}
+          value={edit.getDoc()}
           onChange={edit.onChange}
-          readOnly={edit.readOnly || edit.phase !== "ready"}
+          readOnly={edit.readOnly || (edit.phase !== "ready" && edit.phase !== "saving") || uploading}
           extensions={extensions}
           theme={theme}
           onSave={() => save(false)}
@@ -175,7 +183,7 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
       <SshFileEditorStatus
         encoding={edit.meta?.encoding ?? "utf-8"}
         lineEnding={edit.meta?.lineEnding ?? "lf"}
-        lineCount={edit.content ? edit.content.split("\n").length : 0}
+        lineCount={edit.lineCount}
         size={edit.meta?.size ?? 0}
         dirty={edit.dirty}
         conflict={edit.conflict}

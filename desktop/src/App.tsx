@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "./lib/tauri";
 import { listen } from "@tauri-apps/api/event";
 import type { StatusResponse, StaticStatus } from "./lib/types";
+import { selectStaticStatus } from "./lib/statusSnapshot";
 import { APP_INFO, CHANGELOG } from "./lib/about";
 import {
   getLastSeenVersion,
@@ -95,7 +96,7 @@ function AppContent() {
     queryKey: ["status"],
     queryFn: () => invoke<StatusResponse>("get_status"),
     refetchInterval: appHidden ? false : 5000,
-    select: ({ uptimeSeconds: _uptime, stats: _stats, ...rest }) => rest,
+    select: selectStaticStatus,
   });
 
   // 从隐藏恢复到可见时立即补一次，而不是干等下一个 5s 周期（否则刚打开窗口

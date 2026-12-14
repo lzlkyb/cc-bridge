@@ -95,8 +95,7 @@ export function useTerminalTypography({ termRef, containerRef, doFit }: Args) {
     if (!term) return;
     if (term.options.fontSize !== fontSize) term.options.fontSize = fontSize;
     if (term.options.fontFamily !== fontFamily) term.options.fontFamily = fontFamily;
-    const id = requestAnimationFrame(doFit);
-    return () => cancelAnimationFrame(id);
+    doFit(); // 共享会话的下一帧，与容器缩放合并。
   }, [fontSize, fontFamily, termRef, doFit]);
 
   // 🔴 必须挂**捕获**阶段并 stopPropagation：xterm 的 wheel 监听在容器子元素上，
@@ -125,19 +124,15 @@ export function useTerminalTypography({ termRef, containerRef, doFit }: Args) {
   // ⚠️ 就绪发生在「订阅之前、终端创建之后」的话广播已经错过——订阅时若已就绪
   // 就补一枪；就绪在终端创建之前发生时这一枪是空转（多度量一次，无害）。
   useEffect(() => {
-    let raf = 0;
     const poke = () => {
       const term = termRef.current;
       if (!term) return;
       term.options.fontFamily = getFontStack();
-      raf = requestAnimationFrame(doFit);
+      doFit();
     };
     const off = subscribeBundledFonts(poke);
     if (isBundledFontsReady()) poke();
-    return () => {
-      off();
-      cancelAnimationFrame(raf);
-    };
+    return off;
   }, [termRef, doFit]);
 
   return {

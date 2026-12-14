@@ -1,6 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
-import { invoke } from "../lib/tauri";
 import { isAppHidden, subscribeAppVisibility } from "../lib/appVisibility";
 import { useViewActive } from "../lib/viewActivity";
 
@@ -42,24 +41,18 @@ export function useTerminalVisibility({ visible, active, sessionId, termRef, clo
     return () => { cancel(); off(); window.removeEventListener("focus", onFocus); window.removeEventListener("blur", cancel); };
   }, [visible, viewActive, sessionId, termRef, closedRef, doFit]);
   useEffect(() => {
-    if (!visible) return;
-    const timer = setTimeout(() => {
-      doFit();
-      const term = termRef.current;
-      if (term) void invoke("ssh_resize", { sessionId, rows: term.rows, cols: term.cols }).catch(() => {});
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [visible, sessionId, doFit, termRef]);
+    if (visible && viewActive && !isAppHidden()) doFit();
+  }, [visible, viewActive, sessionId, doFit]);
   useEffect(() => {
-    if (!visible || !active) return;
+    if (!visible || !active || !viewActive) return;
     const timer = setTimeout(() => {
-      if (!canFocusRef.current || closedRef.current) return;
+      if (!canFocusRef.current || closedRef.current || isAppHidden()) return;
       const term = termRef.current;
       if (!term || !mayFocusTerminal(term)) return;
       try { term.textarea?.focus(); } catch { /* textarea 尚未就绪 */ }
       term.focus();
     }, 0);
     return () => clearTimeout(timer);
-  }, [visible, active, sessionId, termRef, closedRef]);
+  }, [visible, active, viewActive, sessionId, termRef, closedRef]);
   return canFocusRef;
 }

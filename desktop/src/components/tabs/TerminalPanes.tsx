@@ -91,7 +91,7 @@ export function TerminalPanes({
   const vertical = split?.dir === "v";
   const focused = focusedTerminalSession(sessions, activeId, split, focusedTabId);
   const zoomed = splitActive && (split?.zoomedTabId === primary?.tabId || split?.zoomedTabId === sec?.tabId) ? split?.zoomedTabId : null;
-  const layout = useTerminalPaneLayout(areaRef, split, onSplitRatio);
+  const layout = useTerminalPaneLayout(areaRef, split, onSplitRatio, primary?.tabId);
 
   // 会话包装 div 的定位：非分屏 = 绝对定位叠放（原行为）；分屏的两个格 = flex 项。
   const wrapStyle = (s: SshSessionRef): CSSProperties => {
@@ -177,8 +177,8 @@ export function TerminalPanes({
             <div
               role="separator" tabIndex={0} aria-label="调整分屏比例" aria-orientation={vertical ? "horizontal" : "vertical"}
               aria-valuenow={Math.round(layout.ratio)} aria-valuemin={Math.round(layout.min)} aria-valuemax={Math.round(layout.max)}
-              onPointerDown={e => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={layout.move}
-              onPointerUp={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }} onKeyDown={layout.keyDown}
+              onPointerDown={layout.start} onPointerMove={layout.move} onPointerUp={layout.end}
+              onPointerCancel={layout.end} onLostPointerCapture={layout.end} onKeyDown={layout.keyDown}
               onDoubleClick={() => onSplitRatio(50)} className="terminal-splitter" data-direction={vertical ? "v" : "h"}
               title="拖动调整比例；键盘 Tab 聚焦后可用方向键微调，双击恢复均分"
             >

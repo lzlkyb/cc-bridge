@@ -1,10 +1,14 @@
-import { useCallback, useRef, type MutableRefObject, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type MutableRefObject, type RefObject } from "react";
+import { isAppHidden } from "../lib/appVisibility";
+import { useViewActive } from "../lib/viewActivity";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
 import { rowsToDrop } from "../lib/terminalFit";
 import { deferFitIfHeld, registerFitRunner } from "../lib/terminalFitGate";
 
 interface Args {
+  visible: boolean;
+  syncRef: MutableRefObject<(() => void) | null>;
   containerRef: RefObject<HTMLDivElement>;
   termRef: MutableRefObject<Terminal | null>;
   fitRef: MutableRefObject<FitAddon | null>;
@@ -25,10 +29,26 @@ interface Args {
  * 实现上把真实逻辑放进 ref、对外只暴露一个恒定引用：它既要进创建 effect 的依赖，
  * 又要被 fit 闸当成「待补跑」的入口登记，不能因为依赖变化而换引用。
  */
-export function useTerminalFit({ containerRef, termRef, fitRef }: Args): () => void {
+export function useTerminalFit({ containerRef, termRef, fitRef, visible, syncRef }: Args) {
+  const viewActive = useViewActive();
+  const enabled = useRef(false);
+  enabled.current = visible && viewActive;
   const runRef = useRef<() => void>(() => {});
   const doFit = useCallback(() => runRef.current(), []);
+  const frame = useRef<number | null>(null);
+  const scheduleFit = useCallback(() => {
+    if (!enabled.current || isAppHidden() || frame.current !== null) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = null;
+      doFit();
+    });
+  }, [doFit]);
+  useEffect(() => () => {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
+  }, []);
   runRef.current = () => {
+    if (!enabled.current || isAppHidden()) return;
     const fit = fitRef.current;
     const term = termRef.current;
     const box = containerRef.current;
@@ -60,6 +80,7 @@ export function useTerminalFit({ containerRef, termRef, fitRef }: Args): () => v
     );
     const drop = rowsToDrop(contentH, box.getBoundingClientRect().height, term.rows);
     if (drop > 0) term.resize(term.cols, term.rows - drop);
+    syncRef.current?.();
   };
-  return doFit;
+  return { doFit, scheduleFit };
 }

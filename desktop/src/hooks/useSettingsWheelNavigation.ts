@@ -41,6 +41,13 @@ export function useSettingsWheelNavigation(
       if (nestedScrollOwnsWheel(node, panel, delta)) { state.accumulated = 0; return; }
       const canScroll = delta > 0 ? panel.scrollTop + panel.clientHeight < panel.scrollHeight - 1 : panel.scrollTop > 1;
       if (canScroll) { state.accumulated = 0; return; }
+      // Precision streams carry touchpad momentum. Keep edge gestures inside the panel
+      // so the tail cannot accidentally select several categories or scroll the page.
+      if (event.deltaMode === 0 && (Math.abs(event.deltaY) < 80 || !Number.isInteger(event.deltaY))) {
+        state.accumulated = 0;
+        event.preventDefault();
+        return;
+      }
       // Consume an edge gesture before the document's inertia listener can move another viewport.
       if (now - state.lastSwitch < 350) { event.preventDefault(); return; }
       state.accumulated += delta;

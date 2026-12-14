@@ -21,7 +21,7 @@ import { useSshFileListing } from "../../hooks/useSshFileListing";
 import { useSshFileViewer } from "../../hooks/useSshFileViewer";
 import { isInitialFileListing } from "../../lib/sshFilePaths";
 import { useRemoteNavigation } from "../../hooks/useRemoteNavigation";
-import { SshFileEditor } from "./SshFileEditor";
+import { SshFileEditorLayer } from "./SshFileEditorLayer";
 import { useSshFileOps } from "./useSshFileOps";
 import { useSshFileView } from "../../hooks/useSshFileView";
 import { useSshFileRename } from "./useSshFileRename";
@@ -247,7 +247,7 @@ export function SshFileBrowser({ conn, onBack, initialPath, disconnected, onReco
 
       {/* 编辑器覆盖层：关掉时刷新列表，让刚保存的大小/时间立刻可见 */}
       {editing && (
-        <SshFileEditor
+        <SshFileEditorLayer
           key={editing}
           conn={conn}
           path={editing}

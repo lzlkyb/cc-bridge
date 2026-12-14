@@ -21,9 +21,6 @@ function tryWin(): ReturnType<typeof getCurrentWindow> | null {
 export function TitleBarControls() {
   const [maximized, setMaximized] = useState(false);
   const [mode, setMode] = useState<MacWindowMode>("windowed");
-  // 全屏键只在 mac 渲染：Windows 侧无边框窗口的惯例是最大化，没有「全屏」这个独立
-  // 窗口态（F11 是浏览器概念），多一个按钮只会让右上角变挤。
-  // 判据用 UA 而不是插件（`isMacRuntime` 与窗口尺寸修复共用同一套判断）。
   const mac = isMacRuntime(typeof navigator === "undefined" ? undefined : navigator.userAgent);
   const transitioning = mode === "entering" || mode === "exiting";
 
@@ -91,7 +88,7 @@ export function TitleBarControls() {
 
   const btnCls = "flex items-center justify-center w-8 h-8 rounded-lg transition-[color,background-color,border-color,transform,box-shadow,opacity] hover:bg-accent hover:text-accent-foreground active:scale-95";
   const fullscreenLabel = {
-    windowed: "进入全屏",
+    windowed: null,
     entering: "正在进入全屏",
     fullscreen: "退出全屏",
     exiting: "正在退出全屏",
@@ -109,7 +106,8 @@ export function TitleBarControls() {
         <Icon name="minimize" size={16} />
       </button>
 
-      {(!mac || mode === "windowed") && (
+      {/* 日常放大只用最大化，避免收起时先退出全屏 Space。原生全屏从 View 菜单或 ⌃⌘F 进入。 */}
+      {!fullscreenLabel ? (
         <button
           className={btnCls}
           onClick={toggleMaximize}
@@ -118,10 +116,7 @@ export function TitleBarControls() {
         >
           <Icon name={maximized ? "restore" : "maximize"} size={16} />
         </button>
-      )}
-
-      {/* 全屏（仅 mac，对应系统绿灯） */}
-      {mac && (
+      ) : (
         <button
           className={`${btnCls} disabled:opacity-50`}
           onClick={toggleFullscreen}

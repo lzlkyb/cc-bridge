@@ -235,6 +235,7 @@ export function SshTerminal({
         onExport={exportSession}
       />, toolbarHost)}
       <TerminalStatusBar
+        visible={visible}
         sessionId={sessionId}
         compact={pane}
         conn={conn}

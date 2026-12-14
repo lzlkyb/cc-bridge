@@ -80,7 +80,7 @@ it("🔴 双击普通文件即打开编辑器（不再下载；下载仍在行�
   await act(async()=>[...host.querySelectorAll<HTMLTableRowElement>("tbody tr")][1].dispatchEvent(new MouseEvent("dblclick",{bubbles:true})));
   expect(h.download).not.toHaveBeenCalled();
   // 覆盖层出现：顶栏有文件名与「用本机编辑器打开」
-  expect(button("用本机编辑器打开")).toBeTruthy();
+  await vi.waitFor(() => expect(button("用本机编辑器打开")).toBeTruthy());
   expect(host.textContent).toContain("/parent");
   expect(h.invoke.mock.calls.some(c=>c[0]==="ssh_file_read"&&c[1].path==="/parent/old.txt")).toBe(true);
 });

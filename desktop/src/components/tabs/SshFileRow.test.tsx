@@ -19,6 +19,26 @@ let root:Root,host:HTMLDivElement;
 async function render(loading=false,busy=false,error:string|null=null) {await act(async()=>root.render(<FileTable entries={[dir,file]} loading={loading} busy={busy} error={error} onOpenDir={open} onDownload={download} onRemove={remove} onRetry={retry} {...batch3}/>));}
 beforeEach(()=>{vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);vi.clearAllMocks();host=document.createElement("div");document.body.append(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.unstubAllGlobals();});
+it("大目录只挂载视口附近的行，跨屏选择和定位后可自由滚回", async () => {
+  const entries = Array.from({length: 2000}, (_, i) => ({...file, name: "文件-" + i + ".txt"}));
+  const show = (items: SshFileEntry[], highlightName?: string) => act(async () => root.render(
+    <FileTable entries={items} highlightName={highlightName} selectedNames={[entries[0].name, entries[1999].name]}
+      loading={false} busy={false} error={null} onOpenDir={open} onDownload={download} onRemove={remove} onSelect={select} {...batch3}/>));
+  await show(entries);
+  expect(host.querySelectorAll("tbody tr").length).toBeLessThan(80);
+  expect(host.textContent).not.toContain(entries[1999].name);
+  await show(entries, entries[1999].name);
+  const last = [...host.querySelectorAll<HTMLTableRowElement>("tbody tr")].find(row => row.textContent?.includes(entries[1999].name))!;
+  expect(last.textContent).toContain(entries[1999].name);
+  await act(async () => last.dispatchEvent(new MouseEvent("click", {bubbles:true, shiftKey:true})));
+  expect(select).toHaveBeenCalledWith(entries[1999].name, expect.objectContaining({shiftKey:true}));
+  const scroller = host.firstElementChild!;
+  expect(scroller.scrollTop).toBeGreaterThan(0);
+  await act(async () => { scroller.scrollTop = 0; scroller.dispatchEvent(new Event("scroll")); });
+  expect(host.querySelector('tr[aria-selected="true"]')?.textContent).toContain(entries[0].name);
+  await show(entries.slice(-2));
+  expect(host.querySelectorAll("tbody tr")).toHaveLength(2);
+});
 it("文件夹有原生键盘按钮和名称，激活只打开一次",async()=>{
   await render();const button=host.querySelector<HTMLButtonElement>('[aria-label="打开文件夹 项目文件夹"]')!;
   expect(button.tagName).toBe("BUTTON");button.focus();expect(document.activeElement).toBe(button);

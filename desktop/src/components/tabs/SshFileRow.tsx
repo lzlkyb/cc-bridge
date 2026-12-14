@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { useFileRows } from "./useFileRows";
 import { EmptyState } from "../ui/EmptyState";
 import { useAutoAnimateRM } from "../../hooks/useAutoAnimateRM";
 import type { RemoteViewer, SshFileEntry } from "../../lib/types";
@@ -21,6 +22,7 @@ function formatDate(s: number): string {
 }
 
 interface SshFileRowProps {
+  virtual?: boolean;
   highlighted?: boolean;
   /** 多选选中态（行底色 + aria-selected）。 */
   selected?: boolean;
@@ -49,6 +51,7 @@ interface SshFileRowProps {
  * 远程文件表格行：名称（目录/软链到目录整行可点进入）+ 大小 + 修改时间 + 下载/重命名/移动/删除。
  */
 export function SshFileRow({
+  virtual,
   highlighted,
   selected,
   entry,
@@ -71,7 +74,7 @@ export function SshFileRow({
   const effectiveIsDir = entry.isDir || (entry.isSymlink && !!entry.linkTargetIsDir);
   const clickable = effectiveIsDir;
   const row = useRef<HTMLTableRowElement>(null);
-  useEffect(() => { if (highlighted) row.current?.scrollIntoView({block:"nearest"}); }, [highlighted]);
+  useEffect(() => { if (highlighted && !virtual) row.current?.scrollIntoView({block:"nearest"}); }, [highlighted, virtual]);
   // 单键点击保持原语义（可进入的进、文件不做事），修饰键点击才进多选——
   // 否则「点一下文件想选中」和「点一下目录想进入」会互相打架。
   const onRowClick = (e: React.MouseEvent) => {
@@ -190,9 +193,11 @@ export function FileTable({
   filterActive,
   viewer,
 }: FileTableProps) {
-  const tbodyRef = useAutoAnimateRM<HTMLTableSectionElement>(!loading);
+  const selected = useMemo(() => new Set(selectedNames), [selectedNames]);
+  const rows = useFileRows(entries, highlightName ? entries.findIndex(e => e.name === highlightName) : -1);
+  const tbodyRef = useAutoAnimateRM<HTMLTableSectionElement>(!loading && !rows.virtual);
   return (
-    <div aria-busy={loading || undefined} className="min-h-0 flex-1 overflow-y-auto">
+    <div ref={rows.ref} aria-busy={loading || undefined} className="min-h-0 flex-1 overflow-y-auto">
       {error && (
         <div role="alert" className="m-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive-ink">
           {error}
@@ -218,8 +223,9 @@ export function FileTable({
             <th className="w-24 py-1.5 pr-3 text-right font-medium">操作</th>
           </tr>
         </thead>
-        <tbody ref={tbodyRef}>
-          {entries.map((e) => {
+        <tbody key={String(rows.virtual)} className={rows.bodyClass} ref={rows.virtual ? undefined : tbodyRef}>
+          {rows.before}
+          {rows.items.map((e) => {
             // 预判「你不可读」：只在明确不可读时为 false（见 canReadEntry 的取向）。
             // 判定与 title 都在纯函数里做，行组件只管渲染。
             const canRead = canReadEntry(e, viewer ?? null);
@@ -228,7 +234,8 @@ export function FileTable({
                 key={e.name}
                 entry={e}
                 highlighted={e.name === highlightName}
-                selected={!!selectedNames?.includes(e.name)}
+                virtual={rows.virtual}
+                selected={selected.has(e.name)}
                 busy={busy || loading}
                 navigationBusy={navigationBusy || loading}
                 onOpenDir={onOpenDir}
@@ -244,6 +251,7 @@ export function FileTable({
               />
             );
           })}
+          {rows.after}
         </tbody>
       </table>
     </div>

@@ -25,6 +25,7 @@ import { Seg } from "./StatusSeg";
 import { WheelOwnerBadge } from "./WheelOwnerBadge";
 
 interface Props {
+  visible?: boolean;
   compact?: "pane" | "stacked";
   sessionId: string;
   conn: SshConnection;
@@ -64,6 +65,7 @@ interface Props {
  * token 集中在 `lib/terminalStatusbar.ts`，这里只做「取 token → 贴样式」。
  */
 export function TerminalStatusBar({
+  visible = true,
   compact,
   sessionId,
   conn,
@@ -83,7 +85,7 @@ export function TerminalStatusBar({
   // 字体跟用户在设置里选的终端字体走。设在**容器**上而不是段样式里：
   // 段的内联 style 会盖掉继承值，只有放容器才能一处生效、Seg 与 Divider 一起跟随。
   const fontFamily = useTerminalFontStack();
-  const uptime = useUptime(sessionId, closed);
+  const uptime = useUptime(sessionId, closed, visible && !compact);
   const host = conn.name || conn.host;
 
   return (
@@ -251,16 +253,17 @@ function AgentSeg({ skin, agent }: { skin: StatusbarSkin; agent?: ProgramStatus 
 // 会话起点（ms）：模块级，跨组件重挂稳定。条目数 ≈ 历史会话数，量级很小，不回收。
 const SESSION_START = new Map<string, number>();
 
-function useUptime(sessionId: string, closed: boolean): number {
+function useUptime(sessionId: string, closed: boolean, displayed: boolean): number {
   if (!SESSION_START.has(sessionId)) SESSION_START.set(sessionId, Date.now());
   const frozenRef = useRef<number | null>(null);
   const appHidden = useAppHidden();
+  const paused = appHidden || !displayed;
   const [ms, setMs] = useState(() => Date.now() - (SESSION_START.get(sessionId) ?? Date.now()));
 
   useEffect(() => {
     if (closed) {
       // 冻结：保留最后显示值，不再随真实时间增长。
-      frozenRef.current = Date.now() - (SESSION_START.get(sessionId) ?? Date.now());
+      frozenRef.current ??= Date.now() - (SESSION_START.get(sessionId) ?? Date.now());
       setMs(frozenRef.current);
       return;
     }
@@ -269,14 +272,13 @@ function useUptime(sessionId: string, closed: boolean): number {
       SESSION_START.set(sessionId, Date.now());
       frozenRef.current = null;
     }
+    if (paused) return;
     const start = () => SESSION_START.get(sessionId) ?? Date.now();
     const tick = () => setMs(Date.now() - start());
     tick();
-    // 不可见：不启动定时器。值保持正确，可见时本 effect 重跑再恢复刷新。
-    if (appHidden) return;
     const id = window.setInterval(tick, 5000);
     return () => clearInterval(id);
-  }, [sessionId, closed, appHidden]);
+  }, [sessionId, closed, paused]);
 
   return ms;
 }

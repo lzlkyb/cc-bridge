@@ -18,11 +18,11 @@ const conn = {
 
 let root: Root, host: HTMLDivElement;
 
-function render(over: { closed?: boolean; state?: "pending" | "skipped" | "ready" | "unsupported" } = {}) {
+function render(over: { visible?: boolean; compact?: "pane"; sessionId?: string; closed?: boolean; state?: "pending" | "skipped" | "ready" | "unsupported" } = {}) {
   act(() =>
     root.render(
       <TerminalStatusBar
-        sessionId="s1"
+        sessionId={over.sessionId ?? "s1"} visible={over.visible} compact={over.compact}
         conn={conn}
         preset="indigo"
         mode="dark"
@@ -43,7 +43,25 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("隐藏和分屏停表，恢复补齐时长，断开冻结，重连归零", () => {
+  vi.useFakeTimers();
+  const sessionId = "uptime";
+  render({ sessionId });
+  expect(vi.getTimerCount()).toBe(1);
+  render({ sessionId, visible: false });
+  expect(vi.getTimerCount()).toBe(0);
+  act(() => { vi.advanceTimersByTime(12000); });
+  render({ sessionId, compact: "pane" });
+  expect(vi.getTimerCount()).toBe(0);
+  expect(render({ sessionId })).toContain("12s");
+  render({ sessionId, closed: true, visible: false });
+  act(() => { vi.advanceTimersByTime(9000); });
+  expect(render({ sessionId, closed: true })).toContain("12s");
+  expect(render({ sessionId: "reconnected" })).toContain("0s");
 });
 
 describe("TerminalStatusBar 的断线态", () => {

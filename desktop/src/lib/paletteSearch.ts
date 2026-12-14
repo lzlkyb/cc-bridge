@@ -1,4 +1,3 @@
-import { pinyin } from "pinyin-pro";
 
 /**
  * 命令面板的检索内核（设计稿《命令面板-拼音模糊与最近使用》）。
@@ -25,14 +24,11 @@ export type PaletteMatch<T> = {
   pinyin?: PinyinHit;
 };
 
-export type PreparedItem<T> = { item: T; py: { syllables: string[]; full: string; initials: string } };
+export type PreparedItem<T> = { item: T; py?: { syllables: string[]; full: string; initials: string } };
 
 /** 预生成拼音索引。条目几十条、每条一次，微秒级 —— items 变化时重建。 */
 export function preparePaletteItems<T extends PaletteItemLike>(items: T[]): PreparedItem<T>[] {
-  return items.map((item) => {
-    const syllables = pinyin(item.label, { toneType: "none", type: "array" }) as string[];
-    return { item, py: { syllables, full: syllables.join(""), initials: syllables.map((s) => s[0] ?? "").join("") } };
-  });
+  return items.map(item => ({ item }));
 }
 
 /** 子序列匹配：返回 needle 各字符在 hay 中的下标（贪心、保序），不命中返回 null。 */
@@ -91,7 +87,7 @@ export function searchPalette<T extends PaletteItemLike>(prepared: PreparedItem<
       out.push({ item, idx, score: 60, labelHits: [] });
       return;
     }
-    if (/^[a-z]+$/.test(q)) {
+    if (py && /^[a-z]+$/.test(q)) {
       const fullAt = py.full.indexOf(q);
       if (fullAt >= 0) {
         out.push({ item, idx, score: 50, labelHits: [], pinyin: { syllables: py.syllables, hitIdx: fullHitSyllables(py.syllables, fullAt, q.length) } });

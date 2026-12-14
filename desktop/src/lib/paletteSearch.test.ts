@@ -7,6 +7,7 @@ import {
   searchPalette,
   subsequenceHits,
 } from "./paletteSearch";
+import { preparePaletteItemsWithPinyin } from "./palettePinyin";
 
 /**
  * 检索内核的契约（设计稿《命令面板-拼音模糊与最近使用》）：
@@ -32,7 +33,13 @@ describe("subsequenceHits", () => {
 });
 
 describe("searchPalette", () => {
-  const prepared = preparePaletteItems(ITEMS);
+  const prepared = preparePaletteItemsWithPinyin(ITEMS);
+
+  it("拼音模块加载期间仍可立即按原文和关键词检索", () => {
+    const light = preparePaletteItems(ITEMS);
+    expect(searchPalette(light, "model").some(match => match.item.id === "set-model")).toBe(true);
+    expect(() => searchPalette(light, "qk")).not.toThrow();
+  });
 
   it("空查询：全量返回、零分、无命中标注", () => {
     const all = searchPalette(prepared, "  ");

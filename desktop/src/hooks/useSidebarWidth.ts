@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useFrameDrag } from "./useFrameDrag";
 const KEY = "cc-bridge.ssh-sidebar-width";
 const clamp = (value: number) => Math.min(360, Math.max(180, value));
 
@@ -13,15 +14,15 @@ export function useSidebarWidth(storageKey: string = KEY) {
     try { const n = Number(localStorage.getItem(storageKey)); return Number.isFinite(n) && n > 0 ? clamp(n) : 240; }
     catch { return 240; }
   });
-  const drag = useRef<{ x: number; width: number } | null>(null);
+  const initialWidth = useRef(width);
+  const drag = useFrameDrag("clientX", (_, delta) => setWidth(clamp(initialWidth.current + delta)), storageKey);
   useEffect(() => {
     const timer = setTimeout(() => { try { localStorage.setItem(storageKey, String(width)); } catch { /* 存储不可用时仍可调宽。 */ } }, 200);
     return () => clearTimeout(timer);
   }, [width, storageKey]);
   return {
     width, resize: (n: number) => setWidth(clamp(n)),
-    start: (e: PointerEvent<HTMLButtonElement>) => { drag.current = { x: e.clientX, width }; e.currentTarget.setPointerCapture(e.pointerId); },
-    move: (e: PointerEvent<HTMLButtonElement>) => { if (drag.current) setWidth(clamp(drag.current.width + e.clientX - drag.current.x)); },
-    end: () => { drag.current = null; },
+    ...drag,
+    start: (e: PointerEvent<HTMLButtonElement>) => { initialWidth.current = width; drag.start(e); },
   };
 }

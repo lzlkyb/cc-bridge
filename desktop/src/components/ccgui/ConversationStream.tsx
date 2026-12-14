@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useMemo, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
 import type { CcProbe } from "../../lib/ccEventTypes";
 import { pendingApprovals, type CcView } from "../../lib/ccReducer";
 import { CHAT_TYPOGRAPHY, useChatTypography } from "../../lib/chatTypography";
@@ -28,7 +28,8 @@ import type { StopTask } from "../../hooks/useClawdTaskStop";
  * 会话内搜索（Ctrl+F）挂在这里而不是 pane：每个 pane 一份，互不串扰；
  * pane 本体已顶到体量门限，也不该再长。
  */
-export function ConversationStream({
+function ConversationStreamImpl({
+  visible,
   scrollRef,
   messageWindow: win,
   findRequest = 0,
@@ -50,6 +51,7 @@ export function ConversationStream({
   isRemote,
   newSessionHint,
 }: {
+  visible: boolean;
   findRequest?: number;
   scrollRef: RefObject<HTMLDivElement>;
   messageWindow: ReturnType<typeof useMessageWindow>;
@@ -82,7 +84,7 @@ export function ConversationStream({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const activity = useMemo(() => clawdActivity(view, { sending, stopState }), [view, sending, stopState]);
-  const search = useCcConvSearch(view.messages);
+  const search = useCcConvSearch(view.messages, visible, view.running);
   const { hits, occ } = search;
   const { away, toBottom } = useCcScrollAway(scrollRef);
   /** 按轮导航（在「我的提问」之间跳）。读布局定位，见 hook 头注释。 */
@@ -252,3 +254,7 @@ export function ConversationStream({
     </div>
   );
 }
+
+// Keep search, disclosures and the scroll node mounted. The first visible render
+// always receives current callbacks and the latest transcript, even after a long absence.
+export const ConversationStream = memo(ConversationStreamImpl, (prev, next) => !prev.visible && !next.visible);

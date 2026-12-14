@@ -1,4 +1,5 @@
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { useFileRows } from "./useFileRows";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { dirname } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -55,7 +56,10 @@ export function LocalFileWorkspace({ connectionId, host, disconnected }: { conne
   const location = workspace?.location;
   const canSend = !!location?.ready && !disconnected && !upload.busy && !upload.plan;
   const rows = list.data?.entries ?? [];
-  const eligible = rows.filter(entry => !entry.isSymlink && selected.includes(entry.path));
+  const view = useFileRows(rows, located ? rows.findIndex(entry => entry.path === located) : -1);
+  const selection = useMemo(() => new Set(selected), [selected]);
+  const selectable = useMemo(() => list.data?.entries.filter(entry => !entry.isSymlink) ?? [], [list.data]);
+  const eligible = useMemo(() => selectable.filter(entry => selection.has(entry.path)), [selectable, selection]);
   function toggle(entryPath: string) {
     setSelected(before => before.includes(entryPath) ? before.filter(p => p !== entryPath) : [...before, entryPath]);
   }
@@ -83,20 +87,20 @@ export function LocalFileWorkspace({ connectionId, host, disconnected }: { conne
         onClick={() => send(eligible.map(row => row.path))}><Icon name="upload" size={13}/>上传到远端</Button>
       {location?.path && <span className="min-w-0 truncate text-muted-foreground" title={`${host} · ${location.path}`}>至 {location.path}</span>}
     </div>
-    <div className="min-h-0 flex-1 overflow-y-auto" aria-busy={list.isPending}>
+    <div ref={view.ref} className="min-h-0 flex-1 overflow-y-auto" aria-busy={list.isPending}>
       {list.isError && <p role="alert" className="p-3 text-sm text-destructive-ink">{String(list.error)} <button className="underline" onClick={() => void list.refetch()}>重试</button></p>}
       {list.isPending && <p role="status" className="p-3 text-xs text-muted-foreground">正在读取本机目录…</p>}
       {list.data?.entries.length === 0 && <p role="status" className="p-3 text-sm text-muted-foreground">{current ? "本机目录为空" : "没有可用的本机位置，请选择目录。"}</p>}
       {!!list.data?.entries.length && <Table className="table-fixed" aria-label="本机文件列表"><TableHeader><TableRow><TableHead className="w-9"><input aria-label="全选本机条目" type="checkbox" className="accent-primary"
-          checked={rows.some(row => !row.isSymlink) && rows.every(row => row.isSymlink || selected.includes(row.path))}
-          disabled={!current} onChange={event => setSelected(event.target.checked ? rows.filter(row => !row.isSymlink).map(row => row.path) : [])}/></TableHead><TableHead className="text-xs">名称</TableHead><TableHead className="w-24 text-right text-xs">大小</TableHead></TableRow></TableHeader>
-        <TableBody>{list.data.entries.map(entry => <tr key={entry.path} aria-selected={selected.includes(entry.path)} className={selected.includes(entry.path) || located === entry.path ? "bg-primary/10" : undefined}
-          ref={located === entry.path ? node => node?.scrollIntoView?.({ block: "nearest" }) : undefined}>
-          <TableCell><input type="checkbox" className="accent-primary" aria-label={`选择 ${entry.name}`} checked={selected.includes(entry.path)}
+          checked={!!selectable.length && eligible.length === selectable.length}
+          disabled={!current} onChange={event => setSelected(event.target.checked ? selectable.map(row => row.path) : [])}/></TableHead><TableHead className="text-xs">名称</TableHead><TableHead className="w-24 text-right text-xs">大小</TableHead></TableRow></TableHeader>
+        <TableBody className={view.bodyClass}>{view.before}{view.items.map(entry => <tr key={entry.path} aria-selected={selection.has(entry.path)} className={selection.has(entry.path) || located === entry.path ? "bg-primary/10" : undefined}
+          ref={!view.virtual && located === entry.path ? node => node?.scrollIntoView?.({ block: "nearest" }) : undefined}>
+          <TableCell><input type="checkbox" className="accent-primary" aria-label={`选择 ${entry.name}`} checked={selection.has(entry.path)}
             disabled={!!entry.isSymlink || !current} onChange={() => toggle(entry.path)}/></TableCell>
           <TableCell>{entry.isDir ? <button className="inline-flex max-w-full items-center gap-2 text-primary" onClick={() => navigate(entry.path)}><Icon name="folder" size={14}/><span className="truncate">{entry.name}</span></button> : <button className="flex max-w-full items-center gap-2 text-left" onClick={() => toggle(entry.path)} disabled={!!entry.isSymlink}><Icon name="file" size={14}/><span className="truncate" title={entry.name}>{entry.name}</span></button>}</TableCell>
           <TableCell className="text-right text-xs text-muted-foreground">{entry.size != null ? formatFileBytes(entry.size) : "—"}</TableCell>
-        </tr>)}</TableBody></Table>}
+        </tr>)}{view.after}</TableBody></Table>}
     </div>
     <OverwriteConfirmDialog prompt={xfer.prompt} onCancel={xfer.dismissPrompt}/>
     <WorkspaceUploadDialog upload={upload}/>

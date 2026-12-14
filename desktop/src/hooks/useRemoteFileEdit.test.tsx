@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { Text } from "@codemirror/state";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useRemoteFileEdit } from "./useRemoteFileEdit";
@@ -37,7 +38,7 @@ function useProbe(
   const edit = useRemoteFileEdit({ connectionId, path, onExternalOpened });
   (globalThis as unknown as { __snap: Snap }).__snap = {
     phase: edit.phase,
-    content: edit.content,
+    content: edit.getDoc().toString(),
     dirty: edit.dirty,
     readOnly: edit.readOnly,
     conflict: edit.conflict,
@@ -86,7 +87,7 @@ describe("useRemoteFileEdit", () => {
     await act(async () => {
       root.render(<Probe onReady={(a) => (api = a)} />);
     });
-    await act(async () => api.onChange("changed"));
+    await act(async () => api.onChange(Text.of(["changed"])));
     expect(snap().dirty).toBe(true);
 
     h.invoke.mockResolvedValueOnce({ mtime: 1700000999, size: 8 });
@@ -113,7 +114,7 @@ describe("useRemoteFileEdit", () => {
       root.render(<Probe onReady={(a) => (api = a)} />);
     });
     expect(snap().encoding).toBe("gbk");
-    await act(async () => api.onChange("公用\n工具\n"));
+    await act(async () => api.onChange(Text.of(["公用", "工具", ""])));
     h.invoke.mockResolvedValueOnce({ mtime: 2, size: 8 });
     await act(async () => {
       await api.save(false);
@@ -130,7 +131,7 @@ describe("useRemoteFileEdit", () => {
     await act(async () => {
       root.render(<Probe onReady={(a) => (api = a)} />);
     });
-    await act(async () => api.onChange("mine"));
+    await act(async () => api.onChange(Text.of(["mine"])));
     h.invoke.mockRejectedValueOnce(
       new Error("CCB_FILE_CONFLICT: 服务器上的文件在你打开之后被改过（远端 mtime 1700000009）"),
     );

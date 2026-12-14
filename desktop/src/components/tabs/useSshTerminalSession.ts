@@ -19,7 +19,8 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 // 终端里的链接用系统浏览器打开（项目里已有 opener 插件与 `opener:default` 权限）。
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { invoke, listen } from "../../lib/tauri";
+import { listen } from "../../lib/tauri";
+import { attachTerminalResize } from "./terminalResize";
 import { toast } from "../ui/toast";
 import { healMouseTracking } from "../../lib/terminalMouse";
 import { setInputHoldBase } from "../../lib/terminalInputHold";
@@ -121,7 +122,8 @@ export function useSshTerminalSession({
 
   // 尺寸适配（fit + 实测回退）单独成 hook：纯 DOM 测量，与会话生命周期无关，
   // 引用永久稳定（只读 ref），可安全进任何 effect 的依赖数组。
-  const doFit = useTerminalFit({ containerRef, termRef, fitRef });
+  const syncRef = useRef<(() => void) | null>(null);
+  const { doFit, scheduleFit } = useTerminalFit({ containerRef, termRef, fitRef, visible, syncRef });
 
   const copyScreen = useTerminalCopyScreen(termRef);
 
@@ -134,14 +136,11 @@ export function useSshTerminalSession({
   // 上一次接好线的会话：null = 还没接过。用它分辨「首次挂载」与「重连」。
   const wiredSessionRef = useRef<string | null>(null);
 
-  const canFocusRef = useTerminalVisibility({ visible, active, sessionId, termRef, closedRef, doFit });
+  const canFocusRef = useTerminalVisibility({ visible, active, sessionId, termRef, closedRef, doFit: scheduleFit });
 
   // 全屏切换会改变容器尺寸。ResizeObserver 会盖住这条，但再延一帧量一次更稳：
   // 切到全屏后布局、滚动条、字体度量未必在同一帧内全部稳定。
-  useEffect(() => {
-    const id = requestAnimationFrame(doFit);
-    return () => cancelAnimationFrame(id);
-  }, [fullscreen, doFit]);
+  useEffect(scheduleFit, [fullscreen, scheduleFit]);
 
   useTerminalRuntimeOptions(termRef, mode, preset); // 主题/回滚缓冲热切换（只改 options，不重建终端）
 
@@ -245,14 +244,6 @@ export function useSshTerminalSession({
     // 容器尺寸变化 → 重新 fit（面板拉伸/窗口缩放/全屏切换）。
     // 用 rAF 合并同一帧内的多次回调（侧栏 300ms 宽度过渡会连发几十次），
     // 同时让浏览器先完成布局再量——doFit 里的实测依赖稳定的布局。
-    let rafId = 0;
-    const scheduleFit = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        doFit();
-      });
-    };
     const ro = new ResizeObserver(scheduleFit);
     ro.observe(container);
     // 拖到不同缩放的显示器时 devicePixelRatio 变化，xterm 字体度量作废，需单独重量
@@ -260,7 +251,6 @@ export function useSshTerminalSession({
     const offDpr = watchResolutionChanges(scheduleFit);
 
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
       offDpr();
       detachSelect();
       detachSearch();
@@ -279,7 +269,7 @@ export function useSshTerminalSession({
     // 而以前 sessionId 一变就重建 xterm，等于点一下「重新连接」就把它们全清了。
     // 会话相关的接线（输入/输出/断开事件）在下面另一个 effect 里按 sessionId 重挂。
     // 其余依赖均为稳定引用（ref / useCallback）。
-  }, [doFit, attachSelect, attachSearch, containerRef, termRef, focusedRef, canFocusRef]);
+  }, [doFit, scheduleFit, attachSelect, attachSearch, containerRef, termRef, focusedRef, canFocusRef]);
 
   // ── 会话接线：按 sessionId 重挂，终端实例不动 ──
   //
@@ -301,7 +291,8 @@ export function useSshTerminalSession({
     healMouseTracking(term);
 
     // 连上后立即把真实尺寸告诉后端，避免初始 80x24 与面板不符。
-    void invoke("ssh_resize", { sessionId, rows: term.rows, cols: term.cols }).catch(() => {});
+    const resize = attachTerminalResize(sessionId, term);
+    syncRef.current = resize.sync;
 
     // 输出管道：颜色查询应答 + 擦除前截流（两件事都在「下游看到之前」，见 lib/terminalOutputPipe.ts）。
     const pipe = createTerminalOutputPipe(sessionId, term, () => paletteColors(terminalTheme(modeRef.current, presetRef.current)));
@@ -322,9 +313,6 @@ export function useSshTerminalSession({
           writtenInputErrRef.current = msg;
           term.write(`\x1b[31m\r\n[输入失败] ${msg}\x1b[0m`);
         });
-    });
-    const offResize = term.onResize(({ rows, cols }) => {
-      void invoke("ssh_resize", { sessionId, rows, cols }).catch(() => {});
     });
 
     // 竞态防护：listen() 返回的 Promise 是异步 resolve 的。若组件在 resolve 之前就卸载，
@@ -373,9 +361,10 @@ export function useSshTerminalSession({
       cancelled = true;
       pipe.dispose();
       offData.dispose();
-      offResize.dispose();
+      syncRef.current = null;
+      resize.dispose();
       unlistens.forEach((u) => u());
     };
   }, [sessionId, termRef]);
-  return { focused, inputErr, copyScreen, doFit };
+  return { focused, inputErr, copyScreen, doFit: scheduleFit };
 }

@@ -204,6 +204,7 @@ pub async fn cleanup_backups(
         tokio::task::spawn_blocking(move || backup::delete_files_bulk(&targets))
             .await
             .map_err(|e| format!("清理任务异常结束：{e}"))?;
+    backup::invalidate_backup_stats(&state.data_dir.join(&backup_dir_name));
     let removed = deleted.len() as u32;
     // 校验阶段被跳过的那几条也算「失败」，否则用户看到 removed+failed ≠ 确认总数。
     let failed = failed + scope_rejected;
@@ -252,6 +253,7 @@ pub async fn delete_backup(
     let canon = assert_backup_path_in_scope(&backup_path, &state.data_dir, &backup_dir)?;
     let size = std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
     std::fs::remove_file(&canon).map_err(|e| format!("删除备份失败：{e}"))?;
+    backup::invalidate_backup_stats(&state.data_dir.join(&backup_dir));
     let db = state.db.lock().await;
     let _ = db.execute(
         "DELETE FROM backup_index WHERE backup_path = ?1",
@@ -295,6 +297,7 @@ pub async fn delete_backups_of_file(
     // 此处故意不给底线：用户明确要删这个文件的全部备份，前端会弹确认。
     let plan = backup::plan_cleanup(&mine, &backup::CleanupMode::All, false);
     let (deleted, freed, failed) = backup::delete_files_bulk(&plan.victims);
+    backup::invalidate_backup_stats(&state.data_dir.join(&backup_dir));
     let removed = deleted.len() as u32;
     backup::purge_index_rows(&db, &deleted);
     drop(db);

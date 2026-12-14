@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Text } from "@codemirror/state";
 import { invoke } from "../lib/tauri";
 import { toast } from "../components/ui/toast";
 import { cleanErr } from "../lib/utils";
@@ -54,9 +55,13 @@ interface Options {
  */
 export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Options) {
   const [phase, setPhase] = useState<EditPhase>("loading");
-  const [content, setContent] = useState("");
+  // Text 是不可变快照。普通键入只更新引用，行数或修改标记变化才需要刷新 UI。
+  const doc = useRef(Text.empty);
+  const baseline = useRef(Text.empty);
+  const lineCountRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const [lineCount, setLineCount] = useState(0);
   const [dirty, setDirty] = useState(false);
-  const [baseline, setBaseline] = useState("");
   const [meta, setMeta] = useState<Omit<RemoteFileContent, "content"> | null>(null);
   const [conflict, setConflict] = useState(false);
   // 错误 + 来源（读取/保存）合并成一个 state：提示条据此选前缀
@@ -70,10 +75,21 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
   const readOnly = !!meta?.truncated;
   const externalCb = useRef(onExternalOpened);
   externalCb.current = onExternalOpened;
-  // baseline 用 ref 供 onChange 读：写进 useCallback 依赖的话，每次保存后
-  // baseline 变 → onChange 引用变 → CodeMirrorHost 重建编辑器（丢光标与撤销栈）。
-  const baselineRef = useRef("");
-  baselineRef.current = baseline;
+  const getDoc = useCallback(() => doc.current, []);
+  const onChange = useCallback((next: Text) => {
+    doc.current = next;
+    const nextLineCount = next.length ? next.lines : 0;
+    if (nextLineCount !== lineCountRef.current) {
+      lineCountRef.current = nextLineCount;
+      setLineCount(nextLineCount);
+    }
+    // 撤销后文档对象可能不同，eq 会跳过共享的文本节点。
+    const nextDirty = !next.eq(baseline.current);
+    if (nextDirty !== dirtyRef.current) {
+      dirtyRef.current = nextDirty;
+      setDirty(nextDirty);
+    }
+  }, []);
 
   const load = useCallback(
     async (force = false) => {
@@ -81,9 +97,8 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
       setErrorState(null);
       try {
         const r = await invoke<RemoteFileContent>("ssh_file_read", { connectionId, path });
-        setContent(r.content);
-        setBaseline(r.content);
-        setDirty(false);
+        baseline.current = Text.of(r.content.split(/\r\n?|\n/));
+        onChange(baseline.current);
         setConflict(false);
         setMeta({
           size: r.size,
@@ -103,7 +118,7 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
         if (force) toast(`重新加载失败：${cleanErr(e)}`, "error");
       }
     },
-    [connectionId, path],
+    [connectionId, path, onChange],
   );
 
   useEffect(() => {
@@ -113,20 +128,26 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
   const save = useCallback(
     async (force: boolean) => {
       if (!meta || readOnly) return;
+      const snapshot = doc.current;
       setPhase("saving");
       setErrorState(null);
       try {
         const r = await invoke<RemoteFileWrite>("ssh_file_write", {
           connectionId,
           path,
-          content,
+          content: snapshot.toString(),
           lineEnding: meta.lineEnding,
           encoding: meta.encoding,
           expectedMtime: meta.mtime,
           force,
         });
-        setBaseline(content);
-        setDirty(false);
+        // 写入期间的新输入没有随本次请求保存。
+        baseline.current = snapshot;
+        const stillDirty = !doc.current.eq(snapshot);
+        if (stillDirty !== dirtyRef.current) {
+          dirtyRef.current = stillDirty;
+          setDirty(stillDirty);
+        }
         setConflict(false);
         setMeta((m) => (m ? { ...m, mtime: r.mtime, size: r.size } : m));
         setPhase("ready");
@@ -142,7 +163,7 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
         }
       }
     },
-    [connectionId, path, content, meta, readOnly],
+    [connectionId, path, meta, readOnly],
   );
 
   const reload = useCallback(async () => {
@@ -168,14 +189,10 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
     }
   }, [connectionId, path]);
 
-  const onChange = useCallback((next: string) => {
-    setContent(next);
-    setDirty(next !== baselineRef.current);
-  }, []);
-
   return {
     phase,
-    content,
+    getDoc,
+    lineCount,
     dirty,
     meta,
     readOnly,

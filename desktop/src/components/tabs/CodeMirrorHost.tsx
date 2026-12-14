@@ -1,13 +1,13 @@
-import { useEffect, useRef } from "react";
-import { EditorState, type Extension } from "@codemirror/state";
+import { useLayoutEffect, useRef } from "react";
+import { Compartment, EditorState, type Extension, type Text } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, foldGutter, indentOnInput } from "@codemirror/language";
 import type { Theme } from "../../lib/theme";
 
 interface Props {
-  value: string;
-  onChange?: (value: string) => void;
+  value: Text;
+  onChange: (value: Text) => void;
   /** 只读（大文件预览 / 冲突未决时）。 */
   readOnly?: boolean;
   /** 语言扩展（`remoteFileLang.languageFor`）。 */
@@ -25,8 +25,7 @@ interface Props {
  * Tailwind CSS 变量。这里 60 行手写绑定反而更可控——扩展、只读、快捷键都是
  * 显式的，主题跟着 `useThemeMode()` 走，亮暗切换不需要重建编辑器（reconfigure）。
  *
- * 关键点：`value` 变化只在**外部**写入时同步进编辑器（用 `EditorState.toJSON`
- * 不需要——直接比 `view.state.doc.toString()`），避免和用户正在敲的输入互相覆盖。
+ * 编辑器和调用方共享不可变 Text，输入回传的快照无需再写回。
  */
 export function CodeMirrorHost({
   value,
@@ -42,10 +41,9 @@ export function CodeMirrorHost({
   // 用 ref 存回调：onChange/onSave 每次渲染都是新函数，写进 extensions 会重建编辑器。
   const cbRef = useRef({ onChange, onSave });
   cbRef.current = { onChange, onSave };
-  const readOnlyRef = useRef(readOnly);
-  readOnlyRef.current = readOnly;
+  const access = useRef(new Compartment());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const saveKeymap = keymap.of([
@@ -73,10 +71,9 @@ export function CodeMirrorHost({
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-          EditorState.readOnly.of(!!readOnlyRef.current),
-          EditorView.editable.of(!readOnlyRef.current),
+          access.current.of(editability(!!readOnly)),
           EditorView.updateListener.of((u) => {
-            if (u.docChanged) cbRef.current.onChange?.(u.state.doc.toString());
+            if (u.docChanged) cbRef.current.onChange(u.state.doc);
           }),
           editorTheme(theme),
           EditorView.lineWrapping,
@@ -89,21 +86,31 @@ export function CodeMirrorHost({
       view.destroy();
       viewRef.current = null;
     };
-    // value 故意不在依赖里：它由 updateListener 单向流出，进来只在下面那个 effect。
+    // 外部内容和只读状态单独同步，避免重建编辑器丢掉撤销历史。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [extensions, theme]);
 
   // 外部写入同步（首次加载、重新加载、撤销冲突后回退）。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const view = viewRef.current;
-    if (!view) return;
-    if (view.state.doc.toString() === value) return;
+    if (!view || view.state.doc.eq(value)) return;
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: value },
     });
   }, [value]);
 
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (view && view.state.readOnly !== !!readOnly) {
+      view.dispatch({ effects: access.current.reconfigure(editability(!!readOnly)) });
+    }
+  }, [readOnly]);
+
   return <div ref={hostRef} className={className} data-testid="cm-host" />;
+}
+
+function editability(readOnly: boolean): Extension {
+  return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
 }
 
 /**

@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use rusqlite::{params, Connection};
+use tokio::sync::OnceCell;
 
 pub fn backup_before_overwrite(
     file_path: &Path,
@@ -27,7 +31,10 @@ pub fn backup_before_overwrite(
     let backup_path = backup_dir.join(&backup_name);
 
     let t0 = std::time::Instant::now();
-    std::fs::copy(file_path, &backup_path).map_err(|e| format!("Failed to create backup: {e}"))?;
+    let copied = std::fs::copy(file_path, &backup_path);
+    // 复制失败也可能留下部分文件，统计以磁盘为准，与索引是否成功无关。
+    invalidate_backup_stats(&backup_dir);
+    copied.map_err(|e| format!("Failed to create backup: {e}"))?;
     crate::timing::record_io(t0.elapsed());
 
     // 记录原始绝对路径，供还原时精确定位（非致命：备份文件本身已落盘成功，
@@ -163,6 +170,10 @@ pub fn prune_backups(
                 );
                 continue;
             }
+        }
+        // 索引可能包含改配置前的旧目录，按实际删除路径失效。
+        if let Some(dir) = oldest.parent() {
+            invalidate_backup_stats(dir);
         }
         // 同步清理索引记录，避免孤儿索引行堆积
         let _ = db.execute(
@@ -458,6 +469,9 @@ pub fn delete_files_bulk(victims: &[PathBuf]) -> (Vec<PathBuf>, u64, u32) {
             Ok(()) => {
                 freed += size;
                 deleted.push(p.clone());
+                if let Some(dir) = p.parent() {
+                    invalidate_backup_stats(dir);
+                }
             }
             Err(e) => {
                 failed += 1;
@@ -551,13 +565,67 @@ pub fn heal_orphan_index(db: &Connection, backup_dir: &Path) -> u32 {
     n
 }
 
+// 应用内变更主动失效，TTL 兜底用户直接在文件管理器里的修改。
+const STATS_TTL: Duration = Duration::from_secs(30);
+type StatsCell = Arc<OnceCell<(Instant, (u32, u64))>>;
+static STATS: LazyLock<Mutex<HashMap<PathBuf, StatsCell>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn invalidate_backup_stats(dir: &Path) {
+    STATS.lock().unwrap().remove(dir);
+}
+
+fn stats_cell(dir: &Path) -> StatsCell {
+    let mut cache = STATS.lock().unwrap();
+    // 未完成的扫描也要复用，慢网络盘上一次枚举可能比 TTL 更久。
+    let now = Instant::now();
+    cache.retain(|_, cell| {
+        cell.get()
+            .is_none_or(|(at, _)| stats_snapshot_is_fresh(*at, now))
+    });
+    cache.entry(dir.to_owned()).or_default().clone()
+}
+
+fn stats_snapshot_is_fresh(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < STATS_TTL
+}
+
+pub(crate) async fn cached_backup_stats(dir: &Path) -> (u32, u64) {
+    loop {
+        let cell = stats_cell(dir);
+        let (_, stats) = cell
+            .get_or_init(|| async {
+                let path = dir.to_owned();
+                let stats = tokio::task::spawn_blocking(move || scan_backup_stats(&path))
+                    .await
+                    .unwrap_or_default();
+                (Instant::now(), stats)
+            })
+            .await;
+        // 扫描途中发生了写入或清理，不能把旧结果交给调用者或回填缓存。
+        if STATS
+            .lock()
+            .unwrap()
+            .get(dir)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            return *stats;
+        }
+    }
+}
+
 /// 统计备份目录：返回 (` .bak 文件数`, `总字节数`)。目录不存在时返回 (0, 0)。
 /// 用于设置页「共 N 个备份 · 占用 X MB」展示，避免前端再扫磁盘。
 pub fn backup_stats(data_dir: &Path, backup_dir_name: &str) -> (u32, u64) {
-    let dir = data_dir.join(backup_dir_name);
+    scan_backup_stats(&data_dir.join(backup_dir_name))
+}
+
+fn scan_backup_stats(dir: &Path) -> (u32, u64) {
+    #[cfg(test)]
+    BACKUP_STATS_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     let mut count = 0u32;
     let mut total = 0u64;
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.filter_map(|e| e.ok()) {
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) == Some("bak") {
@@ -574,6 +642,65 @@ pub fn backup_stats(data_dir: &Path, backup_dir_name: &str) -> (u32, u64) {
         }
     }
     (count, total)
+}
+
+#[cfg(test)]
+static BACKUP_STATS_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod backup_stats_tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cc-bridge-backup-stats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn backup_stats_cache_expires_at_ttl_boundary() {
+        let at = Instant::now();
+        assert!(stats_snapshot_is_fresh(
+            at,
+            at + STATS_TTL - Duration::from_nanos(1)
+        ));
+        assert!(!stats_snapshot_is_fresh(at, at + STATS_TTL));
+    }
+
+    #[tokio::test]
+    async fn backup_stats_cache_coalesces_and_invalidation_refreshes() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("one.bak"), b"abc").unwrap();
+        std::fs::create_dir(dir.join("ignored.bak")).unwrap();
+
+        let scans_before = BACKUP_STATS_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        let (a, b, c, d) = tokio::join!(
+            cached_backup_stats(&dir),
+            cached_backup_stats(&dir),
+            cached_backup_stats(&dir),
+            cached_backup_stats(&dir),
+        );
+        assert_eq!((a, b, c, d), ((1, 3), (1, 3), (1, 3), (1, 3)));
+        assert_eq!(
+            BACKUP_STATS_SCANS.load(std::sync::atomic::Ordering::Relaxed) - scans_before,
+            1
+        );
+
+        std::fs::write(dir.join("two.bak"), b"12345").unwrap();
+        assert_eq!(cached_backup_stats(&dir).await, (1, 3));
+        invalidate_backup_stats(&dir);
+        assert_eq!(cached_backup_stats(&dir).await, (2, 8));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        invalidate_backup_stats(&dir);
+    }
 }
 
 #[cfg(test)]

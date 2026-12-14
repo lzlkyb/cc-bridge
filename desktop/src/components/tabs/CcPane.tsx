@@ -9,6 +9,7 @@ import { useCcPanePrefs } from "../../hooks/useCcPanePrefs";
 import { useCcForkSeedRun } from "../../hooks/useCcFork";
 import { useCcPolish } from "../../hooks/useCcPolish";
 import { useCcStreamScroll } from "../../hooks/useCcStreamScroll";
+import { useCcTranscript } from "../../hooks/useCcTranscript";
 import { useMessageWindow } from "../../hooks/useMessageWindow";
 import { useCcTargets } from "../../hooks/useCcTargets";
 import type { CcHistoryRow, CcRestoreReq } from "../../lib/ccEventTypes";
@@ -177,10 +178,11 @@ export function CcPane({
    */
   const onPolish = useCcPolish({ connectionId: targetId, cwd, reportError });
 
+  const { visible, transcript } = useCcTranscript(view, active);
   useCcStreamScroll(scrollRef, {
-    active,
-    messages: view.messages,
-    resolved: view.resolved,
+    active: visible,
+    messages: transcript.messages,
+    resolved: transcript.resolved,
   });
   const messageWindow = useMessageWindow(view.messages, `${view.rowId ?? ""}:${view.sessionId ?? ""}`, scrollRef);
 
@@ -234,8 +236,8 @@ export function CcPane({
       />
 
       <CcConversationLayout><ConversationStream
-        reviewRequest={reviewRequest} findRequest={findRequest} scrollRef={scrollRef} messageWindow={messageWindow}
-        view={view}
+        visible={visible} reviewRequest={visible ? reviewRequest : null} findRequest={findRequest} scrollRef={scrollRef} messageWindow={messageWindow}
+        view={transcript}
         statusActions={<><PendingRequests /><ComposerNotices
           queueCount={session.queue.length} queuePaused={session.queuePaused} queueItems={session.queue}
           onClearQueue={session.clearQueue} onResumeQueue={session.resumeQueue}

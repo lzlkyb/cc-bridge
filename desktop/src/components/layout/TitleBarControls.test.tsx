@@ -51,6 +51,25 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  [false, "最大化"],
+  [true, "还原"],
+] as const)("macOS 窗口最大化状态为 %s 时只提供%s，不提供进入全屏", async (maximized, label) => {
+  mock.invoke.mockResolvedValue("windowed");
+  mock.window.isMaximized.mockResolvedValue(maximized);
+  await act(async () => root.render(<TitleBarControls />));
+  expect(control("进入全屏")).toBeNull();
+  await act(async () => control(label).click());
+  expect(mock.invoke).toHaveBeenCalledWith("mac_main_window_action", { action: "toggle-maximize" });
+});
+
+it("macOS 从系统菜单进入全屏后仍可从标题栏退出", async () => {
+  await act(async () => root.render(<TitleBarControls />));
+  expect(control("最大化")).toBeNull();
+  await act(async () => control("退出全屏").click());
+  expect(mock.invoke).toHaveBeenCalledWith("mac_main_window_action", { action: "toggle-fullscreen" });
+});
+
 it("在 macOS 全屏下让后端协调退出再最小化", async () => {
   await act(async () => root.render(<TitleBarControls />));
   await act(async () => control("最小化").click());

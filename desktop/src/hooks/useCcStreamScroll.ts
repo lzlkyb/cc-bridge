@@ -78,7 +78,7 @@ export function useCcStreamScroll(
   }, [scrollRef, deps.active, deps.messages, deps.resolved]);
 
   // 切回 pane 的那一次：贴底的回底，没贴底的还原离开时的位置。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = scrollRef.current;
     if (!node || !deps.active) return;
     node.scrollTop = pinnedRef.current ? node.scrollHeight : lastTopRef.current;

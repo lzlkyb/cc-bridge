@@ -34,6 +34,29 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); host.remove(); vi.unstubAllGlobals(); });
 
 describe("terminal workspace lifecycle and shared actions", () => {
+  it("每帧只量一次，松手使用最终坐标，取消不采用零坐标", async () => {
+    await render("a", split);
+    const bar = container.querySelector<HTMLElement>('[role="separator"]')!;
+    bar.setPointerCapture = vi.fn();
+    const measure = vi.spyOn(container.querySelector(".terminal-panes")!, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 0, 1006, 600));
+    const send = (type: string, clientX: number) => act(() => {
+      bar.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, clientX }));
+    });
+    vi.useFakeTimers();
+    try {
+      send("pointerdown", 583); send("pointermove", 553); send("pointermove", 503);
+      expect(measure).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersToNextFrame());
+      expect(measure).toHaveBeenCalledTimes(1);
+      expect(h.ratio).toHaveBeenCalledExactlyOnceWith(50);
+      send("pointermove", 473); send("pointerup", 403);
+      expect(h.ratio).toHaveBeenLastCalledWith(40);
+      send("pointerdown", 403); send("pointermove", 603); send("pointercancel", 0);
+      act(() => vi.advanceTimersToNextFrame());
+      expect(h.ratio.mock.calls).toEqual([[50], [40], [60]]);
+    } finally { vi.useRealTimers(); }
+  });
   it("分屏、切页签和改变布局不重挂后台终端，也不丢失画布节点", async () => {
     await render(); const original = container.querySelector('[data-session="a"]');
     await render("a", split); await focus("b");

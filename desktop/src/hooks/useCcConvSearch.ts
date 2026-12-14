@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CcMessage } from "../lib/ccGuiTypes";
 import type { CcMark } from "../lib/ccMarkdown";
 import { buildConvHits, convSegments } from "../components/ccgui/convIndex";
@@ -22,7 +22,7 @@ import { buildConvHits, convSegments } from "../components/ccgui/convIndex";
  */
 const REINDEX_MS = 300;
 
-export function useCcConvSearch(messages: CcMessage[]) {
+export function useCcConvSearch(messages: CcMessage[], visible = true, running = true) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [occ, setOcc] = useState(0);
@@ -38,23 +38,32 @@ export function useCcConvSearch(messages: CcMessage[]) {
     return segs;
   }, []);
 
-  /** 节流后的输入（只用于建索引；`messages` 本身仍然每 tick 更新给渲染层）。 */
+  /** 节流后的输入（只在可见且搜索有词时建索引）。 */
   const [indexed, setIndexed] = useState<CcMessage[]>(messages);
+  const searching = visible && open && !!query.trim();
+  const previous = useRef("");
+  // 切回、改词和结束时直接匹配当前正文，避免旧标注先触发一次错误跳转。
+  const immediate = searching && (!running || previous.current !== query);
+  useLayoutEffect(() => {
+    previous.current = searching ? query : "";
+    if (immediate) setIndexed(messages);
+  }, [searching, immediate, query, messages]);
   const lastRun = useRef(0);
   useEffect(() => {
     // 没打开搜索就完全不建索引：索引唯一的用途是给搜索条，关着时每 tick 重算纯浪费。
-    if (!open) return;
+    if (!searching || immediate || indexed === messages) return;
     const wait = Math.max(0, REINDEX_MS - (Date.now() - lastRun.current));
     const timer = window.setTimeout(() => {
       lastRun.current = Date.now();
       setIndexed(messages);
     }, wait);
     return () => window.clearTimeout(timer);
-  }, [messages, open]);
+  }, [messages, searching, immediate, indexed]);
 
+  const source = immediate ? messages : indexed;
   const hits = useMemo(
-    () => (open ? buildConvHits(indexed, query, segsOf) : []),
-    [open, indexed, query, segsOf],
+    () => (searching ? buildConvHits(source, query, segsOf) : []),
+    [searching, source, query, segsOf],
   );
 
   // 命中收缩（查询变了 / 新内容把文本顶没了）时把序号收回界内。

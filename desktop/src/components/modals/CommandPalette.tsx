@@ -12,6 +12,7 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { shortcutLabel } from "../../lib/platform";
 import { SETTING_SEARCH_ITEMS } from "../../lib/settingsSearch";
 import type { NavItem } from "../layout/SideNav";
+import { usePalettePinyin } from "../../hooks/usePalettePinyin";
 import { useDialogDismiss } from "../../hooks/useDialogDismiss";
 import { usePresence } from "../../hooks/usePresence";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
@@ -19,7 +20,6 @@ import { useConnectionPaletteItems } from "../../hooks/useConnectionPaletteItems
 import { useSshPaletteItems } from "../../hooks/useSshPaletteItems";
 import { CurrentConnectionStatus } from "../layout/CurrentConnectionStatus";
 import {
-  preparePaletteItems,
   recentPaletteIds,
   recordPaletteUse,
   searchPalette,
@@ -67,6 +67,7 @@ export function CommandPalette({
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
 
   const runRegenerateToken = async () => {
     try {
@@ -142,7 +143,7 @@ export function CommandPalette({
   // 子串 > 子序列 > keywords > 拼音全拼 > 拼音首字母，命中字符加亮、拼音给注音槽。
   // 空查询时「最近使用」（frecency）置顶，其余条目仍按原分组完整出现。
   const q = query.trim();
-  const entries = useMemo(() => preparePaletteItems(items), [items]);
+  const entries = usePalettePinyin(items);
   const flat = useMemo<ListEntry[]>(() => {
     const all = searchPalette(entries, q);
     if (q) return all.map((match) => ({ match, displayGroup: match.item.group }));

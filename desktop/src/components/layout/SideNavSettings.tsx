@@ -41,6 +41,13 @@ export function SideNavSettings({ sections, activeId, onSelect, onBack, collapse
     // 矮窗口先让用户滚完目录；到边缘再切分类，不抢列表自身的滚动。
     const canScroll = delta > 0 ? nav.scrollTop + nav.clientHeight < nav.scrollHeight - 1 : nav.scrollTop > 0;
     if (canScroll) { state.accumulated = 0; return; }
+    // Let macOS touchpad gestures finish in the native scroll area. Only discrete
+    // wheel steps at the edge should navigate settings categories.
+    if (e.deltaMode === 0 && (Math.abs(e.deltaY) < 80 || !Number.isInteger(e.deltaY))) {
+      state.accumulated = 0;
+      e.preventDefault();
+      return;
+    }
     // 一格滚轮即可切换，小幅输入累计；冷却避免一次甩动跳过多个菜单。
     if (now - state.lastSwitch < 350) return;
     state.accumulated += delta;

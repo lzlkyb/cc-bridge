@@ -73,15 +73,23 @@ describe("右侧设置内容的滚轮衔接", () => {
     expect(panel()).toBe(app); expect(app.scrollTop).toBe(400);
   });
   it("小幅输入累计，停顿或方向改变后丢弃旧余额", async () => {
-    await render("set-terminal"); await wheel(-40);
-    now = 250; await wheel(-40); expect(select).not.toHaveBeenCalled();
-    now = 270; await wheel(-20); expect(select).toHaveBeenLastCalledWith("set-app");
+    await render("set-terminal"); await wheel(-2, panel(), {deltaMode:1});
+    now = 250; await wheel(-2, panel(), {deltaMode:1}); expect(select).not.toHaveBeenCalled();
+    now = 270; await wheel(-2, panel(), {deltaMode:1}); expect(select).toHaveBeenLastCalledWith("set-app");
   });
   it("兼容按行及按页滚轮单位", async () => {
     await render(); panel().scrollTop = 400; await wheel(4, panel(), {deltaMode:1});
     expect(select).toHaveBeenLastCalledWith("set-terminal");
     now = 400; panel().scrollTop = 400; await wheel(1, panel(), {deltaMode:2});
     expect(select).toHaveBeenLastCalledWith("set-network");
+  });
+  it("触控板惯性到达边缘时留在当前分类，不穿透到页面", async () => {
+    await render(); panel().scrollTop = 400;
+    for (const deltaY of [26.5, 18.25, 34]) {
+      const event = await wheel(deltaY);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(select).not.toHaveBeenCalled();
   });
   it("不抢表单、下拉菜单、终端预览和修饰键滚轮", async () => {
     await render(); panel().scrollTop = 400;
