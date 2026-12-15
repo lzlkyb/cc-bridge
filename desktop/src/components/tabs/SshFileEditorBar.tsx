@@ -7,6 +7,7 @@ interface Props {
   fileName: string;
   dirty: boolean;
   busy: boolean;
+  saving: boolean;
   /** 只读态不显示保存（大文件预览）。 */
   canSave: boolean;
   onBack: () => void;
@@ -24,6 +25,7 @@ export function SshFileEditorBar({
   fileName,
   dirty,
   busy,
+  saving,
   canSave,
   onBack,
   onSave,
@@ -35,6 +37,7 @@ export function SshFileEditorBar({
       <button
         type="button"
         onClick={onBack}
+        disabled={saving}
         className="flex items-center gap-1 rounded-md px-2 py-1 text-sm text-muted-foreground hover:bg-muted"
         title="返回文件列表"
       >
@@ -69,15 +72,14 @@ export function SshFileEditorBar({
           <Icon name="external" size={13} /> 用本机编辑器打开
         </Button>
         {canSave &&
-          (dirty ? (
+          (dirty || saving ? (
             <Button
               size="sm"
               className="h-7 shrink-0 whitespace-nowrap px-2 text-xs"
-              disabled={busy}
               onClick={onSave}
-              title="Ctrl+S"
+              title={saving ? "再次保存当前修改 (Ctrl+S)" : "Ctrl+S"}
             >
-              保存
+              {saving ? "保存中…" : "保存"}
             </Button>
           ) : (
             <Button size="sm" className="h-7 shrink-0 whitespace-nowrap px-2 text-xs" variant="outline" disabled>

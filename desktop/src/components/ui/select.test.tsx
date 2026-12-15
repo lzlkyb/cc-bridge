@@ -24,7 +24,44 @@ beforeEach(() => {
   vi.clearAllMocks();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); });
+afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
+
+it("菜单展开时原生键盘导航不能绕过确认，Esc 保留原目标", () => {
+  act(() => root.render(<Targets />));
+  const select = host.querySelector("select")!;
+  act(() => select.click());
+  key("ArrowDown");
+  for (const name of ["ArrowRight", "ArrowLeft", "PageUp", "PageDown"]) {
+    const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true });
+    act(() => { select.dispatchEvent(event); });
+    expect(event.defaultPrevented, name).toBe(true);
+  }
+  key("Escape");
+  expect(select.value).toBe("");
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("候选数量不变但弹层变宽变高时重新贴合窗口和输入框", () => {
+  let resize!: () => void;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const render = (label: string) => act(() => root.render(
+    <SuggestionInput value="" onValueChange={change} suggestions={[label]} />,
+  ));
+  render("短");
+  const input = host.querySelector("input")!;
+  input.getBoundingClientRect = () => new DOMRect(innerWidth - 180, innerHeight - 40, 160, 24);
+  act(() => input.click());
+  const menu = list() as HTMLElement;
+  Object.defineProperties(menu, { offsetWidth: { value: 360 }, offsetHeight: { value: 90 }, scrollHeight: { value: 88 } });
+  render("长".repeat(80));
+  resize();
+  expect(menu.style.left).toBe(innerWidth - 370 + "px");
+  expect(menu.style.top).toBe(innerHeight - 134 + "px");
+});
 
 it("保留空值、跳过失效连接，选择只提交一次，失焦才保存", () => {
   act(() => root.render(<Targets />));

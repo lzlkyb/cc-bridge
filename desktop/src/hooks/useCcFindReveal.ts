@@ -19,7 +19,7 @@ export function useCcFindReveal({
   search: ReturnType<typeof useCcConvSearch>;
   reveal: MessageJump;
 }): void {
-  const { hits, occ, openSearch, query } = search;
+  const { hits, occ, openSearch, query, paused } = search;
 
   useEffect(() => {
     if (findRequest > 0) openSearch();
@@ -27,6 +27,8 @@ export function useCcFindReveal({
 
   const scrolledKeyRef = useRef("");
   useEffect(() => {
+    // 暂停索引期间保留滚动记录，切回同一命中时沿用阅读位置。
+    if (paused) return;
     if (hits.length === 0) {
       scrolledKeyRef.current = "";
       return;
@@ -35,5 +37,5 @@ export function useCcFindReveal({
     if (scrolledKeyRef.current === key) return;
     scrolledKeyRef.current = key;
     if (scrollRef.current && hits[occ]) reveal(hits[occ].msgId, { target: "match" });
-  }, [scrollRef, hits, occ, query, reveal]);
+  }, [scrollRef, hits, occ, query, paused, reveal]);
 }

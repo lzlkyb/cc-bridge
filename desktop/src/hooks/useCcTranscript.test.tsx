@@ -7,11 +7,13 @@ import * as markdown from "../lib/ccMarkdown";
 import { initialCcView, pendingApprovals, type CcView } from "../lib/ccReducer";
 import { ViewActivityContext } from "../lib/viewActivity";
 import { useCcConvSearch } from "./useCcConvSearch";
+import { useCcFindReveal } from "./useCcFindReveal";
 import { useCcStreamScroll } from "./useCcStreamScroll";
 import { useCcTranscript } from "./useCcTranscript";
 
 let root: Root, host: HTMLDivElement;
 let search: ReturnType<typeof useCcConvSearch>;
+const reveal = vi.fn();
 const long = "a".repeat(16_000);
 function reply(text: string, running = true): CcView {
   return { ...initialCcView, running, messages: [{ kind: "assistant", id: "a", text, at: "" }] };
@@ -21,6 +23,7 @@ function Harness({ view, active }: { view: CcView; active: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useCcStreamScroll(ref, { active: visible, messages: transcript.messages, resolved: transcript.resolved });
   search = useCcConvSearch(transcript.messages, visible, transcript.running);
+  useCcFindReveal({ scrollRef: ref, findRequest: 0, search, reveal });
   const answer = transcript.messages[0];
   return <div ref={ref} data-pending={pendingApprovals(view).join()} data-cards={pendingApprovals(transcript).join()}>
     {answer?.kind === "assistant" && <MessageText text={answer.text} streaming={transcript.running} marks={search.marksByMsg?.get(answer.id)} />}
@@ -76,6 +79,23 @@ it.each([[false, true], [true, false]])("隐藏时正文和索引停止，切回
   expect(node.dataset.cards).toBe("r");
   expect(node.querySelector("[data-cc-hit-cur]")?.textContent).toBe("目标");
   expect(parse).toHaveBeenCalledTimes(2);
+});
+
+it("切回会话保留当前命中和阅读位置，正文缩短时才回退到有效结果", () => {
+  const view = reply("目标1 目标2 目标3", false);
+  render(view);
+  act(() => { search.openSearch(); search.changeQuery("目标"); });
+  act(() => { search.next(); search.next(); });
+  expect(search.occ).toBe(2);
+  reveal.mockClear();
+  render(view, false);
+  render(view);
+  expect(search.occ).toBe(2);
+  expect(reveal).not.toHaveBeenCalled();
+  render(view, false);
+  render(reply("目标1 目标2", false));
+  expect(search.occ).toBe(1);
+  expect(reveal).toHaveBeenCalledOnce();
 });
 
 it("短回复、审批和裁决立即更新", () => {

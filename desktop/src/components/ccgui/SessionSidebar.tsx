@@ -66,7 +66,7 @@ export function SessionSidebar({
   actions,
 }: Props) {
   const [query, setQuery] = useState("");
-  const sizing = useSidebarWidth("cc-bridge.cc-sidebar-width");
+  const sizing = useSidebarWidth("cc-bridge.cc-sidebar-width", !collapsed && !drawer);
   const width = drawer ? 272 : collapsed ? 48 : sizing.width;
 
   const rows: SessionRowData[] = useMemo(
@@ -140,6 +140,7 @@ export function SessionSidebar({
           onPointerMove={sizing.move}
           onPointerUp={sizing.end}
           onPointerCancel={sizing.end}
+          onLostPointerCapture={sizing.end}
           onDoubleClick={() => sizing.resize(240)}
           onKeyDown={(e) => {
             if (e.key === "ArrowLeft" || e.key === "ArrowRight") {

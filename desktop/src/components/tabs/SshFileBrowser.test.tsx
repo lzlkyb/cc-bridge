@@ -77,10 +77,14 @@ it("🔴 双击普通文件即打开编辑器（不再下载；下载仍在行�
     ?Promise.resolve({content:"hello\nworld\n",size:12,mtime:1700000000,truncated:false,lineEnding:"lf"})
     :Promise.resolve([folder,file]));
   await render();
-  await act(async()=>[...host.querySelectorAll<HTMLTableRowElement>("tbody tr")][1].dispatchEvent(new MouseEvent("dblclick",{bubbles:true})));
+  act(()=>{
+    host.querySelectorAll("tbody tr")[1].dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));
+  });
+  // React 提交后才触发懒加载，等模块就绪后由 act 刷新读取文件的 effect。
+  await act(async()=>{ await vi.dynamicImportSettled(); });
   expect(h.download).not.toHaveBeenCalled();
   // 覆盖层出现：顶栏有文件名与「用本机编辑器打开」
-  await vi.waitFor(() => expect(button("用本机编辑器打开")).toBeTruthy());
+  expect(button("用本机编辑器打开")).toBeTruthy();
   expect(host.textContent).toContain("/parent");
   expect(h.invoke.mock.calls.some(c=>c[0]==="ssh_file_read"&&c[1].path==="/parent/old.txt")).toBe(true);
 });

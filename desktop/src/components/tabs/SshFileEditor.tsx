@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { SshConnection } from "../../lib/types";
 import { invoke } from "../../lib/tauri";
 import { toast } from "../ui/toast";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { cleanErr } from "../../lib/utils";
 import { useThemeMode } from "../../hooks/useThemeMode";
 import { useRemoteFileEdit } from "../../hooks/useRemoteFileEdit";
@@ -39,6 +40,7 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
   // C 路线：已用本机编辑器打开时的临时副本信息（回传用）。
   const [external, setExternal] = useState<{ localPath: string; mtime: number } | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const edit = useRemoteFileEdit({
     connectionId: conn.id,
     path,
@@ -46,7 +48,8 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
   });
 
   const busy = edit.phase !== "ready";
-  const canSave = !edit.readOnly && edit.phase === "ready" && !uploading;
+  const saving = edit.phase === "saving";
+  const canSave = !edit.readOnly && (edit.phase === "ready" || saving) && !uploading && !confirmLeave;
   const saveDocument = edit.save;
 
   const save = useCallback(
@@ -105,10 +108,21 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
         dirty={edit.dirty}
         busy={busy || uploading}
         canSave={canSave}
-        onBack={onBack}
+        saving={saving}
+        onBack={() => edit.dirty ? setConfirmLeave(true) : onBack()}
         onSave={() => save(false)}
         onOpenExternal={() => void edit.openExternal()}
       />
+
+      {confirmLeave && <ConfirmDialog
+        title="放弃未保存的修改？"
+        description={fileName + " 的修改尚未保存到服务器。"}
+        variant="destructive"
+        confirmLabel="放弃修改"
+        cancelLabel="继续编辑"
+        onCancel={() => setConfirmLeave(false)}
+        onConfirm={onBack}
+      />}
 
       {/* C 路线回传条：本机编辑器还开着时提醒用户改完要点回传 */}
       {external && (
@@ -121,7 +135,8 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
           </span>
           <button
             type="button"
-            disabled={uploading}
+            disabled={busy || uploading || edit.dirty}
+            title={edit.dirty ? "请先保存编辑器中的修改" : undefined}
             onClick={() => void uploadEdited()}
             className="shrink-0 rounded-md bg-primary/20 px-2 py-1 font-medium hover:bg-primary/30 disabled:opacity-50"
           >
@@ -155,7 +170,7 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
         path={path}
         getDoc={edit.getDoc}
         conflict={edit.conflict}
-        canRestore={canSave && !edit.dirty}
+        canRestore={canSave && !saving && !edit.dirty}
         onRestore={edit.onChange}
       />
       {edit.phase === "loading" && !edit.meta ? (
@@ -173,7 +188,7 @@ export function SshFileEditor({ conn, path, onBack }: Props) {
           className="min-h-0 flex-1 overflow-hidden"
           value={edit.getDoc()}
           onChange={edit.onChange}
-          readOnly={edit.readOnly || (edit.phase !== "ready" && edit.phase !== "saving") || uploading}
+          readOnly={edit.readOnly || (busy && !saving) || uploading}
           extensions={extensions}
           theme={theme}
           onSave={() => save(false)}

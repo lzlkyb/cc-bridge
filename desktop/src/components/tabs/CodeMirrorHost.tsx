@@ -61,6 +61,9 @@ export function CodeMirrorHost({
         doc: value,
         extensions: [
           ...(extensions ?? []),
+          // DOM 输入回读也要保留文件中的孤立 CR，粘贴的 Windows 换行单独归一化。
+          EditorState.lineSeparator.of("\n"),
+          EditorView.clipboardInputFilter.of(text => text.replace(/\r\n/g, "\n")),
           lineNumbers(),
           foldGutter({ openText: "▾", closedText: "▸" }),
           history(),

@@ -58,6 +58,7 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
   // Text 是不可变快照。普通键入只更新引用，行数或修改标记变化才需要刷新 UI。
   const doc = useRef(Text.empty);
   const baseline = useRef(Text.empty);
+  const saving = useRef<{ next: Text | null } | null>(null);
   const lineCountRef = useRef(0);
   const dirtyRef = useRef(false);
   const [lineCount, setLineCount] = useState(0);
@@ -97,7 +98,8 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
       setErrorState(null);
       try {
         const r = await invoke<RemoteFileContent>("ssh_file_read", { connectionId, path });
-        baseline.current = Text.of(r.content.split(/\r\n?|\n/));
+        // 后端已转换 CRLF，孤立 CR 是文件内容，必须原样写回。
+        baseline.current = Text.of(r.content.split("\n"));
         onChange(baseline.current);
         setConflict(false);
         setMeta({
@@ -128,32 +130,43 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
   const save = useCallback(
     async (force: boolean) => {
       if (!meta || readOnly) return;
-      const snapshot = doc.current;
+      if (saving.current) {
+        // 仅合并显式保存的快照，不能把快捷键之后的新输入也写出去。
+        saving.current.next = doc.current;
+        return;
+      }
+      if (!force && !dirtyRef.current) return;
+      let snapshot = doc.current;
+      let expectedMtime = meta.mtime;
+      const queue: { next: Text | null } = { next: null };
+      saving.current = queue;
       setPhase("saving");
       setErrorState(null);
       try {
-        const r = await invoke<RemoteFileWrite>("ssh_file_write", {
-          connectionId,
-          path,
-          content: snapshot.toString(),
-          lineEnding: meta.lineEnding,
-          encoding: meta.encoding,
-          expectedMtime: meta.mtime,
-          force,
-        });
-        // 写入期间的新输入没有随本次请求保存。
-        baseline.current = snapshot;
-        const stillDirty = !doc.current.eq(snapshot);
-        if (stillDirty !== dirtyRef.current) {
-          dirtyRef.current = stillDirty;
-          setDirty(stillDirty);
+        while (true) {
+          const result = await invoke<RemoteFileWrite>("ssh_file_write", {
+            connectionId,
+            path,
+            content: snapshot.toString(),
+            lineEnding: meta.lineEnding,
+            encoding: meta.encoding,
+            expectedMtime,
+            force,
+          });
+          baseline.current = snapshot;
+          onChange(doc.current);
+          setConflict(false);
+          setMeta({ ...meta, mtime: result.mtime, size: result.size });
+          if (!queue.next || queue.next.eq(snapshot)) break;
+          snapshot = queue.next;
+          queue.next = null;
+          // 覆盖授权只属于第一次写入，排队保存仍需检查新的远端版本。
+          expectedMtime = result.mtime;
+          force = false;
         }
-        setConflict(false);
-        setMeta((m) => (m ? { ...m, mtime: r.mtime, size: r.size } : m));
-        setPhase("ready");
-        toast("已保存", "success");
+        if (dirtyRef.current) toast("已保存上一版，仍有未保存的修改", "info");
+        else toast("已保存", "success");
       } catch (e) {
-        setPhase("ready");
         if (errIs(e, CONFLICT)) {
           // 远端被改：不丢用户的修改，只标冲突，出路由 UI 给。
           setConflict(true);
@@ -161,9 +174,12 @@ export function useRemoteFileEdit({ connectionId, path, onExternalOpened }: Opti
           setErrorState({ msg: cleanErr(e), kind: "save" });
           toast(`保存失败：${cleanErr(e)}`, "error");
         }
+      } finally {
+        saving.current = null;
+        setPhase("ready");
       }
     },
-    [connectionId, path, meta, readOnly],
+    [connectionId, path, meta, readOnly, onChange],
   );
 
   const reload = useCallback(async () => {

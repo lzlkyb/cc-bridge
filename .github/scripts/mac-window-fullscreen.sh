@@ -47,6 +47,20 @@ let app = AXUIElementCreateApplication(pid)
 let windows = attribute(app, "AXWindows") as? [AXUIElement] ?? []
 let window = windows.first
 
+// 标题栏只提供最大化。直接请求当前进程的原生窗口全屏，避免快捷键落在别的应用。
+if CommandLine.arguments.dropFirst(2).first == "enter-fullscreen" {
+    guard let window = window else {
+        print("Cannot enter fullscreen: missing window for pid \(pid)")
+        exit(1)
+    }
+    let result = AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanTrue)
+    guard result == .success else {
+        print("Cannot enter fullscreen: AX error \(result.rawValue)")
+        exit(1)
+    }
+    exit(0)
+}
+
 // 全屏 / 最小化这两个状态只有 AX 报得出来，且只在窗口还在 AX 列表里时能读。
 // 用显式绑定而不是 `if let window {`：后者要求 Swift 5.7+，本机没有 Swift 工具链
 // 能预编译验证，不值得为一个语法糖赌 runner 的 Xcode 版本。
@@ -143,7 +157,7 @@ click() {
 
 original=$(wait_state windowed)
 for action in close minimize; do
-    click "进入全屏"
+    "$TMP/state" "$PID" enter-fullscreen
     wait_state fullscreen
     if [[ "$action" == close ]]; then
         click "关闭窗口"

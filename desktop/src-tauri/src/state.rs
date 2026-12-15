@@ -937,7 +937,9 @@ mod tests {
         #[cfg(windows)]
         cmd.args(["/d", "/c", "exit", "0"]);
         #[cfg(unix)]
-        let cmd = CommandBuilder::new("/bin/true");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        #[cfg(unix)]
+        cmd.args(["-c", "exit 0"]);
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         child.wait().unwrap();

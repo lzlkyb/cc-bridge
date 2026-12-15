@@ -86,7 +86,7 @@ export function TerminalSidebar({
     );
   }, [connections, query, showSearch]);
 
-  const sizing = useSidebarWidth();
+  const sizing = useSidebarWidth(undefined, !collapsed && !embedded);
   const width = embedded ? "100%" : collapsed ? 48 : sizing.width;
   return (
     <div
@@ -94,7 +94,7 @@ export function TerminalSidebar({
       style={{ width }}
     >
       {/* 固定宽 inner：外层 transition 宽度时 inner 不重排，被 overflow-hidden 裁切做擦除动画 */}
-      {!embedded && !collapsed && <button type="button" role="separator" aria-label="调整 SSH 连接列表宽度" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={360} aria-valuenow={sizing.width} className="terminal-side-resizer" title="拖动调宽；方向键微调，双击恢复" onPointerDown={sizing.start} onPointerMove={sizing.move} onPointerUp={sizing.end} onPointerCancel={sizing.end} onDoubleClick={() => sizing.resize(240)} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); sizing.resize(sizing.width + (e.key === "ArrowLeft" ? -10 : 10)); } }} />}
+      {!embedded && !collapsed && <button type="button" role="separator" aria-label="调整 SSH 连接列表宽度" aria-orientation="vertical" aria-valuemin={180} aria-valuemax={360} aria-valuenow={sizing.width} className="terminal-side-resizer" title="拖动调宽；方向键微调，双击恢复" onPointerDown={sizing.start} onPointerMove={sizing.move} onPointerUp={sizing.end} onPointerCancel={sizing.end} onLostPointerCapture={sizing.end} onDoubleClick={() => sizing.resize(240)} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); sizing.resize(sizing.width + (e.key === "ArrowLeft" ? -10 : 10)); } }} />}
       <div className="flex h-full flex-col" style={{ width }}>
         {collapsed ? (
           <CollapsedRail

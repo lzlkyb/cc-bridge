@@ -41,6 +41,7 @@ export function useCcConvSearch(messages: CcMessage[], visible = true, running =
   /** 节流后的输入（只在可见且搜索有词时建索引）。 */
   const [indexed, setIndexed] = useState<CcMessage[]>(messages);
   const searching = visible && open && !!query.trim();
+  const paused = !visible && open && !!query.trim();
   const previous = useRef("");
   // 切回、改词和结束时直接匹配当前正文，避免旧标注先触发一次错误跳转。
   const immediate = searching && (!running || previous.current !== query);
@@ -68,8 +69,9 @@ export function useCcConvSearch(messages: CcMessage[], visible = true, running =
 
   // 命中收缩（查询变了 / 新内容把文本顶没了）时把序号收回界内。
   useEffect(() => {
+    if (paused) return;
     setOcc((o) => (o > hits.length - 1 ? Math.max(0, hits.length - 1) : o));
-  }, [hits.length]);
+  }, [hits.length, paused]);
 
   const occIn = hits.length > 0 ? Math.min(occ, hits.length - 1) : 0;
   const current = hits.length > 0 ? hits[occIn] : null;
@@ -117,6 +119,7 @@ export function useCcConvSearch(messages: CcMessage[], visible = true, running =
 
   return {
     open,
+    paused,
     query,
     changeQuery,
     hits,

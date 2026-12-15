@@ -9,6 +9,13 @@ const REPO_ROOT = path.resolve(HERE, "../..");
 const fullscreenScript = () =>
   readFileSync(path.join(REPO_ROOT, ".github/scripts/mac-window-fullscreen.sh"), "utf8");
 
+it("关闭和最小化验证通过系统窗口进入全屏，等待切换完成", () => {
+  const script = fullscreenScript();
+  expect(script).not.toContain('click "进入全屏"');
+  expect(script).toContain('AXUIElementSetAttributeValue(window, "AXFullScreen"');
+  expect(script).toMatch(/for action in close minimize; do\s+"\$TMP\/state" "\$PID" enter-fullscreen\s+wait_state fullscreen/);
+});
+
 /** 造一份观测；默认是「窗口正常显示着」的健康态。 */
 const obs = (overrides = {}) => ({
   processAlive: true,

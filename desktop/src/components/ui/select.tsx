@@ -34,9 +34,14 @@ function ChoiceList({ anchor, items, active, id, pick, close }: {
     };
     const scroll = (e: Event) => { if (e.target !== list) place(); };
     place();
+    // 筛选后条数相同，长标签仍会改变弹层尺寸。
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    observer?.observe(list);
+    observer?.observe(anchor);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", scroll, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", scroll, true);
     };
@@ -141,7 +146,8 @@ function useChoices(disabled: boolean | undefined, items: Choice[], onPick?: (va
       search.current = { time: now, text };
       const match = items.find(item => !item.disabled && item.label.toLowerCase().startsWith(text));
       if (match) setMenu({ anchor: el, activeValue: match.value });
-    } else return;
+    } else if (!select || !["ArrowLeft", "ArrowRight", "PageUp", "PageDown"].includes(e.key)) return;
+    // 拦截原生 select 的导航，避免左右键和翻页键绕过确认直接提交。
     e.preventDefault();
     e.stopPropagation();
   };
