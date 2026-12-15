@@ -86,6 +86,13 @@ it("🔴 撤销必须回到原位置：扔到末尾的话用户找不着它了",
   expect(rendered.map((s) => s.sessionId)).toEqual(["a", "b", "c"]);
 });
 
+it("撤销期间收到的具体断线原因随标签一起恢复", async () => {
+  await act(async () => api.schedule(tab("d", "连接已断开"), 1));
+  await act(async () => api.markClosed("d", "原远端会话已结束"));
+  await act(async () => api.undo("d"));
+  expect(rendered[1].closedReason).toBe("原远端会话已结束");
+});
+
 it("连点撤销只恢复一份（幂等）", async () => {
   await act(async () => api.schedule(tab("b"), 1));
   await act(async () => api.undo("b"));

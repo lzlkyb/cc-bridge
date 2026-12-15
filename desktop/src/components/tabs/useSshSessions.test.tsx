@@ -93,6 +93,23 @@ describe("SSH 断线复核", () => {
     expect(api.sessions[0]).toMatchObject({ sessionId: "session-2", closedReason: null });
   });
 
+  it("复核先到时允许补充具体失败原因，手动断开与已知原因优先且不重复提示", async () => {
+    await connect();
+    await connect({ newTab: true });
+    await act(async () => api.disconnect("session-2"));
+    h.toast.mockClear();
+    h.invoke.mockResolvedValueOnce(["session-1"]);
+    await tick(15_000);
+    expect(api.sessions[0].closedReason).toBe("连接已断开");
+    await act(async () => {
+      api.markClosed("session-1", "SSH 认证失败");
+      api.markClosed("session-1", "连接已断开");
+      api.markClosed("session-2", "SSH 认证失败");
+    });
+    expect(api.sessions.map(s => s.closedReason)).toEqual(["SSH 认证失败", "已手动断开"]);
+    expect(h.toast).toHaveBeenCalledOnce();
+  });
+
   it("复核结果迟到时保留手动断开和启动失败原因，提示只出现一次", async () => {
     await connect();
     await connect({ newTab: true });

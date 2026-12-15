@@ -44,6 +44,36 @@ it("保留空值、跳过失效连接，选择只提交一次，失焦才保存"
   expect(blur).toHaveBeenCalledOnce();
 });
 
+it("列表刷新后按值保留键盘焦点，移除高亮项后回车不会选中替代项", () => {
+  const render = (ids: string[]) => act(() => root.render(
+    <Select value="A" onChange={e => change(e.target.value)}>
+      {ids.map(id => <option key={id} value={id}>{id}</option>)}
+    </Select>,
+  ));
+  render(["A", "B"]);
+  act(() => host.querySelector("select")!.click());
+  key("ArrowDown");
+  render(["B", "A"]);
+  expect(list()?.querySelector("[data-active]")?.textContent).toBe("B");
+  render(["C", "A"]);
+  expect(list()?.textContent).toBe("CA");
+  key("Enter");
+  expect(change).not.toHaveBeenCalled();
+  expect(host.querySelector("select")!.value).toBe("A");
+});
+
+it.each(["移除", "禁用"])("点击前目标已%s时忽略旧选项，不能提交空值切换到本机", action => {
+  act(() => root.render(<Targets />));
+  const select = host.querySelector("select")!;
+  act(() => select.click());
+  const remote = select.options[2];
+  if (action === "移除") remote.remove();
+  else remote.disabled = true;
+  act(() => list()!.querySelectorAll<HTMLElement>('[role="option"]')[2].click());
+  expect(change).not.toHaveBeenCalled();
+  expect(select.selectedIndex).toBe(0);
+});
+
 it("Esc 先关闭菜单，禁用后不再打开", () => {
   act(() => root.render(<Targets />));
   const select = host.querySelector("select")!;

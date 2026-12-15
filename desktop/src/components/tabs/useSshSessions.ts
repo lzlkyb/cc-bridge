@@ -6,6 +6,7 @@ import { EMPTY_TAB_META, mergeTabMeta, type TermTabMeta } from "../../lib/termin
 import { useClearUnreadOnActivate } from "../../hooks/useClearUnreadOnActivate";
 import type { SshOneTimeCredentials } from "../../lib/sshConnectionForm";
 import { sessionLimitMessage } from "../../lib/terminalWorkspace";
+import { shouldUpdateCloseReason } from "../../lib/terminalSessionPhase";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import { useTabCloseUndo } from "./useTabCloseUndo";
 /** 新建会话的初始 PTY 尺寸；终端挂载后会立即用真实尺寸 resize 一次。 */
@@ -61,20 +62,16 @@ export function useSshSessions() {
   // 「看过即读」：切标签时把离开的和进入的两个都清（六条激活入口逐个补必漏，见 hook 头注）。
   useClearUnreadOnActivate(activeId, setMetaBySession);
 
-  /**
-   * 会话被远端结束（断开 / 连接失败）。已经是断开态就直接忽略：
-   * 一次失败往往会先发 connect_failed（带具体原因）再发 closed（只有笼统描述），
-   * 不守住就会把具体原因覆盖掉、并多弹一条 toast。
-   */
+  /** 断线只通知一次，后到的具体原因更新横幅和连接详情。 */
   const markClosed = useCallback(
     (sessionId: string, reason: string) => {
       if (markPendingClosed(sessionId, reason)) return;
       const cur = sessionsRef.current.find((s) => s.sessionId === sessionId);
-      if (!cur || cur.closedReason) return;
+      if (!cur || !shouldUpdateCloseReason(cur.closedReason, reason)) return;
       patch((prev) =>
         prev.map((s) => (s.sessionId === sessionId ? { ...s, closedReason: reason } : s)),
       );
-      toast(`${cur.conn.name || cur.conn.host}：${reason}`, "error");
+      if (!cur.closedReason) toast(`${cur.conn.name || cur.conn.host}：${reason}`, "error");
     },
     [patch, markPendingClosed],
   );

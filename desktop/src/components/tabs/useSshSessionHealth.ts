@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useAppHidden } from "../../lib/appVisibility";
 import { invoke, listen } from "../../lib/tauri";
 import { TERMINAL_INPUT_FAILED } from "../../lib/terminalUserInput";
+import { SSH_DISCONNECTED } from "../../lib/terminalSessionPhase";
 import type { useSshSessions } from "./useSshSessions";
 
 /** 退出事件可能早于终端挂载，或在 WebView 暂停时丢失。整个工作区共用一次本地复核。 */
@@ -23,7 +24,7 @@ export function useSshSessionHealth({ sessions, retainedSessions, markClosed }: 
     queryFn: async ({ signal }) => {
       const closed = await invoke<string[]>("ssh_closed_sessions", { sessionIds });
       signal.throwIfAborted();
-      for (const id of closed) markClosed(id, "连接已断开");
+      for (const id of closed) markClosed(id, SSH_DISCONNECTED);
       return closed;
     },
   });

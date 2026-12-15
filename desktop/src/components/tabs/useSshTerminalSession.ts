@@ -38,7 +38,7 @@ import { loadScrollback } from "../../lib/terminalScrollback";
 import { loadFontSize } from "../../lib/terminalFontSize";
 import { loadFontStack } from "../../lib/terminalFontFamily";
 import { sendTerminalUserInput } from "../../lib/terminalUserInput";
-import { markReconnected } from "../../lib/terminalSessionPhase";
+import { markReconnected, shouldUpdateCloseReason, SSH_DISCONNECTED } from "../../lib/terminalSessionPhase";
 import { useTerminalFit } from "../../hooks/useTerminalFit";
 import { useTerminalVisibility } from "../../hooks/useTerminalVisibility";
 import { useTerminalRuntimeOptions } from "../../hooks/useTerminalRuntimeOptions";
@@ -57,8 +57,7 @@ interface Args {
   mode: Theme;
   /** 终端风格预设（靖蓝/极简/经典/高对比），决定 xterm 的 ANSI 色盘。 */
   preset: TerminalPreset;
-  /** 会话已断开：禁掉键入，但终端保留（历史输出仍可滚可选可复制）。 */
-  closed: boolean;
+  closedReason: string | null;
   /** 会话结束（远端断开 / 连接失败），带原因。 */
   onClosed: (reason: string) => void;
   containerRef: RefObject<HTMLDivElement>;
@@ -87,7 +86,7 @@ export function useSshTerminalSession({
   fullscreen,
   mode,
   preset,
-  closed,
+  closedReason,
   onClosed,
   containerRef,
   termRef,
@@ -101,8 +100,9 @@ export function useSshTerminalSession({
   const fitRef = useRef<FitAddon | null>(null);
   // 以下回调/标志都用 ref 承接：它们每次渲染都可能是新引用，直接进创建 effect 依赖
   // 会导致每次父组件状态变化都 dispose/重建 xterm（丢历史输出）。
-  const onClosedRef = useRef(onClosed);
-  onClosedRef.current = onClosed;
+  const closed = closedReason !== null;
+  const sessionRef = useRef({ sessionId, closedReason, onClosed });
+  sessionRef.current = { sessionId, closedReason, onClosed };
   const modeRef = useRef(mode);
   modeRef.current = mode;
   // preset 同样用 ref 承接：它若进创建 effect 的依赖，换个风格就会 dispose/重建 xterm，
@@ -338,22 +338,22 @@ export function useSshTerminalSession({
         pipe.feed(data, parsed);
       }, () => cancelled),
     );
-    // 🔴 断开/失败的原因不能只 `term.write` 完事——xterm 的 write 是攒到 rAF 才刷的，
-    // 以前写完立刻卸载组件，那行字从来没有机会渲染，用户只看到标签凭空消失。
-    // 现在交给 onClosed：会话保留为「已断开」态，原因同时上横幅和 toast。
+    // 重连复用终端，旧监听器在清理前也不能把新会话标成断线。
+    const reportClose = (id: string, reason: string, message: string) => {
+      const current = sessionRef.current;
+      if (cancelled || id !== sessionId || id !== current.sessionId) return;
+      if (!shouldUpdateCloseReason(current.closedReason, reason)) return;
+      term.write(message);
+      current.onClosed(reason);
+    };
     track(
       listen<SshClosed>("ssh_closed", (p) => {
-        if (cancelled || closedRef.current || p.sessionId !== sessionId) return;
-        term.write("\r\n\x1b[33m[连接已断开]\x1b[0m\r\n");
-        onClosedRef.current("连接已断开");
+        reportClose(p.sessionId, SSH_DISCONNECTED, "\r\n\x1b[33m[连接已断开]\x1b[0m\r\n");
       }),
     );
-    // 连接早期失败：ssh 进程在宽限期内自行退出（主机/端口/认证错）。
     track(
       listen<SshConnectFailed>("ssh_connect_failed", (p) => {
-        if (cancelled || closedRef.current || p.sessionId !== sessionId) return;
-        term.write(`\r\n\x1b[31m[连接失败] ${p.reason}\x1b[0m\r\n`);
-        onClosedRef.current(p.reason);
+        reportClose(p.sessionId, p.reason, `\r\n\x1b[31m[连接失败] ${p.reason}\x1b[0m\r\n`);
       }),
     );
 

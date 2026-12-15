@@ -2297,16 +2297,7 @@ pub async fn ssh_connect(
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(SSH_CONNECT_FAIL_GRACE).await;
             // 宽限期后会话还在 = 登录成功（与上面 reader 里的早期失败判据同源）。
-            if !preheat_state
-                .ssh_sessions
-                .get(&preheat_sid)
-                .is_some_and(|entry| {
-                    entry.exited.is_none()
-                        && entry
-                            .startup_ready
-                            .load(std::sync::atomic::Ordering::Acquire)
-                })
-            {
+            if preheat_state.ssh_startup_ready(&preheat_sid) != Some(true) {
                 return;
             }
             // 同一连接开多个标签会各自起一个预热任务；已有 helper 就不必再登一次，
@@ -2342,12 +2333,7 @@ pub async fn ssh_wait_terminal_startup(
 ) -> Result<(), String> {
     let started = Instant::now();
     while started.elapsed() < std::time::Duration::from_secs(90) {
-        let ready = state.ssh_sessions.get(&session_id).map(|entry| {
-            entry
-                .startup_ready
-                .load(std::sync::atomic::Ordering::Acquire)
-        });
-        match ready {
+        match state.ssh_startup_ready(&session_id) {
             Some(true) => return Ok(()),
             None => return Err("终端连接已结束，请查看连接详情".into()),
             Some(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,

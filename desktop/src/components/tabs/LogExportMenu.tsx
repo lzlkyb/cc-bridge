@@ -191,8 +191,7 @@ export function LogExportMenu({ filtered, entriesCount, total, filter, pending }
     { key: "csv", label: "导出 CSV (Excel)", icon: "download", run: () => handleExport("csv") },
     { key: "md", label: "导出诊断报告 (Markdown)", icon: "activity", run: () => void handleExportDiagnostic() },
   ];
-  // 键盘 effect 通过 ref 读 items：菜单项随渲染重建，不进 effect 依赖
-  // （否则 exhaustive-deps 要么每次重订阅，要么压规则）。
+  // 通过 ref 读取最新菜单项，避免每次渲染都重订阅键盘事件。
   const itemsRef = useRef(items);
   itemsRef.current = items;
 
@@ -203,15 +202,16 @@ export function LogExportMenu({ filtered, entriesCount, total, filter, pending }
     if (refocus) boxRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
   };
 
-  useEffect(() => {
-    if (!active) { setOpen(false); setActiveIdx(-1); }
-  }, [active]);
-
   // 保活的隐藏页面必须解绑捕获监听，避免拦截其他页面按键或触发隐藏导出。
   useEffect(() => {
-    if (!open || !active) return;
+    if (!active) { close(); return; }
+    if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!boxRef.current?.contains(e.target as Node)) close();
+      if (boxRef.current?.contains(e.target as Node)) return;
+      // 旧 WebView 会将范围列表挂到 body，按本菜单的 aria-controls 识别该浮层。
+      const listId = boxRef.current?.querySelector("select")?.getAttribute("aria-controls");
+      if (listId && document.getElementById(listId)?.contains(e.target as Node)) return;
+      close();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLSelectElement) return;

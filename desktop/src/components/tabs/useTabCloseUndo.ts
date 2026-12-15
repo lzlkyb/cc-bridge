@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "../../lib/tauri";
+import { shouldUpdateCloseReason } from "../../lib/terminalSessionPhase";
 import { toast } from "../ui/toast";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 
@@ -49,7 +50,10 @@ export function useTabCloseUndo(
   const markClosed = useCallback((id: string, reason: string) => {
     const entry = pending.current.get(id);
     if (!entry) return false;
-    if (!entry.session.closedReason) { entry.session = { ...entry.session, closedReason: reason }; publish(); }
+    if (shouldUpdateCloseReason(entry.session.closedReason, reason)) {
+      entry.session = { ...entry.session, closedReason: reason };
+      publish();
+    }
     return true;
   }, [publish]);
   const dropConnection = useCallback((connId: string) => {

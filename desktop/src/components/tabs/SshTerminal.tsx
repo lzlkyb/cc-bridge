@@ -103,7 +103,7 @@ export function SshTerminal({
     fullscreen,
     mode,
     preset,
-    closed,
+    closedReason,
     onClosed,
     containerRef,
     termRef,

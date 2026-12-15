@@ -1,5 +1,12 @@
 import type { Terminal } from "@xterm/xterm";
 
+export const SSH_DISCONNECTED = "连接已断开";
+
+/** 批量复核只知道进程已退出。迟到的启动错误可以补充原因，手动断开和已知错误优先。 */
+export function shouldUpdateCloseReason(current: string | null, next: string): boolean {
+  return current === null || (current === SSH_DISCONNECTED && next !== SSH_DISCONNECTED);
+}
+
 /** 重连分隔线：告诉用户「中间断过一次」，否则新提示符直接接在旧输出后面看不出断过。 */
 export const RECONNECTED_MARK = "\r\n\x1b[36m[已重新连接]\x1b[0m\r\n";
 

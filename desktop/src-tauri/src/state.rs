@@ -575,6 +575,14 @@ impl AppState {
         self.cwd_sessions.retain(|_, s| s.last_active > cutoff);
     }
 
+    /// 已退出的会话仅保留输出回执，不能再恢复分屏或预热连接。
+    pub fn ssh_startup_ready(&self, id: &str) -> Option<bool> {
+        self.ssh_sessions
+            .get(id)
+            .filter(|entry| entry.exited.is_none())
+            .map(|entry| entry.startup_ready.load(Ordering::Acquire))
+    }
+
     /// ConPTY 可能要先关 master 才有 EOF，因此不能以输出泵结束为进程检查的前提。
     pub fn exited_ssh_sessions(&self) -> Vec<String> {
         self.ssh_sessions
@@ -950,6 +958,9 @@ mod tests {
             },
         );
         assert_eq!(state.exited_ssh_sessions(), ["dead"]);
+        // 退出通知先于输出排空，保留 ACK 路由时不能继续恢复分屏。
+        state.ssh_sessions.get_mut("dead").unwrap().exited = Some(Instant::now());
+        assert_eq!(state.ssh_startup_ready("dead"), None);
     }
 
     fn entry(

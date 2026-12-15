@@ -85,28 +85,29 @@ function ChoiceList({ anchor, items, active, id, pick, close }: {
   return topLayer ? list : createPortal(list, document.body);
 }
 
-function useChoices(disabled: boolean | undefined, suggestions?: string[], onPick?: (value: string) => void) {
+function useChoices(disabled: boolean | undefined, items: Choice[], onPick?: (value: string) => void) {
   const id = useId();
   const visible = useViewActive() && !disabled;
-  const [anchor, setAnchor] = useState<Field | null>(null);
-  const [active, setActive] = useState(-1);
+  // 刷新列表时同一位置可能换成另一台服务器，键盘焦点必须跟着值走。
+  const [menu, setMenu] = useState<{ anchor: Field; activeValue?: string } | null>(null);
+  const anchor = menu?.anchor;
+  const active = items.findIndex(item => item.value === menu?.activeValue && !item.disabled);
   const search = useRef({ time: 0, text: "" });
-  const close = () => setAnchor(null);
-  useEffect(() => { if (!visible) setAnchor(null); }, [visible]);
-  const items: Choice[] = !anchor ? [] : anchor instanceof HTMLSelectElement
-    ? Array.from(anchor.options, o => ({ value: o.value, label: o.label, disabled: o.disabled }))
-    : (suggestions ?? []).map(value => ({ value, label: value }));
-  const open = visible && !!items.length;
-  const show = (el: Field, index = -1) => {
+  const close = () => setMenu(null);
+  useEffect(() => { if (!visible) setMenu(null); }, [visible]);
+  const open = visible && !!anchor && !!items.length;
+  const show = (el: Field, value?: string) => {
     if (el.matches(":disabled")) return;
     search.current.text = "";
-    setAnchor(el);
-    setActive(index);
+    setMenu({ anchor: el, activeValue: value });
   };
   const pick = (value: string) => {
     close();
     if (!anchor || anchor.matches(":disabled") || anchor.value === value) return;
     if (anchor instanceof HTMLSelectElement) {
+      // 给 select 写入已移除的值会将其变为空串，而空串在执行目标中代表本机。
+      const option = Array.from(anchor.options).find(item => item.value === value);
+      if (!option || option.matches(":disabled")) return;
       // 保留表单值和现有的 React change / blur 保存逻辑。
       anchor.value = value;
       anchor.dispatchEvent(new Event("change", { bubbles: true }));
@@ -119,8 +120,8 @@ function useChoices(disabled: boolean | undefined, suggestions?: string[], onPic
     const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
     const confirm = e.key === "Enter" || (select && e.key === " ");
     if (!open) {
-      if (select && (step || confirm || e.key === "F4")) show(el, el.selectedIndex);
-      else if (!select && step && suggestions?.length) show(el, step > 0 ? 0 : suggestions.length - 1);
+      if (select && (step || confirm || e.key === "F4")) show(el, el.value);
+      else if (!select && step && items.length) show(el, items[step > 0 ? 0 : items.length - 1].value);
       else return;
     } else if (confirm) {
       if (items[active] && !items[active].disabled) pick(items[active].value);
@@ -129,7 +130,7 @@ function useChoices(disabled: boolean | undefined, suggestions?: string[], onPic
       const dir = step || (e.key === "Home" ? 1 : -1);
       const start = step && active >= 0 ? active : dir > 0 ? -1 : items.length;
       for (let i = start + dir; i >= 0 && i < items.length; i += dir) {
-        if (!items[i].disabled) { setActive(i); break; }
+        if (!items[i].disabled) { setMenu({ anchor: el, activeValue: items[i].value }); break; }
       }
     } else if (select && (e.key === "F4" || e.key === "Tab")) {
       close();
@@ -138,27 +139,36 @@ function useChoices(disabled: boolean | undefined, suggestions?: string[], onPic
       const now = Date.now();
       const text = (now - search.current.time < 600 ? search.current.text : "") + e.key.toLowerCase();
       search.current = { time: now, text };
-      const match = items.findIndex(item => !item.disabled && item.label.toLowerCase().startsWith(text));
-      if (match >= 0) setActive(match);
+      const match = items.find(item => !item.disabled && item.label.toLowerCase().startsWith(text));
+      if (match) setMenu({ anchor: el, activeValue: match.value });
     } else return;
     e.preventDefault();
     e.stopPropagation();
   };
-  return { open, show, close, keyDown, aria: {
+  return { anchor, open, show, close, keyDown, aria: {
     "aria-expanded": open, "aria-controls": open ? id : undefined,
     "aria-activedescendant": open && items[active] ? id + active : undefined,
   }, list: open && anchor && <ChoiceList {...{ anchor, items, active, id, pick, close }} /> };
 }
 
 export function Select({ onBlur, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
-  const menu = useChoices(props.disabled);
+  const [items, setItems] = useState<Choice[]>([]);
+  const menu = useChoices(props.disabled, items);
+  const { anchor } = menu;
+  // React 提交 children 后才能从原生控件读到本轮选项和隐式 value。
+  useLayoutEffect(() => {
+    if (!(anchor instanceof HTMLSelectElement)) return;
+    setItems(Array.from(anchor.options, option => ({
+      value: option.value, label: option.label, disabled: option.matches(":disabled"),
+    })));
+  }, [anchor, props.children]);
   return <><select {...props} {...menu.aria} data-ui-select="" onKeyDown={menu.keyDown}
     onMouseDown={e => { if (e.button === 0) { e.preventDefault(); e.currentTarget.focus(); } }}
     onClick={e => {
       e.preventDefault();
       const el = e.currentTarget;
       el.focus();
-      if (menu.open) menu.close(); else menu.show(el, el.selectedIndex);
+      if (menu.open) menu.close(); else menu.show(el, el.value);
     }}
     onBlur={e => { menu.close(); onBlur?.(e); }} />{menu.list}</>;
 }
@@ -168,7 +178,8 @@ type SuggestionProps = InputHTMLAttributes<HTMLInputElement> & {
 };
 export function SuggestionInput({ styled, suggestions, value, onValueChange, onBlur, onKeyDown, ...props }: SuggestionProps) {
   const [filter, setFilter] = useState("");
-  const matches = suggestions.filter(s => s.toLowerCase().includes(filter.toLowerCase()));
+  const matches = suggestions.filter(s => s.toLowerCase().includes(filter.toLowerCase()))
+    .map(value => ({ value, label: value }));
   const menu = useChoices(props.disabled, matches, onValueChange);
   const Control = styled ? Input : "input";
   return <><Control {...props} {...menu.aria} role="combobox" aria-autocomplete="list" value={value}
