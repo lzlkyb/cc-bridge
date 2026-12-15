@@ -28,7 +28,8 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
     catch { toast("复制失败，请检查剪贴板权限", "error"); }
   };
   return <div className="terminal-connection-row" data-ssh-group-row={conn.id} data-active={isActive || undefined} data-status={state}>
-    <button className="terminal-connection-pick" disabled={connecting} onClick={() => connected ? onActivate(session.sessionId) : onConnect(conn)} title={`${name} · ${conn.username}@${conn.host}:${conn.port}`} aria-label={`${connected ? "切换到" : "连接"} ${name}`}>
+    <button className="terminal-connection-pick" data-pane-source="server" data-pane-id={conn.id} disabled={connecting}
+      onClick={() => connected ? onActivate(session.sessionId) : onConnect(conn)} title={`${name} · ${conn.username}@${conn.host}:${conn.port} · 拖到终端边缘新开分屏`} aria-label={`${connected ? "切换到" : "连接"} ${name}`}>
       <span className="terminal-server-symbol"><Icon name={connecting ? "refresh" : "server"} size={23} className={connecting ? "animate-spin" : ""}/></span>
       <span className="terminal-connection-text"><span className="terminal-connection-title"><strong>{name}</strong><span className="terminal-connection-state" role={connecting ? "status" : undefined}>{status}</span></span><small className="terminal-connection-host">{conn.host}{conn.port !== 22 ? `:${conn.port}` : ""}</small></span>
     </button>

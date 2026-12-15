@@ -1,5 +1,6 @@
 import { useRef, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "../ui/icon";
+import { SshDropOverlay } from "./SshDropOverlay";
 import { SshTerminal } from "./SshTerminal";
 import { RestoredTabPlaceholder } from "./TerminalRestore";
 import type { SplitInfo } from "./useTerminalSplit";
@@ -9,7 +10,8 @@ import type { TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
 import { focusedTerminalSession, terminalSessionOrdinal } from "../../lib/terminalWorkspace";
 import { TerminalPaneFrame } from "./TerminalPaneFrame";
 import { getTerminal } from "../../lib/terminalRegistry";
-import { useTerminalPaneLayout } from "../../hooks/useTerminalPaneLayout";
+import { useTerminalPaneLayout, usePaneDivider } from "../../hooks/useTerminalPaneLayout";
+import { paneIds, type Box, type Divider } from "../../lib/terminalPaneTree";
 
 interface TerminalPanesProps {
   sessions: SshSessionRef[];
@@ -17,11 +19,11 @@ interface TerminalPanesProps {
   activeId: string | null;
   /** 活动标签的分屏信息；null = 单格。 */
   split: SplitInfo | null;
+  fileDrop?: { sessionId: string; count: number; cwd?: string; busy: boolean } | null;
+  preview?: { target: string; message: string; box?: Box } | null;
   toolbarHost: HTMLDivElement | null;
   focusedTabId: string | null;
   onFocusPane: (tabId: string) => void;
-  connections: SshConnection[];
-  connectingId: string | null;
   emptyState: ReactNode;
   dragSelectEnabled: boolean;
   copyOnSelectEnabled: boolean;
@@ -36,34 +38,22 @@ interface TerminalPanesProps {
   onCwd: (sessionId: string, cwd: string | null) => void;
   onMeta: (sessionId: string, patch: TermTabMetaPatch) => void;
   onOpenFilePath: (conn: SshConnection, path: string) => void;
-  onPickSplitConn: (conn: SshConnection) => void;
   onCloseSplit: () => void;
-  onToggleDir: () => void;
-  onSplitRatio: (ratio: number) => void;
+  onDetachPane: (tabId: string, activate: boolean) => void;
+  onSplitRatio: (ratio: number, path?: string) => void;
   onZoomPane: (tabId: string) => void;
   onDisconnect: (sessionId: string) => void;
 }
 
-/**
- * 终端窗格区：全部会话的挂载层 + 轻量双栏布局（方案 A）。
- *
- * 🔴 **会话包装 div 必须保持稳定**：所有会话都以 tabId 为 key 挂在同一父节点下，
- * 分屏开合只改这些包装 div 的 style（flex/none）与父节点的 flex 方向——
- * React 按 key 复用节点，SshTerminal 与它的 xterm 实例、历史输出**不重挂**。
- * 分割条是插在兄弟中间的独立元素，同样不破坏 keyed 复用。
- *
- * 活动标签的分屏由父级传入（split）；其它标签的分屏副格走 display:none 照常收输出。
- */
 export function TerminalPanes({
   sessions,
   retainedSessions = [],
   activeId,
   split,
+  preview, fileDrop,
   toolbarHost,
   focusedTabId,
   onFocusPane,
-  connections,
-  connectingId,
   emptyState,
   dragSelectEnabled,
   copyOnSelectEnabled,
@@ -76,9 +66,8 @@ export function TerminalPanes({
   onCwd,
   onMeta,
   onOpenFilePath,
-  onPickSplitConn,
   onCloseSplit,
-  onToggleDir,
+  onDetachPane,
   onSplitRatio,
   onZoomPane,
   onDisconnect,
@@ -86,44 +75,35 @@ export function TerminalPanes({
   const areaRef = useRef<HTMLDivElement>(null);
   const retained = new Set(retainedSessions.map(s => s.tabId));
   const primary = split ? (sessions.find((s) => s.sessionId === activeId) ?? null) : null;
-  const sec = split?.secTabId ? (sessions.find((s) => s.tabId === split.secTabId) ?? null) : null;
-  const splitActive = split !== null && primary !== null;
-  const vertical = split?.dir === "v";
+  const ids = split && primary ? paneIds(split) : [];
   const focused = focusedTerminalSession(sessions, activeId, split, focusedTabId);
-  const zoomed = splitActive && (split?.zoomedTabId === primary?.tabId || split?.zoomedTabId === sec?.tabId) ? split?.zoomedTabId : null;
-  const layout = useTerminalPaneLayout(areaRef, split, onSplitRatio, primary?.tabId);
-
-  // 会话包装 div 的定位：非分屏 = 绝对定位叠放（原行为）；分屏的两个格 = flex 项。
+  const zoomed = split?.zoomedTabId && ids.includes(split.zoomedTabId) ? split.zoomedTabId : null;
+  const layout = useTerminalPaneLayout(areaRef, zoomed ?? split ?? "");
+  const visible = (s: SshSessionRef) => !retained.has(s.tabId) && (zoomed ? s.tabId === zoomed : ids.includes(s.tabId) || s.sessionId === activeId);
+  // 位置变化不能改变 React 父子关系，否则 xterm 会重挂并清空回滚缓冲。
   const wrapStyle = (s: SshSessionRef): CSSProperties => {
-    if (retained.has(s.tabId)) return { display: "none" };
-    if (zoomed && (s.tabId === primary?.tabId || s.tabId === sec?.tabId)) {
-      return { display: s.tabId === zoomed ? "flex" : "none", flexDirection: "column", flex: 1, minWidth: 0, minHeight: 0 };
-    }
-    if (splitActive && primary && s.tabId === primary.tabId) {
-      return { display: "flex", flexDirection: "column", order: 0, flex: `0 0 calc(${layout.ratio}% - ${6 * layout.ratio / 100}px)`, minWidth: 0, minHeight: 0 };
-    }
-    if (splitActive && sec && s.tabId === sec.tabId) {
-      return { display: "flex", flexDirection: "column", order: 2, flex: 1, minWidth: 0, minHeight: 0 };
-    }
-    return { position: "absolute", inset: 0, display: s.sessionId === activeId ? "block" : "none" };
+    if (!visible(s)) return { display: "none" };
+    if (!split || zoomed) return { position: "absolute", inset: 0, display: split ? "flex" : "block", flexDirection: "column" };
+    return { ...layout.panes.get(s.tabId), position: "absolute", display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
   };
-
   return (
-    <div
-      ref={areaRef}
-      className={`terminal-panes relative min-h-0 flex-1 ${splitActive ? (vertical ? "flex flex-col" : "flex") : ""}`}
-    >
+    <div ref={areaRef} className="terminal-panes relative min-h-0 flex-1 overflow-hidden">
       {sessions.length === 0 && emptyState}
         <>
           {[...sessions, ...retainedSessions].map((s) => {
-            const isSec = splitActive && sec != null && s.tabId === sec.tabId;
-            const isPane = splitActive && (isSec || s.sessionId === activeId);
+            const isPane = ids.includes(s.tabId);
             const ordinal = terminalSessionOrdinal(sessions, s);
-            const label = `${s.conn.name || s.conn.host}${ordinal ? ` #${ordinal}` : ""}`;
+            const label = `${s.label || s.conn.name || s.conn.host}${ordinal ? ` #${ordinal}` : ""}`;
             return (
               <TerminalPaneFrame key={s.tabId} session={s} label={label} splitPane={isPane} focused={focused?.tabId === s.tabId} zoomed={zoomed === s.tabId}
                 style={wrapStyle(s)} onFocus={() => onFocusPane(s.tabId)} onZoom={() => { onFocusPane(s.tabId); onZoomPane(s.tabId); }}
-                onClosePane={isSec ? () => { onCloseSplit(); requestAnimationFrame(() => { const t = getTerminal(activeId ?? ""); t?.focus(); }); } : undefined}>
+                onClosePane={isPane && !ids.includes("") ? () => {
+                  const remaining = s === primary ? sessions.find(item => item.tabId === ids.find(id => id !== s.tabId)) : primary;
+                  onDetachPane(s.tabId, false);
+                  if (!remaining) return;
+                  onFocusPane(remaining.tabId);
+                  if (!remaining.closedReason) requestAnimationFrame(() => getTerminal(remaining.sessionId)?.focus());
+                } : undefined}>
                 {localHost => <>
                 {/* 会话恢复占位（closedReason: "restored" 哨兵）：不挂 SshTerminal——
                     假 sessionId 没有对应 PTY，挂上去只会拿到一堆报错。 */}
@@ -134,7 +114,7 @@ export function TerminalPanes({
                     sessionId={s.sessionId}
                     toolbarHost={isPane && !fullscreen && !onSearchAll ? localHost : toolbarHost}
                     toolbarActive={!retained.has(s.tabId) && focused?.tabId === s.tabId}
-                    pane={isPane ? (vertical ? "stacked" : "pane") : undefined}
+                    pane={isPane ? (split?.dir === "v" ? "stacked" : "pane") : undefined}
                     onDisconnect={() => onDisconnect(s.sessionId)}
                     conn={s.conn}
                     closedReason={s.closedReason}
@@ -146,7 +126,7 @@ export function TerminalPanes({
                     onOpenPersistent={onOpenPersistent && (() => onOpenPersistent(s.conn))}
                     onOpenNew={onOpenNew && (() => onOpenNew(s.conn))}
                     onCloseTab={() => onCloseTab(s)}
-                    visible={!retained.has(s.tabId) && (zoomed ? s.tabId === zoomed : s.sessionId === activeId || isSec)}
+                    visible={visible(s)}
                     dragSelectEnabled={dragSelectEnabled}
                     copyOnSelectEnabled={copyOnSelectEnabled}
                     fullscreen={fullscreen}
@@ -156,91 +136,34 @@ export function TerminalPanes({
                     onOpenFilePath={(p) => onOpenFilePath(s.conn, p)}
                   />
                 )}
+                {fileDrop?.sessionId === s.sessionId && <SshDropOverlay count={fileDrop.count} dir={fileDrop.cwd} busy={fileDrop.busy} confirm/>}
                 </>}
               </TerminalPaneFrame>
             );
           })}
-          {/* 分屏选择态：副格还没选连接 */}
-          {splitActive && !sec && !zoomed && (
-            <div style={{ order: 2, flex: 1, minWidth: 0, minHeight: 0 }} className="relative overflow-auto">
-              <SplitPicker
-                connections={connections}
-                connectingId={connectingId}
-                vertical={!!vertical}
-                onPick={onPickSplitConn}
-                onToggleDir={onToggleDir}
-                onClose={onCloseSplit}
-              />
+          {split && ids.includes("") && !zoomed && (
+            <div style={{ ...layout.panes.get(""), position: "absolute" }} className="overflow-auto">
+              <div className="flex h-full flex-col items-center justify-center gap-3 bg-card/70 text-xs text-muted-foreground">
+                <span role="status" className="flex items-center gap-2"><Icon name="spinner" size={15} className="animate-spin"/>正在连接…</span>
+                <button type="button" onClick={onCloseSplit} className="hover:text-foreground">取消分屏</button>
+              </div>
             </div>
           )}
-          {splitActive && !zoomed && (
-            <div
-              role="separator" tabIndex={0} aria-label="调整分屏比例" aria-orientation={vertical ? "horizontal" : "vertical"}
-              aria-valuenow={Math.round(layout.ratio)} aria-valuemin={Math.round(layout.min)} aria-valuemax={Math.round(layout.max)}
-              onPointerDown={layout.start} onPointerMove={layout.move} onPointerUp={layout.end}
-              onPointerCancel={layout.end} onLostPointerCapture={layout.end} onKeyDown={layout.keyDown}
-              onDoubleClick={() => onSplitRatio(50)} className="terminal-splitter" data-direction={vertical ? "v" : "h"}
-              title="拖动调整比例；键盘 Tab 聚焦后可用方向键微调，双击恢复均分"
-            >
-              <div className="terminal-splitter-handle"/>
-            </div>
-          )}
+          {layout.bars.map(bar => <PaneDivider key={bar.path} bar={bar} area={areaRef} owner={primary?.tabId ?? ""}
+            commit={value => bar.path ? onSplitRatio(value, bar.path) : onSplitRatio(value)}/>)}
         </>
+        {preview && <div className="terminal-pane-preview" data-target={preview.target} role="status"
+          style={preview.box ? { inset: "auto", ...preview.box } : undefined}><span>{preview.message}</span></div>}
     </div>
   );
 }
 
-/** 副格连接选择器：分屏按钮点下后先显示这里，选中即连接。 */
-function SplitPicker({
-  connections,
-  connectingId,
-  vertical,
-  onPick,
-  onToggleDir,
-  onClose,
-}: {
-  connections: SshConnection[];
-  connectingId: string | null;
-  vertical: boolean;
-  onPick: (conn: SshConnection) => void;
-  onToggleDir: () => void;
-  onClose: () => void;
-}) {
-  return (
-    <div className="absolute inset-0 flex flex-col items-center gap-2.5 overflow-y-auto bg-card/70 p-4">
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        选择要在旁边打开的连接
-        <button
-          type="button"
-          onClick={onToggleDir}
-          className="rounded border border-border px-1.5 py-0.5 hover:border-primary hover:text-foreground"
-        >
-          {vertical ? "上下 ⇅" : "左右 ⇆"}
-        </button>
-      </div>
-      <div className="w-full max-w-64 space-y-1">
-        {connections.map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            disabled={connectingId === c.id}
-            onClick={() => onPick(c)}
-            className="flex w-full items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5 text-left text-xs hover:border-primary disabled:opacity-50"
-          >
-            <Icon name="server" size={12} className="shrink-0 text-muted-foreground" />
-            <span className="min-w-0 truncate">{c.name || c.host}</span>
-            <span className="ml-auto shrink-0 text-muted-foreground">
-              {connectingId === c.id ? "连接中…" : `${c.username}@${c.host}`}
-            </span>
-          </button>
-        ))}
-        {connections.length === 0 && (
-          <div className="py-2 text-center text-xs text-muted-foreground">还没有连接，先在左侧新建一个</div>
-        )}
-      </div>
-      <button type="button" onClick={onClose} className="text-xs text-muted-foreground hover:text-foreground">
-        取消分屏
-      </button>
-    </div>
-  );
+function PaneDivider({ bar, area, owner, commit }: { bar: Divider; area: React.RefObject<HTMLDivElement | null>; owner: string; commit: (ratio: number) => void }) {
+  const drag = usePaneDivider(area, bar, commit, owner);
+  return <div role="separator" tabIndex={0} aria-label="调整分屏比例" aria-orientation={bar.dir === "v" ? "horizontal" : "vertical"}
+    aria-valuenow={Math.round(bar.ratio)} aria-valuemin={Math.round(bar.min)} aria-valuemax={Math.round(bar.max)}
+    onPointerDown={drag.start} onPointerMove={drag.move} onPointerUp={drag.end} onPointerCancel={drag.end}
+    onLostPointerCapture={drag.end} onKeyDown={drag.keyDown} onDoubleClick={() => commit(50)}
+    className="terminal-splitter" data-direction={bar.dir} style={{ ...bar.box, position: "absolute" }}
+    title="拖动调整比例，方向键微调，双击恢复均分"><div className="terminal-splitter-handle"/></div>;
 }

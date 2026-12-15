@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useTerminalWorkspace } from "../../hooks/useTerminalWorkspace";
+import { useTerminalPaneDrag } from "../../hooks/useTerminalPaneDrag";
 import { useMobileSessionActions } from "../../hooks/useMobileSessionActions";
 import { useTerminalOpenRequest, type TerminalOpenRequest } from "../../hooks/useTerminalOpenRequest";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -27,13 +28,12 @@ import { TerminalTabsBar } from "./TerminalTabsBar";
 import { TerminalEmptyState } from "./TerminalEmptyState";
 import { RestoreBanner } from "./TerminalRestore";
 import { useSessionRestore } from "../../hooks/useSessionRestore";
-import { useFileDrop } from "./useFileDrop";
-import { TerminalClipboardFiles, useTerminalUpload } from "./useTerminalUpload";
+import { useTerminalFileDrop } from "./useTerminalFileDrop";
+import { TerminalClipboardFiles } from "./useTerminalUpload";
 import { TerminalDropLayer } from "./TerminalDropLayer";
 import { TerminalSplitControls } from "./TerminalSplitControls";
 import { TerminalFullscreenProvider } from "./TerminalFullscreenContext";
-import { zoneOf, type DropZone } from "../../lib/dropHit";
-import { forwardPanelOpen, offerForward } from "../../lib/sshTunnelStore";
+import { offerForward } from "../../lib/sshTunnelStore";
 import { useSshWorkbench } from "./useSshWorkbench";
 import { SshPersistentDialog, SshTaskList, SshWorkspaceDialog } from "./SshWorkbenchPanels";
 import { SshImportWizard } from "./SshImportWizard";
@@ -66,37 +66,16 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   useSessionRestore({ ssh, connections, ready: data !== undefined });
   const { collapsed, setCollapsed, fullscreen, setFullscreen } = useTerminalViewState(rootRef, activeId, { collapsed: sidebarCollapsed, setCollapsed: onSidebarCollapsedChange });
 
-  // 拖拽上传（终端侧）。只对**当前活动且未断开**的会话生效：没有会话就没有「传到哪台机器」。
   const termAreaRef = useRef<HTMLDivElement>(null);
   const activeSession = sessions.find((s) => s.sessionId === activeId);
   const splitCtl = useTerminalSplit({ ssh, activeSession: activeSession ?? null, areaRef: termAreaRef });
   useTerminalTabCycling(sessions.filter((s) => !s.splitOnly).map((s) => s.sessionId), activeId, ssh.setActiveId);
   const workspace = useTerminalWorkspace(sessions, activeId, splitCtl.split);
-  const activeConn =
-    activeSession && !activeSession.closedReason ? activeSession.conn : null;
+  const activeConn = activeSession && !activeSession.closedReason ? activeSession.conn : null;
   // 拖拽上传使用 OSC 7 上报的远端目录，重连换 sessionId 时由 useTerminalCwds 清理。
   const { onCwd, activeCwd, cwdBySession } = useTerminalCwds(sessions, activeId, ssh.metaBySession);
   const files = useTerminalFileWorkspace(fileConn, activeConn?.id === fileConn?.id ? activeCwd : null, sessions, activeId, id => (workspace.setFocusedTabId(null), ssh.setActiveId(id)));
-  const up = useTerminalUpload(activeConn, activeCwd);
-  const drop = useFileDrop({
-    collectZones: () => {
-      // 文件面板盖在终端之上时交给它自己的监听器。
-      // 注意这里**不再**拿 up.busy 当排除条件：忙的时候也要收集拖放区，
-      // 否则遮罩不出、也不提示，用户只知道「没反应」。接不接在 onDrop 里拿主意。
-      if (fileConn || forwardPanelOpen() || !activeConn) return [];
-      const z = zoneOf("terminal", termAreaRef.current);
-      return z ? [z] : ([] as DropZone[]);
-    },
-    // 忙的时候不接（两个循环共用同一个 idRef，混在一起进度会打错），
-    // 但**不能静默丢**：遮罩刚高亮过，接着什么都不发生比报个原因更让人困惑。
-    onDrop: (_zone, paths) => {
-      if (up.busy) {
-        toast("上一批还没处理完（传输中或确认框开着），先完成再拖", "info");
-        return;
-      }
-      void up.dropped(paths);
-    },
-  });
+  const { up, fileDrop } = useTerminalFileDrop(termAreaRef, sessions, cwdBySession, !!fileConn);
 
   const openSession = (sessionId: string) => {
     workspace.setFocusedTabId(null);
@@ -124,6 +103,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const openFiles = (conn: SshConnection, directory: string) => { files.reset(); setFileConn(conn); setFilePath(directory); };
   const bench = useSshWorkbench({ ssh, split: splitCtl, files, connections, active: activeSession, cwd: cwdBySession, activate: openSession, setFocusedTabId: workspace.setFocusedTabId, closeFiles, openFiles, request: enabled ? openRequest : null });
   const closeBench = () => bench.setPanel(null);
+  const drag = useTerminalPaneDrag(ssh, splitCtl, connections, workspace.setFocusedTabId, !!bench.panel || !!fileConn && files.mode !== "terminal");
 
   // 启用后探测系统 ssh 可用性（决定降级卡片）。
   useEffect(() => {
@@ -174,7 +154,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   return (
     <TerminalFullscreenProvider fullscreen={fullscreen} status={status} sessions={sessions} onActivate={openSession} onNavigate={onNavigate} onChanged={onChanged} onExit={() => setFullscreen(false)} onToggleSplit={activeSession ? splitCtl.toggleSplit : undefined}>
     <div
-      ref={rootRef} data-fullscreen={fullscreen || undefined}
+      ref={rootRef} data-fullscreen={fullscreen || undefined} {...drag.handlers}
       className="terminal-workspace flex h-full min-h-0 overflow-hidden bg-card"
     >
       {sidebarHost && createPortal(<TerminalSidebar
@@ -220,12 +200,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
       >
         {/* 终端隐藏时保持会话和输出。 */}
         <div className="file-workspace-terminal flex h-full min-h-0 flex-col" aria-hidden={fileConn && files.mode !== "terminal" ? true : undefined}>
-          <TerminalDropLayer
-            up={up}
-            dropping={drop.zone === "terminal"}
-            count={drop.count}
-            cwd={activeCwd}
-          />
+          <TerminalDropLayer up={up} />
           <TerminalTabsBar
               fullscreen={fullscreen} onExitFullscreen={() => setFullscreen(false)}
               sessions={sessions}
@@ -238,21 +213,19 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
               onNewTerminal={workspace.focusedSession && !workspace.focusedSession.closedReason ? () => newTerminal(workspace.focusedSession!.conn) : null}
               onToggleSplit={activeSession ? splitCtl.toggleSplit : null}
               splitActive={splitCtl.split !== null}
-              splitControls={splitCtl.split && <TerminalSplitControls compact={fullscreen} workbench={!fullscreen} split={splitCtl.split} onDirection={splitCtl.setDirection} onEqualize={() => splitCtl.setRatio(50)} onCollapse={() => activeSession && splitCtl.closeSplit(activeSession.tabId)}/>}
+              splitControls={splitCtl.split && <TerminalSplitControls compact={fullscreen} workbench={!fullscreen} split={splitCtl.split} onDirection={splitCtl.setDirection} onSwap={splitCtl.swapPanes} onEqualize={splitCtl.equalizeAll} onCollapse={() => activeSession && splitCtl.closeSplit(activeSession.tabId)}/>}
               workbench={{ onWorkspace: () => bench.setPanel("workspace"), onTasks: () => bench.setPanel("tasks"), registerSearch: bench.registerSearch, activateSearchHit: bench.activateSearchHit, waiting: bench.tasks.filter(task => task.status === "等待确认").length }}
               onToolbarReady={workspace.setToolbarHost}
           />
           <RestoreBanner sessions={sessions} onReconnect={reconnectSession} />
           <TerminalClipboardFiles.Provider value={up.pasteFiles}><TerminalPanes
-            sessions={sessions}
-            retainedSessions={ssh.retainedSessions}
+            sessions={sessions} retainedSessions={ssh.retainedSessions} preview={drag.preview}
             activeId={activeId}
             split={splitCtl.split}
             toolbarHost={workspace.toolbarHost}
             focusedTabId={workspace.focusedTabId}
             onFocusPane={workspace.setFocusedTabId}
-            connections={connections}
-            connectingId={ssh.connectingId}
+            fileDrop={fileDrop}
             emptyState={<TerminalEmptyState collapsed={collapsed} onExpand={() => setCollapsed(false)} connections={connections} connectingId={ssh.connectingId} onNew={() => { setEditing(null); setShowDialog(true); }} onConnect={connect} />}
             dragSelectEnabled={status?.sshDragSelectEnabled ?? true}
             copyOnSelectEnabled={status?.sshCopyOnSelectEnabled ?? false}
@@ -265,9 +238,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             onCwd={onCwd}
             onMeta={(sessionId, p) => ssh.patchMeta(sessionId, p)}
             onOpenFilePath={(conn, p) => { if (fileConn?.id !== conn.id) files.reset(); setFileConn(conn); setFilePath(p); }}
-            onPickSplitConn={(conn) => void splitCtl.openSplit(conn, splitCtl.split?.dir ?? "h")}
-            onCloseSplit={() => activeSession && splitCtl.closeSplit(activeSession.tabId)}
-            onToggleDir={splitCtl.toggleDir}
+            onCloseSplit={() => activeSession && splitCtl.closeSplit(activeSession.tabId)} onDetachPane={splitCtl.detachPane}
             onSplitRatio={splitCtl.setRatio}
             onZoomPane={splitCtl.toggleZoom} onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
           /></TerminalClipboardFiles.Provider>

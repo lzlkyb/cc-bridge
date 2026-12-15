@@ -1,3 +1,4 @@
+import { paneIds } from "./terminalPaneTree";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { SplitInfo } from "../components/tabs/useTerminalSplit";
 
@@ -11,11 +12,8 @@ export function terminalSessionOrdinal(sessions: SshSessionRef[], session: SshSe
 export function focusedTerminalSession(sessions: SshSessionRef[], activeId: string | null, split: SplitInfo | null, focusedTabId: string | null): SshSessionRef | null {
   const primary = sessions.find(s => s.sessionId === activeId) ?? null;
   if (!primary) return null;
-  if (split?.zoomedTabId === primary.tabId) return primary;
-  if (split?.zoomedTabId === split?.secTabId && split?.secTabId) return sessions.find(s => s.tabId === split.secTabId) ?? primary;
-  if (split?.secTabId && focusedTabId === split.secTabId) {
-    return sessions.find(s => s.tabId === split.secTabId) ?? primary;
-  }
+  const id = split?.zoomedTabId || focusedTabId;
+  if (split && id && paneIds(split).includes(id)) return sessions.find(s => s.tabId === id) ?? primary;
   return primary;
 }
 

@@ -112,7 +112,6 @@ html[data-ui-style="classic"] {
   .terminal-connection-search-field { background:var(--classic-panel);border-color:var(--classic-edge); }
   .terminal-connection-row[data-active] { background:var(--classic-panel);border-color:transparent;box-shadow:0 2px 8px rgb(13 27 54 / .045); }
   .terminal-connection-row:hover:not([data-active]) { background:hsl(var(--foreground) / .035); }
-  .terminal-connection-row[data-active]::before { width:1px;background:hsl(var(--primary)); }
   .terminal-workspace { box-shadow:var(--classic-depth); }
   .terminal-workspace :is(.terminal-tabs-header,.terminal-pane-head,.terminal-session-toolbar) { background:var(--classic-chrome);color:hsl(var(--foreground));border-color:var(--classic-edge); }
   .terminal-workspace .terminal-tabs-header { min-height:46px; }
@@ -120,7 +119,7 @@ html[data-ui-style="classic"] {
   .terminal-workspace .terminal-session-tab:not([aria-selected="true"]) { color:hsl(var(--muted-foreground)); }
   /* Focus still identifies which split receives keyboard input. */
   .terminal-workspace .terminal-pane-frame[data-pane][data-focused] { outline:1px solid hsl(var(--primary) / .6);outline-offset:-1px; }
-  .terminal-workspace .terminal-pane-frame[data-focused]>.terminal-pane-head { background:var(--classic-chrome-active);border-top-color:hsl(var(--primary)); }
+  .terminal-workspace .terminal-pane-frame[data-focused]>.terminal-pane-head { background:var(--classic-chrome-active); }
   :is(.terminal-file-panel,.file-workspace-local) { background:var(--classic-panel); }
   :is(.terminal-file-panel,.file-workspace-local) :is(thead,th) { background:var(--classic-inset);color:hsl(var(--muted-foreground)); }
   :is(.terminal-file-panel,.file-workspace-local) tr[aria-selected="true"] { background:var(--classic-selected); }

@@ -7,7 +7,7 @@ const conn = { id: "host-a" } as SshConnection;
 const primary = { tabId: "a", sessionId: "session-a", conn, closedReason: null } as SshSessionRef;
 const secondary = { ...primary, tabId: "b", sessionId: "session-b", splitOnly: true };
 const other = { ...primary, tabId: "c", sessionId: "session-c", conn: { ...conn, id: "host-c" } };
-const split = { secTabId: "b", ratio: 58, dir: "h" as const };
+const split = { first: "a", second: "b", ratio: 58, dir: "h" as const };
 
 describe("shared terminal toolbar target", () => {
   it("选中副格时对副格操作；未选中时使用主格", () => {

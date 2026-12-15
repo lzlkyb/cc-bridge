@@ -3,92 +3,132 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import type { SshConnection } from "../../lib/types";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { TerminalStartup, useSshSessions } from "./useSshSessions";
-import { defaultSplitDirection, type SplitDirection } from "../../lib/terminalSplitLayout";
+import { defaultSplitDirection, type PaneEdge, type SplitDirection } from "../../lib/terminalSplitLayout";
+import { equalize, exchange, fits, insertPane, mapPanes, movePane, paneIds, removePane, resizeBranch, type Branch, type PaneTree } from "../../lib/terminalPaneTree";
 import { useViewActive } from "../../lib/viewActivity";
 import { isTypingInUi } from "../../lib/typingFocus";
 
-/** One host tab owns two panes. A collapsed secondary becomes an ordinary tab. */
-export interface SplitInfo {
-  dir: SplitDirection;
-  ratio: number;
-  secTabId: string | null;
-  zoomedTabId?: string | null;
-}
+export interface SplitInfo extends Branch { zoomedTabId?: string | null }
 type Ssh = ReturnType<typeof useSshSessions>;
 
 export function useTerminalSplit({ ssh, activeSession, areaRef }: { ssh: Ssh; activeSession: SshSessionRef | null; areaRef?: RefObject<HTMLElement | null> }) {
   const [splits, setSplits] = useState<Record<string, SplitInfo>>({});
   const viewActive = useViewActive();
-  const sshRef = useRef(ssh);
-  sshRef.current = ssh;
-  const splitsRef = useRef(splits);
+  const current = useRef(splits);
   const pending = useRef(new Map<string, symbol>());
   const preferredDir = useRef<SplitDirection | null>(null);
-  const hostTabId = activeSession?.tabId ?? null;
-  const split = hostTabId ? (splits[hostTabId] ?? null) : null;
-  const patch = useCallback((fn: (prev: Record<string, SplitInfo>) => Record<string, SplitInfo>) => {
-    splitsRef.current = fn(splitsRef.current);
-    setSplits(splitsRef.current);
+  const host = activeSession?.tabId ?? "";
+  const split = splits[host] ?? null;
+  const put = useCallback((key: string, tree: PaneTree) => {
+    const next = { ...current.current };
+    if (typeof tree === "string") delete next[key];
+    else next[key] = tree;
+    current.current = next;
+    setSplits(next);
   }, []);
-
-  const closeSplit = useCallback((host: string) => {
-    pending.current.delete(host);
-    const secondary = splitsRef.current[host]?.secTabId;
-    if (secondary) sshRef.current.releaseSplit(secondary);
-    patch(prev => {
-      if (!(host in prev)) return prev;
-      const { [host]: _drop, ...rest } = prev;
-      return rest;
-    });
-  }, [patch]);
-
-  const openSplit = useCallback(async (conn: SshConnection, dir: SplitDirection, startup?: TerminalStartup, ratio = 50) => {
-    if (!hostTabId || pending.current.has(hostTabId) || splitsRef.current[hostTabId]?.secTabId) return;
-    const request = Symbol();
-    pending.current.set(hostTabId, request);
-    patch(prev => ({ ...prev, [hostTabId]: { dir, ratio, secTabId: null } }));
-    const tabId = await sshRef.current.connect(conn, { forSplit: true, ...(startup && { startup }) });
-    // A late SSH response must not resurrect a collapsed/replaced split or hide a live orphan.
-    if (pending.current.get(hostTabId) !== request || !sshRef.current.sessions.some(s => s.tabId === hostTabId)) {
-      if (tabId) sshRef.current.releaseSplit(tabId);
-      return;
-    }
-    pending.current.delete(hostTabId);
-    patch(prev => prev[hostTabId] ? { ...prev, [hostTabId]: { ...prev[hostTabId], secTabId: tabId } } : prev);
-    return tabId;
-  }, [hostTabId, patch]);
-
-  const toggleSplit = useCallback(() => {
-    if (!hostTabId || !activeSession) return;
-    if (splitsRef.current[hostTabId]) closeSplit(hostTabId);
-    else void openSplit(activeSession.conn, preferredDir.current ?? defaultSplitDirection(areaRef?.current?.clientWidth ?? 0));
-  }, [hostTabId, activeSession, closeSplit, openSplit, areaRef]);
-
-  const setDirection = useCallback((dir: SplitDirection) => {
-    preferredDir.current = dir;
-    patch(prev => hostTabId && prev[hostTabId] ? { ...prev, [hostTabId]: { ...prev[hostTabId], dir } } : prev);
-  }, [hostTabId, patch]);
-  const toggleDir = () => setDirection(split?.dir === "h" ? "v" : "h");
-  const setRatio = useCallback((ratio: number) => {
-    patch(prev => hostTabId && prev[hostTabId] ? { ...prev, [hostTabId]: { ...prev[hostTabId], ratio: Math.min(80, Math.max(20, ratio)) } } : prev);
-  }, [hostTabId, patch]);
-  const toggleZoom = (tabId: string) => {
-    patch(prev => hostTabId && prev[hostTabId] ? { ...prev, [hostTabId]: { ...prev[hostTabId], zoomedTabId: prev[hostTabId].zoomedTabId === tabId ? null : tabId } } : prev);
+  const closeSplit = (key: string) => {
+    pending.current.delete(key);
+    for (const id of paneIds(current.current[key] ?? key)) if (id && id !== key) ssh.releaseSplit(id);
+    put(key, key);
+  };
+  const canAttach = (id: string) => !!host && id !== host && !current.current[id]
+    && ssh.currentSessions().some(s => s.tabId === id && !s.splitOnly && !s.closedReason);
+  const room = (tree: PaneTree) => {
+    const area = areaRef?.current?.querySelector<HTMLElement>(".terminal-panes");
+    return !area || !area.clientWidth || !area.clientHeight || fits(tree, area.clientWidth, area.clientHeight);
+  };
+  const attachTab = (id: string, edge: PaneEdge, target = host) => {
+    const tree = current.current[host] ?? host;
+    if (!canAttach(id) || !paneIds(tree).includes(target) || pending.current.has(host)) return;
+    const next = insertPane(tree, target, id, edge);
+    if (!room(next)) return;
+    ssh.attachSplit(id);
+    put(host, { ...next, zoomedTabId: null } as SplitInfo);
+  };
+  const placePane = (id: string, target: string, edge?: PaneEdge) => {
+    if (!split || id === target || ![id, target].every(t => paneIds(split).includes(t))) return;
+    const next = edge ? movePane(split, id, target, edge) : exchange(split, id, target);
+    if (!edge || room(next)) put(host, { ...next, zoomedTabId: null } as SplitInfo);
+  };
+  const swapPanes = () => {
+    if (split) put(host, { ...split, first: split.second, second: split.first });
   };
 
-  useEffect(() => {
-    const ids = new Set(ssh.sessions.map(s => s.tabId));
-    for (const [host, info] of Object.entries(splitsRef.current)) {
-      if (!ids.has(host)) {
-        // 🔴 宿主标签被关掉时，副格会话**不会**跟着结束——它静默降级成队尾的普通标签。
-        // 不说一句的话，用户以为「连它一起关了」，实际上远端进程还在跑。
-        if (info.secTabId) toast("分屏的宿主标签已关闭，副格已转为独立标签（会话没有断）", "info");
-        closeSplit(host);
-      } else if (info.secTabId && !ids.has(info.secTabId)) {
-        closeSplit(host);
-      }
+  // 拆出宿主时提升一个幸存窗格，其他会话仍归同一组，避免孤立的隐藏标签。
+  const { releaseSplit } = ssh;
+  const regroup = useCallback((key: string, tree: PaneTree) => {
+    pending.current.delete(key);
+    const ids = paneIds(tree).filter(Boolean);
+    const owner = ids.includes(key) ? key : ids[0];
+    put(key, key);
+    if (owner && owner !== key) releaseSplit(owner);
+    if (owner && ids.length > 1 && typeof tree !== "string") {
+      const next: SplitInfo = { ...tree };
+      if (next.zoomedTabId && !ids.includes(next.zoomedTabId)) next.zoomedTabId = null;
+      put(owner, next);
     }
-  }, [ssh.sessions, closeSplit]);
+    return owner;
+  }, [put, releaseSplit]);
+  const detachPane = (id: string, activateDetached = true) => {
+    if (!split || !paneIds(split).includes(id)) return;
+    const tree = removePane(split, id);
+    const owner = regroup(host, typeof tree === "string" ? tree : { ...tree, zoomedTabId: null } as SplitInfo);
+    if (id !== host) ssh.releaseSplit(id);
+    const next = ssh.currentSessions().find(s => s.tabId === (activateDetached ? id : owner));
+    if (next) ssh.setActiveId(next.sessionId);
+  };
+
+  // 同组串行连接。用户在等待期间拆组时，迟到的连接要作为独立标签保留。
+  const openSplit = async (conn: SshConnection, dir: SplitDirection, startup?: TerminalStartup, ratio = 50, before = false, target = host) => {
+    const tree = current.current[host] ?? host;
+    if (!host || pending.current.has(host) || !paneIds(tree).includes(target)) return;
+    const edge = dir === "h" ? before ? "left" : "right" : before ? "top" : "bottom";
+    if (!room(insertPane(tree, target, "", edge))) { toast("空间不足，请放大终端或换个分屏方向", "info"); return; }
+    const token = Symbol();
+    pending.current.set(host, token);
+    if (typeof tree === "string") put(host, insertPane(tree, host, "", edge, ratio));
+    const id = await ssh.connect(conn, { forSplit: true, startup });
+    const latest = current.current[host];
+    const valid = pending.current.get(host) === token;
+    if (valid) pending.current.delete(host);
+    if (!valid || !latest || !paneIds(latest).includes(target) || !ssh.currentSessions().some(s => s.tabId === host)) {
+      if (id) ssh.releaseSplit(id);
+      return;
+    }
+    if (!id) {
+      if (typeof tree === "string") put(host, host);
+      return;
+    }
+    const next = typeof tree === "string" ? mapPanes(latest, key => key || id) : insertPane(latest, target, id, edge, ratio);
+    put(host, next);
+    return id;
+  };
+  const toggleSplit = () => {
+    if (!activeSession) return;
+    if (current.current[host]) closeSplit(host);
+    else void openSplit(activeSession.conn, preferredDir.current ?? defaultSplitDirection(areaRef?.current?.clientWidth ?? 0));
+  };
+  const setDirection = (dir: SplitDirection) => {
+    if (!split) return;
+    if (!room({ ...split, dir })) { toast("空间不足，无法切换分屏方向", "info"); return; }
+    preferredDir.current = dir;
+    put(host, { ...split, dir });
+  };
+  const setRatio = (ratio: number, path = "") => {
+    const tree = current.current[host];
+    if (tree) put(host, resizeBranch(tree, path, ratio));
+  };
+  const equalizeAll = () => { if (split) put(host, equalize(split)); };
+  const toggleZoom = (id: string) => {
+    if (split) put(host, { ...split, zoomedTabId: split.zoomedTabId === id ? null : id } as SplitInfo);
+  };
+  useEffect(() => {
+    const live = new Set(ssh.sessions.map(s => s.tabId));
+    for (const [key, tree] of Object.entries(current.current)) {
+      const gone = paneIds(tree).filter(id => id && !live.has(id));
+      if (gone.length) regroup(key, gone.reduce<PaneTree>(removePane, tree));
+    }
+  }, [ssh.sessions, regroup]);
 
   const toggleRef = useRef(toggleSplit);
   toggleRef.current = toggleSplit;
@@ -103,10 +143,11 @@ export function useTerminalSplit({ ssh, activeSession, areaRef }: { ssh: Ssh; ac
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [areaRef, viewActive]);
-  const findHost = (tabId: string) => Object.keys(splitsRef.current).find(host => splitsRef.current[host].secTabId === tabId);
-  const revealPane = (host: string, tab: string) => {
-    const info = splitsRef.current[host];
-    if (info?.zoomedTabId && info.zoomedTabId !== tab) patch(prev => ({ ...prev, [host]: { ...info, zoomedTabId: null } }));
+  const findHost = (id: string) => Object.keys(current.current).find(key => key !== id && paneIds(current.current[key]).includes(id));
+  const revealPane = (key: string, tab: string) => {
+    const info = current.current[key];
+    if (info?.zoomedTabId && info.zoomedTabId !== tab) put(key, { ...info, zoomedTabId: null } as SplitInfo);
   };
-  return { split, openSplit, closeSplit, toggleSplit, toggleDir, setDirection, setRatio, toggleZoom, findHost, revealPane };
+  return { split, openSplit, closeSplit, toggleSplit, setDirection, setRatio, toggleZoom, findHost, revealPane,
+    canAttach, attachTab, placePane, detachPane, swapPanes, equalizeAll, busy: () => pending.current.has(host) };
 }

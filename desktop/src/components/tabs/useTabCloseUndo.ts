@@ -33,7 +33,7 @@ export function useTabCloseUndo(
     patch(prev => {
       if (prev.some(s => s.tabId === entry.session.tabId)) return prev;
       const next = [...prev];
-      next.splice(Math.min(entry.index, next.length), 0, entry.session);
+      next.splice(Math.min(entry.index, next.length), 0, { ...entry.session, splitOnly: undefined });
       return next;
     });
     setActiveId(entry.session.sessionId);

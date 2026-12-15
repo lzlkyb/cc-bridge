@@ -143,6 +143,8 @@ export function TerminalTabsBar({
             <button
               type="button"
               role="tab"
+              data-pane-source={!closed && !active ? "tab" : undefined} data-pane-id={s.tabId}
+              title={!closed && !active ? "拖到终端边缘分屏，沿用当前连接" : undefined}
               tabIndex={active || !tabSessions.some(tab => tab.sessionId === activeId) && index === 0 ? 0 : -1}
               aria-selected={active}
               onClick={() => onActivate(s.sessionId)}

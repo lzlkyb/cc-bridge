@@ -28,7 +28,7 @@ interface UploadRequest {
 }
 
 /** Drag and clipboard uploads share one confirmation and transfer slot in the workspace. */
-export function useTerminalUpload(conn: SshConnection | null, cwd: string | null) {
+export function useTerminalUpload() {
   const tx = useSshTransfer();
   const [pending, setPending] = useState<UploadRequest | null>(null);
   const [busy, setBusy] = useState(false);
@@ -94,7 +94,7 @@ export function useTerminalUpload(conn: SshConnection | null, cwd: string | null
 
   return {
     ...tx, busy, pending, result, confirm,
-    dropped: (paths: string[]) => conn && stage(paths, conn, cwd),
+    dropped: (paths: string[], conn: SshConnection, cwd: string | null) => stage(paths, conn, cwd),
     pasteFiles: (paths: string[], target: PasteTarget) => stage(paths, target.conn, target.cwd, target),
     cancelSheet: () => {
       if (!pendingRef.current) return;

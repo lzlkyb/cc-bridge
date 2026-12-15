@@ -31,7 +31,7 @@ export interface SshSessionRef {
   label?: string;
   /**
    * 分屏专属会话：不出现在标签栏，只活在宿主标签的分屏格里（轻量双栏，方案 A）。
-   * 宿主标签关闭 / 分屏关闭 / 连接被删时一并回收。
+   * 收起分屏或关闭宿主后转回普通标签，原会话和画布继续存活。
    */
   splitOnly?: boolean;
   tmuxSession?: string;

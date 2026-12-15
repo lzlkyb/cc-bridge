@@ -47,6 +47,7 @@ export function SshWorkspaceDialog({ saved, canSave, onClose, onSave, onRestore 
       {saved ? <>
         <div className="font-semibold">{saved.name}</div>
         <p className="text-muted-foreground">主终端 · <code>{saved.main.directory ?? "默认目录"}</code></p>
+        {saved.layout && <label className="flex items-center gap-2 rounded-md border border-border px-3 py-2"><input type="checkbox" checked={restoreSplit} onChange={e => setRestoreSplit(e.target.checked)}/>恢复分屏布局（共 {saved.layout.panes.length + 1} 个窗格）</label>}
         {saved.split && <label className="flex items-center gap-2 rounded-md border border-border px-3 py-2"><input type="checkbox" checked={restoreSplit} onChange={e => setRestoreSplit(e.target.checked)}/>恢复第二窗格 <code>{saved.split.pane.directory ?? "默认目录"}</code></label>}
         {saved.files && <label className="flex items-center gap-2 rounded-md border border-border px-3 py-2"><input type="checkbox" checked={restoreFiles} onChange={e => setRestoreFiles(e.target.checked)}/>打开文件面板 <code>{saved.files.directory}</code></label>}
       </> : <p className="text-muted-foreground">保存当前终端布局、工作目录和文件面板，之后可一键恢复。</p>}

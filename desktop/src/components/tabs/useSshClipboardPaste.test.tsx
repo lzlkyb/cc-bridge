@@ -25,7 +25,6 @@ vi.mock("@tauri-apps/api/image", () => ({
   },
 }));
 
-const a = { id: "host-a", host: "server-a" } as SshConnection;
 const b = { id: "host-b", host: "server-b" } as SshConnection;
 const termRef = { current: { options: {}, modes: { bracketedPasteMode: false }, focus: vi.fn() } as unknown as Terminal };
 const closedRef = { current: false };
@@ -39,7 +38,7 @@ let api: ReturnType<typeof useSshClipboardPaste>;
 let upload: ReturnType<typeof useTerminalUpload>;
 
 function Workspace({ children }: { children: ReactNode }) {
-  upload = useTerminalUpload(a, "/a");
+  upload = useTerminalUpload();
   return <TerminalClipboardFiles.Provider value={upload.pasteFiles}>{children}</TerminalClipboardFiles.Provider>;
 }
 

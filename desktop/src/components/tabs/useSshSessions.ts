@@ -112,7 +112,8 @@ export function useSshSessions() {
           args: { connectionId: conn.id, rows: INITIAL_ROWS, cols: INITIAL_COLS, ...opts?.credentials, ...(opts?.startup && { startup: opts.startup }) },
         });
         // An explicit reconnect owns exactly one tab. Close the transport if that tab was dismissed meanwhile.
-        if (opts?.intoTab && !sessionsRef.current.some(session => session.tabId === opts.intoTab)) {
+        const previous = opts?.intoTab ? sessionsRef.current.find(session => session.tabId === opts.intoTab) : undefined;
+        if (opts?.intoTab && !previous) {
           await invoke("ssh_disconnect", { sessionId }).catch(() => undefined);
           return null;
         }
@@ -138,6 +139,8 @@ export function useSshSessions() {
         });
         // 分屏会话不抢焦点：主视图仍停在宿主标签（forSplit 语义，见 SshSessionRef.splitOnly）。
         if (!opts?.forSplit) setActiveId(sessionId);
+        // 重连等待中副格可能已拆出，只跟随仍选中旧会话的标签。
+        else if (previous) setActiveId(cur => cur === previous.sessionId ? sessionId : cur);
         // 前台可见的连接成功提示（注意：进程起来不等于认证成功，
         // 宽限期内失败会由 ssh_connect_failed 补一条带原因的错误提示）。
         if (opts?.startup?.tmuxSession) toast(`正在连接远端会话 ${opts.startup.tmuxSession}`, "info");
@@ -257,7 +260,7 @@ export function useSshSessions() {
         return changed ? rest : m;
       });
       setActiveId((cur) =>
-        linked.some((s) => s.sessionId === cur) ? (next[0]?.sessionId ?? null) : cur,
+        linked.some((s) => s.sessionId === cur) ? (next.find(s => !s.splitOnly)?.sessionId ?? null) : cur,
       );
     },
     [patch, dropPendingConnection],
@@ -286,6 +289,7 @@ export function useSshSessions() {
     connect,
     disconnect,
     closeTab,
+    attachSplit: (tabId: string) => patch(prev => prev.map(s => s.tabId === tabId ? { ...s, splitOnly: true } : s)),
     releaseSplit,
     markClosed,
     dropConnection,

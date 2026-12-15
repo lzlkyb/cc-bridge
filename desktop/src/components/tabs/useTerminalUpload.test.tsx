@@ -20,11 +20,11 @@ vi.mock("../../lib/localFiles", () => ({ pickUploadableFiles: mocks.pick }));
 const conn = { id: "c1", name: "dev", host: "h" } as SshConnection;
 const files = [{ path: "C:/tmp/a.txt", name: "a.txt", size: 3 }];
 let root: Root, host: HTMLDivElement, api: ReturnType<typeof useTerminalUpload>;
-function Harness({ cwd }: { cwd: string | null }) {
-  api = useTerminalUpload(conn, cwd);
+function Harness() {
+  api = useTerminalUpload();
   return null;
 }
-const mount = (cwd: string | null) => act(() => root.render(<Harness cwd={cwd} />));
+const mount = () => act(() => root.render(<Harness />));
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -43,9 +43,9 @@ afterEach(async () => {
 
 describe("终端拖放：松手不直传", () => {
   it("🔴 探到 cwd 也只进确认框：预填当前目录，一个字节都没传", async () => {
-    await mount("/home/u");
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, "/home/u");
     });
     expect(api.pending).toMatchObject({ files, dir: "/home/u", dirFromCwd: true });
     expect(mocks.uploadMany).not.toHaveBeenCalled();
@@ -53,9 +53,9 @@ describe("终端拖放：松手不直传", () => {
   });
 
   it("确认之后才上传到该目录，并挂出结果条", async () => {
-    await mount("/home/u");
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, "/home/u");
     });
     await act(async () => {
       await api.confirm("/home/u");
@@ -68,9 +68,9 @@ describe("终端拖放：松手不直传", () => {
   });
 
   it("取消：不上传，队列清空，可以重新拖", async () => {
-    await mount("/home/u");
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, "/home/u");
     });
     act(() => api.cancelSheet());
     expect(mocks.uploadMany).not.toHaveBeenCalled();
@@ -80,26 +80,26 @@ describe("终端拖放：松手不直传", () => {
 
   it("探不到 cwd：预填上次用过的目录，文案走「无法探知」那一支", async () => {
     localStorage.setItem("cc-bridge.upload-dir.c1", "/opt");
-    await mount(null);
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, null);
     });
     expect(api.pending).toMatchObject({ dir: "/opt", dirFromCwd: false });
     expect(mocks.uploadMany).not.toHaveBeenCalled();
   });
 
   it("cwd 带尾斜杠也预填成合法目录（否则确认框被目录校验卡住）", async () => {
-    await mount("/home/u/");
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, "/home/u/");
     });
     expect(api.pending).toMatchObject({ dir: "/home/u", dirFromCwd: true });
   });
 
   it("改目录重传：回到确认框而不是再传一次", async () => {
-    await mount("/home/u");
+    await mount();
     await act(async () => {
-      await api.dropped(["C:/tmp/a.txt"]);
+      await api.dropped(["C:/tmp/a.txt"], conn, "/home/u");
     });
     await act(async () => {
       await api.confirm("/home/u");
@@ -120,14 +120,14 @@ const pasteTarget = () => ({
 });
 
 it("文件粘贴使用发起分屏的主机和目录，重复确认只传一次", async () => {
-  await mount("/active/cwd");
+  await mount();
   const target = pasteTarget();
   await act(() => api.pasteFiles([files[0].path], target));
   expect(api.pending).toMatchObject({ conn: target.conn, dir: "/split/cwd" });
   expect(mocks.uploadMany).not.toHaveBeenCalled();
   const remote = "/custom/a (副本 123).txt";
   mocks.uploadMany.mockResolvedValue({ done: 1, total: 1, paths: [remote] });
-  await mount("/another/cwd");
+  await mount();
   await act(async () => {
     await Promise.all([api.confirm("/custom"), api.confirm("/custom")]);
   });
@@ -138,7 +138,7 @@ it("文件粘贴使用发起分屏的主机和目录，重复确认只传一次"
 });
 
 it("取消文件粘贴或原会话已断开时，既不上传也不填路径", async () => {
-  await mount(null);
+  await mount();
   const target = pasteTarget();
   await act(() => api.pasteFiles([files[0].path], target));
   act(() => api.cancelSheet());

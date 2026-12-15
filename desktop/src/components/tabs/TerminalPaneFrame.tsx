@@ -6,9 +6,7 @@ import type { SshSessionRef } from "./TerminalConnectionItem";
 /**
  * Keep the header host and terminal siblings stable as a session moves in and out of a split.
  *
- * `onClosePane` 只给**副格**传（主格关掉意味着分屏该塌掉，语义不同）：
- * 以前副格只有「放大/还原」，想撤掉它得回标签栏点「收起分屏」，或者干脆把它断开——
- * 用户找不到出口就把连接杀了。
+ * 关闭任一窗格只拆分标签，输入焦点留给另一格。
  */
 export function TerminalPaneFrame({ session, label, splitPane, focused, zoomed, style, onFocus, onZoom, onClosePane, children }: {
   session: SshSessionRef; label: string; splitPane: boolean; focused: boolean; zoomed: boolean;
@@ -25,10 +23,15 @@ export function TerminalPaneFrame({ session, label, splitPane, focused, zoomed, 
     });
   };
   return <div ref={frameRef} className="terminal-pane-frame" style={style} onPointerDown={onFocus} onFocusCapture={onFocus}
+    data-upload-session={!session.closedReason && style.display !== "none" ? session.sessionId : undefined}
     data-pane={splitPane || undefined} data-focused={focused || undefined} aria-label={splitPane ? label : undefined}>
     <div className="terminal-pane-head" hidden={!splitPane}>
-      <span className={`terminal-pane-dot ${session.closedReason ? "bg-destructive" : "bg-green-500"}`} aria-label={session.closedReason ? "已断开" : "已连接"}/>
-      <span className="terminal-pane-name" title={`${label} · ${session.conn.username}@${session.conn.host}:${session.conn.port}`}>{label}</span>
+      <div className="terminal-pane-handle" data-pane-source="pane" data-pane-id={session.tabId} onDoubleClick={zoom}
+        title={`${label} · ${session.conn.username}@${session.conn.host}:${session.conn.port} · 拖动换位，拖回标签栏拆出，双击放大或还原`}>
+        <Icon name="gripVertical" size={15} className="shrink-0 text-muted-foreground"/>
+        <span className={`terminal-pane-dot ${session.closedReason ? "bg-destructive" : "bg-green-500"}`} aria-label={session.closedReason ? "已断开" : "已连接"}/>
+        <span className="terminal-pane-name">{label}</span>
+      </div>
       <div className="terminal-pane-tools" ref={setHost}/>
       <button type="button" className="terminal-pane-zoom" onClick={zoom} aria-pressed={zoomed}
         aria-label={`${zoomed ? "还原分屏" : "放大窗格"} ${label}`} title={zoomed ? "还原分屏布局" : "临时放大此窗格"}>

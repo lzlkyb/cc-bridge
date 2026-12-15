@@ -1,12 +1,13 @@
-import { useEffect, useState, type RefObject } from "react";
-import { clampSplitRatio, SPLIT_GUTTER } from "../lib/terminalSplitLayout";
-import type { SplitInfo } from "../components/tabs/useTerminalSplit";
+import { useLayoutEffect, useState, type RefObject } from "react";
+import { SPLIT_GUTTER } from "../lib/terminalSplitLayout";
+import { paneLayout, type Divider, type PaneTree } from "../lib/terminalPaneTree";
 import { useFrameDrag } from "./useFrameDrag";
 
-export function useTerminalPaneLayout(areaRef: RefObject<HTMLDivElement | null>, split: SplitInfo | null, setRatio: (ratio: number) => void, owner?: string) {
+type Area = RefObject<HTMLDivElement | null>;
+export function useTerminalPaneLayout(areaRef: Area, tree: PaneTree) {
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const enabled = !!split && !split.zoomedTabId;
-  useEffect(() => {
+  const enabled = typeof tree !== "string";
+  useLayoutEffect(() => {
     const area = areaRef.current;
     if (!area || !enabled) return;
     const measure = () => {
@@ -18,24 +19,25 @@ export function useTerminalPaneLayout(areaRef: RefObject<HTMLDivElement | null>,
     observer.observe(area);
     return () => observer.disconnect();
   }, [areaRef, enabled]);
-  const vertical = split?.dir === "v";
-  const extent = vertical ? size.height : size.width;
-  const ratio = split ? clampSplitRatio(split.ratio, extent, split.dir) : 50;
+  return paneLayout(tree, size.width, size.height);
+}
+
+export function usePaneDivider(area: Area, bar: Divider, commit: (value: number) => void, owner: string) {
+  const { min, max, ratio, parent, dir } = bar;
+  const vertical = dir === "v";
+  const set = (value: number) => commit(Math.max(min, Math.min(max, value)));
   const drag = useFrameDrag(vertical ? "clientY" : "clientX", position => {
-    if (!split || !areaRef.current) return;
-    const rect = areaRef.current.getBoundingClientRect();
-    const length = vertical ? rect.height : rect.width;
-    if (length <= SPLIT_GUTTER) return;
-    const distance = position - (vertical ? rect.top : rect.left);
-    setRatio(clampSplitRatio((distance - SPLIT_GUTTER / 2) / (length - SPLIT_GUTTER) * 100, length, split.dir));
-  }, enabled ? owner : undefined);
+    const rect = area.current?.getBoundingClientRect();
+    if (!rect) return;
+    const length = (vertical ? parent.height || rect.height : parent.width || rect.width) - SPLIT_GUTTER;
+    const start = vertical ? rect.top + parent.top : rect.left + parent.left;
+    if (length > 0) set((position - start - SPLIT_GUTTER / 2) / length * 100);
+  }, owner);
   const keyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!split) return;
     const decrease = vertical ? "ArrowUp" : "ArrowLeft", increase = vertical ? "ArrowDown" : "ArrowRight";
     if (![decrease, increase, "Home", "End"].includes(e.key)) return;
     e.preventDefault();
-    const next = e.key === "Home" ? 0 : e.key === "End" ? 100 : ratio + (e.key === decrease ? -5 : 5);
-    setRatio(clampSplitRatio(next, extent, split.dir));
+    set(e.key === "Home" ? min : e.key === "End" ? max : ratio + (e.key === decrease ? -5 : 5));
   };
-  return { ratio, ...drag, keyDown, min: split ? clampSplitRatio(0, extent, split.dir) : 0, max: split ? clampSplitRatio(100, extent, split.dir) : 100 };
+  return { ...drag, keyDown };
 }

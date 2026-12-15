@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TerminalOpenRequest } from "../../hooks/useTerminalOpenRequest";
 import type { SshConnection } from "../../lib/types";
-import { loadSshWorkspace, saveSshWorkspace, terminalTasks, type SavedSshWorkspace, type WorkspacePane } from "../../lib/sshWorkbench";
+import { restoreLayout, snapshotLayout, workspaceLayout, loadSshWorkspace, saveSshWorkspace, terminalTasks, type SavedSshWorkspace, type WorkspacePane } from "../../lib/sshWorkbench";
 import { getTerminal } from "../../lib/terminalRegistry";
 import { invoke } from "../../lib/tauri";
 import { toast } from "../ui/toast";
@@ -101,13 +101,15 @@ export function useSshWorkbench(props: Props) {
       catch (error) { toast(String(error), "warning"); restoring.current = false; return; }
       if (!stillOnTarget()) { restoring.current = false; return; }
       const { snapshot } = restore;
-      if (restore.split && snapshot.split) {
-        const target = snapshot.split;
-        const connection = latest.current.connections.find(conn => conn.id === target.pane.connectionId);
-        if (connection) {
-          const secondary = await split.openSplit(connection, target.direction, startupFor(target.pane), target.ratio);
-          if (!secondary) toast("第二窗格连接未能启动", "warning");
-        } else toast("第二窗格的连接已删除", "warning");
+      const layout = workspaceLayout(snapshot);
+      if (restore.split && layout) {
+        const complete = await restoreLayout(layout, restore.tab, async (pane, target, branch, before) => {
+          if (!stillOnTarget()) return;
+          const connection = latest.current.connections.find(conn => conn.id === pane.connectionId);
+          if (!connection) { toast("工作区中的连接已删除", "warning"); return; }
+          return split.openSplit(connection, branch.dir, startupFor(pane), branch.ratio, before, target);
+        });
+        if (!complete) toast("工作区未完全恢复，已打开的会话已保留", "warning");
       }
       if (restore.files && snapshot.files && stillOnTarget()) {
         const connection = latest.current.connections.find(conn => conn.id === snapshot.files?.connectionId);
@@ -131,10 +133,10 @@ export function useSshWorkbench(props: Props) {
     const snapshotPane = (s: SshSessionRef): WorkspacePane => ({
       connectionId: s.conn.id, directory: cwd[s.sessionId] ?? undefined, tmuxSession: s.tmuxSession,
     });
-    const second = ssh.sessions.find(s => s.tabId === split.split?.secTabId);
+    if (split.busy()) { toast("请等待分屏连接完成后再保存", "info"); return; }
     const location = files.location;
     const snapshot = { name, main: snapshotPane(active),
-      split: split.split && second ? { pane: snapshotPane(second), direction: split.split.dir, ratio: split.split.ratio } : undefined,
+      layout: split.split ? snapshotLayout(split.split, active.tabId, id => snapshotPane(ssh.sessions.find(s => s.tabId === id)!)) : undefined,
       files: location?.ready && location.path.startsWith("/") ? { connectionId: location.connectionId, directory: location.path } : undefined };
     try {
       saveSshWorkspace(snapshot);

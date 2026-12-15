@@ -1,4 +1,10 @@
 export type SplitDirection = "h" | "v";
+export type PaneEdge = "left" | "right" | "top" | "bottom";
+
+export function panePlacement(edge: PaneEdge, secondary = true) {
+  const dir: SplitDirection = edge === "left" || edge === "right" ? "h" : "v";
+  return { dir, secondaryFirst: secondary === (edge === "left" || edge === "top") };
+}
 export const SPLIT_GUTTER = 6;
 export const MIN_PANE_WIDTH = 360;
 export const MIN_PANE_HEIGHT = 160;
