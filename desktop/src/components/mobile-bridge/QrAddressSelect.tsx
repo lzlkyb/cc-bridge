@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { hostOf } from "../../lib/mobileBridge";
 
@@ -16,7 +17,7 @@ export function QrAddressSelect({
   return (
     <label className="mb-qr-address">
       地址
-      <select
+      <Select
         aria-label="二维码使用的网络地址"
         value={value}
         onChange={(event) => {
@@ -29,7 +30,7 @@ export function QrAddressSelect({
             {hostOf(url)}
           </option>
         ))}
-      </select>
+      </Select>
     </label>
   );
 }

@@ -1,3 +1,4 @@
+import { Select } from "../../ui/select";
 import { useEffect, useId, useRef, useState } from "react";
 import type { StableConnectState } from "../../../hooks/useStableConnect";
 import type { StaticStatus } from "../../../lib/types";
@@ -136,7 +137,7 @@ export function TunnelWorkflow({ state, status, onRefresh, tlsEnabled, onNavigat
       {title("选择 Claude Code 所在服务器", "检查服务器上的已有接入和最近项目。")}
       <div className="tunnel-flow-server">
         {!!state.connections.length && <div className="stable-server-field"><label htmlFor={serverField}>已保存的服务器</label><div className="stable-server-control">
-          <Icon name="server" size={17}/><select id={serverField} value={state.selectedId} disabled={state.ui.selecting} onChange={event => void state.select("stable", event.target.value)}>{state.connections.map(server => <option key={server.id} value={server.id}>{server.name || server.host}</option>)}</select><Icon name="chevronDown" size={15}/>
+          <Icon name="server" size={17}/><Select id={serverField} value={state.selectedId} disabled={state.ui.selecting} onChange={event => void state.select("stable", event.target.value)}>{state.connections.map(server => <option key={server.id} value={server.id}>{server.name || server.host}</option>)}</Select><Icon name="chevronDown" size={15}/>
         </div><p className="stable-server-address">{state.connection?.username}@{state.connection?.host}</p></div>}
         {state.connections.length ? <Button variant="outline" disabled={state.busy || !state.enabled} onClick={() => state.update({ dialog: true, editing: false })}><Icon name="plus" size={16}/>添加服务器</Button> : note("添加 SSH 连接后即可继续。")}
       </div>

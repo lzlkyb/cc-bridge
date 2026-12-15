@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
@@ -143,9 +144,9 @@ export function useTerminalConnectionGroups(
       {edit.kind === "delete" ? <p>「{edit.name}」里的连接会移到「{ungrouped}」。</p>
         : <label className="terminal-group-field">{edit.kind === "move" ? "目标分组" : "分组名称"}
           {edit.kind === "move"
-            ? <select value={value} disabled={saving} onChange={event => setValue(event.target.value)}>
+            ? <Select value={value} disabled={saving} onChange={event => setValue(event.target.value)}>
               <option value="">{ungrouped}</option>{names?.map(name => <option key={name}>{name}</option>)}
-            </select>
+            </Select>
             : <Input value={value} disabled={saving} onChange={event => setValue(event.target.value)}/>}
         </label>}
       {error && <p role="alert" className="mt-2 text-sm text-destructive-ink">{error}</p>}

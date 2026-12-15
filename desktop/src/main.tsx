@@ -13,6 +13,7 @@ import "./index.css";
 // 独立模块导入保证 Vite 开发注入与生产构建都包含补充样式。
 import "./interaction-refinements.css";
 import "./appearance.css";
+import "./glass-pages.css";
 
 // 必须在最前面：之后任何一行抛错（主题、外观、provider 初始化）都要能留下痕迹。
 // release 版没有 devtools，这条通道是白屏问题唯一的前端侧证据。

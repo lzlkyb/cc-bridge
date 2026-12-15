@@ -1083,6 +1083,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 探测结果异步写回 `firewall_available`；初值保持 true（乐观），
             // 探测完成前前端不会闪「防火墙检测不可用」告警。
 
+            {
+                let state = app_state.clone();
+                let handle = app.handle().clone();
+                spawn_supervised("SSH 终端进程复核", move || {
+                    Box::pin(commands::watch_ssh_sessions(handle.clone(), state.clone()))
+                });
+            }
             // D2 修复：后台周期性回收空闲路径锁，避免 path_locks 随运行时间无界增长。
             // G1 修复：套 spawn_supervised，panic 后自愈重启而非永久静默停止。
             {
@@ -1095,7 +1102,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ticker.tick().await;
                             gc_state.gc_path_locks();
                             gc_state.gc_cwd_sessions();
-                            gc_state.gc_ssh_sessions();
                             gc_state.gc_ssh_helpers();
                             // D 方案：russh 长连接的兜底回收（主要释放是显式 drop）。
                             // 本就在 async 块里，直接 await，不必再套一层 spawn。
@@ -1652,6 +1658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 绝不注册为 MCP 工具——凭据只走本机 IPC，不对远程 Claude Code 暴露（S1）。
             commands::ssh_check,
             commands::ssh_connect,
+            commands::ssh_closed_sessions,
             commands::ssh_wait_terminal_startup,
             commands::ssh_input,
             commands::ssh_resize,
@@ -1848,10 +1855,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(context)?
         .run(|app_handle, event| {
-            // macOS 的 Reopen 与 Windows 的「劫持自救重建」都要用 app_handle，
-            // 只有 Linux 一个分支用不上——别让它变成未使用参数（CI 的 clippy 带 -D warnings）。
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = app_handle;
+            if matches!(event, tauri::RunEvent::Resumed) {
+                let _ = app_handle.emit("app:resume", ());
+            }
             // macOS：点 Dock 图标。
             //
             // 不处理的后果：窗口收在托盘里（隐藏态）时，Dock 上图标还在但点下去

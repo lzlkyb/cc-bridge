@@ -164,7 +164,7 @@ function MarkdownBlockImpl({
         }
         case "blockquote":
           return (
-            <blockquote key={i} className="mb-2 border-l-2 border-warning/55 py-0.5 pl-2.5 text-muted-foreground">
+            <blockquote key={i} className="mb-2 rounded-md bg-warning/[.08] py-0.5 pl-3 text-muted-foreground">
               {blocks((t as Tokens.Blockquote).tokens)}
             </blockquote>
           );

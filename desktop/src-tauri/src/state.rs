@@ -43,18 +43,18 @@ pub struct SshSession {
     /// 用 StdMutex 包一层：portable_pty 的 `MasterPty` 只 `Send` 不 `Sync`，
     /// 而 `DashMap<V>` 要求 `V: Sync`；`StdMutex<T>: Sync where T: Send`，
     /// 包上后 `SshSession` 即满足 `Sync`。`set_size` 自身是 `&self`，锁内短时持有即可。
-    pub master: StdMutex<Box<dyn portable_pty::MasterPty + Send>>,
+    pub master: StdMutex<Option<Box<dyn portable_pty::MasterPty + Send>>>,
     /// ssh 子进程（Windows 上内部为 ConPTY 宿主进程）。kill 即断开。
     pub child: Box<dyn portable_pty::Child + Send + Sync>,
     /// PTY stdin 写入端（前端键入 → 这里）。用 StdMutex 包裹：reader 线程（密码自动填充）
     /// 与 `ssh_input` 命令都要写它，且不能长期持有 DashMap Ref（避免与 remove 互锁）。
-    pub writer: StdMutex<Box<dyn std::io::Write + Send>>,
+    pub writer: Arc<StdMutex<Box<dyn std::io::Write + Send>>>,
     /// 当前终端尺寸 (rows, cols)，供重连/缩放校验。
     pub dimensions: (u16, u16),
-    /// 标记「是否已被主动断开」（`ssh_disconnect` 置 true）。reader 线程在
-    /// EOF 到达时据此区分「主动断开（静默）」与「进程自己退出（可能是连接失败）」，
-    /// 从而决定是否发 `ssh_connect_failed` 早期失败事件。用 Arc 让 kill 方与 reader 线程共享。
-    pub disconnected: Arc<AtomicBool>,
+    pub started: Instant,
+    pub exited: Option<Instant>,
+    /// 只共享已翻译的启动错误，避免输出堵塞时丢掉具体原因。
+    pub startup_error: Arc<std::sync::OnceLock<&'static str>>,
 }
 
 /// In-memory authentication snapshot, retained only for the lifetime of a forwarding process.
@@ -243,8 +243,9 @@ pub struct AppState {
     // 与 path_locks 同源使用 DashMap；空闲回收见 `gc_cwd_sessions`。
     pub cwd_sessions: DashMap<String, CwdSession>,
     /// SSH 终端会话连接池。key=session_id（uuid），value=PTY master/child/writer。
-    /// 复用 cwd_sessions 的 DashMap 模式；空闲回收见 `gc_ssh_sessions`。
+    /// 仅在有终端时唤醒统一的进程检查任务。
     pub ssh_sessions: DashMap<String, SshSession>,
+    pub ssh_session_added: tokio::sync::Notify,
     /// 端口转发。key=connection_id（一条连接一个转发进程），与终端会话互不影响。
     pub ssh_tunnels: DashMap<String, SshTunnel>,
     // An explicit stop must survive the gap between a takeover and its rollback.
@@ -494,6 +495,7 @@ impl AppState {
             running_commands: DashMap::new(),
             cwd_sessions: DashMap::new(),
             ssh_sessions: DashMap::new(),
+            ssh_session_added: tokio::sync::Notify::new(),
             ssh_tunnels: DashMap::new(),
             ssh_tunnel_stops: DashMap::new(),
             ssh_tunnel_start_lock: Mutex::new(()),
@@ -573,35 +575,15 @@ impl AppState {
         self.cwd_sessions.retain(|_, s| s.last_active > cutoff);
     }
 
-    /// 回收已退出（ssh 进程结束）的 SSH 终端会话。
-    ///
-    /// 正常情况下 reader 线程在 EOF 时会自行移除会话；此方法作为兜底，清理 reader 线程
-    /// 异常退出时残留的「僵尸会话」（child 已结束但 DashMap 条目未清）。
-    /// 不杀活跃会话——空闲活会话（用户挂着的 shell）不能因 GC 被断。
-    pub fn gc_ssh_sessions(&self) {
-        // `Child::try_wait(&mut self)` 要 `&mut`，而 `iter()` 给的是共享引用、调不了
-        // `&mut` 方法。改用 `iter_mut()` 拿到可变引用（每个 shard 写锁短时持有，try_wait
-        // 只是一次非阻塞进程状态轮询，不会嵌套其它 shard 锁，无死锁风险）。
-        let mut to_remove: Vec<String> = Vec::new();
-        for mut e in self.ssh_sessions.iter_mut() {
-            // 子进程可先于慢速前端退出；泵未结束时仍需会话表接收 ACK，不能截断尾部日志。
-            if !e.output.is_finished() {
-                continue;
-            }
-            if e.value_mut()
-                .child
-                .try_wait()
-                .map(|s| s.is_some())
-                .unwrap_or(false)
-            {
-                to_remove.push(e.key().clone());
-            }
-        }
-        for id in to_remove {
-            if let Some((_, session)) = self.ssh_sessions.remove(&id) {
-                session.output.detach(None);
-            }
-        }
+    /// ConPTY 可能要先关 master 才有 EOF，因此不能以输出泵结束为进程检查的前提。
+    pub fn exited_ssh_sessions(&self) -> Vec<String> {
+        self.ssh_sessions
+            .iter_mut()
+            .filter_map(|mut entry| {
+                (entry.exited.is_none() && matches!(entry.child.try_wait(), Ok(Some(_))))
+                    .then(|| entry.key().clone())
+            })
+            .collect()
     }
 
     /// 回收空闲或已死的 SFTP helper 会话。
@@ -726,17 +708,18 @@ impl AppState {
     /// 🔴 安全开关必须是**断路器**，不能只是「能不能新建」。否则用户在设置页关掉
     /// 「SSH 终端」后，已经开着的会话照样能输入、能操作远程主机——关了等于没关。
     ///
-    /// 先置 `disconnected` 再 kill，让 reader 线程在 EOF 时走「主动断开」分支静默收尾，
-    /// 不会向前端发 `ssh_connect_failed` 把「管理员关了开关」误报成「连接失败」。
+    /// 先移除再 kill，reader 与退出监听都不会重复通知。
     pub fn kill_all_ssh_sessions(&self) {
         let ids: Vec<String> = self.ssh_sessions.iter().map(|e| e.key().clone()).collect();
         for id in ids {
-            if let Some(mut e) = self.ssh_sessions.get_mut(&id) {
-                e.disconnected.store(true, Ordering::SeqCst);
-                e.output.detach(None);
-                let _ = e.child.kill();
-            }
-            self.ssh_sessions.remove(&id);
+            self.disconnect_ssh_session(&id);
+        }
+    }
+
+    pub fn disconnect_ssh_session(&self, id: &str) {
+        if let Some((_, mut session)) = self.ssh_sessions.remove(id) {
+            session.output.detach(None);
+            let _ = session.child.kill();
         }
     }
 
@@ -935,6 +918,39 @@ mod tests {
     use super::*;
     use crate::mcp::tools::output_clip::Capture;
     use crate::mcp::tools::testutil::make_state;
+
+    #[test]
+    fn ssh_exit_with_stalled_output_does_not_stay_online() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let (state, _dir) = make_state(|_| {});
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        #[cfg(windows)]
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        #[cfg(windows)]
+        cmd.args(["/d", "/c", "exit", "0"]);
+        #[cfg(unix)]
+        let cmd = CommandBuilder::new("/bin/true");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        child.wait().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        state.ssh_sessions.insert(
+            "dead".into(),
+            SshSession {
+                label: "dead".into(),
+                output: Arc::default(),
+                startup_ready: Arc::new(AtomicBool::new(true)),
+                master: StdMutex::new(Some(pair.master)),
+                child,
+                writer: Arc::new(StdMutex::new(writer)),
+                dimensions: (24, 80),
+                started: Instant::now(),
+                exited: None,
+                startup_error: Arc::default(),
+            },
+        );
+        assert_eq!(state.exited_ssh_sessions(), ["dead"]);
+    }
 
     fn entry(
         exit_code: Option<i32>,

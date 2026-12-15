@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LogTab } from "./LogTab";
+import { LogRow } from "./LogRow";
 const h=vi.hoisted(()=>({search:"",status:"all",tool:"",reset:vi.fn(),filter:vi.fn()}));
 vi.mock("../../hooks/useAuditLog",()=>({useAuditLog:()=>({data:{entries:[],total:0,toolNames:[]},page:1,pageSize:50,search:h.search,tool:h.tool,status:h.status,filter:{},pending:false,isError:false,refetch:vi.fn(),appHidden:false,setSearch:vi.fn(),setPage:vi.fn(),setPageSize:vi.fn(),setToolFilter:vi.fn(),setStatusFilter:h.filter,resetFilters:h.reset})}));
 vi.mock("@tanstack/react-query",()=>({useQuery:()=>({data:undefined})}));
@@ -11,6 +12,21 @@ vi.mock("./LogExportMenu",()=>({LogExportMenu:()=>null}));
 vi.mock("../ui/toast",()=>({useToast:()=>({toast:vi.fn()})}));
 let root:Root,host:HTMLDivElement;
 async function render(){await act(async()=>root.render(<LogTab/>));}
+it("失败日志展开后仍显示失败文字，键盘可展开与收起详情", async () => {
+  const toggle = vi.fn();
+  const entry = { timestamp: "2026-12-01T12:00:00Z", tool: "read_file", params: "{}", success: false, error: "目录未授权" };
+  for (const expanded of [false, true]) {
+    await act(async () => root.render(<table><tbody>
+      <LogRow entry={entry} index={0} expanded={expanded} onToggle={toggle} onViewDiff={vi.fn()} onRestore={vi.fn()} />
+    </tbody></table>));
+    const row = host.querySelector('tr[role="button"]')!;
+    expect(row.textContent).toContain("失败");
+    expect(row.getAttribute("aria-expanded")).toBe(String(expanded));
+    expect(host.textContent?.includes(entry.error)).toBe(expanded);
+    row.dispatchEvent(new KeyboardEvent("keydown", { key: expanded ? " " : "Enter", bubbles: true }));
+  }
+  expect(toggle).toHaveBeenCalledTimes(2);
+});
 beforeEach(()=>{vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);Object.assign(h,{search:"",status:"all",tool:""});vi.clearAllMocks();host=document.createElement("div");document.body.append(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.unstubAllGlobals();});
 it("确实无历史与筛选无匹配使用不同空态",async()=>{

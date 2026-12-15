@@ -5,7 +5,7 @@ import { MarkdownBlock } from "./MarkdownBlock";
 /**
  * 助手正文的 Markdown 渲染入口：marked 词法 → React 元素（无 innerHTML，见
  * `lib/ccMarkdown.ts` 头注）。视觉沿设计稿《对话页-Markdown与TodoWrite卡片》：
- * 代码块 = MonoBlock 的延伸（border-l-2 家族 + 语言角标 + 悬浮复制），
+ * 代码块 = MonoBlock 的延伸（柔和底色 + 语言角标 + 悬浮复制），
  * 标题字号往下压（对话流里标题是分节提示，不是文档页大标题）。
  *
  * 2026-11 改成**块级 memo**：`splitBlocks` 把 top-level token 切开，每块单独成

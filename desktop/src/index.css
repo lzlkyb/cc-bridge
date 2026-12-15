@@ -1058,9 +1058,6 @@ body {
   background: linear-gradient(90deg, transparent, hsl(var(--border)) 20%, hsl(var(--border)) 80%, transparent);
 }
 
-/* 失败日志行左侧红描边（C）*/
-.log-err { box-shadow: inset 3px 0 0 hsl(var(--destructive)); }
-
 /* ===================================================================
    更新徽章系列（Header 上的状态融合 pill）
    =================================================================== */

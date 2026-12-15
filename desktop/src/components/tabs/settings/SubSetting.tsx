@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 /**
- * 子设置容器：缩进 + 左侧竖线，表示「这几项属于上面那个开关」。
+ * 子设置容器：缩进表示「这几项属于上面那个开关」。
  *
  * 为何需要它：之前壳层选择与「命令执行」隔了 3 个开关、审计保留天数与
  * 「审计日志」隔了 4 张卡，于是关掉父开关后子项依旧可改——看不出两者有关。
@@ -29,7 +29,7 @@ export function SubSetting({
   hint?: string;
 }) {
   return (
-    <div className="ml-1 border-l-2 border-primary/25 pl-3.5">
+    <div className="ml-1 pl-4">
       {/* fieldset 的 UA 默认样式（边框/内边距/min-inline-size）全部重置到视觉中性，
           替换掉原来的 div；disabled 由浏览器语义化下发。 */}
       <fieldset

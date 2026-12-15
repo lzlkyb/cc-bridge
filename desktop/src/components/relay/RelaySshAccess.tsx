@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTunnelStatus } from "../../lib/sshTunnelStore";
@@ -92,11 +93,11 @@ export function RelayTargetSelect({ access, id, disabled, direct = false }: {
   return (
     <div className="relay-target-select">
       <label htmlFor={id}>{direct ? "部署目标 / SSH 账号" : "服务器 / SSH 账号"}</label>
-      <select id={id} value={connection?.id ?? ""} disabled={disabled || !servers.data?.enabled || !connections.length}
+      <Select id={id} value={connection?.id ?? ""} disabled={disabled || !servers.data?.enabled || !connections.length}
         onChange={(event) => select(event.target.value)}>
         {!connection && <option value="">{servers.isPending ? "正在读取服务器…" : "选择服务器和账号"}</option>}
         {connections.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.username}@{item.host}:{item.port}</option>)}
-      </select>
+      </Select>
     </div>
   );
 }

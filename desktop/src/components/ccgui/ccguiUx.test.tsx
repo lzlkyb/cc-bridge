@@ -8,7 +8,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { CcEmptyState } from "./CcEmptyState";
 import { QuestionCard } from "./QuestionCard";
 import { ScrollToBottom } from "./ScrollToBottom";
-import { SessionRow, type SessionRowData } from "./SessionSidebarRow";
+import { RailItem, SessionRow, type SessionRowData } from "./SessionSidebarRow";
 import { UserMessageBubble } from "./UserMessageBubble";
 
 /**
@@ -76,6 +76,17 @@ const row = (state: SessionRowData["state"]): SessionRowData => ({
 });
 
 describe("SessionRow", () => {
+  it("折叠侧栏保留当前会话标识和切换操作", async () => {
+    const onPick = vi.fn();
+    const item = (active: boolean) => <RailItem row={row("idle")} active={active} onPick={onPick} />;
+    await show(item(true));
+    expect(container.querySelector<HTMLButtonElement>('button[aria-current="true"]')?.title).toContain("修一个 bug");
+    await show(item(false));
+    expect(container.querySelector("[aria-current]")).toBeNull();
+    await click(container.querySelector("button")!);
+    expect(onPick).toHaveBeenCalledWith("k1");
+  });
+
   const renderRow = (state: SessionRowData["state"], over: Partial<{ onClose: () => void; onPick: () => void }> = {}) =>
     show(
       <SessionRow

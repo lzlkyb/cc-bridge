@@ -1,4 +1,5 @@
 import type { SshSessionRef } from "./TerminalConnectionItem";
+import { Icon } from "../ui/icon";
 import { programStateLabel } from "../../lib/terminalProgramStatus";
 import {
   nextTabInRing,
@@ -85,7 +86,7 @@ export function TerminalTabAttentionPill({
 /** 两个尺度的颜色都在这里，别在渲染处散着写：琥珀＝程序在等你，红＝连接没了。 */
 const TONE = {
   warn: {
-    box: "border-amber-500/30 bg-amber-500/15 text-amber-600 hover:bg-amber-500/25 dark:text-amber-400",
+    box: "border-amber-500/30 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-400",
     dot: "bg-amber-500",
   },
   danger: {
@@ -119,7 +120,8 @@ function Pill({
       className={`terminal-tab-pill flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${TONE[tone].box}`}
     >
       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE[tone].dot}`} aria-hidden="true" />
-      {text}
+      <Icon className="terminal-pill-icon" name={tone === "warn" ? "bell" : "power"} size={13} aria-hidden="true" />
+      <span>{count}<span className="terminal-pill-label"> 个{label}</span></span>
     </button>
   );
 }

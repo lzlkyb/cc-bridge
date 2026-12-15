@@ -4,7 +4,8 @@ import { TerminalGlobalSearch } from "./TerminalGlobalSearch";
 import { TabRenameInput } from "./TerminalTabRename";
 import { setCmdPanelOpen } from "../../lib/terminalPanelStore";
 import type { SshSessionRef } from "./TerminalConnectionItem";
-import { progressStyle, type TermTabMeta } from "../../lib/terminalTabMeta";
+import type { TermTabMeta } from "../../lib/terminalTabMeta";
+import { TerminalTabProgress } from "./TerminalTabProgress";
 import { tabAgentMissingHint } from "../../lib/terminalTabAgent";
 import { useScrollFade } from "../../hooks/useScrollFade";
 import { TerminalTabAgentBadge } from "./TerminalTabAgentBadge";
@@ -47,7 +48,7 @@ interface TerminalTabsBarProps {
  * 连接期间明确显示断开图标；已断开时才显示关闭标签的 ×，历史仍可查看。
  *
  * meta 增强（P0 批次）：标题（OSC 0/2，显示为 `主机 ▸ 程序名`——标题**只作附加段**，
- * 不可顶替主机名，防「标题诈骗」）、进度条（OSC 9;4，贴标签底部）、未读铃点（BEL，
+ * 不可顶替主机名，防「标题诈骗」）、进度环（OSC 9;4）、未读铃点（BEL，
  * 激活标签即清零）。
  *
  * CC 运行态徽标（2026-11-02）：标题之后那个 12px 图标来自 OSC 7501 的**程序自报**
@@ -116,7 +117,6 @@ export function TerminalTabsBar({
         const title = !closed ? meta?.title : null;
         const hasBell = !closed && meta?.bellAt != null;
         const progress = !closed ? meta?.progress : null;
-        const bar = progress && progress.state !== 0 ? progressStyle(progress) : null;
         // CC 运行态（OSC 7501）。🔴 断开后一律 null：标签上挂着一个转圈而会话其实早就断了，
         // 是最坏的一种错信息——比不显示更糟。
         const agent = closed ? null : (meta?.agent ?? null);
@@ -126,7 +126,8 @@ export function TerminalTabsBar({
           <div
             key={s.tabId}
             ref={active ? activeRef : undefined}
-            className={`relative flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
+            data-active={active || undefined}
+            className={`terminal-session-chip relative flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${
               active ? "bg-primary/10 text-foreground" : "text-muted-foreground hover:bg-muted"
             }`}
           >
@@ -185,7 +186,8 @@ export function TerminalTabsBar({
                   #{seq}
                 </span>
               )}
-              {s.conn.authType === "key" && <span>🔑</span>}
+              {s.conn.authType === "key" && <Icon name="key" size={13} aria-label="密钥认证" role="img" />}
+              {progress && <TerminalTabProgress progress={progress} />}
               {closed && <span className="sr-only">，已断开</span>}
               {hasBell && <Icon name="bell" size={11} className="text-amber-500" />}
             </button>
@@ -227,15 +229,6 @@ export function TerminalTabsBar({
               >
                 <Icon name="close" size={16} />
               </button>
-            )}
-            {/* OSC 9;4 进度：贴标签底缘的 2px 细条，激活与否都显示（后台任务也要看得见）。 */}
-            {bar && (
-              <div className="absolute inset-x-1.5 bottom-0 h-0.5 overflow-hidden rounded-full bg-muted-foreground/15">
-                <div
-                  className={`h-full rounded-full transition-[width] duration-200 ${bar.className}`}
-                  style={{ width: bar.width }}
-                />
-              </div>
             )}
           </div>
         );

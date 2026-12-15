@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
@@ -32,10 +33,10 @@ export function PairTab() {
           <label htmlFor="mobile-default-permission">新设备访问权限</label>
           <p>只影响下一次配对，已有设备权限不变</p>
         </div>
-        <select id="mobile-default-permission" value={permission} disabled={saving}
+        <Select id="mobile-default-permission" value={permission} disabled={saving}
           onChange={(event) => void savePermission(event.target.value as MobilePermission)}>
           {PERMISSION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        </Select>
       </div>
       <p className="mb-caption">只读权限包含终端画面、记录和 SSH 账号可访问的文件浏览、预览与下载。控制权限还可输入、按键、审批、创建/关闭/重命名/重连会话及上传文件。</p>
       <div className="mb-security-note">

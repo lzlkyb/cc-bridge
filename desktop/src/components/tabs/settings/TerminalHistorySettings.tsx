@@ -1,3 +1,4 @@
+import { Select } from "../../ui/select";
 import { useEffect, useState } from "react";
 import { SettingsRow } from "../../ui/SettingsRow";
 import { ToggleRow } from "../../ui/ToggleRow";
@@ -20,10 +21,10 @@ export function TerminalHistorySettings() {
     <SettingsRow id="terminal-scrollback" label="回滚缓冲" sub="每会话 5000 行约占 12 MB；调小会裁剪最旧输出"
       info="改动即时生效，不重连。缓冲只保存在当前会话中，不是文件备份。"
       saved={feedback.isSaved("scrollback")} error={feedback.errorFor("scrollback")}
-      control={<select className="terminal-settings-select" aria-label="回滚缓冲" value={scrollback}
+      control={<Select className="terminal-settings-select" aria-label="回滚缓冲" value={scrollback}
         onChange={event => feedback.apply("scrollback", () => saveScrollback(Number(event.target.value)))}>
         {[...new Set([...SCROLLBACK_OPTIONS, scrollback])].sort((a, b) => a - b).map(n => <option key={n} value={n}>{n.toLocaleString()} 行</option>)}
-      </select>} />
+      </Select>} />
     <ToggleRow id="terminal-inject" label="远端路径/分支探测" sub="只读取远端目录与 Git 分支，不写文件"
       info="连上后向 bash/zsh 注入轻量提示符钩子，读取当前目录与分支。注入失败时自动降级；关闭后状态栏只显示本地可算的信息。"
       checked={inject} onChange={value => feedback.apply("inject", () => setInjectEnabled(value))}

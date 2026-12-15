@@ -3,12 +3,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useSshSessions } from "./useSshSessions";
+import { useSshSessionHealth } from "./useSshSessionHealth";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ViewActivityContext } from "../../lib/viewActivity";
+import { sendTerminalUserInput } from "../../lib/terminalUserInput";
 import { MAX_LIVE_SESSIONS, sessionLimitMessage } from "../../lib/terminalWorkspace";
 import type { SshConnection } from "../../lib/types";
 import type { ProgramStatus } from "../../lib/terminalProgramStatus";
 
 const h = vi.hoisted(() => ({ invoke: vi.fn(), toast: vi.fn(), sequence: 0 }));
-vi.mock("../../lib/tauri", () => ({ invoke: h.invoke }));
+vi.mock("../../lib/tauri", () => ({ invoke: h.invoke, listen: async () => () => {} }));
 vi.mock("../ui/toast", () => ({ toast: h.toast }));
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const conn = { id: "host", name: "服务器", username: "dev", host: "192.0.2.10", port: 22 } as SshConnection;
@@ -21,6 +25,88 @@ beforeEach(async () => {
   root = createRoot(document.createElement("div")); await act(async () => root.render(<Probe/>));
 });
 afterEach(async () => { await act(async () => root.unmount()); });
+
+describe("SSH 断线复核", () => {
+  function Workspace() { api = useSshSessions(); useSshSessionHealth(api); return null; }
+  let client: QueryClient;
+  const show = async (active: boolean) => act(async () => root.render(
+    <QueryClientProvider client={client}><ViewActivityContext.Provider value={active}><Workspace/></ViewActivityContext.Provider></QueryClientProvider>,
+  ));
+  const tick = async (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    client = new QueryClient();
+    await show(true);
+    h.invoke.mockImplementation(async (cmd: string) => cmd === "ssh_connect" ? `session-${++h.sequence}` : []);
+  });
+  afterEach(() => { client.clear(); vi.useRealTimers(); });
+
+  it("漏掉退出事件后每 15 秒只查一次整批，副格断开后原位重连", async () => {
+    await connect(); await connect({ forSplit: true });
+    const secondary = api.sessions[1];
+    h.invoke.mockClear().mockResolvedValueOnce([secondary.sessionId]);
+    await tick(14_999);
+    expect(h.invoke).not.toHaveBeenCalled();
+    await tick(1);
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith("ssh_closed_sessions", { sessionIds: ["session-1", "session-2"] });
+    expect(api.sessions[0].closedReason).toBeNull();
+    expect(api.sessions[1].closedReason).toBe("连接已断开");
+    await connect({ intoTab: secondary.tabId, forSplit: true });
+    expect(api.sessions[1]).toMatchObject({ tabId: secondary.tabId, sessionId: "session-3", closedReason: null });
+  });
+
+  it("隐藏或只有占位、已断开标签时停查，恢复前台立即核实", async () => {
+    await act(async () => api.addRestoredTab(conn));
+    await tick(30_000);
+    expect(h.invoke).not.toHaveBeenCalled();
+    await connect({ newTab: true });
+    await show(false);
+    h.invoke.mockClear().mockResolvedValueOnce(["session-1"]);
+    await tick(30_000);
+    expect(h.invoke).not.toHaveBeenCalled();
+    await show(true);
+    expect(api.sessions[1].closedReason).toBeTruthy();
+    await tick(30_000);
+    expect(h.invoke).toHaveBeenCalledExactlyOnceWith("ssh_closed_sessions", { sessionIds: ["session-1"] });
+  });
+
+  it("唤醒核对失败保留在线，输入失败再次核实", async () => {
+    await connect();
+    h.invoke.mockClear().mockRejectedValueOnce("IPC error");
+    await act(async () => { document.dispatchEvent(new Event("resume")); });
+    expect(h.invoke).toHaveBeenCalledTimes(1);
+    expect(api.sessions[0].closedReason).toBeNull();
+    h.invoke.mockRejectedValueOnce("write error").mockResolvedValueOnce(["session-1"]);
+    await act(async () => { await expect(sendTerminalUserInput("session-1", "a")).rejects.toBe("write error"); });
+    expect(api.sessions[0].closedReason).toBeTruthy();
+  });
+
+  it("迟到的旧连接结果不会关闭重连后的新终端", async () => {
+    await connect();
+    let resolve!: (ids: string[]) => void;
+    h.invoke.mockReturnValueOnce(new Promise<string[]>(done => { resolve = done; }));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(h.invoke).toHaveBeenLastCalledWith("ssh_closed_sessions", { sessionIds: ["session-1"] });
+    await act(async () => api.markClosed("session-1", "已断开"));
+    await connect({ intoTab: api.sessions[0].tabId });
+    await act(async () => resolve(["session-1"]));
+    expect(api.sessions[0]).toMatchObject({ sessionId: "session-2", closedReason: null });
+  });
+
+  it("复核结果迟到时保留手动断开和启动失败原因，提示只出现一次", async () => {
+    await connect();
+    await connect({ newTab: true });
+    h.toast.mockClear();
+    let resolve!: (ids: string[]) => void;
+    h.invoke.mockReturnValueOnce(new Promise<string[]>(done => { resolve = done; }));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await act(async () => api.disconnect("session-1"));
+    await act(async () => api.markClosed("session-2", "原远端会话已结束"));
+    await act(async () => resolve(["session-1", "session-2"]));
+    expect(api.sessions.map(s => s.closedReason)).toEqual(["已手动断开", "原远端会话已结束"]);
+    expect(h.toast).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("workspace connection activation", () => {
   it("一次性凭据仅传给当前连接请求，不进入会话对象", async () => {

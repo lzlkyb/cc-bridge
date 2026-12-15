@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { invoke } from "../../lib/tauri";
 import type { BackupFileInfo } from "../../lib/types";
@@ -57,7 +58,7 @@ export function RestoreBackupDialog({ entry, onClose }: { entry: BackupFileInfo;
               {entry.targets[0]}
             </code>
           ) : (
-            <select
+            <Select aria-label="还原目标路径"
               value={target}
               onChange={(e) => setTarget(e.target.value)}
               className="h-9 w-full rounded-md border border-input bg-card px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring focus:border-primary"
@@ -67,7 +68,7 @@ export function RestoreBackupDialog({ entry, onClose }: { entry: BackupFileInfo;
                   {t}
                 </option>
               ))}
-            </select>
+            </Select>
           )}
         </div>
       ) : (

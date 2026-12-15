@@ -1,3 +1,4 @@
+import { SuggestionInput } from "../ui/select";
 import { useEffect, useId, useRef } from "react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/button";
@@ -63,8 +64,7 @@ export function SshConnectionDialog(props: Props) {
               <Input {...inputProps("username")} autoComplete="off" spellCheck={false} value={form.username} placeholder="例如：ubuntu" onChange={e => set("username", e.target.value)}/>
             </Field>
             {props.groups && <Field label="分组" htmlFor={`${id}-group`}>
-              <Input id={`${id}-group`} list={`${id}-groups`} autoComplete="off" value={form.group ?? ""} placeholder="未分组" onChange={e => set("group", e.target.value)}/>
-              <datalist id={`${id}-groups`}>{props.groups.map(group => <option key={group} value={group}/>)}</datalist>
+              <SuggestionInput styled id={`${id}-group`} suggestions={props.groups} autoComplete="off" value={form.group ?? ""} placeholder="未分组" onValueChange={group => set("group", group)}/>
             </Field>}
             <SshJumpField form={form} connections={connections} onChange={v => set("proxyJumpId", v)}/>
           </section>

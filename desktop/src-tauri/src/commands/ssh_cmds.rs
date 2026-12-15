@@ -29,6 +29,10 @@ use crate::ssh_helper::HelperSession;
 use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
 
+#[path = "ssh_session_watch.rs"]
+mod session_watch;
+pub use session_watch::*;
+
 /// 一次终端输出增量（reader 线程持续推送）。
 #[derive(Debug, Serialize, Clone)]
 pub struct SshOutput {
@@ -2054,9 +2058,8 @@ pub async fn ssh_connect(
     // 失败宽限期：ssh 进程若在 spawn 后这么短时间内自行退出（非主动断开），
     // 视为「连接早期失败」（主机不可达/端口错/认证失败），前端应立即报错而非静默黑屏。
     // 正常稳定会话绝不会在此窗口内 EOF；阈值留足首次 TCP/DNS 握手余量。
-    const SSH_CONNECT_FAIL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-    let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawn_time = Instant::now();
+    let startup_error = Arc::new(std::sync::OnceLock::new());
     let startup_ready = Arc::new(std::sync::atomic::AtomicBool::new(startup.is_none()));
     let output = Arc::new(crate::ssh_output::OutputFlow::default());
     state.ssh_sessions.insert(
@@ -2069,13 +2072,19 @@ pub async fn ssh_connect(
             },
             output: output.clone(),
             startup_ready: startup_ready.clone(),
-            master: std::sync::Mutex::new(pair.master),
+            master: StdMutex::new(Some(pair.master)),
             child,
-            writer: std::sync::Mutex::new(writer),
+            writer: Arc::new(StdMutex::new(writer)),
             dimensions: (args.rows.max(1), args.cols.max(1)),
-            disconnected: disconnected.clone(),
+            started: spawn_time,
+            exited: None,
+            startup_error: startup_error.clone(),
         },
     );
+    drop(pair.slave);
+    state.ssh_session_added.notify_one();
+    #[cfg(windows)]
+    session_watch::watch_child(&app, &state, &session_id);
     // 关窗可能早于会话注册；补查一次，避免错过 Destroyed 后永远等一个不存在的界面。
     if app.get_webview_window("main").is_none() {
         output.detach(None);
@@ -2155,7 +2164,6 @@ pub async fn ssh_connect(
     let app2 = app.clone();
     let app_state = state.inner().clone();
     let sid = session_id.clone();
-    let spawn_time = Instant::now();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut creds = auto_creds;
@@ -2190,6 +2198,9 @@ pub async fn ssh_connect(
                             || !startup_ready.load(std::sync::atomic::Ordering::Acquire))
                     {
                         diagnostic.push_str(&text);
+                        if let Some(reason) = ssh_startup_failure(&diagnostic) {
+                            let _ = startup_error.set(reason);
+                        }
                     }
                     // 窗口关闭：立即丢弃明文，不让它在内存里挂着，也不再可能被误触。
                     if Instant::now() >= fill_deadline {
@@ -2210,8 +2221,9 @@ pub async fn ssh_connect(
                             None
                         };
                         if let Some(secret) = filled {
-                            if let Some(entry) = app_state.ssh_sessions.get(&sid) {
-                                if let Ok(mut w) = entry.writer.lock() {
+                            let writer = app_state.ssh_sessions.get(&sid).map(|s| s.writer.clone());
+                            if let Some(writer) = writer {
+                                if let Ok(mut w) = writer.lock() {
                                     let _ = w.write_all(secret.as_bytes());
                                     let _ = w.write_all(b"\n");
                                     let _ = w.flush();
@@ -2238,6 +2250,7 @@ pub async fn ssh_connect(
         // 回执挂住，无期限 `join` 会让已退出的 SSH 永远不发 `ssh_closed`，标签一直显示在线。
         // 正常情况给 1 秒把尾批排空；超时则 detach 输出消费者以解除 reserve，再优先报告断线。
         drop(out_tx);
+        let eof = Instant::now();
         let drain_deadline = Instant::now() + OUTPUT_DRAIN_GRACE;
         while !pump.is_finished() && Instant::now() < drain_deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -2252,39 +2265,7 @@ pub async fn ssh_connect(
             );
         }
         let _ = pump.join();
-        // EOF：ssh 进程结束。区分三种情形：
-        // 1) 主动断开（disconnected 已置）→ 静默，前端早已清 UI。
-        // 2) 进程在失败宽限期内自行退出且非主动断开 → 连接早期失败（主机/端口/认证），
-        //    发 ssh_connect_failed 让前端立即报错，不再发 ssh_closed（语义互斥）。
-        // 3) 其余（连上后稳定运行中途断开）→ 发 ssh_closed，前端正常清「已连接」态。
-        if disconnected.load(std::sync::atomic::Ordering::SeqCst) {
-            // 主动断开：静默收尾。
-        } else if spawn_time.elapsed() < SSH_CONNECT_FAIL_GRACE
-            || !startup_ready.load(std::sync::atomic::Ordering::Acquire)
-        {
-            let _ = app2.emit(
-                "ssh_connect_failed",
-                SshConnectFailed {
-                    session_id: sid.clone(),
-                    reason: ssh_startup_failure(&diagnostic).unwrap_or("SSH 进程过早退出，连接未能建立。请检查主机地址、端口、用户名与凭据是否正确，以及网络是否可达。").into(),
-                },
-            );
-            #[cfg(debug_assertions)]
-            eprintln!(
-                "[SSH] 连接早期失败 session={}（ssh 进程在宽限期内退出）",
-                &sid[..8.min(sid.len())]
-            );
-        } else {
-            let _ = app2.emit(
-                "ssh_closed",
-                SshClosed {
-                    session_id: sid.clone(),
-                },
-            );
-            #[cfg(debug_assertions)]
-            eprintln!("[SSH] 连接关闭 session={}", &sid[..8.min(sid.len())]);
-        }
-        app_state.ssh_sessions.remove(&sid);
+        finish_session(&app2, &app_state, &sid, eof);
     });
 
     // 连接成功：打印状态（debug 构建下），便于在 dev 后台观察握手/认证是否通过。
@@ -2320,9 +2301,10 @@ pub async fn ssh_connect(
                 .ssh_sessions
                 .get(&preheat_sid)
                 .is_some_and(|entry| {
-                    entry
-                        .startup_ready
-                        .load(std::sync::atomic::Ordering::Acquire)
+                    entry.exited.is_none()
+                        && entry
+                            .startup_ready
+                            .load(std::sync::atomic::Ordering::Acquire)
                 })
             {
                 return;
@@ -2385,12 +2367,13 @@ pub async fn ssh_input(
     if !state.config.read().await.ssh_enabled {
         return Err("SSH 终端已关闭".into());
     }
-    let entry = state
+    let writer = state
         .ssh_sessions
         .get(&session_id)
+        .filter(|entry| entry.exited.is_none())
+        .map(|entry| entry.writer.clone())
         .ok_or_else(|| format!("SSH 会话不存在或已断开：{session_id}"))?;
-    let mut w = entry
-        .writer
+    let mut w = writer
         .lock()
         .map_err(|_| "SSH 写入端锁被毒化".to_string())?;
     w.write_all(data.as_bytes())
@@ -2419,6 +2402,8 @@ pub async fn ssh_resize(
         .master
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .ok_or("SSH 会话已断开")?
         .resize(PtySize {
             rows: rows.max(1),
             cols: cols.max(1),
@@ -2436,17 +2421,7 @@ pub async fn ssh_disconnect(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
-    if let Some(mut entry) = state.ssh_sessions.get_mut(&session_id) {
-        // 先标记「主动断开」，让 reader 线程在 EOF 时静默（不发 ssh_closed/failed）。
-        // 否则 kill 导致进程退出、reader 收 EOF 会误判为「连接失败」弹错误。
-        entry
-            .disconnected
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        entry.output.detach(None);
-        // `Child::kill(&mut self)` 要 `&mut`，故用 `get_mut` 拿可变引用。
-        let _ = entry.child.kill();
-    }
-    state.ssh_sessions.remove(&session_id);
+    state.disconnect_ssh_session(&session_id);
     Ok(())
 }
 

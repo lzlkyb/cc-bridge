@@ -73,7 +73,7 @@ export function ApprovalDetail({
 
   return (
     <div className="group/detail relative">
-      <pre className="max-h-[120px] overflow-auto whitespace-pre-wrap break-words border-l-2 border-warning/40 bg-warning/[.04] px-2.5 py-1.5 pr-12 font-mono text-[12px] leading-[1.6] text-foreground">
+      <pre className="max-h-[120px] overflow-auto whitespace-pre-wrap break-words rounded-md bg-warning/[.08] pl-3 py-1.5 pr-12 font-mono text-[12px] leading-[1.6] text-foreground">
         {payload.text}
       </pre>
       {copyButton(true)}

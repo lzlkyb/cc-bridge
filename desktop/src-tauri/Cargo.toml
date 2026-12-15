@@ -238,6 +238,7 @@ windows = { version = "0.56", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Shell",
@@ -257,6 +258,7 @@ tempfile = "3"
 process-wrap = { version = "=8.0.2", default-features = false, features = ["job-object", "creation-flags"] }
 
 [target.'cfg(unix)'.dependencies]
+tokio = { version = "1", features = ["signal"] }
 libc = "0.2"
 # Unix 没有 JobObject 这种“进程树容器”，用**进程组**代替：process-group 让子进程
 # spawn 时 setpgid 成为组长，于是 start_kill() 会向整个进程组发信号、连子孙进程

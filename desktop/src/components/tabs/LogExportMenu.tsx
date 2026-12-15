@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "../../lib/tauri";
 import { toolLabel, formatDurationMs, formatVersion, copyText, isImeComposing } from "../../lib/utils";
@@ -269,9 +270,8 @@ export function LogExportMenu({ filtered, entriesCount, total, filter, pending }
           className="animate-scale-in absolute right-0 top-full z-20 mt-1 flex min-w-[190px] origin-top-right flex-col rounded-md border bg-popover p-1 shadow-pop"
         >
           <label className="mb-1 border-b px-2 py-2 text-xs text-muted-foreground">导出范围
-            <select aria-label="导出范围" className="mt-1 w-full rounded border bg-popover p-1.5 text-xs text-foreground" value={scope} onChange={e => setScope(e.target.value)}>
-              <option value="page">当前页 · {filtered.length} 条</option><option value="results">当前筛选结果 · {total} 条</option><option value="all">全部历史（忽略筛选）</option>
-            </select>
+            <Select aria-label="导出范围" className="mt-1 w-full rounded border bg-popover p-1.5 text-xs text-foreground" value={scope} onChange={e => setScope(e.target.value)}>
+              <option value="page">当前页 · {filtered.length} 条</option><option value="results">当前筛选结果 · {total} 条</option><option value="all">全部历史（忽略筛选）</option></Select>
           </label>
           {items.map((item, i) => (
             <button

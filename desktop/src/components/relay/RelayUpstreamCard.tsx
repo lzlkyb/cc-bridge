@@ -1,3 +1,4 @@
+import { Select, SuggestionInput } from "../ui/select";
 import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
@@ -50,7 +51,6 @@ export function RelayUpstreamCard({
   // 预设只是「探测失败时别让输入框空着」。
   const modelOptions = Array.from(new Set([...models, ...profileModels]));
   const modelUnknown = models.length > 0 && draft.model.trim() !== "" && !models.includes(draft.model.trim());
-  const modelListId = explicit ? "relay-model-options-explicit" : "relay-model-options";
   // 上次由「选厂商」写进去的地址。只有地址还是它（或为空）时才允许下一次
   // 选择覆盖——否则会把用户手打的地址冲掉。
   const prefilledHost = useRef("");
@@ -130,7 +130,7 @@ export function RelayUpstreamCard({
             placeholder="例如：团队上游" onChange={(event) => setField({ name: event.target.value })} /></div>}
         <div className="relay-field">
           <label htmlFor="relay-profile">供应商</label>
-          <select
+          <Select
             id="relay-profile"
             className="tinp"
             value={draft.profileId}
@@ -144,7 +144,7 @@ export function RelayUpstreamCard({
                 {p.dialect === "openai" ? " · 需协议转换" : ""}
               </option>
             ))}
-          </select>
+          </Select>
           <span className="relay-chip-note">
             {activeProfile?.note || "选厂商会自动填地址前缀，也可以直接手填。"}
           </span>
@@ -207,15 +207,15 @@ export function RelayUpstreamCard({
         <div className="relay-field">
           <label htmlFor="relay-model">默认模型</label>
           <div className="relay-inline">
-            <input
+            <SuggestionInput
               id="relay-model"
               className="tinp mono grow"
               value={draft.model}
               spellCheck={false}
               autoComplete="off"
-              list={modelOptions.length > 0 ? modelListId : undefined}
+              suggestions={modelOptions}
               placeholder={modelOptions[0] ? `如 ${modelOptions[0]}` : "上游控制台里的模型名"}
-              onChange={(e) => setField({ model: e.target.value })}
+              onValueChange={model => setField({ model })}
               onBlur={commit}
               onKeyDown={(e) => {
                 if (e.key === "Enter") e.currentTarget.blur();
@@ -230,11 +230,6 @@ export function RelayUpstreamCard({
               {listing ? "获取中…" : "获取列表"}
             </button>
           </div>
-          {modelOptions.length > 0 && (
-            <datalist id={modelListId}>
-              {modelOptions.map((m) => <option key={m} value={m} />)}
-            </datalist>
-          )}
           {modelUnknown && (
             <span className="relay-chip-note" data-tone="warn">
               这个名字不在上游返回的列表里，仍可保存——有些网关的列表不含全部可调模型。

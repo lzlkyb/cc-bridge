@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { toast } from "../ui/toast";
@@ -76,7 +77,7 @@ export function DevicesTab() {
                 </b>
                 <p className={device.needsRescan ? "is-warn" : ""}>{deviceActivity(device, now)}</p>
               </div>
-              <select
+              <Select
                 className="mb-device-permission"
                 aria-label={`「${device.name}」的权限`}
                 value={device.permission}
@@ -87,7 +88,7 @@ export function DevicesTab() {
                     {label}
                   </option>
                 ))}
-              </select>
+              </Select>
               <Button
                 size="sm"
                 variant="ghost"

@@ -77,7 +77,7 @@ export function CodeBlock({ code, lang, marks }: { code: string; lang: string; m
     [tree, code, marks],
   );
   return (
-    <div className="cc-codeblock group/mdcode relative my-2 rounded-r-md border-l-2 border-border bg-muted/25">
+    <div className="cc-codeblock group/mdcode relative my-2 rounded-md bg-muted/40">
       <div className="flex h-4 items-center justify-between px-2.5 pt-1.5">
         <span className="font-mono text-[11px] uppercase tracking-wide text-muted-foreground">{lang}</span>
         {collapsible && (

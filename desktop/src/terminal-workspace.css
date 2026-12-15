@@ -72,6 +72,23 @@ html.dark[data-ui-style="glass"] .terminal-connection-row[data-active] { backgro
 /* Pane find/history overlays stay below toolbar menus; the file overlay remains above both. */
 .terminal-workspace .terminal-panes { isolation: isolate; }
 .terminal-tabs-scroll { scrollbar-width: thin; --tabs-fade: 24px; }
+.terminal-pill-icon { display: none; }
+/* Terminal notifications already show an icon and the undo time in text. */
+body:has(.app-main-content[data-terminal]) .toast-countdown { display: none; }
+/* The sidebar changes the usable header width independently of the window. */
+.terminal-tabs-header { container: terminal-tabs / inline-size; }
+@container terminal-tabs (max-width: 760px) {
+  .terminal-tab-pill { padding-inline: 6px; gap: 3px; min-height: 26px; }
+  .terminal-tab-pill > span:first-child, .terminal-pill-label { display: none; }
+  .terminal-pill-icon { display: block; }
+  .terminal-workbench-compact-label { display: none; }
+}
+@container terminal-tabs (max-width: 580px) {
+  .terminal-workbench-label > span:not(.terminal-workbench-task-count), .terminal-history-entry span { display: none; }
+  .terminal-tabs-header .terminal-workbench-button, .terminal-tabs-header .terminal-history-entry { padding-inline: 5px; }
+  .terminal-session-chip { padding-inline: 6px; gap: 3px; }
+  .terminal-session-tab { gap: 4px; }
+}
 /* 标签溢出时在**可滚的那一侧**做渐隐（属性由 hooks/useScrollFade 维护）。
    硬切会让半截标签看起来像渲染坏了；渐隐表达的是「这边还有，可以滚」。
    两侧都写 -webkit- 前缀：WebView2 的具体版本随运行时变，标准 mask-image 在旧版 Chromium 上不生效。

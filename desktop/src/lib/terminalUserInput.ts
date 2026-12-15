@@ -4,6 +4,17 @@ import { createMotionThrottle, type MotionThrottle } from "./terminalMouseMotion
 type InputInterceptor = (data: string) => boolean;
 const interceptors = new Map<string, InputInterceptor>();
 
+export const TERMINAL_INPUT_FAILED = "terminal-input-failed";
+
+async function writeInput(sessionId: string, data: string): Promise<void> {
+  try {
+    await invoke("ssh_input", { sessionId, data });
+  } catch (error) {
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(TERMINAL_INPUT_FAILED));
+    throw error;
+  }
+}
+
 /** Observe/buffer user input before IPC; xterm onData observers cannot cancel a send. */
 export function interceptTerminalUserInput(sessionId: string, intercept: InputInterceptor): () => void {
   interceptors.set(sessionId, intercept);
@@ -37,7 +48,7 @@ function throttleFor(sessionId: string): MotionThrottle {
   }
   throttle = createMotionThrottle((pending) => {
     // 削峰路径不 await：调用方（onData）拿不到这条的失败，而鼠标悬停丢一条无感知。
-    void invoke("ssh_input", { sessionId, data: pending }).catch(() => {});
+    void writeInput(sessionId, pending).catch(() => {});
   });
   throttles.set(sessionId, throttle);
   return throttle;
@@ -55,7 +66,7 @@ export async function sendTerminalUserInput(sessionId: string, data: string): Pr
   // 一次 IPC 写完——不能拆成两次 invoke，后端拿的是非公平锁，两次写的顺序不保证。
   const payload = throttleFor(sessionId).push(data);
   if (payload === null) return;
-  await invoke("ssh_input", { sessionId, data: payload });
+  await writeInput(sessionId, payload);
 }
 
 /** 会话销毁时释放削峰器（定时器不会在死会话上再发一次）。 */

@@ -59,7 +59,7 @@ export function CcEmptyState({
   };
 
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 px-3 py-8 text-center">
+    <div className="cc-empty-state flex flex-1 flex-col items-center justify-center gap-3 px-3 py-8 text-center">
       <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/10 text-primary">
         <Icon name={missing ? "alertTriangle" : "sparkles"} size={18} />
       </span>

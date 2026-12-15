@@ -1,0 +1,126 @@
+/* Pages stay mounted between visits. Scope both the window finish and its controls
+   to the active view so returning to Connect restores its original chrome. */
+@media (forced-colors: none) and (not (prefers-reduced-transparency: reduce)) {
+  html[data-ui-style="glass"] .app-boot-fade:has(.app-main-content:is(
+    [data-page="security"], [data-page="log"], [data-page="ccgui"], [data-page="settings"]
+  )) {
+    --glass-reading: linear-gradient(145deg, #ffffffea, #fcfdffe0 58%, #f8faffc9);
+    --glass-edge: #fffc;
+    --glass-chrome-edge: #53638b26;
+    --glass-inset: #ffffffa6;
+    --glass-data-header: #eaf0f8;
+    --glass-depth: 0 0 0 1px #5d6f8e0d, 0 2px 4px #32476808, 0 9px 24px #283d6e0c;
+    --glass-control: linear-gradient(#ffffffef, #f7f9ffe0);
+    --glass-selection: linear-gradient(125deg, #f8fafff5, #eeeefef0);
+    --glass-accent-ink: #4045ab;
+    --glass-wash: #6771d713;
+    --glass-focus: #777ced;
+    --glass-glow: 0 0 0 3px #6069dc21;
+    --glass-lift: 0 1px 3px #293b5814;
+    --glass-error: #aa4033;
+    --glass-error-bg: #fff0ec;
+    --glass-ok: #116b55;
+    --glass-ok-bg: #e2f6ee;
+    --muted-foreground: 217 21% 41%;
+    background: radial-gradient(ellipse at 0 0, #b8e8edbd, transparent 55%),
+      radial-gradient(ellipse at 94% 0, #c8c5f5c2, transparent 60%),
+      radial-gradient(ellipse at 94% 97%, #f7d5c871, transparent 53%), #e8eef8;
+
+    html.dark & {
+      --glass-reading: linear-gradient(136deg, #29384dea, #233146ea 62%, #27344cdb);
+      --glass-edge: #e7efff16;
+      --glass-chrome-edge: #afc2eb36;
+      --glass-inset: #141e318c;
+      --glass-data-header: #304059;
+      --glass-depth: 0 3px 7px #040d1e1a, 0 14px 24px #05091b1a;
+      --glass-control: linear-gradient(#3a4963, #303e57);
+      --glass-selection: linear-gradient(125deg, #424e79da, #384365ee);
+      --glass-accent-ink: #c4c9ff;
+      --glass-wash: #bdc9ff14;
+      --glass-focus: #9ba2ff;
+      --glass-glow: 0 0 0 3px #959cff2e;
+      --glass-lift: 0 1px 3px #02081a40;
+      --glass-error: #ffbcb2;
+      --glass-error-bg: #592f38c9;
+      --glass-ok: #94e7c9;
+      --glass-ok-bg: #174c45ad;
+      --muted-foreground: 221 34% 79%;
+      background: radial-gradient(ellipse at 4% 0, #214457ad, transparent 58%),
+        radial-gradient(ellipse at 95% 0, #3d3f6a99, transparent 56%), #151f31;
+    }
+
+    & .app-side-item:not([data-active]):hover { background-color: var(--glass-wash); color: var(--glass-accent-ink); }
+    & [data-cc-session-side] [aria-current="true"] {
+      background: var(--glass-selection);
+      color: var(--glass-accent-ink);
+      border-color: transparent;
+      box-shadow: 0 0 0 1px var(--glass-chrome-edge), var(--glass-lift);
+    }
+
+    & [data-page-panel]:not([hidden]) {
+      & :is(.security-tab > .ui-card, .log-tab, .settings-reading, .cc-workspace-root) {
+        background: var(--glass-reading);
+        border-color: var(--glass-edge);
+        border-radius: 14px;
+        box-shadow: var(--glass-depth);
+      }
+      & .title-chip, & .cc-empty-state > span { background: var(--glass-selection); color: var(--glass-accent-ink); }
+      & :where(.ui-button.bg-transparent:not(.text-destructive-ink), .cc-sidebar-new, .cc-empty-state button):enabled {
+        background: var(--glass-control);
+        border-color: var(--glass-chrome-edge);
+        box-shadow: var(--glass-lift);
+        &:hover { color: var(--glass-accent-ink); border-color: var(--glass-focus); }
+      }
+      & :is(.sw.on:not(.danger), .ui-button.bg-primary):enabled {
+        background: linear-gradient(170deg, #7778ed, #565ad7 69%, #5056cb);
+        color: white;
+        box-shadow: 0 2px 4px #34378b30;
+      }
+      & .sw-thumb { background: linear-gradient(white, #f9faff); box-shadow: 0 1px 3px #1c254a57; }
+      & .ui-button.bg-primary:enabled:hover { filter: brightness(1.06); }
+      & .sw:enabled:hover { box-shadow: var(--glass-glow); }
+      & :is(.ui-button, .sw):focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 2px; }
+      & :is(.input, .input-surface, .cc-empty-state input) {
+        border-color: var(--glass-chrome-edge);
+        box-shadow: inset 0 0 0 1px var(--glass-chrome-edge);
+        &:focus-within { border-color: var(--glass-focus); box-shadow: var(--glass-glow); }
+      }
+      & .log-tab .settings-choice {
+        background: var(--glass-data-header);
+        border-color: var(--glass-chrome-edge);
+      }
+      & :is(.log-tab .settings-choice [aria-checked="true"], .cc-sidebar-tabs [aria-pressed="true"]) {
+        background: var(--glass-control);
+        color: var(--glass-accent-ink);
+        box-shadow: var(--glass-lift);
+      }
+      & .appearance-specimen.glass { background: linear-gradient(123deg, #b8e2ed, #c9ccf4 70%, #e8daec); }
+      & .appearance-specimen.glass.is-dark { background: linear-gradient(125deg, #386476, #464c79); }
+
+      & .risk-band { border-color: transparent; }
+      & .risk-band.text-success-ink { color: var(--glass-ok); background: var(--glass-ok-bg); }
+      & .risk-band.text-destructive-ink, & .audit .badge.danger { color: var(--glass-error); background: var(--glass-error-bg); }
+      & .risk-band.text-warning-ink { background: hsl(var(--warning) / .12); }
+      & .dir-item:hover code { color: var(--glass-accent-ink); background: var(--glass-wash); }
+
+      /* The sticky header stays opaque over scrolling data. */
+      & .log-reading-surface { background: transparent; }
+      & .audit th { color: hsl(var(--foreground) / .8); }
+      & .audit .badge.ok { background: transparent; border-color: transparent; color: var(--glass-ok); }
+      & .audit .log-err { background-color: #db5a4812; }
+      & .audit tr[role="button"]:hover { background-color: var(--glass-wash); }
+      & .audit tr[aria-expanded="true"], & .audit tr[aria-expanded="true"] + tr > td { background: hsl(var(--primary) / .09); }
+
+      & .cc-sidebar-slot [data-cc-session-side] { background: var(--glass-inset); }
+      & .cc-workspace-main { background: var(--glass-wash); }
+      & .cc-conversation-head { background: var(--glass-reading); }
+      & [data-cc-bubble] { background: var(--glass-selection); color: var(--glass-accent-ink); box-shadow: var(--glass-lift); }
+      & [data-cc-composer]:not(.border-dashed) {
+        background: var(--glass-reading);
+        border-color: var(--glass-chrome-edge);
+        box-shadow: var(--glass-depth);
+        &:focus-within { border-color: var(--glass-focus); box-shadow: var(--glass-glow), var(--glass-depth); }
+      }
+    }
+  }
+}

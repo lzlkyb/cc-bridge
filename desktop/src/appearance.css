@@ -259,6 +259,26 @@ html[data-ui-style="glass"] .terminal-workspace .terminal-pane-frame[data-focuse
   background: var(--glass-terminal-focus);
 }
 
+/* Keep the chip geometry stable when switching sessions or revealing controls. */
+html[data-ui-style="glass"] .terminal-session-chip { border-radius: 10px; }
+html[data-ui-style="glass"] .terminal-session-chip[data-active] {
+  background: linear-gradient(130deg, hsl(var(--primary) / .145), hsl(var(--primary) / .075));
+  box-shadow: inset 0 0 0 1px hsl(var(--primary) / .13), 0 2px 5px hsl(var(--primary) / .06);
+}
+html[data-ui-style="glass"] .terminal-session-chip[data-active] .terminal-session-tab > span:nth-child(2) {
+  color: hsl(var(--primary));
+  font-weight: 600;
+}
+html[data-ui-style="glass"] .terminal-tabs-header :is(.terminal-session-power,.terminal-session-close,.terminal-workbench-button,.terminal-history-entry,.terminal-icon-button) {
+  border-radius: 8px;
+}
+html[data-ui-style="glass"] .terminal-tab-pill:hover { filter: saturate(1.25); }
+@media (prefers-reduced-motion: no-preference) {
+  html[data-ui-style="glass"] .terminal-tabs-header :is(.terminal-session-chip,button) {
+    transition: background-color 140ms, color 140ms, box-shadow 140ms;
+  }
+}
+
 /* Portal content inherits html variables too, so popups don't fall back to classic. */
 html[data-ui-style="glass"] :is(.modal-surface, .ui-surface, [role="listbox"], [role="dialog"].bg-card, .toast) {
   background: var(--glass-floating);

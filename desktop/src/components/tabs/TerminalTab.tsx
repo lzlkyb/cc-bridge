@@ -21,6 +21,7 @@ import { useTerminalTabCycling } from "../../hooks/useTerminalTabCycling";
 import { SshEnableGate, SshMissingCard } from "./TerminalGates";
 import { useTerminalViewState } from "./useTerminalViewState";
 import { useSshSessions } from "./useSshSessions";
+import { useSshSessionHealth } from "./useSshSessionHealth";
 import { useTerminalCwds } from "./useTerminalCwds";
 import { TerminalTabsBar } from "./TerminalTabsBar";
 import { TerminalEmptyState } from "./TerminalEmptyState";
@@ -59,6 +60,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const surface = TERMINAL_SURFACE[preset][mode];
 
   const ssh = useSshSessions();
+  useSshSessionHealth(ssh);
   useMobileSessionActions(ssh, connections, enabled);
   const { sessions, activeId } = ssh;
   useSessionRestore({ ssh, connections, ready: data !== undefined });
@@ -72,9 +74,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
   const workspace = useTerminalWorkspace(sessions, activeId, splitCtl.split);
   const activeConn =
     activeSession && !activeSession.closedReason ? activeSession.conn : null;
-  // 各会话的远端 cwd（OSC 7 探测，见 hooks/useTerminalOsc.ts）。拖拽上传拿它当目标目录，
-  // 省掉「每次拖文件都问传到哪」——那正是文件面板侧早就免掉的一步。
-  // 表本体与清理在 useTerminalCwds（会话移除 / 重连换 sessionId 后同步删旧 key）。
+  // 拖拽上传使用 OSC 7 上报的远端目录，重连换 sessionId 时由 useTerminalCwds 清理。
   const { onCwd, activeCwd, cwdBySession } = useTerminalCwds(sessions, activeId, ssh.metaBySession);
   const files = useTerminalFileWorkspace(fileConn, activeConn?.id === fileConn?.id ? activeCwd : null, sessions, activeId, id => (workspace.setFocusedTabId(null), ssh.setActiveId(id)));
   const up = useTerminalUpload(activeConn, activeCwd);

@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useMemo, useState } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
@@ -98,20 +99,20 @@ export function RelayUsageView({ rows, today, rates, onRequest, onPricing, scope
             <button aria-pressed={range.mode === "today"} onClick={() => changePeriod("today")}>今天</button>
             <button aria-pressed={range.mode === "custom"} onClick={() => setCustom({ from, to })}>自定义</button>
           </div>
-          <select className="relay-work-select" aria-label="实际模型" value={filters.model} onChange={(e) => setFilters({ ...filters, model: e.target.value })}>
+          <Select className="relay-work-select" aria-label="实际模型" value={filters.model} onChange={(e) => setFilters({ ...filters, model: e.target.value })}>
             <option value="">全部实际模型</option>{filters.model && !models.includes(filters.model) && <option value={filters.model}>{filters.model}</option>}
             {models.map((model) => <option key={model}>{model}</option>)}
-          </select>
-          <select className="relay-work-select" aria-label="上游配置" value={filters.provider} onChange={(e) => setFilters({ ...filters, provider: e.target.value })}>
+          </Select>
+          <Select className="relay-work-select" aria-label="上游配置" value={filters.provider} onChange={(e) => setFilters({ ...filters, provider: e.target.value })}>
             <option value="">全部上游</option>{filters.provider && !providers.has(filters.provider) && <option value={filters.provider}>已筛选上游</option>}
             {Array.from(providers, ([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select>
-          <select className="relay-work-select" aria-label="客户端模型或档位" value={filters.dimension} onChange={(e) => setFilters({ ...filters, dimension: e.target.value })}>
+          </Select>
+          <Select className="relay-work-select" aria-label="客户端模型或档位" value={filters.dimension} onChange={(e) => setFilters({ ...filters, dimension: e.target.value })}>
             <option value="">客户端 / 档位</option>
             {filters.dimension && !tiers.some((tier) => `tier:${tier}` === filters.dimension) && !clients.some((client) => `client:${client}` === filters.dimension) && <option value={filters.dimension}>{filters.dimension.slice(filters.dimension.indexOf(":") + 1)}</option>}
             {tiers.map((tier) => <option key={`t:${tier}`} value={`tier:${tier}`}>档位 · {tierLabel(tier)}</option>)}
             {clients.map((client) => <option key={`c:${client}`} value={`client:${client}`}>客户端 · {client}</option>)}
-          </select>
+          </Select>
         </div>
         <div className="relay-inline relay-wrap">
           <span className="relay-work-badge" data-tone={selectedByBucket ? "accent" : "mute"} role="status">{selectedByBucket && "已选 "}{scopeLabel} · {formatInt(details.length)} 条请求</span>

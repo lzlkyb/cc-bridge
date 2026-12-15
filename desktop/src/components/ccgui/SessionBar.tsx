@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { memo } from "react";
 import type { CcPermissionMode, CcMessage, CcSession } from "../../lib/ccGuiTypes";
 import type { CcHistoryRow } from "../../lib/ccEventTypes";
@@ -42,10 +43,10 @@ function SessionBarImpl({ session, messages, resolved, title, targets, targetId,
       <h1 title={title}>{title || "新对话"}</h1>
       <div className="cc-conversation-environment">
         <label className="cc-target-select"><Icon name={isRemote ? "server" : "folder"} size={13} />
-          {isRemote && <span>SSH</span>}<select disabled={session.running} aria-label="对话运行在哪" title={session.running ? "本轮执行中" : messages.length ? "更换机器会新开对话" : undefined} value={targetId} onChange={(e) => onTargetChange(e.target.value)}>
+          {isRemote && <span>SSH</span>}<Select disabled={session.running} aria-label="对话运行在哪" title={session.running ? "本轮执行中" : messages.length ? "更换机器会新开对话" : undefined} value={targetId} onChange={(e) => onTargetChange(e.target.value)}>
             {targetId && !targets.some(t => t.id === targetId) && <option value={targetId} disabled>连接已移除</option>}
             {targets.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
-          </select>
+          </Select>
         </label><span aria-hidden>/</span>
         <CwdChip disabled={session.running} cwd={session.cwd} isRemote={isRemote} hasMessages={messages.some((m) => m.kind === "user")} onChange={onCwdChange} />
         {connectionStatus && <span className="cc-connection-label">{connectionStatus}</span>}

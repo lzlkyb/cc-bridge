@@ -150,6 +150,7 @@ export function useSshTerminalSession({
     if (!term) return;
     setInputHoldBase(term, closed);
     term.options.cursorBlink = !closed;
+    if (closed) healMouseTracking(term); // 复核发现断线时也要恢复历史滚动。
   }, [closed, termRef]);
 
   useEffect(() => {
@@ -300,10 +301,12 @@ export function useSshTerminalSession({
     const offData = term.onData((data) => {
       void sendTerminalUserInput(sessionId, data)
         .then(() => {
+          if (cancelled) return;
           writtenInputErrRef.current = null;
           setInputErr(null);
         })
         .catch((e) => {
+          if (cancelled) return;
           const msg = String(e);
           setInputErr(msg);
           // 前台可见：onData 已触发但后端拒绝，红字提示便于定位（不再静默吞错）。
@@ -340,18 +343,15 @@ export function useSshTerminalSession({
     // 现在交给 onClosed：会话保留为「已断开」态，原因同时上横幅和 toast。
     track(
       listen<SshClosed>("ssh_closed", (p) => {
-        if (p.sessionId !== sessionId) return;
+        if (cancelled || closedRef.current || p.sessionId !== sessionId) return;
         term.write("\r\n\x1b[33m[连接已断开]\x1b[0m\r\n");
-        // 断开即治愈：会话已死，残留的鼠标报告只会吞掉滚轮（disableStdin 拦掉数据、
-        // 历史滚不动）；用户点「重新连接」后更是直接变成 SGR 乱码。
-        healMouseTracking(term);
         onClosedRef.current("连接已断开");
       }),
     );
     // 连接早期失败：ssh 进程在宽限期内自行退出（主机/端口/认证错）。
     track(
       listen<SshConnectFailed>("ssh_connect_failed", (p) => {
-        if (p.sessionId !== sessionId) return;
+        if (cancelled || closedRef.current || p.sessionId !== sessionId) return;
         term.write(`\r\n\x1b[31m[连接失败] ${p.reason}\x1b[0m\r\n`);
         onClosedRef.current(p.reason);
       }),

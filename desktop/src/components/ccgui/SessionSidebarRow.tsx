@@ -101,7 +101,6 @@ export function SessionRow({
         }
       }}
     >
-      {active && <span className="absolute bottom-1.5 left-0.5 top-1.5 w-0.5 rounded bg-primary" />}
       <span
         title={row.meta?.stateHint ?? STATE_HINT[row.state]}
         aria-label={row.meta?.stateHint ?? STATE_HINT[row.state]}
@@ -189,6 +188,7 @@ export function RailItem({
     <button
       type="button"
       title={`${row.title} · ${row.detail}`}
+      aria-current={active ? "true" : undefined}
       onClick={() => onPick(row.key)}
       className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-sm font-medium transition-colors hover:bg-muted ${
         active ? "bg-primary/15 text-primary" : ""

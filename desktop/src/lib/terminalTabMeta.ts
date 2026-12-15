@@ -204,25 +204,3 @@ export function sanitizeTitle(raw: string): string | null {
   if (!trimmed) return null;
   return trimmed.length > TITLE_MAX ? `${trimmed.slice(0, TITLE_MAX)}…` : trimmed;
 }
-
-/**
- * OSC 9;4 进度条在标签底部的配色与几何（条宽按 value%）。
- *
- * 从 `TerminalTabsBar` 搬到这里（2026-11-02）：纯计算留在组件里既挡住徽标入场，
- * 又让「哪个 state 配哪个色」这条规则没法单测。
- * 状态码抄的是 ConEmu 协议：0=隐藏（调用方已滤掉）、1=正常、2=出错、3=不确定、4=暂停。
- */
-export function progressStyle(p: IProgressState): { className: string; width: string } {
-  switch (p.state) {
-    case 1:
-      return { className: "bg-primary", width: `${Math.min(100, Math.max(0, p.value))}%` };
-    case 2:
-      return { className: "bg-destructive", width: `${Math.min(100, Math.max(0, p.value)) || 100}%` };
-    case 3:
-      return { className: "bg-primary animate-pulse", width: "100%" };
-    case 4:
-      return { className: "bg-amber-500", width: `${Math.min(100, Math.max(0, p.value)) || 100}%` };
-    default:
-      return { className: "", width: "0%" };
-  }
-}

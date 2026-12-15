@@ -127,8 +127,8 @@ export function JournalSettings({ status, onSaved }: { status?: StaticStatus; on
         )}
         {!valid && <p className="mb-3 text-xs text-warning-ink">请输入大于或等于 1 的整数。</p>}
       </SubSetting>
-      {/* 与 SubSetting 同样的缩进竖线，但不在 fieldset 里：关闭日志后仍可打开目录。 */}
-      <div className="ml-1 border-l-2 border-primary/25 pl-3.5">
+      {/* 与 SubSetting 同样缩进，但不在 fieldset 里：关闭日志后仍可打开目录。 */}
+      <div className="ml-1 pl-4">
         <SettingsRow
           id="journal-dir"
           label="日志目录"

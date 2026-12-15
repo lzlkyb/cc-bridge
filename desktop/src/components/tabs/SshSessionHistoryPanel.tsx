@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { Icon } from "../ui/icon";
@@ -77,10 +78,10 @@ function DialogueHistory({ connectionId, cwd, name, termRef, tabs }: Omit<Props,
       <summary><Icon name="folder" size={16} /><span><strong>{name}</strong><small>{history.selected ? history.selected.cwd || "未记录工作目录" : cwd || "选择对话来源"}</small></span><Icon name="chevronDown" size={13} /></summary>
       <div className="sh-source-detail">
         <label>Claude Code 转录来源
-          <select aria-label="对话来源" value={history.selected?.sessionId ?? ""} onChange={e => history.choose(e.target.value)}>
+          <Select aria-label="对话来源" value={history.selected?.sessionId ?? ""} onChange={e => history.choose(e.target.value)}>
             <option value="" disabled>请选择会话（{history.list?.rows.length ?? 0} 个）</option>
             {history.list?.rows.map(row => <option key={row.sessionId} value={row.sessionId}>{row.cwd === cwd ? "当前目录 · " : ""}{row.title || row.sessionId} · {new Date(row.fileMtimeMs).toLocaleString()}</option>)}
-          </select>
+          </Select>
         </label>
         {history.selected && <p>{history.selected.path}<br />按目录匹配来源，请核对会话。记录为只读，不会恢复或接管会话。</p>}
       </div>

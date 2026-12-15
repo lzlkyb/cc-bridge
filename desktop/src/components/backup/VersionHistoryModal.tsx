@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { invoke } from "../../lib/tauri";
 import { scrollToAnchor } from "../../lib/scrollMotion";
@@ -234,14 +235,13 @@ export function VersionHistoryModal({
                     className="w-full bg-transparent text-xs outline-none"
                   />
                 </div>
-                <select
-                  value={sort}
+                <Select aria-label="备份排序" value={sort}
                   onChange={(e) => setSort(e.target.value as "recent" | "name")}
                   className="h-8 rounded-lg border border-input bg-card px-2 text-xs outline-none"
                 >
                   <option value="recent">最近修改优先</option>
                   <option value="name">按文件名</option>
-                </select>
+                </Select>
                 <div className="flex overflow-hidden rounded-lg border border-input">
                   <button
                     type="button"

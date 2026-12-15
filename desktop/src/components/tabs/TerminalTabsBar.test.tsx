@@ -120,6 +120,23 @@ it("🔴 重命名输入框不在 tab 按钮里，且点别处（失焦）不落
   expect(host.querySelector('input[aria-label="重命名标签"]')).toBeNull();
 });
 
+it("进度环在后台保留百分比，断开和清除进度时消失",async()=>{
+  const task = {...meta(null), progress:{state:1 as const,value:62}};
+  await renderBar({a:{...task,progress:{state:0,value:0}},b:task,c:task},sessions);
+  const ring = tabs()[1].querySelector('[aria-label="任务进度 62%"]');
+  expect(ring?.querySelector('circle[pathLength]')?.getAttribute('stroke-dasharray')).toBe('62 100');
+  expect(host.querySelectorAll('circle[pathLength]')).toHaveLength(1);
+});
+
+it("错误、未知进度和暂停有独立提示，不虚报百分比",async()=>{
+  for(const [state, value, label] of [[2,0,"任务出错"],[3,42,"任务进行中"],[4,35,"任务暂停 35%"]] as const){
+    await renderBar({a:{...meta(null),progress:{state,value}}},sessions);
+    const ring=tabs()[0].querySelector('[title="'+label+'"] svg');
+    expect(ring).not.toBeNull();
+    expect(ring?.classList.contains('animate-spin')).toBe(state===3);
+  }
+});
+
 /* ===== CC 运行态徽标（OSC 7501）===== */
 const st=(state:ProgramStatus["state"],extra:Partial<ProgramStatus>={}):ProgramStatus=>({state,kind:null,app:"claude-code",title:null,msg:null,progress:null,...extra});
 const meta=(agent:ProgramStatus|null,title:string|null=null,agentUnread=false):TermTabMeta=>({title,progress:null,bellAt:null,agent,agentUnread});

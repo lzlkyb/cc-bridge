@@ -1,3 +1,4 @@
+import { Select } from "../ui/select";
 import { useState } from "react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/button";
@@ -160,7 +161,7 @@ export function SshImportWizard({
           {phase === "sources" && groups?.length ? (
             <label className="flex items-center gap-1">
               导入到分组
-              <select
+              <Select
                 className="rounded border border-border bg-background px-1.5 py-0.5"
                 value={targetGroup}
                 disabled={busy}
@@ -170,7 +171,7 @@ export function SshImportWizard({
                 {groups.map(name => (
                   <option key={name}>{name}</option>
                 ))}
-              </select>
+              </Select>
             </label>
           ) : null}
           {phase === "sources" && `${chosen.length} 个来源`}

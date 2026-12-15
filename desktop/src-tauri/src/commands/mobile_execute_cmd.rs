@@ -157,7 +157,12 @@ pub async fn mobile_execute(
         waits.refuse(&request_id, "会话或审批已经结束".into());
         return Ok(false);
     }
-    let Some(entry) = state.ssh_sessions.get(&ssh_session_id) else {
+    let Some(input) = state
+        .ssh_sessions
+        .get(&ssh_session_id)
+        .filter(|entry| entry.exited.is_none())
+        .map(|entry| entry.writer.clone())
+    else {
         waits.refuse(&request_id, "SSH 会话不存在或已断开".into());
         return Ok(false);
     };
@@ -173,10 +178,15 @@ pub async fn mobile_execute(
         );
         return Ok(false);
     }
-    let mut writer = entry
-        .writer
-        .lock()
-        .map_err(|_| "SSH 写入端不可用".to_string())?;
+    let mut writer = input.lock().map_err(|_| "SSH 写入端不可用".to_string())?;
+    if !state
+        .ssh_sessions
+        .get(&ssh_session_id)
+        .is_some_and(|entry| entry.exited.is_none())
+    {
+        waits.refuse(&request_id, "SSH 会话不存在或已断开".into());
+        return Ok(false);
+    }
     // 等 writer 时画面可能变化；仍在 Pending 阶段拒绝，不能把未写入报告成 Unknown。
     if mouse_click.as_ref().is_some_and(|(target, _)| {
         !state
