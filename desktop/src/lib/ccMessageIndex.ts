@@ -6,7 +6,7 @@
  * 而渲染体本身已经很长。纯下标计算放 `lib/` 还能单测。
  *
  * 🔴 所有下标都是**全量 `messages` 的下标**，不是渲染窗口内的偏移：
- *    `onForkMessage(index)`、`TurnResults endIndex`、搜索定位都按全量走。
+ *    `onForkMessage(index)`、`turnResults endIndex`、搜索定位都按全量走。
  */
 
 import type { CcMessage } from "./ccGuiTypes";
@@ -80,6 +80,7 @@ export function buildMessageIndex({
       if (
         item.kind !== "tool" ||
         item.tool.status !== "ok" ||
+        item.tool.isError || item.tool.canceled ||
         toolKind(item.tool.name) === "todo" ||
         turnsByAfterId.has(item.id) ||
         stopSet.has(item.id)

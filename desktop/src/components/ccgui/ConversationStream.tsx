@@ -168,7 +168,7 @@ function ConversationStreamImpl({
           className="cc-conversation-stream page-scroll h-full w-full overflow-y-auto"
         >
           {/* cc-msgcol：消息列。子节点（每条消息的根元素）离屏跳渲染，见 index.css。 */}
-          <div className="cc-msgcol mx-auto flex min-h-full max-w-[834px] flex-col gap-3">
+          <div className="cc-msgcol mx-auto flex min-h-full max-w-[834px] flex-col gap-2">
             {view.messages.length === 0 && !view.running && !sending && view.stops.length === 0 ? (
               <CcEmptyState
                 probe={probe}

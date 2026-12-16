@@ -43,6 +43,7 @@ export function TurnFooter({ stat, children }: { stat: CcTurnStat; children?: Re
 
   return (
     <div className="cc-turn-summary">
+      {children}
       <div className="cc-turn-metrics">
         <Icon
           name={stat.isError ? "alert" : "check"}
@@ -128,7 +129,6 @@ export function TurnFooter({ stat, children }: { stat: CcTurnStat; children?: Re
           )}
         </div>
       )}
-      {children}
     </div>
   );
 }

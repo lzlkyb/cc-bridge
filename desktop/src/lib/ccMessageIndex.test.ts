@@ -68,3 +68,10 @@ describe("buildMessageIndex", () => {
     expect(lastTodoIdx).toBe(1);
   });
 });
+
+it("工具的错误和取消标记优先于 ok，始终单独显示", () => {
+  const message = tool("failure");
+  if (message.kind !== "tool") throw new Error("工具测试数据错误");
+  expect(idx([{ ...message, tool: { ...message.tool, isError: true } }]).groups.size).toBe(0);
+  expect(idx([{ ...message, tool: { ...message.tool, canceled: true } }]).groups.size).toBe(0);
+});

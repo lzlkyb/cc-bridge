@@ -18,7 +18,7 @@ export function ComposerDraft({ areaRef, value, placeholder, onChange, onCaret, 
     // 从内容测量而非 rows 高度起步；缩窗/侧栏展开也会改变折行。
     el.style.height = "0px";
     const style = getComputedStyle(el);
-    const min = Number.parseFloat(style.getPropertyValue("--cc-draft-min")) || 76;
+    const min = Number.parseFloat(style.getPropertyValue("--cc-draft-min")) || 46;
     const max = Number.parseFloat(style.getPropertyValue("--cc-draft-max")) || 168;
     el.style.height = `${Math.max(min, Math.min(el.scrollHeight, max))}px`;
   }, [areaRef]);

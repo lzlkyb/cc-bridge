@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import type { DiffLine, WordSeg } from "../../lib/ccDiff";
 
 /**
@@ -65,6 +65,18 @@ function LineText({
   );
 }
 
+export type LineSelection = { side: "old" | "new"; number: number; text: string };
+export const ReviewLineContext = createContext<((line: LineSelection) => void) | null>(null);
+
+function LineNumber({ line, side }: { line: DiffLine; side: LineSelection["side"] }) {
+  const select = useContext(ReviewLineContext);
+  const number = side === "old" ? line.oldNo : line.newNo;
+  if (!select || number === null) return number;
+  const label = `批注${side === "old" ? "改动前" : "改动后"}片段第 ${number} 行`;
+  return <button type="button" className="cc-review-number" aria-label={label} title={label}
+    onClick={() => select({ side, number, text: line.text })}>{number}</button>;
+}
+
 /** 单栏一行：旧行号 | 新行号 | 符号 | 内容。 */
 export function UnifiedRow({
   line,
@@ -82,12 +94,12 @@ export function UnifiedRow({
       <span
         className={`select-none border-r border-border/40 pl-2 pr-1 text-right leading-[18px] tabular-nums text-muted-foreground/50 ${d.no}`}
       >
-        {line.oldNo ?? ""}
+        <LineNumber line={line} side="old" />
       </span>
       <span
         className={`select-none border-r border-border/40 pr-1.5 text-right leading-[18px] tabular-nums text-muted-foreground/50 ${d.no}`}
       >
-        {line.newNo ?? ""}
+        <LineNumber line={line} side="new" />
       </span>
       <span className={`select-none pl-1 leading-[18px] ${ink}`}>{signOf(line.kind)}</span>
       <span className={`whitespace-pre-wrap break-words pr-2 leading-[18px] ${d.text} ${ink}`}>
@@ -118,7 +130,7 @@ export function SideCell({
   return (
     <div className={`grid min-w-0 grid-cols-[22px_12px_minmax(0,1fr)] items-start ${bg} ${edge}`}>
       <span className="select-none pr-1 text-right text-[11px] leading-[18px] tabular-nums text-muted-foreground/50">
-        {(side === "old" ? line.oldNo : line.newNo) ?? ""}
+        <LineNumber line={line} side={side} />
       </span>
       <span className={`select-none pl-[2px] leading-[18px] ${ink}`}>{signOf(line.kind)}</span>
       <span className={`whitespace-pre-wrap break-words pr-1.5 leading-[18px] ${ink}`}>

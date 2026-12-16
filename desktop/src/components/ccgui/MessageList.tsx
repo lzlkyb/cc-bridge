@@ -17,7 +17,7 @@ import { TodoProgressCard } from "./TodoProgressCard";
 import { ExecutionSummary } from "./ExecutionSummary";
 import { ToolCard } from "./ToolCard";
 import { TurnFooter } from "./TurnFooter";
-import { TurnResults } from "./TurnResults";
+import { TurnResults, turnResults } from "./TurnResults";
 import { UserMessageBubble } from "./UserMessageBubble";
 import { ResendTurnButton } from "./ResendTurnButton";
 import { todoItems, toolKind, verdictLabel } from "./summarize";
@@ -254,13 +254,15 @@ export function MessageList({
         const stopped = stopSet.has(m.id);
         const message = <div data-cc-message={m.id} className={companionTarget === m.id ? "cc-clawd-target" : undefined}>{node}</div>;
         if (!footers?.length && !cleared && !stopped) return <Fragment key={m.id}>{message}</Fragment>;
+        const results = turnResults(messages, index, id => turnsByAfterId.has(id) || stopSet.has(id));
         return (
           <Fragment key={m.id}>
             {message}
             {cleared && <ClearMark />}
+            {stopped && !footers?.length && <TurnResults results={results} reveal={reveal} />}
             {footers?.map((s, i) => (
               <TurnFooter key={`${m.id}#turn${i}`} stat={s}>
-                {footers.length === 1 && <TurnResults messages={messages} endIndex={index} reveal={reveal} />}
+                {i === 0 && results.length > 0 && <TurnResults results={results} reveal={reveal} />}
               </TurnFooter>
             ))}
             {stopped && <StopMark state={stops[stops.length - 1] === m.id ? stopState : null} />}

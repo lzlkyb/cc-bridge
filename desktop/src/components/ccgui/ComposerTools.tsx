@@ -61,7 +61,10 @@ export function ComposerTools({
       {controls && <div className="cc-composer-config">{controls}</div>}
       <div className="cc-composer-send-tools">
         {running && onInterrupt && <button type="button" className="cc-composer-stop" aria-label={stopping ? "正在停止本轮" : "停止本轮"} disabled={stopping} onClick={onInterrupt} title="停止本轮并暂停发送队列，排队内容保留"><Icon name="pause" size={14} /><span>{stopping ? "停止中" : "停止本轮"}</span></button>}
-        {canChoose && <button ref={sendAnchor} className="cc-chat-icon" type="button" aria-label="选择发送方式" title="选择发送方式" disabled={sending || stopping} aria-expanded={sendOptionsOpen} onClick={() => setSendOptionsOpen(!sendOptionsOpen)}><Icon name="chevronDown" size={13}/></button>}
+        <div className="cc-send-group">
+          <button type="button" data-cc-send className="cc-composer-send" disabled={!canSend || sending || imagesBusy || stopping} onClick={onSend} aria-label={label} title={action.detail}><span>{label}</span><Icon name={sending || imagesBusy ? "spinner" : "arrowUp"} size={16} className={sending || imagesBusy ? "animate-spin" : undefined} /></button>
+          {canChoose && <button ref={sendAnchor} className="cc-send-options" type="button" aria-label="选择发送方式" title="选择发送方式" disabled={sending || stopping} aria-expanded={sendOptionsOpen} onClick={() => setSendOptionsOpen(!sendOptionsOpen)}><Icon name="chevronDown" size={13}/></button>}
+        </div>
         {canChoose && sendOptionsOpen && <ChatPopover anchorRef={sendAnchor} label="发送方式" width={320} onClose={() => setSendOptionsOpen(false)}>
           {(steeringEnabled ? [
             ["steer", "补充当前任务", "默认方式 · 工具完成后读取，延续当前工作"],
@@ -70,7 +73,6 @@ export function ComposerTools({
           ] : [["queue", "排队发送", "本轮结束后发送"], ["now", "停止后发送", "确认停止后发送，旧队列暂停"]]).map(([mode, title, hint]) => <button key={mode} type="button" className="cc-chat-menu-item" aria-pressed={delivery === mode} onClick={() => { onDeliveryChange?.(mode as CcInputMode); setSendOptionsOpen(false); }}><Icon name="check" size={14} className={delivery === mode ? "text-primary" : "opacity-0"} /><span>{title}<small className="block text-muted-foreground">{hint}</small></span></button>)}
           <p className="cc-chat-note">{steeringEnabled ? "立即调整不会撤销已完成的操作；发送后可查看接收与处理回执。" : "停止不会撤销已完成的操作。"}</p>
         </ChatPopover>}
-        <button type="button" data-cc-send className="cc-composer-send" disabled={!canSend || sending || imagesBusy || stopping} onClick={onSend} aria-label={label} title={action.detail}><span>{label}</span><Icon name={sending || imagesBusy ? "spinner" : "arrowUp"} size={16} className={sending || imagesBusy ? "animate-spin" : undefined} /></button>
       </div>
     </div>
   );

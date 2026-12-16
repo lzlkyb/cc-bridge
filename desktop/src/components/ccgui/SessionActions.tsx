@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CcHistoryRow } from "../../lib/ccEventTypes";
 import type { CcMessage, CcSession } from "../../lib/ccGuiTypes";
@@ -33,6 +33,17 @@ function SessionActionsImpl({ session, messages, resolved, title, modelLabel, ne
   const [open, setOpen] = useState<SessionPanel | null>(null);
   const [readPosition, setReadPosition] = useState<ReturnType<TranscriptNavigation["remember"]>>(null);
   const anchor = useRef<HTMLButtonElement | null>(null);
+  const more = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const panel = more.current?.closest("[data-cc-panel]");
+    const openChanges = (event: Event) => {
+      if (!(event.target instanceof HTMLButtonElement)) return;
+      anchor.current = event.target;
+      setOpen("changes");
+    };
+    panel?.addEventListener("cc-review-changes", openChanges);
+    return () => panel?.removeEventListener("cc-review-changes", openChanges);
+  }, []);
   const activate = (panel: SessionPanel, trigger: HTMLButtonElement) => {
     const same = anchor.current === trigger;
     anchor.current = trigger;
@@ -47,7 +58,7 @@ function SessionActionsImpl({ session, messages, resolved, title, modelLabel, ne
     <button type="button" hidden={compact} className="cc-chat-icon" aria-label="阅读选项" title="阅读选项" aria-expanded={open === "reading"} onClick={event => activate("reading", event.currentTarget)}><Icon name="sliders" size={17} /></button>
     <button type="button" hidden={compact} className="cc-chat-icon" aria-label="历史对话" title="历史对话" data-cc-toggle="history" aria-expanded={open === "history"} onClick={event => activate("history", event.currentTarget)}><Icon name="history" size={17} /></button>
     {session.changeset.length > 0 && <button type="button" hidden={compact} className="cc-chat-chip" data-cc-toggle="changeset" aria-label="本会话改动" aria-expanded={open === "changes"} title={`本会话改动：${session.changeset.length} 个文件`} onClick={event => activate("changes", event.currentTarget)}><Icon name="file" size={15} /><span>{session.changeset.length}</span></button>}
-    <button type="button" className="cc-chat-icon" aria-label="更多会话操作" title="更多会话操作" aria-expanded={open === "more" || open === "info" || (!!compact && !!open)} onClick={event => activate("more", event.currentTarget)}><Icon name="more" size={18} /></button>
+    <button ref={more} type="button" className="cc-chat-icon" aria-label="更多会话操作" title="更多会话操作" aria-expanded={open === "more" || open === "info" || (!!compact && !!open)} onClick={event => activate("more", event.currentTarget)}><Icon name="more" size={18} /></button>
     {readPosition && messages.some(message => message.id === readPosition.id) && <button type="button" className="cc-reading-return" onClick={() => {
       navigation.reveal(readPosition.id, { offset: readPosition.offset });
       setReadPosition(null);

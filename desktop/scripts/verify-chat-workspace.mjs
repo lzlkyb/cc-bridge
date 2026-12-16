@@ -90,15 +90,65 @@ try {
   }, { width: 560, height: 600, scene: 'approval', theme: 'dark' });
   await test('完成轮次展示真实工具结果并定位原记录', async p => {
     const summary = active(p).locator('.cc-turn-results').last(); await summary.waitFor();
-    assert.match(await summary.innerText(), /修改与命令 · 2 项/);
-    await summary.locator('summary').click();
+    assert.equal(await active(p).locator('.cc-turn-results').count(), 1);
+    assert.match(await summary.innerText(), /本轮改动 · 1 个文件/);
+    assert.match(await summary.innerText(), /\+1\s*−1/);
     assert.match(await summary.innerText(), /api\/client\.ts/);
     assert.equal(await summary.getByRole('button', { name: /文件操作/ }).getAttribute('title'), 'src/api/client.ts');
     assert.match(await summary.innerText(), /npm run test/);
     assert.doesNotMatch(await summary.innerText(), /测试通过/);
+    assert.equal(await summary.locator('pre').count(), 0);
+    await button(p, '查看输出').click();
+    assert.deepEqual(await summary.locator('pre').allTextContents(), ['npm run test', '命令结束']);
+    await button(p, '引用输出到草稿').click();
+    assert.equal(await draft(p).inputValue(), 'npm run test\n\n命令结束');
     await summary.getByRole('button', { name: /文件操作/ }).click();
     await active(p).locator('[data-cc-tool="edit-result"]').waitFor({ state: 'visible' });
   }, { scene: 'results' });
+  await test('审阅单栏和双栏可批注，取消无副作用，引用只追加草稿', async p => {
+    await draft(p).fill('已有草稿');
+    const row = active(p).locator('.cc-result-operation');
+    assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector('code').clientWidth > 64));
+    const dialog = p.getByRole('dialog', { name: '审阅本轮改动' });
+    await button(p, '审阅改动').click();
+    await button(p, '批注改动前片段第 1 行').click();
+    assert.match(await dialog.locator('.cc-review-selection').innerText(), /retry: 3/);
+    await dialog.locator('textarea').fill('放弃意见');
+    await p.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await draft(p).inputValue(), '已有草稿');
+    await button(p, '审阅改动').click();
+    await button(p, '井排').click();
+    await button(p, '批注改动后片段第 1 行').click();
+    await dialog.locator('textarea').fill('只改登录请求');
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await button(p, '引用到对话草稿').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await draft(p).inputValue(), '已有草稿\n\n审阅 src/api/client.ts · 第 1 次操作 · 改动后片段第 1 行\n> retry: 0\n\n只改登录请求');
+    assert.ok(await draft(p).evaluate(el => el === document.activeElement));
+    await button(p, '会话改动与撤销').click();
+    await p.locator('[aria-label="本会话改动"]:visible').filter({ hasText: '可撤销' }).waitFor();
+  }, { scene: 'results', width: 420, height: 680, theme: 'dark' });
+  await test('停止后能审阅已完成编辑，不把失败和中止计入改动', async p => {
+    await draft(p).fill('修改后检查'); await send(p).click();
+    await button(p, '停止本轮').waitFor();
+    await p.evaluate(async () => {
+      const emit = window.ccClawdEvent;
+      await emit({ kind: 'toolUse', toolUseId: 'edit', name: 'Edit', input: { file_path: 'ok.ts', old_string: 'a', new_string: 'b' } });
+      await emit({ kind: 'toolResult', toolUseId: 'edit', content: '修改完成', isError: false });
+      await emit({ kind: 'userMessage', text: '补充检查' });
+      await emit({ kind: 'toolUse', toolUseId: 'failed', name: 'Write', input: { file_path: 'failed.ts', content: 'c' } });
+      await emit({ kind: 'toolResult', toolUseId: 'failed', content: '无法写入', isError: true });
+      await emit({ kind: 'toolUse', toolUseId: 'running', name: 'Bash', input: { command: 'npm run test' } });
+    });
+    await active(p).locator('[data-cc-tool="running"]').waitFor();
+    await button(p, '停止本轮').click();
+    const card = active(p).locator('.cc-turn-results'); await card.waitFor();
+    await card.scrollIntoViewIfNeeded();
+    assert.match(await card.innerText(), /本轮改动 · 1 个文件/);
+    assert.match(await card.innerText(), /ok.ts/);
+    assert.deepEqual(await card.locator('.cc-result-operation .cc-result-row>span').allTextContents(), ['执行失败', '已停止']);
+  }, { scene: 'clawd' });
   await test('立即调整走插话接口，显式下一轮队列保留到补充结束', async p => {
     await draft(p).fill('启动当前任务'); await send(p).click();
     await button(p, '选择发送方式').click();
@@ -158,7 +208,7 @@ try {
   });
   await test('设计升级：真实命令输出追加草稿', async p => {
     await draft(p).fill('保留现有草稿');
-    const summary = active(p).locator('.cc-turn-results').last(); await summary.locator('summary').click();
+    const summary = active(p).locator('.cc-turn-results').last();
     await summary.getByRole('button', { name: /执行命令/ }).click();
     await active(p).getByRole('button', { name: '带入对话继续分析', exact: true }).click();
     const value = await draft(p).inputValue(); assert.match(value, /^保留现有草稿/); assert.match(value, /npm run test/);
