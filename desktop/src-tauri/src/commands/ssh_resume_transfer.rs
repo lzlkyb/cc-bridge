@@ -7,7 +7,7 @@ use std::{
 
 use dashmap::DashMap;
 use russh_sftp::{
-    client::{error::Error as SftpError, SftpSession},
+    client::error::Error as SftpError,
     protocol::{FileAttributes, OpenFlags, StatusCode},
 };
 use serde::Deserialize;
@@ -17,8 +17,8 @@ use tokio::{
     sync::Mutex,
 };
 
-use super::ssh_cmds::{resolve_link_secrets, SshLink, TransferHooks};
-use super::ssh_russh_cmds::get_russh_session;
+use super::ssh_cmds::{resolve_link_secrets, SshLink, TransferHooks, ERR_CANCELLED};
+use super::ssh_russh_cmds::{get_russh_session, RusshSftp};
 use super::ssh_russh_file::{map_sftp_err, resolve_rename_target};
 use crate::{ssh_proxy::PendingCreds, state::AppState};
 
@@ -58,7 +58,7 @@ async fn local_signature(path: &Path) -> Result<Option<Signature>, String> {
 }
 
 async fn remote_signature(
-    sftp: &SftpSession,
+    sftp: &RusshSftp,
     path: &str,
     no_follow: bool,
 ) -> Result<Option<Signature>, String> {
@@ -88,13 +88,19 @@ fn cancelled(hooks: &TransferHooks) -> bool {
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-async fn copy_remainder<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+async fn copy_remainder<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, FS, FD>(
     src: &mut R,
     dest: &mut W,
     offset: &mut u64,
     size: u64,
     hooks: &TransferHooks,
-) -> Result<(), String> {
+    map_src: FS,
+    map_dest: FD,
+) -> Result<(), String>
+where
+    FS: Fn(std::io::Error) -> String,
+    FD: Fn(std::io::Error) -> String,
+{
     let mut buf = vec![0u8; 64 * 1024];
     let progress = |done: u64| {
         (u128::from(done) * 100)
@@ -106,17 +112,14 @@ async fn copy_remainder<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     hooks.emit_progress(last);
     while *offset < size {
         if cancelled(hooks) {
-            return Err("CCB_CANCELLED".into());
+            return Err(ERR_CANCELLED.into());
         }
         let requested = (size - *offset).min(buf.len() as u64) as usize;
-        let n = src
-            .read(&mut buf[..requested])
-            .await
-            .map_err(map_sftp_err)?;
+        let n = src.read(&mut buf[..requested]).await.map_err(&map_src)?;
         if n == 0 {
             return Err("源文件提前结束，原目标文件未替换".into());
         }
-        dest.write_all(&buf[..n]).await.map_err(map_sftp_err)?;
+        dest.write_all(&buf[..n]).await.map_err(&map_dest)?;
         *offset += n as u64;
         let percent = progress(*offset);
         if percent != last {
@@ -124,11 +127,11 @@ async fn copy_remainder<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             last = percent;
         }
     }
-    dest.shutdown().await.map_err(map_sftp_err)
+    dest.shutdown().await.map_err(&map_dest)
 }
 
 async fn upload_part(
-    sftp: &SftpSession,
+    sftp: &RusshSftp,
     part: &mut Checkpoint,
     hooks: &TransferHooks,
 ) -> Result<(), String> {
@@ -153,7 +156,10 @@ async fn upload_part(
     if remote
         .metadata()
         .await
-        .map_err(map_sftp_err)?
+        .map_err(|error| {
+            sftp.note_sftp_error(&error);
+            error.to_string()
+        })?
         .size
         .unwrap_or(0)
         < part.offset
@@ -167,19 +173,27 @@ async fn upload_part(
     remote
         .seek(SeekFrom::Start(part.offset))
         .await
-        .map_err(map_sftp_err)?;
+        .map_err(|error| {
+            sftp.note_io_error(&error);
+            error.to_string()
+        })?;
     copy_remainder(
         &mut local,
         &mut remote,
         &mut part.offset,
         part.source.0,
         hooks,
+        |error| error.to_string(),
+        |error| {
+            sftp.note_io_error(&error);
+            error.to_string()
+        },
     )
     .await
 }
 
 async fn download_part(
-    sftp: &SftpSession,
+    sftp: &RusshSftp,
     part: &mut Checkpoint,
     hooks: &TransferHooks,
 ) -> Result<(), String> {
@@ -213,13 +227,21 @@ async fn download_part(
     remote
         .seek(SeekFrom::Start(part.offset))
         .await
-        .map_err(map_sftp_err)?;
+        .map_err(|error| {
+            sftp.note_io_error(&error);
+            error.to_string()
+        })?;
     copy_remainder(
         &mut remote,
         &mut local,
         &mut part.offset,
         part.source.0,
         hooks,
+        |error| {
+            sftp.note_io_error(&error);
+            error.to_string()
+        },
+        |error| error.to_string(),
     )
     .await
 }
@@ -303,7 +325,9 @@ pub(super) async fn transfer(
     let session = get_russh_session(state, link, creds).await?;
     let sftp = &session.sftp;
     let remote = if request.upload && request.comparison.is_none() {
-        resolve_rename_target(&session, request.remote).await?
+        resolve_rename_target(&session, request.remote)
+            .await
+            .map_err(|error| error.into_message())?
     } else {
         request.remote.to_string()
     };
@@ -377,7 +401,7 @@ pub(super) async fn transfer(
             download_part(sftp, part, hooks).await?;
         }
         if cancelled(hooks) {
-            return Err("CCB_CANCELLED".into());
+            return Err(ERR_CANCELLED.into());
         }
         if part.upload {
             if remote_signature(sftp, &part.temporary, true)
@@ -405,7 +429,7 @@ pub(super) async fn transfer(
                 return Err("传输期间文件已变化，请重新发起传输".into());
             }
             if cancelled(hooks) {
-                return Err("CCB_CANCELLED".into());
+                return Err(ERR_CANCELLED.into());
             }
             let replaced = request.overwrite
                 && destination.is_some()
@@ -431,7 +455,7 @@ pub(super) async fn transfer(
                 return Err("传输期间文件已变化，请重新发起传输".into());
             }
             if cancelled(hooks) {
-                return Err("CCB_CANCELLED".into());
+                return Err(ERR_CANCELLED.into());
             }
             if request.overwrite {
                 fs::rename(&part.temporary, &part.local)
@@ -463,6 +487,10 @@ pub(super) async fn transfer(
         }
         *guard = None;
         PARTS.remove(id);
+    }
+    // 连接在传输途中被观察到失效（超时 / IO）：立刻摘掉会话，下一次请求自动重建。
+    if session.sftp.is_broken() {
+        super::ssh_russh_cmds::invalidate_russh_session(state, &link.conn.id, &session);
     }
     outcome
 }
@@ -496,17 +524,31 @@ mod tests {
         let mut buffer = Vec::from(*b"abc");
         let hooks = TransferHooks::default();
         let mut short = &b"de"[..];
-        assert!(
-            copy_remainder(&mut short, &mut buffer, &mut offset, 6, &hooks)
-                .await
-                .is_err()
-        );
+        assert!(copy_remainder(
+            &mut short,
+            &mut buffer,
+            &mut offset,
+            6,
+            &hooks,
+            |e| e.to_string(),
+            |e| e.to_string()
+        )
+        .await
+        .is_err());
         assert_eq!(offset, 5);
         assert_eq!(buffer, b"abcde");
         let mut remaining = &b"f"[..];
-        copy_remainder(&mut remaining, &mut buffer, &mut offset, 6, &hooks)
-            .await
-            .unwrap();
+        copy_remainder(
+            &mut remaining,
+            &mut buffer,
+            &mut offset,
+            6,
+            &hooks,
+            |e| e.to_string(),
+            |e| e.to_string(),
+        )
+        .await
+        .unwrap();
         assert_eq!(offset, 6);
         assert_eq!(buffer, b"abcdef");
     }

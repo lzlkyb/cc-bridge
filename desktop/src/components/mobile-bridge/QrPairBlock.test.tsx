@@ -90,6 +90,7 @@ it("打开即出一张码，倒计时按服务端给的有效期走，到点自�
   expect(issued).toEqual([{ force: false, lanUrl: undefined }]);
   expect(host.querySelector("svg.mb-qr-svg path")?.getAttribute("d")).toContain("M4 4h7v1h-7z");
   expect(text()).toContain("60 秒后更新");
+  expect(text()).toContain("微信扫码后，点右上角菜单选择「在浏览器中打开」");
 
   await advance(10_000);
   expect(text()).toContain("50 秒后更新");

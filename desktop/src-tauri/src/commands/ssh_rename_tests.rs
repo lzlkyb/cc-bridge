@@ -222,8 +222,8 @@ fn rename_commands_are_registered_in_main() {
     }
 }
 
-/// `rename_via_fallback` 必须是完整的三级回退，且 russh 失败后**继续往下走**
-/// （与 mkdir / remove 同构：`is_ok()` 早退，而不是 `?` 上传）。
+/// `rename_via_fallback` 必须是完整的三级回退，且 russh 层**传输层失败**后
+/// **继续往下走**（与 mkdir / remove 同构；业务结论直接上抛，见 `is_transport`）。
 #[test]
 fn rename_fallback_has_all_three_tiers() {
     let src = include_str!("ssh_cmds.rs");
@@ -245,11 +245,18 @@ fn rename_fallback_has_all_three_tiers() {
             "rename_via_fallback 缺一级回退：{tier}"
         );
     }
-    // russh 调用必须是 `is_ok()` 形状：失败不 return Err，落到下一级。
+    // russh 调用必须是 match 形状：**只有传输层故障**（以及服务端泛化 Failure
+    // 这种旧路径更擅长的结论）才落到下一级；其余业务结论（目标已存在、权限
+    // 不足）直接上抛。写成 `?` 会把业务结论也当成可回退失败。
     assert!(
-        body.contains(".is_ok()"),
-        "russh 失败必须继续回退而不是 ? 上传"
+        body.contains("allows_fallback()"),
+        "russh 失败必须按传输层故障分级，不能一律回退"
     );
+    assert!(
+        !body.contains(".is_ok()"),
+        "russh 调用不得再用 is_ok() 吞掉错误分类"
+    );
+
     // 三级跑的是同一条命令（由调用方传进来的 remote_cmd）。
     assert!(
         body.contains("remote_cmd.clone()"),
@@ -270,14 +277,17 @@ fn russh_rename_shape_and_marker_consistency() {
         .map(|i| start + i)
         .unwrap_or(src.len());
     let body = &src[start..end];
-    assert!(body.contains("sftp.rename(from, to)"), "必须真的调 rename");
+    assert!(body.contains("sftp.rename("), "必须真的调 rename：{body}");
     // 预检用 lstat（symlink_metadata）而非 try_exists（stat 跟随软链，
     // 断链目标会被误判成不存在 → 静默替换掉链接）。
     assert!(
-        body.contains("symlink_metadata(to)"),
+        body.contains("symlink_metadata(to.as_str())"),
         "预检必须用 lstat 语义：{body}"
     );
-    assert!(!body.contains("try_exists(to)"), "预检不得用 stat 语义");
+    assert!(
+        !body.contains("try_exists(to"),
+        "预检不得用 stat 语义：{body}"
+    );
 
     // needle 运行时拼接：不让本文件出现完整字面量，防源级扫描自匹配。
     let marker = format!("{}{}", "TARGET_", "EXISTS");

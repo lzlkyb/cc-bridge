@@ -321,7 +321,10 @@ async fn read_registry_file(sess: &RusshFileSession, path: &str) -> Result<Vec<u
         .take(MAX_REGISTRY_BYTES)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|e| format!("无法读取会话注册表：{e}"))?;
+        .map_err(|e| {
+            sess.sftp.note_io_error(&e);
+            format!("无法读取会话注册表：{e}")
+        })?;
     Ok(bytes)
 }
 
@@ -407,7 +410,10 @@ async fn read_remote(sess: &RusshFileSession, file: &HistoryFile) -> Result<Vec<
         .take(terminal::MAX_READ_BYTES)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|e| format!("无法读取会话文件：{e}"))?;
+        .map_err(|e| {
+            sess.sftp.note_io_error(&e);
+            format!("无法读取会话文件：{e}")
+        })?;
     Ok(bytes)
 }
 
@@ -425,10 +431,10 @@ pub(crate) async fn read_remote_tail(
         .open(file.path.as_str())
         .await
         .map_err(|e| format!("无法打开会话文件：{e}"))?;
-    let meta = input
-        .metadata()
-        .await
-        .map_err(|e| format!("无法读取会话属性：{e}"))?;
+    let meta = input.metadata().await.map_err(|e| {
+        sess.sftp.note_sftp_error(&e);
+        format!("无法读取会话属性：{e}")
+    })?;
     file.size = meta.size.unwrap_or(file.size);
     let start = terminal::tail_start_within(file.size, limit);
     let cwd = if cached_cwd.is_some() {
@@ -439,21 +445,27 @@ pub(crate) async fn read_remote_tail(
             .take(terminal::PREFIX_BYTES)
             .read_to_end(&mut prefix)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                sess.sftp.note_io_error(&e);
+                e.to_string()
+            })?;
         tauri::async_runtime::spawn_blocking(move || terminal::prefix_cwd(&prefix))
             .await
             .map_err(|e| e.to_string())?
     };
-    input
-        .seek(SeekFrom::Start(start))
-        .await
-        .map_err(|e| format!("无法定位最新会话记录：{e}"))?;
+    input.seek(SeekFrom::Start(start)).await.map_err(|e| {
+        sess.sftp.note_io_error(&e);
+        format!("无法定位最新会话记录：{e}")
+    })?;
     let mut bytes = Vec::new();
     input
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|e| format!("无法读取会话记录：{e}"))?;
+        .map_err(|e| {
+            sess.sftp.note_io_error(&e);
+            format!("无法读取会话记录：{e}")
+        })?;
     tauri::async_runtime::spawn_blocking(move || terminal::parse_tail(&file, &bytes, start, cwd))
         .await
         .map_err(|e| format!("解析会话失败：{e}"))

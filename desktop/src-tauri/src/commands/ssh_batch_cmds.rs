@@ -36,6 +36,7 @@ use super::ssh_cmds::{
     resolve_link_secrets, run_via_helper_blocking, scp_endpoint, shell_quote, spawn_capture,
     ssh_base_args, SshLink, TransferHooks, ERR_CANCELLED, ERR_TARGET_EXISTS,
 };
+use super::ssh_russh_cmds::RusshError;
 
 /// 批量传输的超时。与单文件 `run_scp` 一致（600s）：一次传 N 个文件，总量不可预知。
 const BATCH_TIMEOUT: Duration = Duration::from_secs(600);
@@ -591,11 +592,14 @@ pub async fn ssh_sftp_get_many(
         finish(&hooks);
         return Ok(saved);
     }
-    let error = failure.unwrap_or_else(|| "批量下载中断".to_string());
-    if error.contains(ERR_CANCELLED) || error.contains(ERR_TARGET_EXISTS) {
+    let error = failure.unwrap_or_else(|| RusshError::transport("批量下载中断"));
+    // 业务结论（取消、未授权覆盖、文件不存在、权限不足）不回退：换条路会把
+    // 同一份结论重放一遍，甚至静默覆盖。只有传输层故障才把剩余条目交给 scp。
+    if !error.is_transport() {
         state.ssh_transfers.remove(&transfer_id);
-        return Err(error);
+        return Err(error.into_message());
     }
+    let error = error.into_message();
     eprintln!(
         "[SSH] 批量下载 russh 路径第 {} 条失败，剩余 {} 条回退 scp：{error}",
         saved + 1,
@@ -661,11 +665,11 @@ async fn russh_put_batch(
     creds: PendingCreds,
     items: &[BatchItem],
     hooks: &TransferHooks,
-) -> (usize, Option<String>) {
+) -> (usize, Option<RusshError>) {
     let total = items.len();
     for (index, item) in items.iter().enumerate() {
         if cancelled(hooks) {
-            return (index, Some(ERR_CANCELLED.into()));
+            return (index, Some(RusshError::business(ERR_CANCELLED)));
         }
         // 每条链路只知道自己这一段的 0–100，换算成整批区间交给 `TransferHooks`。
         let file_hooks = TransferHooks {
@@ -688,7 +692,7 @@ async fn russh_put_batch(
             return (
                 index,
                 Some(if cancelled(hooks) {
-                    ERR_CANCELLED.to_string()
+                    RusshError::business(ERR_CANCELLED)
                 } else {
                     error
                 }),
@@ -701,19 +705,19 @@ async fn russh_put_batch(
 /// russh 长连接优先的批量下载：**一次会话、逐条流式**，不再起 scp 进程。
 ///
 /// 与 `russh_put_batch` 同构：返回 `(已成功条数, 首个错误)`，调用方按条数把剩余
-/// 条目交给 scp 回退。每条仍是「先落 `.part` 再发布」，`item.overwrite` 决定发布
-/// 是否允许替换——预检之后同名文件再出现也不会被静默覆盖。
+/// 条目交给 scp 回退（仅传输层故障）。每条仍是「先落 `.part` 再发布」，
+/// `item.overwrite` 决定发布是否允许替换——预检之后同名文件再出现也不会被静默覆盖。
 async fn russh_get_batch(
     state: &AppState,
     link: &SshLink,
     creds: PendingCreds,
     items: &[BatchItem],
     hooks: &TransferHooks,
-) -> (usize, Option<String>) {
+) -> (usize, Option<RusshError>) {
     let total = items.len();
     for (index, item) in items.iter().enumerate() {
         if cancelled(hooks) {
-            return (index, Some(ERR_CANCELLED.into()));
+            return (index, Some(RusshError::business(ERR_CANCELLED)));
         }
         // 每条链路只知道自己这一段的 0–100，换算成整批区间交给 `TransferHooks`。
         let file_hooks = TransferHooks {
@@ -736,7 +740,7 @@ async fn russh_get_batch(
             return (
                 index,
                 Some(if cancelled(hooks) {
-                    ERR_CANCELLED.to_string()
+                    RusshError::business(ERR_CANCELLED)
                 } else {
                     error
                 }),
@@ -794,11 +798,14 @@ pub async fn ssh_sftp_put_many(
         finish(&hooks);
         return Ok(uploaded);
     }
-    let error = failure.unwrap_or_else(|| "批量上传中断".to_string());
-    if error.contains(ERR_CANCELLED) || error.contains(ERR_TARGET_EXISTS) {
+    let error = failure.unwrap_or_else(|| RusshError::transport("批量上传中断"));
+    // 业务结论（取消、未授权覆盖、目标是目录、权限不足）不回退：前者是用户的
+    // 结论，后者刚被拒绝，落到 scp 等于静默覆盖或白跑一趟。
+    if !error.is_transport() {
         state.ssh_transfers.remove(&transfer_id);
-        return Err(error);
+        return Err(error.into_message());
     }
+    let error = error.into_message();
     eprintln!(
         "[SSH] 批量上传 russh 路径第 {} 条失败，剩余 {} 条回退 scp：{error}",
         uploaded + 1,
@@ -1065,12 +1072,14 @@ mod tests {
             .find("run_scp_many_down(")
             .expect("scp 回退分支不该被删掉（灰度：russh 失败要还有出路）");
         assert!(russh < scp, "russh 必须排在 scp 回退之前");
+        // 非传输层错误（未授权覆盖、取消、不存在、权限不足）必须在 scp 回退**之前**
+        // 返回；否则未授权覆盖会被 scp 静默覆盖、取消会被当成失败重跑一遍。
         assert!(
-            command.contains("ERR_TARGET_EXISTS"),
-            "未授权覆盖是结论，不能落到 scp 回退里静默覆盖"
+            command.contains("is_transport()"),
+            "russh 失败必须按传输层故障分级，业务结论不得落到 scp 回退"
         );
         assert!(
-            command.contains("ERR_CANCELLED"),
+            body.contains("ERR_CANCELLED"),
             "取消必须归一成 CCB_CANCELLED，否则前端当它是一次真失败"
         );
     }
@@ -1096,12 +1105,14 @@ mod tests {
             .find("run_scp_many_up(")
             .expect("scp 回退分支不该被删掉（灰度：russh 失败要还有出路）");
         assert!(russh < scp, "russh 必须排在 scp 回退之前");
+        // 非传输层错误（未授权覆盖、取消、目标是目录、权限不足）必须在 scp 回退
+        // **之前**返回；否则未授权覆盖会被 scp 静默覆盖、取消会被当成失败重跑。
         assert!(
-            command.contains("ERR_TARGET_EXISTS"),
-            "未授权覆盖是结论，不能落到 scp 回退里静默覆盖"
+            command.contains("is_transport()"),
+            "russh 失败必须按传输层故障分级，业务结论不得落到 scp 回退"
         );
         assert!(
-            command.contains("ERR_CANCELLED"),
+            body.contains("ERR_CANCELLED"),
             "取消必须归一成 CCB_CANCELLED，否则前端当它是一次真失败"
         );
     }

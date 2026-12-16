@@ -2489,6 +2489,9 @@ pub(crate) async fn ssh_link_args(
 /// 分支本就成立（`ssh_sftp_list` 返回 Err 即触发回退），「initialPath 是
 /// 文件则进父目录并定位」这条链路不依赖兜底成功。
 ///
+/// ⚠️ 传输层故障（死会话）是唯一例外：russh 层已摘掉失效会话，这里**重建后
+/// 重试一次**（不回到 helper 那两级），重试仍失败才把错误交给前端。
+///
 /// helper / 一次性 ssh 本身不删：`remote_exec`（读文件、回传）、scp 的
 /// 协议降级、批量命令仍在用。只是列目录这条热路径不再蹭它们。
 ///
@@ -2507,7 +2510,23 @@ pub async fn ssh_sftp_list(
     let link = fetch_link(&state, &connection_id).await?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // 文件连接沿用系统 OpenSSH 已信任的主机指纹。
-    super::ssh_russh_file::russh_list_dir(state.inner(), &link, creds, &path).await
+    let first =
+        super::ssh_russh_file::russh_list_dir(state.inner(), &link, creds.clone(), &path).await;
+    match first {
+        Ok(entries) => Ok(entries),
+        // 这条路径没有回退链（见上方取舍），但死会话已被摘掉：**重建一次再试**，
+        // 免得「会话刚失效」变成一次用户可见的列目录失败（重试也失败才报错）。
+        // 只有「会话在上操作中被摘」才重试；取会话阶段就失败（认证被拒、建连超时、
+        // 负缓存）重建不改变结论，重试只会命中负缓存、把真正的失败原因盖成
+        // 「russh 路径近期建立失败，暂不重试」。
+        Err(error) if error.was_session_lost() => {
+            eprintln!("[SSH] 列目录遇到失效会话，重建 russh 连接后重试一次");
+            super::ssh_russh_file::russh_list_dir(state.inner(), &link, creds, &path)
+                .await
+                .map_err(|retry| retry.into_message())
+        }
+        Err(error) => Err(error.into_message()),
+    }
 }
 
 /// 下载远程文件到本机。`remote` 远程路径，`local` 本机目标路径。
@@ -2578,8 +2597,12 @@ pub async fn ssh_sftp_get(
         )
         .await;
         state.ssh_transfers.remove(&transfer_id);
-        if tried.is_ok() {
-            return Ok(());
+        match tried {
+            Ok(()) => return Ok(()),
+            // 业务结论（不存在、权限不足、未授权覆盖）不是「可回退的失败」：
+            // 落到 scp 只会再失败一遍，甚至静默覆盖。直接返回给用户。
+            Err(error) if !error.is_transport() => return Err(error.into_message()),
+            Err(_) => {}
         }
         // russh 没成：别把「已取消」误报成失败——用户主动取消时旧路径也不必再跑。
         if let Some(c) = &hooks.cancel {
@@ -2725,17 +2748,12 @@ pub async fn ssh_sftp_put(
         )
         .await;
         state.ssh_transfers.remove(&transfer_id);
-        if tried.is_ok() {
-            return Ok(());
-        }
-        // 未授权覆盖是**结论**，不是可回退的失败：落到下面的 scp 路径会静默覆盖，
-        // 与 russh 刚给出的拒绝自相矛盾（前端正是靠这个前缀弹覆盖确认）。
-        if tried
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.contains(ERR_TARGET_EXISTS))
-        {
-            return tried.map(|_| ());
+        match tried {
+            Ok(_) => return Ok(()),
+            // 业务结论（未授权覆盖、目标是目录、权限不足）不是可回退的失败：
+            // 落到 scp 会静默覆盖，或把同一份失败再换条路重放一遍。
+            Err(error) if !error.is_transport() => return Err(error.into_message()),
+            Err(_) => {}
         }
         if let Some(c) = &hooks.cancel {
             if c.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2822,20 +2840,24 @@ pub async fn ssh_sftp_remove_compared_file(
     }
     let link = fetch_link(&state, &connection_id).await?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
-    let session = super::ssh_russh_cmds::get_russh_session(&state, &link, creds).await?;
-    let info = session
-        .sftp
-        .symlink_metadata(path.as_str())
-        .await
-        .map_err(super::ssh_russh_file::map_sftp_err)?;
-    if !info.is_regular() || info.size != Some(size) || info.mtime != Some(mtime) {
-        return Err("远端文件已变化，请重新比较".into());
-    }
-    session
-        .sftp
-        .remove_file(path.as_str())
-        .await
-        .map_err(super::ssh_russh_file::map_sftp_err)
+    super::ssh_russh_cmds::run_on_session(
+        state.inner(),
+        &link,
+        creds,
+        "remove_compared_file",
+        move |session| async move {
+            let info = session.sftp.symlink_metadata(path.as_str()).await?;
+            if !info.is_regular() || info.size != Some(size) || info.mtime != Some(mtime) {
+                return Err(super::ssh_russh_cmds::RusshError::business(
+                    "远端文件已变化，请重新比较",
+                ));
+            }
+            session.sftp.remove_file(path.as_str()).await?;
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|error| error.into_message())
 }
 
 /// 查本机路径的类型与大小。专为**拖拽上传**服务。
@@ -2896,11 +2918,10 @@ pub async fn ssh_sftp_mkdir(
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = format!("mkdir -p {}", shell_quote(&path));
     // D 方案：russh 长连接优先（`mkdir -p` 语义已在 russh 侧对齐）。
-    if super::ssh_russh_file::russh_mkdir(state.inner(), &link, creds.clone(), &path)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    match super::ssh_russh_file::russh_mkdir(state.inner(), &link, creds.clone(), &path).await {
+        Ok(()) => return Ok(()),
+        Err(error) if !error.is_transport() => return Err(error.into_message()),
+        Err(_) => {}
     }
     // 快路径：常驻 helper（同 ssh_sftp_list）。
     if let Ok((out, code)) =
@@ -2936,11 +2957,10 @@ pub async fn ssh_sftp_remove(
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = format!("rm -rf {}", shell_quote(&path));
     // D 方案：russh 长连接优先（`rm -rf` 的递归语义已在 russh 侧用显式栈对齐）。
-    if super::ssh_russh_file::russh_remove(state.inner(), &link, creds.clone(), &path)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    match super::ssh_russh_file::russh_remove(state.inner(), &link, creds.clone(), &path).await {
+        Ok(()) => return Ok(()),
+        Err(error) if !error.is_transport() => return Err(error.into_message()),
+        Err(_) => {}
     }
     // 快路径：常驻 helper（同 ssh_sftp_list）。
     if let Ok((out, code)) =
@@ -3094,11 +3114,21 @@ async fn rename_via_fallback(
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     let remote_cmd = rename_remote_cmd(from, to, overwrite);
     // D 方案：russh 长连接优先（条目级 rename；EXDEV 留给下面的 mv）。
-    if super::ssh_russh_file::russh_rename(state.inner(), &link, creds.clone(), from, to, overwrite)
-        .await
-        .is_ok()
+    match super::ssh_russh_file::russh_rename(
+        state.inner(),
+        &link,
+        creds.clone(),
+        from,
+        to,
+        overwrite,
+    )
+    .await
     {
-        return Ok(());
+        Ok(()) => return Ok(()),
+        // 传输层故障与「服务端泛化 Failure」（跨设备时 OpenSSH sftp-server 返回它，
+        // helper 的 mv 自带 copy+delete 能成）继续走 helper；其余业务结论直接上抛。
+        Err(error) if !error.allows_fallback() => return Err(error.into_message()),
+        Err(_) => {}
     }
     // 快路径：常驻 helper（同 mkdir / remove）。
     if let Ok((out, code)) =
@@ -3888,5 +3918,54 @@ mod tests {
         config.ssh_connections[0].username = "replacement-user".into();
         assert_eq!(pinned.conn.host, "original.example");
         assert_eq!(pinned.conn.username, "original-user");
+    }
+
+    /// 🔴 回归（P2-4）：列目录的重试只对「会话在上操作中被摘」生效。
+    /// 取会话阶段就失败（认证被拒 / 建连超时 / 负缓存）重建不改变结论，
+    /// 若用 `is_transport()` 判断就会重试一次、命中负缓存，把真正的失败原因
+    /// 盖成「russh 路径近期建立失败，暂不重试」。
+    #[test]
+    fn list_dir_only_retries_lost_sessions() {
+        let src = include_str!("ssh_cmds.rs");
+        let start = src
+            .find("pub async fn ssh_sftp_list")
+            .expect("ssh_sftp_list 应存在");
+        let body = &src[start..];
+        let end = body
+            .find("\n#[tauri::command]")
+            .unwrap_or_else(|| body.find("\npub async fn").unwrap_or(body.len()));
+        let body = &body[..end];
+        assert!(
+            body.contains("was_session_lost()"),
+            "列目录只能对已摘除的失效会话重试：{body}"
+        );
+        assert!(
+            !body.contains("error.is_transport()"),
+            "不得按 is_transport() 重试：取会话失败也会被当成失效会话重试"
+        );
+    }
+
+    /// 🔴 回归（P1-1）：rename 回退判据用 `allows_fallback()`——传输层故障 +
+    /// 服务端泛化 `Failure`（跨设备）continue，`TARGET_EXISTS` / 权限不足 /
+    /// 目标是目录直接上抛。
+    #[test]
+    fn rename_fallback_allows_cross_device_failure_only() {
+        let src = include_str!("ssh_cmds.rs");
+        let start = src
+            .find("async fn rename_via_fallback")
+            .expect("rename_via_fallback 应存在");
+        let body = &src[start..];
+        let end = body
+            .find("\n#[tauri::command]")
+            .unwrap_or_else(|| body.find("\npub async fn").unwrap_or(body.len()));
+        let body = &body[..end];
+        assert!(
+            body.contains("allows_fallback()"),
+            "rename 必须用 allows_fallback() 判断是否回退：{body}"
+        );
+        assert!(
+            !body.contains("!error.is_transport()"),
+            "只用 is_transport() 会把跨文件的 Failure 当终态失败、不再走 helper mv"
+        );
     }
 }

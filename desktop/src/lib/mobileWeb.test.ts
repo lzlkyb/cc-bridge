@@ -61,6 +61,7 @@ interface Bridge {
    * 所以码不对或过期时是空串——`""` 用来模拟那种回包。
    */
   pairInfoName?: string;
+  pairInfoResponse?: unknown;
   /** 这枚令牌是为哪个入口发的。 */
   entry: "tunnel" | "lan";
   /** 电脑报出来的局域网地址；`null` = 电脑没开直连。 */
@@ -258,10 +259,10 @@ function openPhone(options: { url?: string; token?: string; width?: number; panM
     const [, route = path] = /^([^?]*)/.exec(path) ?? [];
     switch (route) {
       case "/api/pair/info":
-        return reply(200, {
+        return reply(200, bridge.pairInfoResponse === undefined ? {
           computerName: bridge.pairInfoName ?? "DESKTOP-7F3K2",
           defaultPermission: bridge.permission
-        });
+        } : bridge.pairInfoResponse);
       case "/api/pair":
         return reply(200, { token: TOKEN, computerName: "DESKTOP-7F3K2", entry: bridge.entry, device });
       case "/api/state":
@@ -1178,6 +1179,39 @@ it("只读权限的配对页如实说明仅可查看", async () => {
   await wait();
   expect(text(dom)).toContain("只读，不允许写入或管理会话");
   expect(errors).toEqual([]);
+});
+
+it("微信内置浏览器收到异常配对响应时显示重试，不会留在加载页", async () => {
+  const { dom } = openPhone({
+    url: LAN + "pair/#code=the-code",
+    setup: (bridge) => { bridge.pairInfoResponse = null; },
+    beforeBoot: (win) => {
+      Object.defineProperty(win.navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) MicroMessenger/8.0.50"
+      });
+    }
+  });
+  await wait();
+  expect(text(dom)).toContain("联系不上电脑");
+  expect(text(dom)).toContain("重试");
+  expect(text(dom)).not.toContain("正在连接电脑");
+  expect(scriptErrors()).toEqual([]);
+});
+
+it("iPhone 微信里打开配对页时说明如何切换到 Safari", async () => {
+  const { dom } = openPhone({
+    url: LAN + "pair/#code=the-code",
+    beforeBoot: (win) => {
+      Object.defineProperty(win.navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) MicroMessenger/8.0.50"
+      });
+    }
+  });
+  await wait();
+  expect(text(dom)).toContain("在 Safari 中打开");
+  expect(scriptErrors()).toEqual([]);
 });
 
 it("没有配对码也没有令牌：请用户从电脑扫码，一个请求都不发", async () => {

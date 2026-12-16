@@ -735,18 +735,32 @@
     viewLoading();
     api.pairInfo(code).then(
       function (info) {
+        if (!info || typeof info !== "object") {
+          // 中间页偶尔会返回成功状态和空正文；这里明确给出重试，避免渲染异常后卡在加载页。
+          viewOffline({ code: "unreachable" });
+          return;
+        }
         viewConfirm(info, code, "");
       },
       viewOffline
     );
   }
 
+  function wechatOpenHint() {
+    var ua = navigator.userAgent || "";
+    if (!/MicroMessenger/i.test(ua)) return "";
+    return /iPhone|iPad|iPod/i.test(ua)
+      ? "微信内打开了连接页。点右上角菜单，选择「在 Safari 中打开」，再完成连接。"
+      : "微信内打开了连接页。点右上角菜单，选择「在浏览器中打开」，再完成连接。";
+  }
+
   function viewConfirm(info, code, errorMessage) {
     var approve = info.defaultPermission !== "read";
+    var openHint = wechatOpenHint();
     // 电脑只对拿着有效码的人报主机名；码过期或不对时是空串，别让页面上出现一行空白。
     var computerName = info.computerName || "这台电脑";
     show(screen([top({ status: false }), el("div", { class: "confirm-page" }, [
-      el("div", { class: "confirm-intro" }, [symbol("monitor"), el("h1", { text: "连接到这台电脑" }), el("div", { class: "computer" }, [el("b", { title: computerName, text: computerName }), el("small", { text: "CC Bridge" })])]),
+      el("div", { class: "confirm-intro" }, [symbol("monitor"), el("h1", { text: "连接到这台电脑" }), el("div", { class: "computer" }, [el("b", { title: computerName, text: computerName }), el("small", { text: "CC Bridge" })]), openHint ? el("p", { class: "note", text: openHint }) : null]),
       el("div", { class: "permissions" }, [el("h2", { text: "手机访问权限" }), el("span", {}, [icon("check"), "浏览、预览与下载 SSH 账号可访问的文件"]), el("span", {}, [icon("check"), "查看终端画面与会话记录"]), el("span", {}, [icon(approve ? "check" : "lock"), approve ? "输入、按键、审批、管理会话与上传文件" : "只读，不允许写入或管理会话"]), el("p", { class: "security" }, [icon("shield", 16), "密钥留在电脑，可随时撤销访问。"])]),
       el("div", { class: "confirm-actions" }, [errorMessage ? el("p", { class: "msg bad", role: "alert", text: errorMessage }) : null, el("button", { type: "button", class: "btn primary", text: "确认连接", onClick: function (event) { confirmPair(code, event.currentTarget); } })])
     ])]), "confirm");

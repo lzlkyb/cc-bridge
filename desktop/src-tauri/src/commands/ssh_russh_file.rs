@@ -1,8 +1,15 @@
 //! D 方案：russh 长连接上的**文件操作层**。
 //!
-//! 每个函数都是「先试 russh」的一跳：它们只返回 `Result`，不在内部做回退——
-//! 回退策略由 `ssh_file_cmds.rs` / `ssh_cmds.rs` 里的调用方统一决定，这样
-//! 「哪些操作已经迁到 russh」「哪些还挂着兜底」在调用处一眼可见，不会散落在两层。
+//! 每个函数都是「先试 russh」的一跳：失败时用 [`RusshError::is_transport`] 区分
+//! 「传输层故障（值得回退 / 重试）」与「业务结论（文件不存在、权限不足、冲突、
+//! 未授权覆盖……直接上抛）」——回退策略由 `ssh_file_cmds.rs` / `ssh_cmds.rs`
+//! 里的调用方统一决定，这样「哪些操作已经迁到 russh」「哪些还挂着兜底」在调用处
+//! 一眼可见，不会散落在两层。
+//!
+//! 🔴 **回退只对传输层故障**（2026-12-15 修）：旧写法是 `if let Ok(...)`，任何 Err
+//! 都落到 helper 重放一遍。业务错误（`ERR_FILE_CONFLICT`、目标已存在、权限不足）
+//! 换条通路问同一台服务器仍是同一份结论，只会白等；最糟的是「未授权覆盖」被
+//! 重放成静默覆盖。
 //!
 //! 🔴 **列目录已不挂任何回退**（2026-11-24）：`ssh_cmds::ssh_sftp_list` 只调
 //! [`russh_list_dir`]，失败即返回——无权限目录曾静默掉进「helper `ls` → 一次性
@@ -10,6 +17,12 @@
 //! 服务器还是不足，纯属白付。完整取舍见 `ssh_sftp_list` 的 doc 注释。
 //! 读/写（`russh_read_file` / `russh_write_file`）仍保留 helper 兜底，理由见
 //! `ssh_file_cmds` 模块头——那条链是零握手，不慢。
+//!
+//! ## 失效会话（2026-12-15）
+//!
+//! 所有操作都经 [`run_on_session`] 执行：传输层失败（超时 / IO / 会话关闭）会
+//! 立刻摘掉这条死会话，下一次自动重建；同一连接上排队的后续请求在 [`RusshSftp`]
+//! 层就被「已失效」短路，不再各等满一次超时（旧实现一次保存串行等 60–90 秒）。
 //!
 //! ## 与旧路径的语义对齐（灰度期间必须逐条一致）
 //!
@@ -33,7 +46,7 @@
 //! rename 到链接路径会把链接本身替换成普通文件：用户读到的是目标内容，存下去的
 //! 却是个新文件，真正的目标没改、链接静默消失。写前必须解析出真实落点
 //! （[`resolve_rename_target`] / [`decide_rename_target`]）；helper 与 scp 两条
-//! 旧路径在 `ssh_file_cmds::finalize_script` 的远端 python 里做同一件事。
+//! 旧路径在 `ssh_file_cmds::finalize_script_py` 的远端 python 里做同一件事。
 
 use futures_util::future::join_all;
 use russh_sftp::client::error::Error as SftpError;
@@ -44,7 +57,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::ssh_cmds::{SshFileEntry, SshLink, TransferHooks, ERR_TARGET_EXISTS, PART_SUFFIX};
 use super::ssh_file_cmds::{ERR_FILE_BINARY, ERR_FILE_CONFLICT, MAX_EDIT_BYTES};
-use super::ssh_russh_cmds::{get_russh_session, RusshFileSession};
+use super::ssh_russh_cmds::{is_transport_sftp, run_on_session, RusshError, RusshFileSession};
 use crate::encoding::{decode_panel_text, encode_panel_text};
 use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
@@ -61,13 +74,10 @@ pub(super) fn next_write_seq() -> u64 {
     WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// russh-sftp 的错误统一转成字符串。
+/// SFTP 错误统一转成字符串。
 ///
-/// 🔴 不写具名参数类型：`SftpSession` 的 `SftpResult` 用的是 `crate::error::Error`，
-/// 而那个模块是**私有**的，外部无法命名（试过 `russh_sftp::client::Error` 直接
-/// E0603 private enum）。所以用闭包 + `Display`：thiserror 已给每个变体写了
-/// 人话消息（`Status: {code}: {message}` / `I/O: ...` / `Timeout`），
-/// 前端要能看出是「权限不足」还是「文件不存在」，据此给不同提示。
+/// 保留给「不经过 russh 文件层」的调用点（例如 `terminal_clipboard` 的
+/// `canonicalize`）。需要区分传输/业务错误的路径请直接用 `RusshError`。
 pub(super) fn map_sftp_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
@@ -119,55 +129,69 @@ fn mode_is_symlink(permissions: Option<u32>) -> bool {
     })
 }
 
-/// 列目录。失败返回 Err，由调用方回退旧路径。
+/// 列目录。失败返回 Err，由调用方（`ssh_sftp_list`）直接报错——无回退。
 pub(super) async fn russh_list_dir(
     state: &AppState,
     link: &SshLink,
     creds: PendingCreds,
     path: &str,
-) -> Result<Vec<SshFileEntry>, String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    let rd = sess.sftp.read_dir(path).await.map_err(map_sftp_err)?;
-    let mut entries: Vec<SshFileEntry> = rd.filter_map(|e| attrs_to_entry(&e)).collect();
+) -> Result<Vec<SshFileEntry>, RusshError> {
+    let path = path.to_string();
+    run_on_session(state, link, creds, "list_dir", move |sess| async move {
+        let rd = sess.sftp.read_dir(path.as_str()).await?;
+        let mut entries: Vec<SshFileEntry> = rd.filter_map(|e| attrs_to_entry(&e)).collect();
 
-    // 软链条目补两个字段：目标字符串（展示 `link -> target`，与 `ls -la` 一致）
-    // 与目标是否为目录（决定双击时「进入」还是「编辑」）。
-    //
-    // 为什么要单独取：readdir 是 lstat 语义，只给链接自己的属性；目标是什么
-    // 必须再问服务器。`metadata`（STAT）**跟随**软链，一次调用同时拿到目标类型。
-    //
-    // 并发发：N 个软链也约等于一个 RTT。旧路径（`ls -la`）的目标是免费的
-    // （就在输出行里），这里不并发就会在软链密集的目录（/etc/alternatives 那种）
-    // 明显比旧路径慢——russh 处处更快，唯独这一项不能退步。
-    let link_paths: Vec<String> = entries
-        .iter()
-        .filter(|e| e.is_symlink)
-        .map(|e| join_remote(path, &e.name))
-        .collect();
-    if !link_paths.is_empty() {
-        let readlinks = join_all(link_paths.iter().map(|p| sess.sftp.read_link(p))).await;
-        let stats = join_all(link_paths.iter().map(|p| sess.sftp.metadata(p))).await;
-        let mut links = readlinks.into_iter();
-        let mut stats_it = stats.into_iter();
-        for e in &mut entries {
-            if !e.is_symlink {
-                continue;
+        // 软链条目补两个字段：目标字符串（展示 `link -> target`，与 `ls -la` 一致）
+        // 与目标是否为目录（决定双击时「进入」还是「编辑」）。
+        //
+        // 为什么要单独取：readdir 是 lstat 语义，只给链接自己的属性；目标是什么
+        // 必须再问服务器。`metadata`（STAT）**跟随**软链，一次调用同时拿到目标类型。
+        //
+        // 并发发：N 个软链也约等于一个 RTT。旧路径（`ls -la`）的目标是免费的
+        // （就在输出行里），这里不并发就会在软链密集的目录（/etc/alternatives 那种）
+        // 明显比旧路径慢——russh 处处更快，唯独这一项不能退步。
+        let link_paths: Vec<String> = entries
+            .iter()
+            .filter(|e| e.is_symlink)
+            .map(|e| join_remote(&path, &e.name))
+            .collect();
+        if !link_paths.is_empty() {
+            let readlinks = join_all(link_paths.iter().map(|p| sess.sftp.read_link(p))).await;
+            let stats = join_all(link_paths.iter().map(|p| sess.sftp.metadata(p))).await;
+            // 传输层故障必须往上传：连接已死，返回半份目录只会让用户反复点进空目录。
+            // 业务错误（断链 / 权限）照旧降级成「不显示目标」。
+            for error in readlinks
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .chain(stats.iter().filter_map(|r| r.as_ref().err()))
+            {
+                if is_transport_sftp(error) {
+                    return Err(error.clone().into());
+                }
             }
-            // readlink 失败（罕见）：退化成不显示目标，不影响其它字段。
-            e.link_target = links.next().and_then(|r| r.ok()).map(|s| s.to_string());
-            // 跟随 stat 失败：目标断裂/成环，视为「不是目录」（双击进编辑器，
-            // 读失败时前端本就会给「用本机编辑器打开」的出路）。
-            e.link_target_is_dir = stats_it
-                .next()
-                .and_then(|r| r.ok())
-                .and_then(|m| m.permissions)
-                .is_some_and(|m| {
-                    russh_sftp::protocol::FileMode::from_bits_truncate(m)
-                        .contains(russh_sftp::protocol::FileMode::DIR)
-                });
+            let mut links = readlinks.into_iter();
+            let mut stats_it = stats.into_iter();
+            for e in &mut entries {
+                if !e.is_symlink {
+                    continue;
+                }
+                // readlink 失败（罕见）：退化成不显示目标，不影响其它字段。
+                e.link_target = links.next().and_then(|r| r.ok()).map(|s| s.to_string());
+                // 跟随 stat 失败：目标断裂/成环，视为「不是目录」（双击进编辑器，
+                // 读失败时前端本就会给「用本机编辑器打开」的出路）。
+                e.link_target_is_dir = stats_it
+                    .next()
+                    .and_then(|r| r.ok())
+                    .and_then(|m| m.permissions)
+                    .is_some_and(|m| {
+                        russh_sftp::protocol::FileMode::from_bits_truncate(m)
+                            .contains(russh_sftp::protocol::FileMode::DIR)
+                    });
+            }
         }
-    }
-    Ok(entries)
+        Ok(entries)
+    })
+    .await
 }
 
 /// 拼远端路径。SFTP 在线上是 POSIX 风格，但**不要**在这里做 canonicalize：
@@ -218,23 +242,48 @@ pub(super) async fn russh_mkdir(
     link: &SshLink,
     creds: PendingCreds,
     path: &str,
-) -> Result<(), String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    let mut cur = String::new();
-    for seg in path.split('/') {
-        if seg.is_empty() {
-            // 前导 `/` 或 `//`：累积根前缀，不当成一段。
-            if cur.is_empty() {
-                cur.push('/');
+) -> Result<(), RusshError> {
+    let path = path.to_string();
+    run_on_session(state, link, creds, "mkdir", move |sess| async move {
+        let mut cur = String::new();
+        for seg in path.split('/') {
+            if seg.is_empty() {
+                // 前导 `/` 或 `//`：累积根前缀，不当成一段。
+                if cur.is_empty() {
+                    cur.push('/');
+                }
+                continue;
             }
-            continue;
+            cur = join_remote(&cur, seg);
+            if !sess.sftp.try_exists(&cur).await? {
+                match sess.sftp.create_dir(&cur).await {
+                    Ok(()) => {}
+                    // 预检与创建之间被别人建出来：`mkdir -p` 语义视为成功。
+                    // 这里只在复查确实存在时才算成功；其余（权限不足 / 父路径是
+                    // 文件）原样上抛，不让「失败但有别人建过」把真错误吞掉。
+                    Err(error) if !is_transport_sftp(&error) => {
+                        match sess.sftp.try_exists(&cur).await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(error.into()),
+                            Err(probe) if is_transport_sftp(&probe) => return Err(probe.into()),
+                            Err(_) => return Err(error.into()),
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
-        cur = join_remote(&cur, seg);
-        if !sess.sftp.try_exists(&cur).await.map_err(map_sftp_err)? {
-            sess.sftp.create_dir(&cur).await.map_err(map_sftp_err)?;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+}
+
+/// SFTP 的 `NoSuchFile` 业务错误（目标在两次请求之间消失）。
+fn is_missing_sftp(error: &SftpError) -> bool {
+    matches!(
+        error,
+        SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile
+    )
 }
 
 /// 删除一个条目，**语义对齐旧路径的 `rm -rf`**：目录递归删。
@@ -242,40 +291,64 @@ pub(super) async fn russh_mkdir(
 /// 用**显式栈**而非递归函数：深层目录树（node_modules 那种）会把递归爆栈，
 /// 而「删到一半 panic」会让远端留下一半文件，比删失败更糟。
 /// 软链不会被当成目录递归（readdir 是 lstat 语义），所以没有循环风险。
+///
+/// `NoSuchFile` 一律视为已删除：`rm -rf` 在条目并发消失（编辑器写临时文件、
+/// 别的进程清理）时继续删其余项，russh 路径也必须如此，否则递归删一半失败、
+/// 下次重试仍然报同一个「不存在」。
 pub(super) async fn russh_remove(
     state: &AppState,
     link: &SshLink,
     creds: PendingCreds,
     path: &str,
-) -> Result<(), String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    // 后序：先删干净子项，再删目录本身。用 Vec 当栈，弹出即处理。
-    let mut stack: Vec<(String, bool)> = vec![(path.to_string(), false)];
-    while let Some((p, visited)) = stack.pop() {
-        let md = sess.sftp.symlink_metadata(&p).await.map_err(map_sftp_err)?;
-        let is_dir = md.permissions.is_some_and(|m| {
-            // SFTP v3 没有独立 file-type 字段，要从 mode 的高 4 位判。
-            russh_sftp::protocol::FileMode::from_bits_truncate(m)
-                .contains(russh_sftp::protocol::FileMode::DIR)
-        });
-        if !is_dir {
-            sess.sftp.remove_file(&p).await.map_err(map_sftp_err)?;
-            continue;
-        }
-        if !visited {
-            // 第一次遇到目录：把自己重新压栈（标记已访问），再把子项压上去。
-            // 子项后入先出 ⇒ 目录本身最后才被 remove_dir，此时它已空。
-            stack.push((p.clone(), true));
-            let rd = sess.sftp.read_dir(&p).await.map_err(map_sftp_err)?;
-            for e in rd {
-                let child = e.path().to_string();
-                stack.push((child, false));
+) -> Result<(), RusshError> {
+    let path = path.to_string();
+    run_on_session(state, link, creds, "remove", move |sess| async move {
+        // 后序：先删干净子项，再删目录本身。用 Vec 当栈，弹出即处理。
+        let mut stack: Vec<(String, bool)> = vec![(path, false)];
+        while let Some((p, visited)) = stack.pop() {
+            let md = match sess.sftp.symlink_metadata(&p).await {
+                Ok(md) => md,
+                Err(error) if is_missing_sftp(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let is_dir = md.permissions.is_some_and(|m| {
+                // SFTP v3 没有独立 file-type 字段，要从 mode 的高 4 位判。
+                russh_sftp::protocol::FileMode::from_bits_truncate(m)
+                    .contains(russh_sftp::protocol::FileMode::DIR)
+            });
+            if !is_dir {
+                match sess.sftp.remove_file(&p).await {
+                    Ok(()) => {}
+                    Err(error) if is_missing_sftp(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                continue;
             }
-        } else {
-            sess.sftp.remove_dir(&p).await.map_err(map_sftp_err)?;
+            if !visited {
+                // 第一次遇到目录：把自己重新压栈（标记已访问），再把子项压上去。
+                // 子项后入先出 ⇒ 目录本身最后才被 remove_dir，此时它已空。
+                stack.push((p.clone(), true));
+                let rd = match sess.sftp.read_dir(&p).await {
+                    Ok(rd) => rd,
+                    // 目录在展开前已被删掉：没有子项要清，直接跳过。
+                    Err(error) if is_missing_sftp(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                for e in rd {
+                    let child = e.path().to_string();
+                    stack.push((child, false));
+                }
+            } else {
+                match sess.sftp.remove_dir(&p).await {
+                    Ok(()) => {}
+                    Err(error) if is_missing_sftp(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// rename 预检命中（目标已存在）时返回的标记串。
@@ -300,9 +373,9 @@ pub(super) const RENAME_TARGET_EXISTS: &str = "TARGET_EXISTS";
 /// **预检用 lstat 语义**（`symlink_metadata`）而非 `try_exists`（stat 跟随
 /// 软链）：目标是**断链软链**时 stat 报 NoSuchFile，会把「链上还有个条目」
 /// 误判成「可以安全覆盖」——而 rename 到断链路径会静默替换掉那个链接。
-/// 预检本身拿不准（权限等）时不猜：`is_ok()` 为 false 就放行，让 rename
-/// 自己去撞——服务端语义（替换文件 / 拒绝非空目录 / EISDIR）才是最终裁判，
-/// 预检只是 UX，真正的约束在 rename 调用本身。
+/// 预检本身拿不准（权限等业务错误）时不猜：放行让 rename 自己去撞；但**传输
+/// 层错误必须上抛**（连接已坏，继续发请求只会再等一次超时）。
+/// 服务端语义（替换文件 / 拒绝非空目录 / EISDIR）才是最终裁判。
 ///
 /// **不做 EXDEV 回退**：跨文件系统时服务端返回失败，调用方
 /// （`ssh_sftp_rename` / `ssh_sftp_move`）自然落到 helper 的 `mv`
@@ -315,13 +388,32 @@ pub(super) async fn russh_rename(
     from: &str,
     to: &str,
     overwrite: bool,
-) -> Result<(), String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    if !overwrite && sess.sftp.symlink_metadata(to).await.is_ok() {
-        return Err(RENAME_TARGET_EXISTS.to_string());
-    }
-    sess.sftp.rename(from, to).await.map_err(map_sftp_err)?;
-    Ok(())
+) -> Result<(), RusshError> {
+    let from = from.to_string();
+    let to = to.to_string();
+    run_on_session(state, link, creds, "rename", move |sess| async move {
+        if !overwrite {
+            match sess.sftp.symlink_metadata(to.as_str()).await {
+                Ok(_) => return Err(RusshError::business(RENAME_TARGET_EXISTS)),
+                // 不存在 ⇒ 正常继续；业务性失败（权限等）交给 rename 本身裁判。
+                Err(error) if !is_transport_sftp(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match sess.sftp.rename(from.as_str(), to.as_str()).await {
+            Ok(()) => Ok(()),
+            // 跨文件系统时 OpenSSH sftp-server 回的是泛化的 `Failure`（不是
+            // `OpUnsupported`，也没有独立的 EXDEV 码），但 helper 的 `mv` 自带
+            // copy+delete 能成功。所以这一种业务结论必须放行回退；其余业务结论
+            // （权限不足、目标是目录）是终态，直接上抛。
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Failure => Err(
+                RusshError::business(format!("rename 失败：{}", SftpError::Status(status)))
+                    .retryable_via_fallback(),
+            ),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
 }
 
 /// 取远端 mtime（Unix 秒）。失败返回 Err，调用方兜底（旧路径语义：拿不到就跳过冲突检测）。
@@ -330,10 +422,13 @@ pub(super) async fn russh_mtime(
     link: &SshLink,
     creds: PendingCreds,
     path: &str,
-) -> Result<i64, String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    let md = sess.sftp.metadata(path).await.map_err(map_sftp_err)?;
-    Ok(md.mtime.unwrap_or(0) as i64)
+) -> Result<i64, RusshError> {
+    let path = path.to_string();
+    run_on_session(state, link, creds, "mtime", move |sess| async move {
+        let md = sess.sftp.metadata(path.as_str()).await?;
+        Ok(md.mtime.unwrap_or(0) as i64)
+    })
+    .await
 }
 
 /// 读文件内容（限流 + UTF-8 校验 + 换行符归一）。
@@ -344,44 +439,47 @@ pub(super) async fn russh_read_file(
     link: &SshLink,
     creds: PendingCreds,
     path: &str,
-) -> Result<RusshReadResult, String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    // 先 stat：拿总大小（判 truncated）与 mtime（写回乐观锁基线）。
-    let md = sess.sftp.metadata(path).await.map_err(map_sftp_err)?;
-    let size = md.size.unwrap_or(0);
-    let mtime = md.mtime.unwrap_or(0) as i64;
+) -> Result<RusshReadResult, RusshError> {
+    let path = path.to_string();
+    run_on_session(state, link, creds, "read_file", move |sess| async move {
+        // 先 stat：拿总大小（判 truncated）与 mtime（写回乐观锁基线）。
+        let md = sess.sftp.metadata(path.as_str()).await?;
+        let size = md.size.unwrap_or(0);
+        let mtime = md.mtime.unwrap_or(0) as i64;
 
-    let file = sess.sftp.open(path).await.map_err(map_sftp_err)?;
-    // 限流读：最多 MAX_EDIT_BYTES。`take` 在流上截断，不会把整个文件拉进内存。
-    let mut limited = file.take(MAX_EDIT_BYTES);
-    let mut buf = Vec::new();
-    limited
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| format!("读取失败：{e}"))?;
+        let file = sess.sftp.open(path.as_str()).await?;
+        // 限流读：最多 MAX_EDIT_BYTES。`take` 在流上截断，不会把整个文件拉进内存。
+        let mut limited = file.take(MAX_EDIT_BYTES);
+        let mut buf = Vec::new();
+        if let Err(error) = limited.read_to_end(&mut buf).await {
+            sess.sftp.note_io_error(&error);
+            return Err(RusshError::from_remote_io("读取失败", &error));
+        }
 
-    // truncated 的唯一正确判据：**实际拿到的比文件总大小少**。
-    // 旧路径写的是 `st.st_size > MAX_EDIT_BYTES`，配一条恒定 read(256KB) 的脚本，
-    // 于是 256KB–2MB 的文件「没截断却只读到 256KB」，保存即静默丢数据。
-    let truncated = (buf.len() as u64) < size;
+        // truncated 的唯一正确判据：**实际拿到的比文件总大小少**。
+        // 旧路径写的是 `st.st_size > MAX_EDIT_BYTES`，配一条恒定 read(256KB) 的脚本，
+        // 于是 256KB–2MB 的文件「没截断却只读到 256KB」，保存即静默丢数据。
+        let truncated = (buf.len() as u64) < size;
 
-    // 🔴 用 `decode_panel_text`（UTF-8 优先、GBK 兜底）而不是裸
-    // `String::from_utf8`：`take` 按字节数截断，切点落在一个多字节字符中间时
-    // 严格 decode 会把合法 UTF-8 文件误判成二进制（>2MB 的中文文件约 1/4
-    // 概率踩中）。两条路都容忍尾部残缺；中部有非法字节（真二进制）仍然拒绝。
-    // 与旧路径共用同一个函数、同一套语义；GBK 路线另有过 `is_binary_content`
-    // 守卫（GBK 几乎能解码任何双字节序列，不拦会把二进制当文本打开）。
-    let decoded = decode_panel_text(&buf).map_err(|e| format!("{ERR_FILE_BINARY}: {e}"))?;
-    let line_ending = if decoded.crlf { "crlf" } else { "lf" };
+        // 🔴 用 `decode_panel_text`（UTF-8 优先、GBK 兜底）而不是裸
+        // `String::from_utf8`：`take` 按字节数截断，切点落在一个多字节字符中间时
+        // 严格 decode 会把合法 UTF-8 文件误判成二进制（>2MB 的中文文件约 1/4
+        // 概率踩中）。两条路都容忍尾部残缺；中部有非法字节（真二进制）仍然拒绝。
+        // 与旧路径共用同一个函数、同一套语义；GBK 路线另有过 `is_binary_content`
+        // 守卫（GBK 几乎能解码任何双字节序列，不拦会把二进制当文本打开）。
+        let decoded = decode_panel_text(&buf).map_err(|e| format!("{ERR_FILE_BINARY}: {e}"))?;
+        let line_ending = if decoded.crlf { "crlf" } else { "lf" };
 
-    Ok(RusshReadResult {
-        content: decoded.text,
-        size,
-        mtime,
-        truncated,
-        line_ending: line_ending.to_string(),
-        encoding: decoded.encoding.to_string(),
+        Ok(RusshReadResult {
+            content: decoded.text,
+            size,
+            mtime,
+            truncated,
+            line_ending: line_ending.to_string(),
+            encoding: decoded.encoding.to_string(),
+        })
     })
+    .await
 }
 
 /// russh 读路径的返回。字段与旧 `RemoteFileContent` 一一对应，便于调用方互换。
@@ -397,7 +495,7 @@ pub(super) struct RusshReadResult {
 
 /// lstat 看到的路径形态（[`decide_rename_target`] 的输入之一）。
 pub(super) enum LstatKind {
-    /// 不是软链——含 lstat 失败（不存在 / 权限不到）：照旧写字面路径，
+    /// 不是软链——含 lstat 业务性失败（不存在 / 权限不到）：照旧写字面路径，
     /// 「保存到新路径」这条路不能因为多一次 lstat 就被改窄。
     NotSymlink,
     /// 是软链。
@@ -433,25 +531,71 @@ pub(super) fn decide_rename_target(
 
 /// [`decide_rename_target`] 的 I/O 版：lstat 判形态，是软链再 canonicalize
 /// （SSH_FXP_REALPATH，服务端解析整条链，含中间目录的软链与相对目标）。
+///
+/// 🔴 旧实现把 lstat 的**任何**错误都当成「不是软链」继续——僵尸连接上那次
+/// 超时于是被静默吞掉，后面继续发 open/write 再各等一轮超时。现在只有
+/// `NoSuchFile` 按非软链处理；其余错误（含业务性的权限不足）原样上抛。
 pub(super) async fn resolve_rename_target(
     sess: &RusshFileSession,
     path: &str,
-) -> Result<String, String> {
+) -> Result<String, RusshError> {
     let kind = match sess.sftp.symlink_metadata(path).await {
         Ok(md) if mode_is_symlink(md.permissions) => LstatKind::Symlink,
-        _ => LstatKind::NotSymlink,
+        Ok(_) => LstatKind::NotSymlink,
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            LstatKind::NotSymlink
+        }
+        Err(error) => return Err(error.into()),
     };
     let canonicalize = if matches!(kind, LstatKind::Symlink) {
-        sess.sftp
-            .canonicalize(path)
-            .await
-            .map(|s| s.to_string())
-            .map_err(map_sftp_err)
+        match sess.sftp.canonicalize(path).await {
+            Ok(real) => Ok(real.to_string()),
+            // 传输层故障（超时 / 会话失效）必须按 transport 上抛：它要被摘会话、
+            // 回退 helper，而不能伪装成「软链解析失败」这种业务拒绝。
+            Err(error) if is_transport_sftp(&error) => return Err(error.into()),
+            // 业务性失败（断链 / 成环）交给 `decide_rename_target` 决定拒绝保存。
+            Err(error) => Err(error.to_string()),
+        }
     } else {
         // 不是软链就不必多花一次往返。
         return Ok(path.to_string());
     };
-    decide_rename_target(path, kind, canonicalize)
+    decide_rename_target(path, kind, canonicalize).map_err(RusshError::business)
+}
+
+/// 取原文件权限位，并（在需要时）核对乐观锁。
+///
+/// 旧实现这里对同一路径发了**两次** `metadata`：第一次 `.ok()` 吞掉超时拿权限，
+/// 第二次 `?` 做冲突检查——僵尸连接上就是 30+30=60 秒，而且第一次失败被静默
+/// 忽略。现在合并成一次：冲突检查需要时失败直接上抛，只有不需要冲突检查时
+/// 才允许把「文件不存在」降级成无权限位。
+async fn original_mode(
+    sess: &RusshFileSession,
+    path: &str,
+    expected_mtime: i64,
+    force: bool,
+) -> Result<Option<u32>, RusshError> {
+    let check_conflict = expected_mtime != 0 && !force;
+    match sess.sftp.metadata(path).await {
+        Ok(md) => {
+            if check_conflict {
+                let cur = md.mtime.unwrap_or(0) as i64;
+                // cur == 0 表示服务器没给 mtime（罕见）：此时不拦，与旧路径一致。
+                if cur != 0 && cur != expected_mtime {
+                    return Err(RusshError::business(format!(
+                        "{ERR_FILE_CONFLICT}: 服务器上的文件在你打开之后被改过（远端 mtime {cur}）"
+                    )));
+                }
+            }
+            Ok(md.permissions)
+        }
+        Err(SftpError::Status(status))
+            if !check_conflict && status.status_code == StatusCode::NoSuchFile =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// 写文件：乐观锁 + 临时文件 + 原子 rename。
@@ -472,95 +616,113 @@ pub(super) async fn russh_write_file(
     encoding: &str,
     expected_mtime: i64,
     force: bool,
-) -> Result<RusshWriteResult, String> {
-    let sess = get_russh_session(state, link, creds).await?;
-
+) -> Result<RusshWriteResult, RusshError> {
     // 按**原编码 + 原换行**编码：读时把 CRLF 归一成 LF，这里按原文件风格还原；
     // GBK 文件按 GBK 落盘，不会被静默转码成 UTF-8。round-trip 守卫在内
-    // （往 GBK 插 emoji 这类不可表示字符时拒绝写入）。
+    // （往 GBK 插 emoji 这类不可表示字符时拒绝写入）。放在拿会话之前：
+    // 编码失败是纯本地结论，不该为此建连。
     let bytes = encode_panel_text(content, line_ending, encoding)?;
     // 🔴 大小检查放在编码**之后**：GBK 编码后的字节数比同一文本的 UTF-8 表示短，
     // 按 UTF-8 长度判会把本来存得下的 GBK 文件误杀。
     if bytes.len() as u64 > MAX_EDIT_BYTES {
-        return Err(format!(
+        return Err(RusshError::business(format!(
             "内容超过内联编辑上限（{} MB），请用本机编辑器打开后回传",
             MAX_EDIT_BYTES / 1024 / 1024
-        ));
+        )));
     }
-    let bytes = bytes.as_slice();
+    let path = path.to_string();
+    run_on_session(state, link, creds, "write_file", move |sess| async move {
+        let bytes = bytes.as_slice();
+        // ---- 乐观锁 + 原文件权限位（合并成一次 metadata）----
+        // 顺手拿原文件的权限位：下面 rename 前要把它写回临时文件（旧路径 python 的
+        // `os.chmod(tmp, st.st_mode & 0o7777)`）。不做的后果是保存后权限变成 SFTP
+        // 默认值——0755 的脚本变成 0644 跑不起来，0600 的私钥被放宽成 0644。
+        let orig_mode = original_mode(&sess, &path, expected_mtime, force).await?;
 
-    // ---- 乐观锁 ----
-    // 顺手拿原文件的权限位：下面 rename 前要把它写回临时文件（旧路径 python 的
-    // `os.chmod(tmp, st.st_mode & 0o7777)`）。不做的后果是保存后权限变成 SFTP
-    // 默认值——0755 的脚本变成 0644 跑不起来，0600 的私钥被放宽成 0644。
-    let orig_mode = sess
-        .sftp
-        .metadata(path)
-        .await
-        .ok()
-        .and_then(|m| m.permissions);
-    if expected_mtime != 0 && !force {
-        let cur = sess
+        // ---- 解析软链，定 rename 落点 ----
+        // 必须赶在临时文件之前：临时名要跟**落点**同目录，否则链接指向别的文件系统时
+        // rename 会 EXDEV（同目录才保证是服务端的一次原子替换）。
+        let target = resolve_rename_target(&sess, &path).await?;
+
+        // ---- 写临时文件（同目录）----
+        let tmp = write_tmp_path(&target, std::process::id(), next_write_seq());
+        let mut f = sess
             .sftp
-            .metadata(path)
-            .await
-            .map_err(map_sftp_err)?
-            .mtime
-            .unwrap_or(0) as i64;
-        // cur == 0 表示服务器没给 mtime（罕见）：此时不拦，与旧路径一致。
-        if cur != 0 && cur != expected_mtime {
-            return Err(format!(
-                "{ERR_FILE_CONFLICT}: 服务器上的文件在你打开之后被改过（远端 mtime {cur}）"
-            ));
+            .open_with_flags(
+                &tmp,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await?;
+        if let Err(error) = f.write_all(bytes).await {
+            // 失败必须清掉半个临时文件，否则同目录会越积越多。
+            // 顺序不能反：先 note_io_error 把会话标坏，remove_file 才会被 guard
+            // 立刻短路；反过来清理请求会发到僵尸连接上再等满一次超时（多 10 秒）。
+            sess.sftp.note_io_error(&error);
+            let _ = sess.sftp.remove_file(&tmp).await;
+            return Err(RusshError::from_remote_io("写入失败", &error));
         }
-    }
+        // 显式 close：不等 Drop（Drop 也关，但错误信息会更模糊）。
+        if let Err(error) = f.shutdown().await {
+            sess.sftp.note_io_error(&error);
+            let _ = sess.sftp.remove_file(&tmp).await;
+            return Err(RusshError::from_remote_io("写入收尾失败", &error));
+        }
 
-    // ---- 解析软链，定 rename 落点 ----
-    // 必须赶在临时文件之前：临时名要跟**落点**同目录，否则链接指向别的文件系统时
-    // rename 会 EXDEV（同目录才保证是服务端的一次原子替换）。
-    let target = resolve_rename_target(&sess, path).await?;
-
-    // ---- 写临时文件（同目录）----
-    let tmp = write_tmp_path(&target, std::process::id(), next_write_seq());
-    let mut f = sess
-        .sftp
-        .open_with_flags(
-            &tmp,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(map_sftp_err)?;
-    if let Err(e) = f.write_all(bytes).await {
-        // 失败必须清掉半个临时文件，否则同目录会越积越多。
-        let _ = sess.sftp.remove_file(&tmp).await;
-        return Err(format!("写入失败：{e}"));
-    }
-    // 显式 close：不等 Drop（Drop 也关，但错误信息会更模糊）。
-    if let Err(e) = f.shutdown().await {
-        let _ = sess.sftp.remove_file(&tmp).await;
-        return Err(format!("写入收尾失败：{e}"));
-    }
-
-    // ---- 原子替换 ----
-    // 先把原文件的权限位写到临时文件上，再 rename。放在 rename 之前是因为
-    // rename 是服务端的一次原子替换，权限必须跟着内容一起到位；放到 rename
-    // 之后会有一个「内容已是新的、权限还是旧的」窗口，且中途失败就留个错权限文件。
-    // 失败不阻断：宁可权限不对也要把内容存进去（内容丢了是数据丢失，权限错了是小事）。
-    if let Some(mode) = orig_mode {
-        let attrs = FileAttributes {
-            permissions: Some(perm_bits(mode)),
-            ..Default::default()
+        // ---- 原子替换 ----
+        // 先把原文件的权限位写到临时文件上，再 rename。放在 rename 之前是因为
+        // rename 是服务端的一次原子替换，权限必须跟着内容一起到位；放到 rename
+        // 之后会有一个「内容已是新的、权限还是旧的」窗口，且中途失败就留个错权限文件。
+        // 失败不阻断：宁可权限不对也要把内容存进去（内容丢了是数据丢失，权限错了是小事）。
+        if let Some(mode) = orig_mode {
+            let attrs = FileAttributes {
+                permissions: Some(perm_bits(mode)),
+                ..Default::default()
+            };
+            if let Err(e) = sess.sftp.set_metadata(&tmp, attrs).await {
+                eprintln!("[SSH] russh 写回权限失败（{path}）：{e}");
+            }
+        }
+        // 🔴 覆盖已有文件必须走 `posix-rename@openssh.com` 扩展：OpenSSH
+        // sftp-server 的普通 `rename` 在目标已存在时直接回 `SSH_FX_FAILURE`
+        // （不覆盖）——编辑已有文件是保存的常态，走普通 rename 每次都会
+        // 「保存失败：Failure」。`Ok(false)` 是服务器未声明该扩展（本地判断，
+        // 不发包），业务性拒绝也退回普通 rename 由它充当裁判（同上传路径）。
+        let replaced = match sess.sftp.posix_rename(&tmp, &target).await {
+            Ok(true) => true,
+            Ok(false) | Err(SftpError::Status(_)) => false,
+            // 传输错误不能吞：后续 rename 只会撞上 guard 的「会话已失效」，真因丢失。
+            Err(error) => {
+                sess.sftp.note_sftp_error(&error);
+                let _ = sess.sftp.remove_file(&tmp).await;
+                return Err(error.into());
+            }
         };
-        if let Err(e) = sess.sftp.set_metadata(&tmp, attrs).await {
-            eprintln!("[SSH] russh 写回权限失败（{path}）：{e}");
+        if !replaced {
+            match sess.sftp.rename(&tmp, &target).await {
+                Ok(_) => {}
+                Err(error) => {
+                    sess.sftp.note_sftp_error(&error);
+                    let _ = sess.sftp.remove_file(&tmp).await;
+                    // 没有 posix-rename 扩展的服务器上，普通 rename 对已存在目标
+                    // 报 Failure（EEXIST）。旧路径的远端 python `os.replace` 能
+                    // 覆盖，放行回退 helper；其余结论（权限等）不盲目重放。
+                    let retry = matches!(
+                        &error,
+                        SftpError::Status(status) if status.status_code == StatusCode::Failure
+                    );
+                    let err: RusshError = error.into();
+                    return Err(if retry {
+                        err.retryable_via_fallback()
+                    } else {
+                        err
+                    });
+                }
+            }
         }
-    }
-    if let Err(e) = sess.sftp.rename(&tmp, &target).await {
-        let _ = sess.sftp.remove_file(&tmp).await;
-        return Err(map_sftp_err(e));
-    }
 
-    Ok(stat_after_rename(&sess, &target).await)
+        Ok(stat_after_rename(&sess, &target).await)
+    })
+    .await
 }
 
 pub(super) struct RusshWriteResult {
@@ -612,85 +774,87 @@ pub(super) async fn russh_download(
     local: &std::path::Path,
     hooks: &TransferHooks,
     overwrite: bool,
-) -> Result<(), String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    let size = sess
-        .sftp
-        .metadata(remote)
-        .await
-        .map_err(map_sftp_err)?
-        .size
-        .unwrap_or(0);
+) -> Result<(), RusshError> {
+    let remote = remote.to_string();
+    run_on_session(state, link, creds, "download", move |sess| async move {
+        let size = sess.sftp.metadata(remote.as_str()).await?.size.unwrap_or(0);
 
-    let mut rf = sess.sftp.open(remote).await.map_err(map_sftp_err)?;
-    // 后缀与旧 scp 路径**同一个**（`PART_SUFFIX`）：清理逻辑、用户肉眼识别
-    // 都不该因为走了 russh 就变成另一种临时文件。
-    let part = std::path::PathBuf::from(format!("{}{}", local.display(), PART_SUFFIX));
-    let mut lf = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| format!("创建本机文件失败：{e}"))?;
+        let mut rf = sess.sftp.open(remote.as_str()).await?;
+        // 后缀与旧 scp 路径**同一个**（`PART_SUFFIX`）：清理逻辑、用户肉眼识别
+        // 都不该因为走了 russh 就变成另一种临时文件。
+        let part = std::path::PathBuf::from(format!("{}{}", local.display(), PART_SUFFIX));
+        let mut lf = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| format!("创建本机文件失败：{e}"))?;
 
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut done: u64 = 0;
-    let mut last_pct: u8 = 0;
-    loop {
-        // 取消检查放在读之前：用户点取消后不应再拉一轮数据。
-        if let Some(c) = &hooks.cancel {
-            if c.load(std::sync::atomic::Ordering::Relaxed) {
-                drop(lf);
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err("传输已取消".into());
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done: u64 = 0;
+        let mut last_pct: u8 = 0;
+        loop {
+            // 取消检查放在读之前：用户点取消后不应再拉一轮数据。
+            if let Some(c) = &hooks.cancel {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(lf);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(RusshError::business("传输已取消"));
+                }
+            }
+            let n = match rf.read(&mut buf).await {
+                Ok(n) => n,
+                Err(error) => {
+                    drop(lf);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    sess.sftp.note_io_error(&error);
+                    return Err(RusshError::from_remote_io("读取远端失败", &error));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            lf.write_all(&buf[..n])
+                .await
+                .map_err(|e| format!("写本机文件失败：{e}"))?;
+            done += n as u64;
+            // 只在百分比变化时发：64KB 一块、大文件每秒上千块，全发会把 IPC 打满。
+            // checked_div：SFTP 没给 size 时给 0（此时首块 pct 恰为 last_pct 初值，
+            // 不会多发），顺带守住分母为 0。
+            let pct = (done * 100)
+                .checked_div(size)
+                .map(|v| v.min(100))
+                .unwrap_or(0) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                hooks.emit_progress(pct);
             }
         }
-        let n = rf
-            .read(&mut buf)
+        lf.flush()
             .await
-            .map_err(|e| format!("读取远端失败：{e}"))?;
-        if n == 0 {
-            break;
-        }
-        lf.write_all(&buf[..n])
+            .map_err(|e| format!("刷新本机文件失败：{e}"))?;
+        drop(lf);
+        if overwrite {
+            tokio::fs::rename(&part, local)
+                .await
+                .map_err(|e| format!("下载完成但改名失败：{e}"))?;
+        } else {
+            // 不替换式发布放在阻塞线程池：`publish_without_replace` 是同步 std API。
+            let (from, to) = (part.clone(), local.to_path_buf());
+            let published = tokio::task::spawn_blocking(move || {
+                super::ssh_batch_cmds::publish_without_replace(&from, &to)
+            })
             .await
-            .map_err(|e| format!("写本机文件失败：{e}"))?;
-        done += n as u64;
-        // 只在百分比变化时发：64KB 一块、大文件每秒上千块，全发会把 IPC 打满。
-        // checked_div：SFTP 没给 size 时给 0（此时首块 pct 恰为 last_pct 初值，
-        // 不会多发），顺带守住分母为 0。
-        let pct = (done * 100)
-            .checked_div(size)
-            .map(|v| v.min(100))
-            .unwrap_or(0) as u8;
-        if pct != last_pct {
-            last_pct = pct;
-            hooks.emit_progress(pct);
+            .map_err(|e| format!("下载完成但保存失败：{e}"))?;
+            if let Err(error) = published {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(RusshError::business(format!(
+                    "{ERR_TARGET_EXISTS}: 目标已存在同名文件，未覆盖：{}（{error}）",
+                    local.display()
+                )));
+            }
         }
-    }
-    lf.flush()
-        .await
-        .map_err(|e| format!("刷新本机文件失败：{e}"))?;
-    drop(lf);
-    if overwrite {
-        tokio::fs::rename(&part, local)
-            .await
-            .map_err(|e| format!("下载完成但改名失败：{e}"))?;
-    } else {
-        // 不替换式发布放在阻塞线程池：`publish_without_replace` 是同步 std API。
-        let (from, to) = (part.clone(), local.to_path_buf());
-        let published = tokio::task::spawn_blocking(move || {
-            super::ssh_batch_cmds::publish_without_replace(&from, &to)
-        })
-        .await
-        .map_err(|e| format!("下载完成但保存失败：{e}"))?;
-        if let Err(error) = published {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(format!(
-                "{ERR_TARGET_EXISTS}: 目标已存在同名文件，未覆盖：{}（{error}）",
-                local.display()
-            ));
-        }
-    }
-    hooks.emit_progress(100);
-    Ok(())
+        hooks.emit_progress(100);
+        Ok(())
+    })
+    .await
 }
 
 /// 上传单个本机文件到远端：流式 + 进度 + 可取消。
@@ -710,98 +874,120 @@ pub(super) async fn russh_upload(
     remote: &str,
     hooks: &TransferHooks,
     overwrite: bool,
-) -> Result<RusshWriteResult, String> {
-    let sess = get_russh_session(state, link, creds).await?;
-    let total = tokio::fs::metadata(local)
-        .await
-        .map_err(|e| format!("读取本机文件信息失败：{e}"))?
-        .len();
+) -> Result<RusshWriteResult, RusshError> {
+    let remote = remote.to_string();
+    let local_path = local.to_path_buf();
+    run_on_session(state, link, creds, "upload", move |sess| async move {
+        let total = tokio::fs::metadata(&local_path)
+            .await
+            .map_err(|e| format!("读取本机文件信息失败：{e}"))?
+            .len();
 
-    let mut lf = tokio::fs::File::open(local)
-        .await
-        .map_err(|e| format!("打开本机文件失败：{e}"))?;
-    // 与 `russh_write_file` 同理：软链要先解析出真实落点，否则 rename 会把上传
-    // 路径上的软链替换成普通文件（读早就跟随链接，写也必须跟随）。也要赶在临时
-    // 名之前——临时名得跟落点同目录。
-    let target = resolve_rename_target(&sess, remote).await?;
-    // 目标是否已存在要在**开临时名之前**判：判晚了，覆盖确认虽仍然成立，
-    // 但会先白写一份几百 MB 的临时文件再报错。
-    let existing = match sess.sftp.symlink_metadata(&target).await {
-        Ok(info) => Some(info),
-        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => None,
-        Err(error) => return Err(map_sftp_err(error)),
-    };
-    if let Some(info) = &existing {
-        // 与 scp 路径 `rename_remote_cmd` 的两条拒绝理由逐条对齐：
-        // 未授权覆盖 → TARGET_EXISTS；目标是目录 → 目录不能被文件覆盖。
-        if !overwrite {
-            return Err(format!("{ERR_TARGET_EXISTS}: 目标已存在同名文件"));
-        }
-        if info.is_dir() {
-            return Err("目标已存在且是一个目录，无法覆盖".into());
-        }
-    }
-    // 与 `russh_write_file` 同理：临时名要每次唯一，否则并发上传同一目标会互相截断。
-    let tmp = upload_tmp_path(&target, std::process::id(), next_write_seq());
-    let mut rf = sess
-        .sftp
-        .open_with_flags(
-            &tmp,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .map_err(map_sftp_err)?;
-
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut done: u64 = 0;
-    let mut last_pct: u8 = 0;
-    loop {
-        if let Some(c) = &hooks.cancel {
-            if c.load(std::sync::atomic::Ordering::Relaxed) {
-                drop(rf);
-                let _ = sess.sftp.remove_file(&tmp).await;
-                return Err("传输已取消".into());
+        let mut lf = tokio::fs::File::open(&local_path)
+            .await
+            .map_err(|e| format!("打开本机文件失败：{e}"))?;
+        // 与 `russh_write_file` 同理：软链要先解析出真实落点，否则 rename 会把上传
+        // 路径上的软链替换成普通文件（读早就跟随链接，写也必须跟随）。也要赶在临时
+        // 名之前——临时名得跟落点同目录。
+        let target = resolve_rename_target(&sess, &remote).await?;
+        // 目标是否已存在要在**开临时名之前**判：判晚了，覆盖确认虽仍然成立，
+        // 但会先白写一份几百 MB 的临时文件再报错。
+        let existing = match sess.sftp.symlink_metadata(&target).await {
+            Ok(info) => Some(info),
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(info) = &existing {
+            // 与 scp 路径 `rename_remote_cmd` 的两条拒绝理由逐条对齐：
+            // 未授权覆盖 → TARGET_EXISTS；目标是目录 → 目录不能被文件覆盖。
+            if !overwrite {
+                return Err(RusshError::business(format!(
+                    "{ERR_TARGET_EXISTS}: 目标已存在同名文件"
+                )));
+            }
+            if info.is_dir() {
+                return Err(RusshError::business("目标已存在且是一个目录，无法覆盖"));
             }
         }
-        let n = lf
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("读本机文件失败：{e}"))?;
-        if n == 0 {
-            break;
+        // 与 `russh_write_file` 同理：临时名要每次唯一，否则并发上传同一目标会互相截断。
+        let tmp = upload_tmp_path(&target, std::process::id(), next_write_seq());
+        let mut rf = sess
+            .sftp
+            .open_with_flags(
+                &tmp,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await?;
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done: u64 = 0;
+        let mut last_pct: u8 = 0;
+        loop {
+            if let Some(c) = &hooks.cancel {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(rf);
+                    let _ = sess.sftp.remove_file(&tmp).await;
+                    return Err(RusshError::business("传输已取消"));
+                }
+            }
+            let n = lf
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("读本机文件失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(error) = rf.write_all(&buf[..n]).await {
+                sess.sftp.note_io_error(&error);
+                let _ = sess.sftp.remove_file(&tmp).await;
+                return Err(RusshError::from_remote_io("写远端失败", &error));
+            }
+            done += n as u64;
+            // 同下载：只在百分比变化时发，分母为 0（拿不到大小）时退成不发。
+            let pct = (done * 100)
+                .checked_div(total)
+                .map(|v| v.min(100))
+                .unwrap_or(0) as u8;
+            if pct != last_pct {
+                last_pct = pct;
+                hooks.emit_progress(pct);
+            }
         }
-        rf.write_all(&buf[..n])
-            .await
-            .map_err(|e| format!("写远端失败：{e}"))?;
-        done += n as u64;
-        // 同下载：只在百分比变化时发，分母为 0（拿不到大小）时退成不发。
-        let pct = (done * 100)
-            .checked_div(total)
-            .map(|v| v.min(100))
-            .unwrap_or(0) as u8;
-        if pct != last_pct {
-            last_pct = pct;
-            hooks.emit_progress(pct);
-        }
-    }
-    rf.shutdown()
-        .await
-        .map_err(|e| format!("写入收尾失败：{e}"))?;
-    drop(rf);
-    // 覆盖已确认时才用 posix_rename（服务端替换）；否则用普通 rename——
-    // 与 `ssh_resume_transfer` 同一套取舍：目标若在此刻被别人创建，
-    // 必须失败而不是覆盖（用户确认的是「替换原有那个」，不是「替换任何人的」）。
-    let replaced = overwrite
-        && existing.is_some()
-        && sess.sftp.posix_rename(&tmp, &target).await.unwrap_or(false);
-    if !replaced {
-        if let Err(e) = sess.sftp.rename(&tmp, &target).await {
+        if let Err(error) = rf.shutdown().await {
+            sess.sftp.note_io_error(&error);
             let _ = sess.sftp.remove_file(&tmp).await;
-            return Err(map_sftp_err(e));
+            return Err(RusshError::from_remote_io("写入收尾失败", &error));
         }
-    }
-    hooks.emit_progress(100);
-    Ok(stat_after_rename(&sess, &target).await)
+        drop(rf);
+        // 覆盖已确认时才用 posix_rename（服务端替换）；否则用普通 rename——
+        // 与 `ssh_resume_transfer` 同一套取舍：目标若在此刻被别人创建，
+        // 必须失败而不是覆盖（用户确认的是「替换原有那个」，不是「替换任何人的」）。
+        let replaced = if overwrite && existing.is_some() {
+            match sess.sftp.posix_rename(&tmp, &target).await {
+                Ok(true) => true,
+                // 服务器不支持扩展时 `posix_rename` 自己返回 Ok(false)；业务性
+                // 拒绝（扩展声明了却不可用之类）也退回普通 rename，由它当裁判。
+                Ok(false) | Err(SftpError::Status(_)) => false,
+                // 传输错误不能 `unwrap_or(false)` 吞掉：后续 rename 只会撞上
+                // guard 的「会话已失效」，真正原因（超时）就丢了。
+                Err(error) => {
+                    let _ = sess.sftp.remove_file(&tmp).await;
+                    return Err(error.into());
+                }
+            }
+        } else {
+            false
+        };
+        if !replaced {
+            if let Err(e) = sess.sftp.rename(&tmp, &target).await {
+                let _ = sess.sftp.remove_file(&tmp).await;
+                return Err(e.into());
+            }
+        }
+        hooks.emit_progress(100);
+        Ok(stat_after_rename(&sess, &target).await)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1032,6 +1218,257 @@ mod tests {
         assert!(
             !mode_is_symlink(None),
             "拿不到 mode 不当软链（照旧写字面路径）"
+        );
+    }
+
+    /// 🔴 回归（「保存要等一分钟」）：写路径对同一文件的元数据只能读一次，且
+    /// **不能吞掉超时**。
+    ///
+    /// 旧实现先 `.metadata(path).await.ok()` 取权限位（超时被静默忽略），再发一次
+    /// `.metadata(path).await` 做冲突检查——僵尸连接上串行各等 30 秒就是 60 秒。
+    /// 现在合并进 `original_mode`，由它区分「冲突检查需要」与「文件不存在」。
+    #[test]
+    fn write_path_reads_metadata_once_and_never_swallows_timeout() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn russh_write_file(")
+            .expect("找不到 russh_write_file");
+        let end = src[start..]
+            .find("\n}\n")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("original_mode(&sess, &path, expected_mtime, force)"),
+            "写路径的权限位与乐观锁必须合并成一次 original_mode 调用"
+        );
+        assert!(
+            !body.contains("metadata(path)"),
+            "写路径内不得再出现第二次裸 metadata(path)（旧 60 秒的来源）"
+        );
+        assert!(
+            !body.contains(".ok()\n                .and_then(|m| m.permissions)"),
+            "权限位读取不得用 .ok() 静默吞错误"
+        );
+    }
+
+    /// 🔴 回归（「保存要等一分钟」）：软链解析的 lstat 失败不能被一律当成
+    /// 「不是软链」——只有 `NoSuchFile` 才按非软链处理，超时/IO 必须上抛
+    /// （传输层故障 → 摘会话、回退），权限等业务错误也如实返回。
+    #[test]
+    fn resolve_rename_target_only_treats_missing_file_as_not_symlink() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn resolve_rename_target(")
+            .expect("找不到 resolve_rename_target");
+        let end = src[start..]
+            .find("\n/// 取原文件权限位")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("StatusCode::NoSuchFile"),
+            "只有 NoSuchFile 才能降级成非软链：{body}"
+        );
+        assert!(
+            !body.contains("_ => LstatKind::NotSymlink"),
+            "lstat 的任何错误都当非软链会让超时被静默吞掉：{body}"
+        );
+        assert!(
+            body.contains("is_transport_sftp(&error)"),
+            "canonicalize 的传输层失败必须按 transport 上抛，不能伪装成软链解析失败"
+        );
+    }
+
+    /// 🔴 回归（「失败还要再多等一个 10 秒」）：写/上传失败后的清理顺序。
+    ///
+    /// `remove_file(&tmp)` 会经 `RusshSftp::guard()`：会话还没标坏时它照常把
+    /// 清理请求发到僵尸连接上、再等满 `RUSSH_OP_TIMEOUT_SECS`。必须先
+    /// `note_io_error` / `note_sftp_error` 把会话标坏，清理才会被立刻短路。
+    #[test]
+    fn failure_cleanup_marks_session_broken_before_removing_tmp() {
+        let src = include_str!("ssh_russh_file.rs");
+        // 只查代码部分（测试自己的字面量也会出现在文件里，用运行时拼接避免自匹配）。
+        let cleanup = ["remove_file", "(&tmp).await;"].concat();
+        let check = |name: &str, body: &str, note: &str, expected: usize| {
+            let mut cursor = 0;
+            let mut pairs = 0;
+            while let Some(pos) = body[cursor..].find(note) {
+                let abs = cursor + pos;
+                let rest = &body[abs..];
+                let cleanup_pos = rest.find(&cleanup);
+                let next_note = rest[note.len()..].find(note).map(|i| i + note.len());
+                assert!(
+                    matches!((cleanup_pos, next_note), (Some(c), _) if Some(c) < next_note || next_note.is_none()),
+                    "{name} 的失败清理把 remove_file 排在了 {note} 之前，僵死连接上会多等一个 10 秒超时"
+                );
+                pairs += 1;
+                cursor = abs + note.len();
+            }
+            assert_eq!(pairs, expected, "{name} 的失败清理处数不对（{note}）");
+        };
+        let io_note = ["note_io_error", "(&error);"].concat();
+        let sftp_note = ["note_sftp_error", "(&error);"].concat();
+        let start = src
+            .find("pub(super) async fn russh_write_file(")
+            .expect("找不到 russh_write_file");
+        let end = src[start..]
+            .find("\npub(super) struct RusshWriteResult")
+            .map_or(src.len(), |offset| start + offset);
+        check("写路径", &src[start..end], &io_note, 2);
+        check("写路径 SFTP 失败", &src[start..end], &sftp_note, 2);
+
+        let start = src
+            .find("pub(super) async fn russh_upload(")
+            .expect("找不到 russh_upload");
+        let end = src[start..]
+            .find("\n#[cfg(test)]")
+            .map_or(src.len(), |offset| start + offset);
+        check("上传路径", &src[start..end], &io_note, 2);
+        check("上传路径 SFTP 失败", &src[start..end], &sftp_note, 0);
+    }
+
+    /// 🔴 回归（跨文件系统移动）：`rename` 的服务端 `Failure` 必须标 `retryable_via_fallback`
+    /// （helper 的 `mv` 自带 copy+delete），而 `TARGET_EXISTS` 等终态结论不得放行回退。
+    #[test]
+    fn russh_rename_lets_generic_failure_fall_back_to_mv_only() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn russh_rename")
+            .expect("找不到 russh_rename");
+        let end = src[start..]
+            .find("\n/// 取远端 mtime")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("StatusCode::Failure") && body.contains("retryable_via_fallback()"),
+            "服务端 Failure（跨设备）必须放行回退到 helper mv：{body}"
+        );
+        // 预检命中那行必须是纯 business（不回退），不能被顺手改成可回退。
+        // 用位置关系钉死：TARGET_EXISTS 必须出现在 retryable_via_fallback 之前。
+        let precheck = body
+            .find("RusshError::business(RENAME_TARGET_EXISTS)")
+            .expect("TARGET_EXISTS 必须是终态结论");
+        let fallback = body
+            .find("retryable_via_fallback()")
+            .expect("Failure 分支必须放行回退");
+        assert!(
+            precheck < fallback,
+            "TARGET_EXISTS 预检分支不能挂 retryable_via_fallback：{body}"
+        );
+    }
+
+    /// 🔴 回归（`mkdir -p` 语义收窄）：并发建出同名目录时，`create_dir` 的业务失败
+    /// 必须复查一次存在性，确认真存在才当成功；不存在（真失败）要原样上抛。
+    #[test]
+    fn russh_mkdir_tolerates_concurrent_creation_only() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn russh_mkdir(")
+            .expect("找不到 russh_mkdir");
+        let end = src[start..]
+            .find("/// SFTP 的 `NoSuchFile` 业务错误")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("create_dir(&cur)") && body.contains("try_exists(&cur)"),
+            "create_dir 失败后必须复查存在性：{body}"
+        );
+        assert!(
+            body.contains("Ok(false) => return Err(error.into())"),
+            "复查确认不存在时必须把原始错误上抛，不能吞成成功：{body}"
+        );
+    }
+
+    /// 🔴 回归（`rm -rf` 语义收窄）：递归删除时条目在 readdir 与 remove 之间消失，
+    /// `NoSuchFile` 必须视为已删除跳过，而不是让整个删除失败。
+    #[test]
+    fn russh_remove_skips_entries_that_disappeared() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn russh_remove(")
+            .expect("找不到 russh_remove");
+        let end = src[start..]
+            .find("\n/// rename 预检命中")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("is_missing_sftp(&error)"),
+            "递归删除必须忽略 NoSuchFile：{body}"
+        );
+        // 三处（lstat / remove_file / remove_dir）都要有跳过分支，加 read_dir。
+        assert!(
+            body.matches("is_missing_sftp(&error)").count() >= 4,
+            "lstat / read_dir / remove_file / remove_dir 四处都得处理 NoSuchFile：{body}"
+        );
+    }
+
+    /// 🔴 回归（吞掉真实超时）：`posix_rename` 不得用 `unwrap_or(false)` 吞错。
+    #[test]
+    fn upload_never_swallows_posix_rename_error() {
+        let src = include_str!("ssh_russh_file.rs");
+        // needle 运行时拼接，防止 include_str! 匹配到本测试自己的字面量。
+        let swallowed = ["posix_rename(&tmp, &target).await", ".unwrap_or(false)"].concat();
+        assert!(
+            !src.contains(&swallowed),
+            "posix_rename 的 Err 被吞掉后只会撞上 guard 的「会话已失效」，真正原因丢失"
+        );
+        let start = src
+            .find("pub(super) async fn russh_upload(")
+            .expect("找不到 russh_upload");
+        let end = src[start..]
+            .find("pub(super) struct RusshWriteResult")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        assert!(
+            body.contains("match sess.sftp.posix_rename(&tmp, &target).await"),
+            "posix_rename 必须显式 match 分类：{body}"
+        );
+    }
+
+    /// 🔴 回归（保存已有文件必失败）：写路径覆盖已有文件必须走
+    /// `posix-rename@openssh.com` 扩展，不能直接普通 `rename`。
+    ///
+    /// OpenSSH sftp-server 的普通 `SSH_FXP_RENAME` 在目标已存在时回
+    /// `SSH_FX_FAILURE`（不覆盖），而编辑器保存的对象几乎总是已存在的文件——
+    /// 表现就是「保存失败：Failure」，54ms 就返回。新建文件不会触发，所以
+    /// 手工只测新建文件时看不出来。
+    ///
+    /// 守三点：① 写路径先 match `posix_rename`（不支持扩展时 `Ok(false)`
+    /// 再退回普通 `rename` 新建）；② 普通 `rename` 的 `Failure` 必须放行
+    /// 回退 helper（`os.replace` 能覆盖；无 posix-rename 的服务器还有一条路）；
+    /// ③ `ssh_file_write` 必须认 `allows_fallback()`，否则标了也走不到 helper。
+    #[test]
+    fn write_replace_uses_posix_rename_so_existing_files_save() {
+        let src = include_str!("ssh_russh_file.rs");
+        let start = src
+            .find("pub(super) async fn russh_write_file(")
+            .expect("找不到 russh_write_file");
+        let end = src[start..]
+            .find("\npub(super) struct RusshWriteResult")
+            .map_or(src.len(), |offset| start + offset);
+        let body = &src[start..end];
+        let posix_call = ["match sess.sftp.", "posix_rename(&tmp, &target).await"].concat();
+        assert!(
+            body.contains(&posix_call),
+            "写路径必须先用 posix_rename 覆盖已有文件（普通 rename 会被 OpenSSH 拒绝）：{body}"
+        );
+        let plain = ["sess.sftp.rename", "(&tmp, &target).await"].concat();
+        let posix_pos = body.find(&posix_call).expect("缺少 posix_rename 分支");
+        let plain_pos = body
+            .find(&plain)
+            .expect("缺少普通 rename 回退（新文件/无扩展服务器）");
+        assert!(
+            posix_pos < plain_pos,
+            "posix_rename 必须先于普通 rename 尝试：{body}"
+        );
+        assert!(
+            body.contains("retryable_via_fallback()"),
+            "普通 rename 的 Failure（无扩展服务器上目标已存在）要回退 helper os.replace：{body}"
+        );
+        let cmds = include_str!("ssh_file_cmds.rs");
+        let gate = ["!error.", "allows_fallback()"].concat();
+        assert!(
+            cmds.contains(&gate),
+            "ssh_file_write 的回退闸门必须认 allows_fallback()，否则 fallback_ok 到不了 helper"
         );
     }
 }

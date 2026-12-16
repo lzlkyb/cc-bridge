@@ -11,9 +11,16 @@
 //! `HELPER_INLINE_B64_MAX` 时，写回改走 scp 把内容落到远端 part（二进制安全、
 //! 不进任何命令行），收尾跑同一条脚本。
 //!
-//! ⚠️ 读/写的兜底与列目录不同，**刻意保留**：无权限文件的 russh 失败若也短路，
-//! 用户连「权限不足」的错误都看不到更快的出路；且读路径的兜底是 helper（零握手），
-//! 不是秒级的一次性 ssh——慢的根因只在列目录那一级上。
+//! ⚠️ 读/写的兜底与列目录不同，**刻意保留**，但**只对传输层故障生效**（2026-12-15 起）：
+//! 列目录只走 russh（无回退链）；读/写在「连接坏了 / 超时 / IO」这类传输层故障时
+//! 落到 helper（零握手，不是秒级的一次性 ssh）或 scp，保证能力不丢。
+//! 业务结论（文件不存在、权限不足、`CCB_FILE_CONFLICT`、编码不支持、未授权覆盖）
+//! **不回退**：换条通路问同一台服务器是同一份结论，回退只会白等，甚至把冲突重放
+//! 成重复写。区分由 `RusshError::is_transport` 给出，不在调用处靠 `is_ok()` 猜。
+//!
+//! 🔴 失效会话（「保存要等一分钟」的根因）：旧实现在僵尸连接的每个 SFTP 请求上
+//! 各等满 30 秒（一次保存 2–4 个串行请求 = 60–90 秒），失败后还不摘会话。现在
+//! 单请求超时 10 秒、任一传输错误立刻标坏会话并摘除（`ssh_russh_cmds` 模块头）。
 //!
 //! 🔴 **PTY 单行上限 4095 字节**：Linux termios(3) canonical 模式「单行上限 4096
 //! 字符（含结尾换行），超出的部分被丢弃」，内核 `N_TTY_BUF_SIZE` 硬编码，
@@ -181,17 +188,26 @@ pub async fn ssh_file_read(
     // 前 256 KB 却把 `truncated` 留到 >2 MB 才置位，导致 256KB–2MB 的文件
     // 「打开只见到一段、却显示可编辑」，保存即静默截断远端文件。
     // russh 路径的 truncated 由「实际读到的字节数 < 文件总大小」推导，那条缝不存在。
-    if let Ok(r) =
-        super::ssh_russh_file::russh_read_file(state.inner(), &link, creds.clone(), &path).await
-    {
-        return Ok(RemoteFileContent {
-            content: r.content,
-            size: r.size,
-            mtime: r.mtime,
-            truncated: r.truncated,
-            line_ending: r.line_ending,
-            encoding: r.encoding,
-        });
+    match super::ssh_russh_file::russh_read_file(state.inner(), &link, creds.clone(), &path).await {
+        Ok(r) => {
+            return Ok(RemoteFileContent {
+                content: r.content,
+                size: r.size,
+                mtime: r.mtime,
+                truncated: r.truncated,
+                line_ending: r.line_ending,
+                encoding: r.encoding,
+            })
+        }
+        // 业务结论（不存在、权限不足、编码）直接上抛：换条通路问同一台服务器
+        // 还是同一份结论，回退只会白等。只有传输层故障才值得落到 helper。
+        // 例外：权限不足放行回退——helper 的 `read_fail_detail_py` 会补出
+        // 「属主是谁、权限几位、你为何被拒」的归属诊断（2026-11-24 加），
+        // russh 侧拿不到用户名/组名，只能靠这条旧路径给出同样文案。
+        Err(error) if !error.is_transport() && !error.is_permission_denied() => {
+            return Err(error.into_message())
+        }
+        Err(_) => {}
     }
     let cmd = read_script(&path);
     let (out, code) = remote_exec(&state, &link, &ssh_path, creds, cmd).await?;
@@ -479,7 +495,7 @@ pub async fn ssh_file_write(
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // D 方案： russh 长连接优先（乐观锁 + 临时文件 + 服务端原子 rename 语义对齐）。
     // 放在编码之前：russh 成功时就省掉一次 base64（最大 2MB）。
-    if let Ok(w) = super::ssh_russh_file::russh_write_file(
+    match super::ssh_russh_file::russh_write_file(
         state.inner(),
         &link,
         creds.clone(),
@@ -492,10 +508,23 @@ pub async fn ssh_file_write(
     )
     .await
     {
-        return Ok(RemoteFileWrite {
-            mtime: w.mtime,
-            size: w.size,
-        });
+        Ok(w) => {
+            return Ok(RemoteFileWrite {
+                mtime: w.mtime,
+                size: w.size,
+            })
+        }
+        // 🔴 业务结论直接上抛，**不得**落进 helper / scp 重放：冲突会被重放成
+        // 一次重复写，编码/大小错误重放后仍失败，而旧实现 `if let Ok` 会把
+        // 「权限不足」在僵尸连接上再各等一轮超时。只有传输层故障才回退。
+        // 例外一：权限不足放行回退——helper 的 `write_fail_detail_py` 会补出
+        // 归属诊断文案（同读路径）。
+        // 例外二：`fallback_ok`（服务器不支持 posix-rename、普通 rename 对已存在
+        // 目标报 Failure）——helper 的 `os.replace` 能覆盖，不重放就永远存不进去。
+        Err(error) if !error.allows_fallback() && !error.is_permission_denied() => {
+            return Err(error.into_message())
+        }
+        Err(_) => {}
     }
     // 按**原编码 + 原换行**编码（读时把 CRLF 归一成 LF，这里按原文件风格还原；
     // GBK 文件不会被静默转码成 UTF-8）。round-trip 守卫在内：往 GBK 插 emoji
@@ -584,10 +613,12 @@ fn write_script_chunked(path: &str, b64: &str, expected_mtime: i64, force: bool)
     let nonce = super::ssh_russh_file::next_write_seq();
     let part = format!("{path}.ccb-write-{nonce}.part");
     let part_q = shell_quote(&part);
-    // 每行总长 = 包装(19) + part_q + 载荷。首行还要挂开始哨兵、末行挂结束哨兵
-    // （`wrap_command` 各约 35 字节，nonce 最长按 24 计），统一留 96 字节余量。
+    // 每行总长 = 包装 + part_q + 载荷。首行 `>` 还要包一层
+    // `if e=$({ ...; } 2>&1); then` 捕获创建失败，比裸 `printf` 行多 26 字节
+    //（原包装按 19 计），合计多留 45；末行还要挂结束哨兵与收尾 else 行
+    //（各约 35/75 字节，nonce 最长按 24 计），统一留 96 字节余量。
     let budget = PTY_LINE_LIMIT
-        .saturating_sub(96 + 19 + part_q.len())
+        .saturating_sub(96 + 45 + part_q.len())
         .min(WRITE_CHUNK_B64);
     if budget < 1024 {
         return None;
@@ -605,9 +636,24 @@ fn write_script_chunked(path: &str, b64: &str, expected_mtime: i64, force: bool)
     };
     // printf 是 shell 内建（dash / bash / busybox 都是），不 fork；退化成外部
     // /usr/bin/printf 也只是慢一点，语义不变。
+    //
+    // 🔴 首行 `>` 是**唯一创建 part** 的一步，必须当场捕获失败：目标目录不可写 /
+    // 不存在 / 只读文件系统 / 配额不足时，裸 `printf ... > part` 只会往 PTY 吐一句
+    // `sh: cannot create ...` 就继续往下走，后续追加行全静默失败，finalize 读
+    // part 只会报「[Errno 2] No such file or directory」——真实原因被彻底盖住。
+    // 用 `if e=$({ ...; } 2>&1)` 包住整段：创建失败就跳过所有追加与 finalize，
+    // 直接把 shell 原始错误以 `__CCB_W_ERR__` 上报。**`{ ...; } 2>&1` 不可省**：
+    // 裸 `e=$(printf ... > f 2>&1)` 里重定向错误不会进 `$e`（实测 bash/dash 都
+    // 是空串、只落 stderr）。也**不能写 `exit`**：那会把长驻 helper 的 sh 一并
+    // 杀掉，下条命令只能等满 15 秒超时。
     for (i, c) in chunks.iter().enumerate() {
-        let op = if i == 0 { ">" } else { ">>" };
-        lines.push(format!("printf '%s' '{c}' {op} {part_q}"));
+        if i == 0 {
+            lines.push(format!(
+                "if e=$({{ printf '%s' '{c}' > {part_q}; }} 2>&1); then"
+            ));
+        } else {
+            lines.push(format!("printf '%s' '{c}' >> {part_q}"));
+        }
     }
     lines.push(finalize_script(
         &part,
@@ -617,6 +663,9 @@ fn write_script_chunked(path: &str, b64: &str, expected_mtime: i64, force: bool)
         expected_mtime,
         force,
     ));
+    lines.push(
+        "else printf '__CCB_W_ERR__%s\\n' \"无法在目标目录创建临时文件：$e\"; fi".to_string(),
+    );
     Some(lines.join("\n"))
 }
 
@@ -697,6 +746,41 @@ fn write_fail_detail_py(target_var: &str) -> String {
     )
 }
 
+/// finalize 读不到 part 时的补充诊断（ENOENT 专用）：区分「目标目录不存在」与
+/// 「目录在但 part 不见了」，并附目录属主/权限，避免只剩一句误导性的
+/// `[Errno 2] No such file or directory: '...ccb-write-11.part'`。
+///
+/// 为什么需要：part 读失败只有两类原因——① 分块阶段没能建出 part（目录不可写、
+/// 不存在、只读文件系统、配额不足，或 helper 在分块中途断掉）；② part 被外部
+/// 清走。旧文案只报 `open(part)` 的 ENOENT，用户看到的是「临时文件读取失败」，
+/// 根本不知道要去查目标目录。这里在 ENOENT 时 stat 一下 `dirname(part)`：
+/// 目录都不存在就直接点破；目录在则把属主、权限位、当前用户摆出来，让用户
+/// 一眼判断是权限、路径写错还是分块中断。
+///
+/// 与 `write_fail_detail_py` 同一纪律：失败免疫（任何异常退回空串）、绝不改控制流。
+fn part_read_fail_detail_py(part_var: &str) -> String {
+    format!(
+        "\x20   d=''\n\
+         \x20   if getattr(e,'errno',None)==2:\n\
+         \x20       try:\n\
+         \x20           dp=os.path.dirname({part}) or '.'\n\
+         \x20           if os.path.isdir(dp):\n\
+         \x20               st=os.stat(dp)\n\
+         \x20               me=os.getuid()\n\
+         \x20               try:\n\
+         \x20                   import pwd\n\
+         \x20                   on=pwd.getpwuid(st.st_uid).pw_name;mn=pwd.getpwuid(me).pw_name\n\
+         \x20               except Exception:\n\
+         \x20                   on='uid %d'%st.st_uid;mn='uid %d'%me\n\
+         \x20               d='（临时文件尚未建立或被清走：目标目录 %s 属主 %s，权限 %04o；你 %s。分块写入可能在半途中断，请检查该目录是否可写后重试）'%(dp,on,st.st_mode&0o7777,mn)\n\
+         \x20           else:\n\
+         \x20               d='（目标目录 %s 不存在，请检查保存路径）'%dp\n\
+         \x20       except Exception:\n\
+         \x20           d=''\n",
+        part = part_var,
+    )
+}
+
 /// 收尾脚本（helper 分块路线与 scp 路线**共用**）：读 part → 校验长度 → 冲突检测 →
 /// 保留权限位 → 原子 rename → 清场。**小命令**：helper 与一次性 ssh 的命令行都放得下。
 ///
@@ -766,7 +850,8 @@ fn finalize_script_py(
          try:\n\
          \x20   raw=open(part,'rb').read()\n\
          except Exception as e:\n\
-         \x20   sys.stdout.write('__CCB_W_ERR__临时文件读取失败：'+str(e)+'\\n')\n\
+         {part_detail}\
+         \x20   sys.stdout.write('__CCB_W_ERR__临时文件读取失败：'+str(e)+d+'\\n')\n\
          \x20   sys.exit(0)\n\
          if len(raw)!=n:\n\
          \x20   cleanup()\n\
@@ -829,6 +914,9 @@ fn finalize_script_py(
         // 写失败（EACCES）时附带的归属诊断。注意 rename 要的是**目标目录**可写，
         // 不是文件本身可写——片段 stat 的是 `t` 的父目录，不是 `t`。
         detail = write_fail_detail_py("t"),
+        // 读不到 part（ENOENT）时点明是目录不存在 / 目录不可写 / 分块中断，
+        // 别只丢一句「临时文件读取失败」。
+        part_detail = part_read_fail_detail_py("part"),
     )
 }
 
@@ -963,11 +1051,12 @@ pub async fn ssh_file_open_external(
         find_scp().ok_or_else(|| "未检测到系统 scp 客户端（OpenSSH 客户端缺失）".to_string())?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
     // 先拿 mtime（回传乐观锁基线）。拿不到不致命，回传时退化为不做冲突检测。
-    // D 方案： russh 优先，失败落回 helper 上的 `stat -c %Y`。
+    // D 方案： russh 优先，只有传输层故障才落回 helper 上的 `stat -c %Y`。
     let mtime = match super::ssh_russh_file::russh_mtime(state.inner(), &link, creds.clone(), &path)
         .await
     {
         Ok(m) => m,
+        Err(error) if !error.is_transport() => 0,
         Err(_) => remote_mtime(&state, &link, &creds, &path)
             .await
             .unwrap_or(0),
@@ -992,20 +1081,29 @@ pub async fn ssh_file_open_external(
             true,
         )
         .await;
-        if tried.is_ok() {
-            if let Err(e) = std::fs::rename(&part, &local) {
-                let _ = std::fs::remove_file(&part);
-                return Err(format!("下载完成但改名失败：{e}"));
+        match tried {
+            Ok(()) => {
+                if let Err(e) = std::fs::rename(&part, &local) {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!("下载完成但改名失败：{e}"));
+                }
+                let local_str = local.to_string_lossy().to_string();
+                tauri_plugin_opener::open_path(&local_str, None::<&str>)
+                    .map_err(|e| format!("打开本机编辑器失败：{e}"))?;
+                return Ok(ExternalEdit {
+                    local_path: local_str,
+                    mtime,
+                });
             }
-            let local_str = local.to_string_lossy().to_string();
-            tauri_plugin_opener::open_path(&local_str, None::<&str>)
-                .map_err(|e| format!("打开本机编辑器失败：{e}"))?;
-            return Ok(ExternalEdit {
-                local_path: local_str,
-                mtime,
-            });
+            // 业务结论（文件不存在、权限不足）直接给用户，不再退到 scp 重放。
+            Err(error) if !error.is_transport() => {
+                let _ = std::fs::remove_file(&part);
+                return Err(error.into_message());
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&part);
+            }
         }
-        let _ = std::fs::remove_file(&part);
     }
     let (scp, c, r, p) = (scp_path, link, path, part.clone());
     let joined = tokio::task::spawn_blocking(move || {
@@ -1065,12 +1163,13 @@ pub async fn ssh_file_upload_edited(
     }
     // 乐观锁：远端当前 mtime 与打开时不符就拒绝（force 除外）。
     if expected_mtime != 0 && !force {
-        // D 方案： russh 优先取 mtime；取不到再落回 helper 的 `stat`。
+        // D 方案： russh 优先取 mtime；只有传输层故障才落回 helper 的 `stat`。
         let cur =
             match super::ssh_russh_file::russh_mtime(state.inner(), &link, creds.clone(), &path)
                 .await
             {
                 Ok(m) => m,
+                Err(error) if !error.is_transport() => 0,
                 Err(_) => remote_mtime(&state, &link, &creds, &path)
                     .await
                     .unwrap_or(0),
@@ -1094,11 +1193,15 @@ pub async fn ssh_file_upload_edited(
             true,
         )
         .await;
-        if let Ok(w) = tried {
-            return Ok(RemoteFileWrite {
-                mtime: w.mtime,
-                size: w.size,
-            });
+        match tried {
+            Ok(w) => {
+                return Ok(RemoteFileWrite {
+                    mtime: w.mtime,
+                    size: w.size,
+                })
+            }
+            Err(error) if !error.is_transport() => return Err(error.into_message()),
+            Err(_) => {}
         }
     }
     // 远端临时名（同目录，保证 mv 原子）。
@@ -1713,7 +1816,9 @@ mod tests {
         let chunk_lines: Vec<&str> = lines
             .iter()
             .copied()
-            .take_while(|l| l.starts_with("printf '%s' '"))
+            .take_while(|l| {
+                l.starts_with("if e=$({ printf '%s' '") || l.starts_with("printf '%s' '")
+            })
             .collect();
         assert!(
             chunk_lines.len() > 100,
@@ -1730,8 +1835,13 @@ mod tests {
             );
         }
         // 分块内容拼回来必须与原 base64 逐字一致（不能丢块/多块/乱序）
-        let mut payload = String::new();
-        for l in &chunk_lines {
+        let first = chunk_lines[0];
+        let rest = first
+            .strip_prefix("if e=$({ printf '%s' '")
+            .expect("首行创建 part 的行形状");
+        let end = rest.find('\'').expect("载荷后必有收尾引号");
+        let mut payload = rest[..end].to_string();
+        for l in &chunk_lines[1..] {
             let rest = l.strip_prefix("printf '%s' '").expect("分块行形状");
             // base64 字母表不含单引号，所以载荷后的第一个引号就是收尾引号
             let end = rest.find('\'').expect("载荷后必有收尾引号");
@@ -1760,6 +1870,182 @@ mod tests {
             "空内容也要建空 part：{first}"
         );
         assert!(s.contains("n=0"), "长度校验的期望值要是 0");
+    }
+
+    /// 🔴 回归（用户反馈「保存失败：临时文件读取失败：[Errno 2] No such file or
+    /// directory: '…ccb-write-11.part'」）：首行 `>` 是唯一创建 part 的一步，
+    /// 必须当场捕获失败并把 shell 的原始错误抬到 `__CCB_W_ERR__`，不能让追加行
+    /// 静默失败、最后只剩 finalize 一句误导性的「临时文件读取失败」。
+    ///
+    /// 形状上钉三件事：① 首行必须是 `if e=$({ ...; } 2>&1); then`——`{ ...; } 2>&1`
+    /// 不可省（裸 `e=$(printf > f 2>&1)` 里重定向错误进不了 `$e`，bash/dash 实测
+    /// 为空串）；② 末行是 else 分支，用 `__CCB_W_ERR__` 上报并 `fi` 收口；
+    /// ③ 不能出现 `exit`——helper 的 sh 是长驻的，exit 会把会话杀掉。
+    #[test]
+    fn chunked_write_creation_failure_is_reported_not_swallowed() {
+        let script = write_script_chunked("/tmp/app.conf", "aGVsbG8=", 0, false).expect("应能生成");
+        let lines: Vec<&str> = script.lines().collect();
+        let first = lines[0];
+        assert!(
+            first.starts_with("if e=$({ printf '%s' '") && first.ends_with("; } 2>&1); then"),
+            "首行必须捕获创建 part 的失败：{first}"
+        );
+        let last = lines[lines.len() - 1];
+        assert!(
+            last.contains("无法在目标目录创建临时文件：$e"),
+            "创建失败必须把 shell 原始错误带出去：{last}"
+        );
+        assert!(last.trim_end().ends_with("fi"), "if 必须以 fi 收口：{last}");
+        // 尾行在 finalize（多行 python）之后、且在 if 块内
+        let finalize_at = script.find("command -v python3").expect("finalize 必须在");
+        let tail_at = script
+            .rfind("无法在目标目录创建临时文件")
+            .expect("tail 必须在");
+        assert!(finalize_at < tail_at, "else 分支必须排在 finalize 之后");
+        // 不能 kill 掉长驻 helper 的 sh
+        assert!(
+            !lines.iter().any(|l| {
+                let t = l.trim();
+                t == "exit" || t.contains("; exit") || t.starts_with("exit ")
+            }),
+            "不许写 exit：会把长驻 helper 的 sh 杀掉（下条命令等满 15 秒超时）"
+        );
+    }
+
+    /// 执行级（unix）：真造一个只读目录跑分块脚本，必须报「无法在目标目录创建
+    /// 临时文件」+ 原始 errno 文案，而不是「临时文件读取失败」。同时验证
+    /// `if ... then ... else ... fi` 跨行结构在 sh/dash 下合法。
+    #[cfg(unix)]
+    #[test]
+    fn chunked_write_shell_reports_unwritable_target_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let is_root = Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ccb-partfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("app.conf");
+        std::fs::write(&target, b"old\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let script =
+            write_script_chunked(target.to_str().unwrap(), "aGVsbG8=", 0, false).expect("应能生成");
+        let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+
+        // 先还权限再断言，免得失败时留下删不掉的目录
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains("__CCB_W_ERR__无法在目标目录创建临时文件"),
+            "必须当场报创建失败：stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("Permission denied"),
+            "必须带出 shell 原始原因：stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("临时文件读取失败"),
+            "不能再走到 finalize 报误导性的「临时文件读取失败」：{stdout}"
+        );
+        assert!(
+            !stderr.contains("syntax error"),
+            "跨行 if/then/else/fi 在 sh 下必须是合法语法：{stderr}"
+        );
+    }
+
+    /// 🔴 回归：finalize 读不到 part 时要区分「目标目录不存在」与「目录在但
+    /// part 不见了（多半是分块中断/被清走）」，并附目录归属信息。
+    ///
+    /// 归属那段依赖 `os.getuid`，只在 unix 上验（Windows 没有该函数，片段会
+    /// 按「失败免疫」退回空串——远端服务器是 Linux，这是刻意的取舍）。
+    #[test]
+    fn finalize_explains_missing_part_on_both_causes() {
+        use std::process::Command;
+        let has_py = Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_py {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ccb-partmiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ① 目录存在，part 不在：仍走「临时文件读取失败」哨兵（归属文案见 unix 块）
+        let target = dir.join("app.conf");
+        let part = dir.join("app.conf.ccb-write-11.part");
+        let src = finalize_script_py(
+            &python_str(part.to_str().unwrap()),
+            &python_str(target.to_str().unwrap()),
+            5,
+            false,
+            0,
+            false,
+        );
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(&src)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            stdout.starts_with("__CCB_W_ERR__临时文件读取失败"),
+            "仍是临时文件读取失败哨兵：{stdout} stderr={stderr}"
+        );
+        assert!(!stderr.contains("SyntaxError"), "脚本被写坏：{stderr}");
+        assert!(
+            !stderr.contains("Traceback"),
+            "诊断片段不许把异常抛到 stderr：{stderr}"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                stdout.contains("临时文件尚未建立或被清走") && stdout.contains("目标目录"),
+                "必须点明 part 未建立并带出目录归属：{stdout}"
+            );
+            assert!(stdout.contains("权限"), "必须带出目录权限位：{stdout}");
+        }
+
+        // ② 目录本身不存在
+        let ghost_dir = dir.join("no-such-dir");
+        let ghost_target = ghost_dir.join("app.conf");
+        let ghost_part = ghost_dir.join("app.conf.ccb-write-12.part");
+        let src2 = finalize_script_py(
+            &python_str(ghost_part.to_str().unwrap()),
+            &python_str(ghost_target.to_str().unwrap()),
+            5,
+            false,
+            0,
+            false,
+        );
+        let out2 = Command::new("python3")
+            .arg("-c")
+            .arg(&src2)
+            .output()
+            .unwrap();
+        let stdout2 = String::from_utf8_lossy(&out2.stdout).to_string();
+        let stderr2 = String::from_utf8_lossy(&out2.stderr).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            stdout2.contains("目标目录") && stdout2.contains("不存在"),
+            "目录不存在要直接点破：{stdout2} stderr={stderr2}"
+        );
+        assert!(!stderr2.contains("SyntaxError"), "脚本被写坏：{stderr2}");
     }
 
     /// finalize 必须保留旧脚本的三个关键性质，且排在所有分块之后。
@@ -1909,5 +2195,41 @@ mod tests {
             frag.contains("os.remove('/data/conf.d/default.ccb-up-7.tmp')"),
             "{frag}"
         );
+    }
+
+    /// 🔴 回归（P2-3）：读/写路径的权限不足要放行回退 helper，拿归属诊断文案。
+    /// helper 的 `read_fail_detail_py` / `write_fail_detail_py` 会拼出「属主是谁、
+    /// 权限几位、你为何被拒」；russh 侧拿不到用户名/组名，直接上抛就只剩裸的
+    /// `Permission denied`。其余业务结论（冲突、不存在、编码）仍不得回退。
+    ///
+    /// 写路径的闸门额外认 `allows_fallback()`：服务器没有 posix-rename 扩展时
+    /// 普通 rename 对已存在目标报 Failure，要交回 helper 的 `os.replace` 覆盖。
+    #[test]
+    fn read_and_write_let_permission_denied_reach_helper_diagnostics() {
+        let src = include_str!("ssh_file_cmds.rs");
+        let gates = [
+            (
+                "pub async fn ssh_file_read(",
+                "!error.is_transport() && !error.is_permission_denied()",
+            ),
+            (
+                "pub async fn ssh_file_write(",
+                "!error.allows_fallback() && !error.is_permission_denied()",
+            ),
+        ];
+        for (func, gate) in gates {
+            let start = src.find(func).unwrap_or_else(|| panic!("找不到 {func}"));
+            let body = &src[start..];
+            let end = body.find("\n/// ").unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains("is_permission_denied()"),
+                "{func} 的权限不足必须放行回退（拿 helper 归属诊断）：{body}"
+            );
+            assert!(
+                body.contains(gate),
+                "{func} 必须只对「业务结论且非权限不足」提前返回：{body}"
+            );
+        }
     }
 }

@@ -335,7 +335,11 @@ pub(super) async fn read_file(
     };
     let attrs = match file.metadata().await {
         Ok(a) if a.file_type().is_file() => a,
-        _ => return remote_error(),
+        Ok(_) => return remote_error(),
+        Err(error) => {
+            remote.sftp.note_sftp_error(&error);
+            return remote_error();
+        }
     };
     let limit = if query.preview.is_some() {
         PREVIEW_BYTES
@@ -347,7 +351,10 @@ pub(super) async fn read_file(
     }
     let bytes = match read_capped(&mut file, limit).await {
         Ok(b) => b,
-        Err(_) => return remote_error(),
+        Err(error) => {
+            remote.sftp.note_io_error(&error);
+            return remote_error();
+        }
     };
     let _ = file.close().await;
     if let Err(r) = recheck(&state, &device, &session, false).await {
@@ -474,7 +481,12 @@ pub(super) async fn upload_file(
         remote: Arc::clone(&remote),
         path: staged.clone(),
     };
-    if file.write_all(&bytes).await.is_err() || file.close().await.is_err() {
+    if let Err(error) = file.write_all(&bytes).await {
+        remote.sftp.note_io_error(&error);
+        return remote_error();
+    }
+    if let Err(error) = file.close().await {
+        remote.sftp.note_io_error(&error);
         return remote_error();
     }
     if let Err(r) = recheck(&state, &device, &session, true).await {

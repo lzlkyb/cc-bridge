@@ -14,9 +14,28 @@
 //!
 //! ## 与既有路径的关系（灰度策略）
 //!
-//! **不删旧路径**。调用方一律「先试 russh，任何失败自动回退」到现有 helper / scp。
+//! **不删旧路径**。调用方一律「先试 russh，任何**传输层**失败自动回退」到现有
+//! helper / scp；业务性结论（文件不存在、权限不足、冲突、未授权覆盖……）直接
+//! 上抛，不再换条通路重放一遍。
 //! 理由：服务器可能禁 PTY、禁 sftp 子系统、或 russh 与某台老服务器的算法协商失败；
 //! 那时文件面板必须仍然可用（慢，但不丢能力）。
+//!
+//! ## 失效会话（「保存要等一分钟」的根因）
+//!
+//! NAT 空闲超时 / 切 VPN / 休眠唤醒后，TCP 连接常常是**静默死亡**：本端 socket
+//! 还能写，对端永不回包，russh 要等 `keepalive 30s × 3` 才判死。在此之前，每个
+//! SFTP 请求都要各等满一次 `RUSSH_OP_TIMEOUT_SECS`，而一次保存要串行发 2–4 个
+//! 请求（旧代码累计 60–90 秒），失败后还不摘会话，下一次保存重来一遍。
+//!
+//! 现在四道闸一起守：
+//! 1. [`RusshSftp`] 观察到**任何**传输层错误就立刻把会话标坏；同一连接上的后续
+//!    请求不再发包、立即失败（不再一个接一个地等超时）。
+//! 2. 顶层操作经 [`run_on_session`] 统一执行：传输失败立刻 [`invalidate_russh_session`]
+//!    摘掉并打日志，下一次自动重建；业务错误只上抛。
+//! 3. 空闲超过一个保活周期的会话，在复用时先花一次 `realpath(".")` 轻量探针
+//!    （上限 [`RUSSH_PROBE_TIMEOUT`]）确认真活着。
+//! 4. 单请求超时从 30s 降到 10s（它本来就是**单个请求**的回复上限，大文件/大目录
+//!    由多个小请求并发完成，不靠这个值）。
 //!
 //! ## 安全纪律（与 `ssh_helper.rs` 同源，不得放宽）
 //!
@@ -33,13 +52,17 @@
 //!   用户当前连接是直连（`proxyJumpId` 为空），故第一版检测到跳板直接返回 Err，
 //!   由调用方回退到旧路径，不静默失败。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use russh::client::{self, Handle};
 use russh::keys::PrivateKeyWithHashAlg;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::fs::{File as SftpFile, Metadata, ReadDir};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{OpenFlags, SftpString, StatusCode};
 
 use super::ssh_cmds::SshLink;
 
@@ -47,6 +70,8 @@ use super::ssh_cmds::SshLink;
 mod host_trust;
 use crate::ssh_proxy::PendingCreds;
 use crate::state::AppState;
+
+type SftpResult<T> = Result<T, SftpError>;
 
 /// 连接空闲多久后回收。与 helper 的 `HELPER_IDLE_TTL`（1800 秒）对齐：
 /// 服务器端 `MaxSessions` 默认只有 10，不能白占。
@@ -68,9 +93,15 @@ const RUSSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// 与 helper 的 `HELPER_BLOCK_TTL`（60 秒）对齐。
 const RUSSH_BLOCK_TTL: Duration = Duration::from_secs(60);
 
-/// SFTP 单条操作的超时。russh-sftp 默认 10 秒；列大目录与传大文件时可能不够，
-/// 统一放到 30 秒（与旧路径 `SSH_ONESHOT_TIMEOUT` 同量级）。
-const RUSSH_OP_TIMEOUT_SECS: u64 = 30;
+/// SFTP 单条请求的回复超时（不是整个传输的超时）。
+///
+/// 内网 RTT 是毫秒级；大文件由 64KB/256KB 的多个小请求并发完成，大目录是一次
+/// readdir 往返。给 10 秒足以吸收偶发抖动，又不会在僵尸连接上白等半分钟。
+const RUSSH_OP_TIMEOUT_SECS: u64 = 10;
+
+/// 空闲会话复用前的确定性探针超时。一次 `realpath(".")` 正常是毫秒级；
+/// 3 秒还没回包就说明连接已经死了，直接重建而不是继续在上面等业务超时。
+const RUSSH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 保活间隔 / 最大无响应次数。与 `ssh_base_args` 的
 /// `ServerAliveInterval=30` + `ServerAliveCountMax=3` 对齐。
@@ -81,7 +112,7 @@ const KEEPALIVE_MAX: usize = 3;
 #[derive(Clone)]
 struct RusshHandler {
     keys: host_trust::TrustedKeys,
-    rejected: Arc<std::sync::atomic::AtomicBool>,
+    rejected: Arc<AtomicBool>,
 }
 
 impl client::Handler for RusshHandler {
@@ -99,6 +130,359 @@ impl client::Handler for RusshHandler {
     }
 }
 
+/// SFTP 错误的二分法——决定「摘会话 / 回退」还是「直接上抛给用户」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SftpClass {
+    /// 连接/传输坏了（超时、IO、会话关闭、连接丢失）：摘会话、回退旧路径或重试。
+    Transport,
+    /// 服务器明确答复了操作结果（权限不足、不存在、协议拒绝、包超限等），
+    /// 连接本身没问题：不摘会话；是否回退由调用方按语义决定（`russh_file` 层
+    /// 一律当业务结论直接上抛，避免把「未授权覆盖」重放成静默覆盖）。
+    Rejected,
+}
+
+/// 把 SFTP 错误分类。
+///
+/// `russh-sftp 4` 的 `client::error::Error` 是公开类型，可以按变体精确分类
+/// （旧注释说它私有是更早版本的情况）。
+///
+/// - `Status(ConnectionLost | NoConnection)` 虽披着 `Status` 的壳，语义却是
+///   「连接没了」，归 [`SftpClass::Transport`]；
+/// - `Status(PermissionDenied | NoSuchFile | Failure | OpUnsupported …)` 是服务器
+///   的明确答复，连接本身没问题；
+/// - `Limited` 是客户端本地校验（包超过服务器限制），连接也正常。
+pub(super) fn classify_sftp(error: &SftpError) -> SftpClass {
+    match error {
+        SftpError::Timeout | SftpError::IO(_) | SftpError::UnexpectedPacket => SftpClass::Transport,
+        SftpError::UnexpectedBehavior(_) => SftpClass::Transport,
+        SftpError::Status(status) => match status.status_code {
+            StatusCode::NoConnection | StatusCode::ConnectionLost => SftpClass::Transport,
+            _ => SftpClass::Rejected,
+        },
+        SftpError::Limited(_) => SftpClass::Rejected,
+    }
+}
+
+/// SFTP 错误是否属于「连接/传输坏了」。
+pub(super) fn is_transport_sftp(error: &SftpError) -> bool {
+    classify_sftp(error) == SftpClass::Transport
+}
+
+/// russh 远端 `File` 上的 `io::Error` 是否属于传输层故障。
+///
+/// `russh-sftp` 把 `SftpError` 包进 `io::Error`（`TimedOut` 保留、其余变 `Other`）；
+/// 这里优先解出内部错误做精确分类，解不出来（例如库内部的 "operation pending"）
+/// 也按连接/会话问题处理，让调用方摘会话重试。
+fn io_error_is_transport(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return true;
+    }
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<SftpError>())
+    {
+        Some(inner) => is_transport_sftp(inner),
+        None => true,
+    }
+}
+
+/// russh 文件层的错误：显式标出「传输层故障 / 业务结论」，不再靠调用方 `is_ok()` 猜。
+///
+/// 调用方只关心一件事：`is_transport()` 为真 ⇒ 摘会话、回退旧路径或重试一次；
+/// 为假 ⇒ 这是业务结论（文件冲突、未授权覆盖、文件不存在、编码不支持……），
+/// 直接返回给用户，不重放。
+#[derive(Debug, Clone)]
+pub struct RusshError {
+    message: String,
+    transport: bool,
+    /// 失败是否发生在**已有会话上的操作**里（该会话已因此被摘除，重建后重试有意义）。
+    /// `get_russh_session` 阶段的失败（认证被拒、建连超时）虽然同样回退 helper，
+    /// 但重建不会改变结论，调用方不能把它当「失效会话」再重试一次。
+    session_lost: bool,
+    /// 业务结论是否为权限不足：读/写路径据此放行回退 helper，拿归属诊断文案。
+    permission_denied: bool,
+    /// 业务结论是否值得交回旧路径再试一次（目前只有 rename 的服务端 `Failure`：
+    /// 跨设备时会返回它，helper 的 `mv` 自带 copy+delete 能成）。
+    fallback_ok: bool,
+}
+
+impl RusshError {
+    pub(super) fn business(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transport: false,
+            session_lost: false,
+            permission_denied: false,
+            fallback_ok: false,
+        }
+    }
+
+    pub(super) fn transport(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transport: true,
+            session_lost: false,
+            permission_denied: false,
+            fallback_ok: false,
+        }
+    }
+
+    /// 把远端 `File` 上的 io 错误转成带分类的字符串（保持原有中文上下文前缀）。
+    pub(super) fn from_remote_io(context: &str, error: &std::io::Error) -> Self {
+        Self {
+            message: format!("{context}：{error}"),
+            transport: io_error_is_transport(error),
+            session_lost: false,
+            permission_denied: false,
+            fallback_ok: false,
+        }
+    }
+
+    /// 传输层故障 ⇒ 调用方应摘会话并回退/重试；业务结论 ⇒ 直接上抛。
+    pub(super) fn is_transport(&self) -> bool {
+        self.transport
+    }
+
+    /// 这条业务结论是否值得交回旧路径再试一次（见字段注释）。
+    pub(super) fn allows_fallback(&self) -> bool {
+        self.transport || self.fallback_ok
+    }
+
+    /// 标记「业务结论，但旧路径可能有不同能力」（如 rename 的跨设备 Failure）。
+    pub(super) fn retryable_via_fallback(mut self) -> Self {
+        self.fallback_ok = true;
+        self
+    }
+
+    /// 失效会话上的操作失败（会话已摘）——只有这种 transport 才值得「重建后重试一次」。
+    pub(super) fn was_session_lost(&self) -> bool {
+        self.session_lost
+    }
+
+    /// 业务结论是否为 SFTP 的「权限不足」。
+    pub(super) fn is_permission_denied(&self) -> bool {
+        self.permission_denied
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<String> for RusshError {
+    fn from(message: String) -> Self {
+        Self::business(message)
+    }
+}
+
+impl From<&str> for RusshError {
+    fn from(message: &str) -> Self {
+        Self::business(message)
+    }
+}
+
+impl From<SftpError> for RusshError {
+    fn from(error: SftpError) -> Self {
+        let transport = is_transport_sftp(&error);
+        let permission_denied = matches!(
+            &error,
+            SftpError::Status(status) if status.status_code == StatusCode::PermissionDenied
+        );
+        Self {
+            message: error.to_string(),
+            transport,
+            session_lost: false,
+            permission_denied,
+            fallback_ok: false,
+        }
+    }
+}
+
+/// SFTP 会话的统一入口：转发所有操作，同时观察错误并维护会话健康度。
+///
+/// - 任何传输层错误 ⇒ 立刻 `mark_broken()`，同一连接上的后续请求**立即失败**，
+///   不再每个都等满 [`RUSSH_OP_TIMEOUT_SECS`]（这是旧实现 60–90 秒的来源：
+///   一次保存里 metadata / symlink_metadata / open 串行各等 30 秒）。
+/// - 任一成功回包（含业务性 Status 回复）刷新 `last_ok`：它证明连接活着，
+///   空闲复用前的探针据此判断是否需要多花一次往返确认。
+pub struct RusshSftp {
+    inner: Arc<SftpSession>,
+    healthy: AtomicBool,
+    last_ok: AtomicU64,
+}
+
+impl RusshSftp {
+    fn new(inner: SftpSession) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            healthy: AtomicBool::new(true),
+            last_ok: AtomicU64::new(now_secs()),
+        }
+    }
+
+    pub fn is_broken(&self) -> bool {
+        !self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_broken(&self) {
+        self.healthy.store(false, Ordering::Relaxed);
+    }
+
+    fn observe<T>(&self, result: SftpResult<T>) -> SftpResult<T> {
+        match &result {
+            Err(error) if is_transport_sftp(error) => self.mark_broken(),
+            _ => self.last_ok.store(now_secs(), Ordering::Relaxed),
+        }
+        result
+    }
+
+    fn guard(&self) -> SftpResult<()> {
+        if self.is_broken() {
+            Err(SftpError::UnexpectedBehavior(
+                "SSH 会话连接已失效".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 远端 `File` 的读写/seek/metadata 走 `io::Error`，库不会替我们标记会话；
+    /// 调用方拿到错误后调这个，把传输层故障记到连接上。
+    pub fn note_io_error(&self, error: &std::io::Error) {
+        if io_error_is_transport(error) {
+            self.mark_broken();
+        }
+    }
+
+    /// 记录一次 `SftpError`（供不经过本包装的 `File::metadata` 等调用点用）。
+    pub fn note_sftp_error(&self, error: &SftpError) {
+        if is_transport_sftp(error) {
+            self.mark_broken();
+        }
+    }
+
+    /// 距上次成功 SFTP 往返过了多久。
+    pub fn idle_since_ok(&self) -> Duration {
+        idle_duration(self.last_ok.load(Ordering::Relaxed), now_secs())
+    }
+
+    /// 空闲是否超过一个保活周期——超过就先探针再复用。
+    pub fn needs_liveness_probe(&self) -> bool {
+        liveness_probe_needed(self.idle_since_ok())
+    }
+
+    pub async fn close(&self) -> SftpResult<()> {
+        if self.is_broken() {
+            return Ok(());
+        }
+        self.inner.close().await
+    }
+
+    pub async fn open<P: Into<SftpString>>(&self, filename: P) -> SftpResult<SftpFile> {
+        self.guard()?;
+        let result = self.inner.open(filename).await;
+        self.observe(result)
+    }
+
+    pub async fn open_with_flags<P: Into<SftpString>>(
+        &self,
+        filename: P,
+        flags: OpenFlags,
+    ) -> SftpResult<SftpFile> {
+        self.guard()?;
+        let result = self.inner.open_with_flags(filename, flags).await;
+        self.observe(result)
+    }
+
+    pub async fn canonicalize<P: Into<SftpString>>(&self, path: P) -> SftpResult<SftpString> {
+        self.guard()?;
+        let result = self.inner.canonicalize(path).await;
+        self.observe(result)
+    }
+
+    pub async fn create_dir<P: Into<SftpString>>(&self, path: P) -> SftpResult<()> {
+        self.guard()?;
+        let result = self.inner.create_dir(path).await;
+        self.observe(result)
+    }
+
+    pub async fn try_exists<P: Into<SftpString>>(&self, path: P) -> SftpResult<bool> {
+        self.guard()?;
+        let result = self.inner.try_exists(path).await;
+        self.observe(result)
+    }
+
+    pub async fn read_dir<P: Into<SftpString>>(&self, path: P) -> SftpResult<ReadDir> {
+        self.guard()?;
+        let result = self.inner.read_dir(path).await;
+        self.observe(result)
+    }
+
+    pub async fn read_link<P: Into<SftpString>>(&self, path: P) -> SftpResult<SftpString> {
+        self.guard()?;
+        let result = self.inner.read_link(path).await;
+        self.observe(result)
+    }
+
+    pub async fn remove_dir<P: Into<SftpString>>(&self, path: P) -> SftpResult<()> {
+        self.guard()?;
+        let result = self.inner.remove_dir(path).await;
+        self.observe(result)
+    }
+
+    pub async fn remove_file<P: Into<SftpString>>(&self, filename: P) -> SftpResult<()> {
+        self.guard()?;
+        let result = self.inner.remove_file(filename).await;
+        self.observe(result)
+    }
+
+    pub async fn rename<O: Into<SftpString>, N: Into<SftpString>>(
+        &self,
+        oldpath: O,
+        newpath: N,
+    ) -> SftpResult<()> {
+        self.guard()?;
+        let result = self.inner.rename(oldpath, newpath).await;
+        self.observe(result)
+    }
+
+    pub async fn metadata<P: Into<SftpString>>(&self, path: P) -> SftpResult<Metadata> {
+        self.guard()?;
+        let result = self.inner.metadata(path).await;
+        self.observe(result)
+    }
+
+    pub async fn set_metadata<P: Into<SftpString>>(
+        &self,
+        path: P,
+        metadata: Metadata,
+    ) -> SftpResult<()> {
+        self.guard()?;
+        let result = self.inner.set_metadata(path, metadata).await;
+        self.observe(result)
+    }
+
+    pub async fn symlink_metadata<P: Into<SftpString>>(&self, path: P) -> SftpResult<Metadata> {
+        self.guard()?;
+        let result = self.inner.symlink_metadata(path).await;
+        self.observe(result)
+    }
+
+    pub async fn posix_rename<O: Into<SftpString>, N: Into<SftpString>>(
+        &self,
+        oldpath: O,
+        newpath: N,
+    ) -> SftpResult<bool> {
+        self.guard()?;
+        let result = self.inner.posix_rename(oldpath, newpath).await;
+        self.observe(result)
+    }
+}
+
 /// 一条连接的 russh 长会话：一个 SSH 连接 + 其上的 SFTP subsystem channel。
 ///
 /// `handle` 必须被持有：drop 它等于断开整条连接（连带 SFTP channel）。
@@ -108,9 +492,9 @@ pub struct RusshFileSession {
     /// 而 `channel_open_session()` 只取 `&self`——真正需要写它的场景只有认证，
     /// 认证完就不再有人锁它，所以不会成为热点。
     handle: Arc<tokio::sync::Mutex<Handle<RusshHandler>>>,
-    /// SFTP 会话。`Arc` 共享：多个并发操作（列目录 + 传输）走同一个 channel，
+    /// SFTP 会话（带健康度标记的包装）。多个并发操作走同一个 channel，
     /// 由 russh-sftp 内部的请求 ID 多路复用保证不串包。
-    pub sftp: Arc<SftpSession>,
+    pub sftp: RusshSftp,
     /// 最后活跃时间（Unix 秒）。GC 判空闲用。
     last_used: AtomicU64,
     /// 建连完成时刻（Unix 秒）。仅用于诊断日志。
@@ -119,6 +503,25 @@ pub struct RusshFileSession {
 }
 
 impl RusshFileSession {
+    fn touch(&self) {
+        self.last_used.store(now_secs(), Ordering::Relaxed);
+    }
+
+    /// 空闲了多少秒。
+    pub fn idle_for(&self) -> Duration {
+        idle_duration(self.last_used.load(Ordering::Relaxed), now_secs())
+    }
+
+    /// 连接是否已断。`Handle::is_closed` 反映底层 session 是否还活着。
+    pub async fn is_closed(&self) -> bool {
+        self.handle.lock().await.is_closed()
+    }
+
+    /// 主动关闭（drop 前的收尾）。失败无所谓：Drop 会兜底。
+    pub async fn close(&self) {
+        let _ = self.sftp.close().await;
+    }
+
     /// 手机目录只取有界条目；高层 read_dir 会先攒完整目录，不能在它返回后再截断。
     /// 复用已有 SSH 连接开短命 SFTP 子通道，不重新握手，也不挤掉桌面共享通道。
     pub(crate) async fn mobile_list_dir_bounded(
@@ -126,23 +529,62 @@ impl RusshFileSession {
         path: &str,
         limit: usize,
     ) -> Result<(Vec<(String, russh_sftp::protocol::FileAttributes)>, bool), String> {
-        use russh_sftp::client::{error::Error, RawSftpSession};
+        use russh_sftp::client::RawSftpSession;
         use russh_sftp::protocol::StatusCode;
-        let channel = self
-            .handle
-            .lock()
-            .await
-            .channel_open_session()
-            .await
-            .map_err(|e| e.to_string())?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| e.to_string())?;
+        // 开子通道的请求同样会卡在僵尸连接上（russh 的 channel 确认没有超时）：
+        // 给它一个显式上限，超时即标坏会话，后续请求重建而不是继续挂起。
+        let opened = tokio::time::timeout(RUSSH_PROBE_TIMEOUT, async {
+            let handle = self.handle.lock().await;
+            let channel = handle.channel_open_session().await?;
+            channel.request_subsystem(true, "sftp").await?;
+            Ok::<_, russh::Error>(channel)
+        })
+        .await;
+        let channel = match opened {
+            Ok(Ok(channel)) => channel,
+            Ok(Err(error)) => {
+                // 只有连接类错误才说明**共享会话**坏了。`MaxSessions` 打满 /
+                // 服务器拒开子系统这类「请求被拒」是业务结论：把桌面共享会话标坏
+                // 只会触发一次 11 秒重建，重建完照样打不开。
+                if matches!(
+                    error,
+                    russh::Error::HUP
+                        | russh::Error::ConnectionTimeout
+                        | russh::Error::KeepaliveTimeout
+                        | russh::Error::InactivityTimeout
+                        | russh::Error::SendError
+                        | russh::Error::IO(_)
+                        | russh::Error::RecvError
+                        | russh::Error::Pending
+                ) {
+                    self.sftp.mark_broken();
+                }
+                return Err(error.to_string());
+            }
+            Err(_) => {
+                self.sftp.mark_broken();
+                return Err("打开 SFTP 子通道超时".to_string());
+            }
+        };
         let raw = RawSftpSession::new(channel.into_stream());
-        raw.set_timeout(15);
-        raw.init().await.map_err(|e| e.to_string())?;
-        let handle = raw.opendir(path).await.map_err(|e| e.to_string())?.handle;
+        raw.set_timeout(RUSSH_OP_TIMEOUT_SECS);
+        raw.init().await.map_err(|e| {
+            if is_transport_sftp(&e) {
+                self.sftp.mark_broken();
+            }
+            e.to_string()
+        })?;
+        // opendir 的错误同样要观察：超时后主通道若不标坏，后续请求会接着各等 10 秒。
+        let handle = raw
+            .opendir(path)
+            .await
+            .map_err(|e| {
+                if is_transport_sftp(&e) {
+                    self.sftp.mark_broken();
+                }
+                e.to_string()
+            })?
+            .handle;
         let mut entries = Vec::with_capacity(limit);
         let mut truncated = false;
         // 每轮等一批远端条目；501 项即停，异常服务器持续发空批也有硬上限。
@@ -150,10 +592,15 @@ impl RusshFileSession {
             for _ in 0..128 {
                 let batch = match raw.readdir(handle.clone()).await {
                     Ok(batch) => batch,
-                    Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
                         return Ok(())
                     }
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => {
+                        if is_transport_sftp(&error) {
+                            self.sftp.mark_broken();
+                        }
+                        return Err(error.to_string());
+                    }
                 };
                 for file in batch.files {
                     let name = file.filename.to_string();
@@ -178,27 +625,6 @@ impl RusshFileSession {
     }
 }
 
-impl RusshFileSession {
-    fn touch(&self) {
-        self.last_used.store(now_secs(), Ordering::Relaxed);
-    }
-
-    /// 空闲了多少秒。
-    pub fn idle_for(&self) -> Duration {
-        idle_duration(self.last_used.load(Ordering::Relaxed), now_secs())
-    }
-
-    /// 连接是否已断。`Handle::is_closed` 反映底层 session 是否还活着。
-    pub async fn is_closed(&self) -> bool {
-        self.handle.lock().await.is_closed()
-    }
-
-    /// 主动关闭（drop 前的收尾）。失败无所谓：Drop 会兜底。
-    pub async fn close(&self) {
-        let _ = self.sftp.close().await;
-    }
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -210,6 +636,97 @@ fn now_secs() -> u64 {
 /// 在 CI 里构造不出来，而「时钟回拨时不能 panic / 不能变负数」这条必须守住。
 fn idle_duration(last_used: u64, now: u64) -> Duration {
     Duration::from_secs(now.saturating_sub(last_used))
+}
+
+/// 空闲超过一个保活周期才需要探针确认。
+fn liveness_probe_needed(idle: Duration) -> bool {
+    idle > Duration::from_secs(KEEPALIVE_INTERVAL_SECS)
+}
+
+fn is_usable(session: &Arc<RusshFileSession>) -> impl Future<Output = bool> + '_ {
+    let session = session.clone();
+    async move {
+        if session.is_closed().await || session.sftp.is_broken() {
+            return false;
+        }
+        if !session.sftp.needs_liveness_probe() {
+            return true;
+        }
+        // 空闲超过一个保活周期：先花一次 RTT 确认连接真活着，失败即摘会话重建，
+        // 而不是让后面的业务请求各等满 RUSSH_OP_TIMEOUT_SECS。
+        match tokio::time::timeout(RUSSH_PROBE_TIMEOUT, session.sftp.canonicalize(".")).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) if !is_transport_sftp(&error) => true,
+            _ => {
+                session.sftp.mark_broken();
+                false
+            }
+        }
+    }
+}
+
+/// 摘除某条连接的失效 russh 会话（只有 map 里仍是同一个会话时才移除，避免误删刚重建的新连接）。
+pub(super) fn invalidate_russh_session(
+    state: &AppState,
+    connection_id: &str,
+    session: &Arc<RusshFileSession>,
+) {
+    let removed = state
+        .ssh_russh_sessions
+        .remove_if(connection_id, |_, current| Arc::ptr_eq(current, session));
+    if removed.is_some() {
+        session.sftp.mark_broken();
+        eprintln!("[SSH] 已摘除失效的 russh 会话（{connection_id}）");
+    }
+}
+
+/// 在 russh 长连接上执行一次文件操作：传输层失败立刻摘除会话并打耗时日志。
+///
+/// `op` 只用于日志（下次用户反馈可以直接从日志看到卡在哪一步、耗时多少）。
+pub(super) async fn run_on_session<T, F, Fut>(
+    state: &AppState,
+    link: &SshLink,
+    creds: PendingCreds,
+    op: &'static str,
+    operation: F,
+) -> Result<T, RusshError>
+where
+    F: FnOnce(Arc<RusshFileSession>) -> Fut,
+    Fut: Future<Output = Result<T, RusshError>>,
+{
+    // 取会话失败（认证被拒、建连超时、负缓存）同样属于「该走旧路径」的传输层失败，
+    // 但**不是失效会话**：没有会话可摘，重建也改不了认证结论。调用方据此决定是否
+    // 「重建后重试一次」（列目录）——只有真的摘掉了会话才值得重试。
+    let session = get_russh_session(state, link, creds)
+        .await
+        .map_err(RusshError::transport)?;
+    let started = Instant::now();
+    let result = operation(session.clone()).await;
+    let elapsed = started.elapsed().as_millis();
+    match result {
+        Ok(value) => {
+            if elapsed >= 300 {
+                eprintln!("[SSH] russh {op} 完成（{elapsed} ms）");
+            }
+            Ok(value)
+        }
+        Err(mut error) if error.is_transport() => {
+            invalidate_russh_session(state, &link.conn.id, &session);
+            error.session_lost = true;
+            eprintln!(
+                "[SSH] russh {op} 连接异常（{elapsed} ms），已摘除会话：{}",
+                error.message()
+            );
+            Err(error)
+        }
+        Err(error) => {
+            eprintln!(
+                "[SSH] russh {op} 未完成（{elapsed} ms）：{}",
+                error.message()
+            );
+            Err(error)
+        }
+    }
 }
 
 /// 取该连接的 russh 会话，没有就建一条。
@@ -242,11 +759,16 @@ pub(super) async fn get_russh_session(
         }
     }
 
-    // 快路径：已有且活着。不持锁，避免和正在建连的调用方互等。
-    if let Some(s) = state.ssh_russh_sessions.get(&key) {
-        if !s.is_closed().await {
-            s.touch();
-            return Ok(s.clone());
+    // 快路径：已有且经得起检查。先把 Arc 克隆出来再 await：
+    // 绝不能手持 DashMap 的 shard 锁去等网络（探针期间有写入会死锁）。
+    if let Some(existing) = state
+        .ssh_russh_sessions
+        .get(&key)
+        .map(|entry| entry.value().clone())
+    {
+        if is_usable(&existing).await {
+            existing.touch();
+            return Ok(existing);
         }
     }
 
@@ -259,14 +781,17 @@ pub(super) async fn get_russh_session(
         .clone();
     let _guard = lock.lock().await;
 
-    if let Some(s) = state.ssh_russh_sessions.get(&key) {
-        if !s.is_closed().await {
-            s.touch();
-            return Ok(s.clone());
+    if let Some(existing) = state
+        .ssh_russh_sessions
+        .get(&key)
+        .map(|entry| entry.value().clone())
+    {
+        if is_usable(&existing).await {
+            existing.touch();
+            return Ok(existing);
         }
         // 死了：摘掉，下面重建。
-        drop(s);
-        state.ssh_russh_sessions.remove(&key);
+        invalidate_russh_session(state, &key, &existing);
     }
 
     let sess = match open_russh_session(link, creds).await {
@@ -324,7 +849,7 @@ async fn open_russh_session(
     };
 
     let trust = host_trust::HostTrust::resolve(link).await?;
-    let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rejected = Arc::new(AtomicBool::new(false));
     let mut handle = tokio::time::timeout(RUSSH_CONNECT_TIMEOUT, async {
         let stream = tokio::net::TcpStream::connect((trust.host.as_str(), trust.port))
             .await
@@ -419,7 +944,7 @@ async fn open_russh_session(
 
     Ok(RusshFileSession {
         handle: Arc::new(tokio::sync::Mutex::new(handle)),
-        sftp: Arc::new(sftp),
+        sftp: RusshSftp::new(sftp),
         last_used: AtomicU64::new(now_secs()),
         opened_at: now_secs(),
     })
@@ -433,9 +958,12 @@ async fn open_russh_session(
 /// 那把锁在建连（本机到内网约 11 秒，窗口很长），此时删掉 map 里的 entry，
 /// 后续操作会 `or_insert_with` 出一把**新锁**，与仍在建连的任务各建一条——
 /// 白付一次登录、多占一个服务器 `MaxSessions` 名额，被删连接的那条还会一直挂到 GC。
-/// 锁本身极轻（一个 `Arc<Mutex<()>>`），留着无害，由 `gc_russh_sessions` 统一回收。
+/// 锁本身极轻（一个 `Arc<Mutex<()>>`），数量等于连接数，留着无害（GC 也不删）。
 pub fn drop_russh_session(state: &AppState, connection_id: &str) {
-    state.ssh_russh_sessions.remove(connection_id);
+    if let Some((_, session)) = state.ssh_russh_sessions.remove(connection_id) {
+        // 还在使用旧 Arc 的并发操作应当立刻失败而不是继续在死连接上等超时。
+        session.sftp.mark_broken();
+    }
     state.ssh_russh_blocked.remove(connection_id);
 }
 
@@ -447,14 +975,17 @@ pub async fn gc_russh_sessions(state: &AppState) {
     let candidates: Vec<String> = state
         .ssh_russh_sessions
         .iter()
-        .filter(|e| e.value().idle_for() > RUSSH_IDLE_TTL)
+        .filter(|e| e.value().idle_for() > RUSSH_IDLE_TTL || e.value().sftp.is_broken())
         .map(|e| e.key().clone())
         .collect();
     for id in candidates {
         if let Some((_, sess)) = state.ssh_russh_sessions.remove(&id) {
+            sess.sftp.mark_broken();
             sess.close().await;
         }
-        state.ssh_russh_open_locks.remove(&id);
+        // 不删 `ssh_russh_open_locks`：删除会破坏建连串行化（见
+        // `drop_russh_session` 的不变量注释）。锁只是一个 `Arc<Mutex<()>>`，
+        // 每连接一条、数量等于连接数，留着无害。
     }
 }
 
@@ -462,8 +993,17 @@ pub async fn gc_russh_sessions(state: &AppState) {
 mod tests {
     use super::*;
 
+    fn status(code: StatusCode) -> SftpError {
+        SftpError::Status(russh_sftp::protocol::Status {
+            id: 1,
+            status_code: code,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+
     /// 超时常量是灰度行为的契约：TTL 不能比 helper 的 1800 秒短（否则白占
-    /// 服务器 session 的时间反而变长），操作超时必须覆盖列大目录。
+    /// 服务器 session 的时间反而变长）；单请求超时压在 10 秒，探针显著更短。
     #[test]
     fn timeout_constants_are_sane() {
         assert!(RUSSH_IDLE_TTL >= Duration::from_secs(1800));
@@ -471,7 +1011,11 @@ mod tests {
             RUSSH_CONNECT_TIMEOUT > Duration::from_secs(11),
             "要盖住 11 秒的登录"
         );
-        assert_eq!(RUSSH_OP_TIMEOUT_SECS, 30);
+        assert_eq!(RUSSH_OP_TIMEOUT_SECS, 10);
+        assert!(
+            RUSSH_PROBE_TIMEOUT < Duration::from_secs(RUSSH_OP_TIMEOUT_SECS),
+            "探针必须比业务请求更快失败"
+        );
         assert_eq!(
             KEEPALIVE_INTERVAL_SECS, 30,
             "与 ssh_base_args 的 ServerAliveInterval 对齐"
@@ -488,5 +1032,113 @@ mod tests {
         assert_eq!(idle_duration(100, 100), Duration::ZERO);
         assert_eq!(idle_duration(100, 130), Duration::from_secs(30));
         assert_eq!(idle_duration(0, u64::MAX), Duration::from_secs(u64::MAX));
+    }
+
+    /// 只有空闲超过一个保活周期才需要探针；边界上不该白花一次往返。
+    #[test]
+    fn liveness_probe_only_after_one_keepalive_interval() {
+        assert!(!liveness_probe_needed(Duration::ZERO));
+        assert!(!liveness_probe_needed(Duration::from_secs(30)));
+        assert!(liveness_probe_needed(Duration::from_secs(31)));
+    }
+
+    /// 🔴 错误分类是「摘会话 / 回退 / 直接上抛」的分水岭，必须逐个变体钉住：
+    /// 传输失败要回退，业务结论不能回退（否则把「目标已存在」重放成静默覆盖、
+    /// 把权限不足换条路再白问一遍）。
+    #[test]
+    fn sftp_transport_errors_are_distinguished_from_business_ones() {
+        for transport in [
+            SftpError::Timeout,
+            SftpError::IO("connection reset".into()),
+            SftpError::UnexpectedPacket,
+            SftpError::UnexpectedBehavior("session closed".into()),
+            status(StatusCode::NoConnection),
+            status(StatusCode::ConnectionLost),
+        ] {
+            assert!(
+                is_transport_sftp(&transport),
+                "应归为传输层故障：{transport:?}"
+            );
+        }
+        for business in [
+            status(StatusCode::NoSuchFile),
+            status(StatusCode::PermissionDenied),
+            status(StatusCode::Failure),
+            status(StatusCode::OpUnsupported),
+            SftpError::Limited("packet exceeds server limit".into()),
+        ] {
+            assert!(
+                !is_transport_sftp(&business),
+                "应归为业务结论：{business:?}"
+            );
+        }
+    }
+
+    /// `RusshError` 的转换要保留分类：SMTP Status 业务错误转出来是 business，
+    /// Timeout 转出来是 transport；从字符串来的一律按业务结论（不经传输层）。
+    #[test]
+    fn russh_error_preserves_transport_classification() {
+        let business: RusshError = status(StatusCode::PermissionDenied).into();
+        assert!(!business.is_transport());
+        assert!(business.message().contains("Permission denied"));
+
+        let transport: RusshError = SftpError::Timeout.into();
+        assert!(transport.is_transport());
+
+        let from_string: RusshError = "CCB_FILE_CONFLICT: 远端已改".to_string().into();
+        assert!(!from_string.is_transport());
+        assert_eq!(from_string.into_message(), "CCB_FILE_CONFLICT: 远端已改");
+
+        let from_literal: RusshError = "传输已取消".into();
+        assert!(!from_literal.is_transport());
+    }
+
+    /// 三个正交标记必须各归其位：
+    /// - `transport`：取会话失败与操作失败都是 transport，但只有**操作失败**
+    ///   （会话已被摘）才 `was_session_lost()`——列目录只重试后者，否则会把
+    ///   「认证被拒」盖成「近期建立失败，暂不重试」（P2-4）；
+    /// - `permission_denied`：只有 SFTP `PermissionDenied` 置位，读/写路径据此
+    ///   放行回退 helper 拿归属诊断（P2-3）；
+    /// - `allows_fallback`：默认等于 `is_transport()`；只有 rename 的服务端
+    ///   `Failure` 通过 `retryable_via_fallback` 额外放行（P1-1）。
+    #[test]
+    fn russh_error_marks_permission_and_fallback_separately() {
+        let denied: RusshError = status(StatusCode::PermissionDenied).into();
+        assert!(denied.is_permission_denied(), "PermissionDenied 必须标出来");
+        assert!(
+            !denied.allows_fallback(),
+            "权限不足默认不放行回退（列目录、批量路径仍应直接上抛）"
+        );
+        assert!(!denied.was_session_lost());
+
+        let other_business: RusshError = status(StatusCode::Failure).into();
+        assert!(
+            !other_business.is_permission_denied(),
+            "只有 PermissionDenied 才算权限不足"
+        );
+        assert!(!other_business.allows_fallback());
+
+        let cross_device = RusshError::business("rename 失败").retryable_via_fallback();
+        assert!(!cross_device.is_transport());
+        assert!(
+            cross_device.allows_fallback(),
+            "跨设备 Failure 必须放行回退到 mv"
+        );
+        assert!(!cross_device.was_session_lost());
+
+        let timeout: RusshError = SftpError::Timeout.into();
+        assert!(timeout.is_transport());
+        assert!(timeout.allows_fallback());
+        assert!(
+            !timeout.was_session_lost(),
+            "仅 From<SftpError> 构造时还未经过 run_on_session，不算已摘会话"
+        );
+
+        let from_string: RusshError = "读取失败：permission denied".to_string().into();
+        assert!(
+            !from_string.is_permission_denied(),
+            "从字符串转来的一律按普通业务结论，不能凭文案猜权限不足"
+        );
+        assert!(!from_string.allows_fallback());
     }
 }

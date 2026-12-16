@@ -3,8 +3,6 @@ use std::{path::PathBuf, sync::Arc};
 use tauri::{image::Image, Manager, ResourceId, State, Webview};
 
 use super::ssh_cmds::{fetch_link, resolve_link_secrets};
-use super::ssh_russh_cmds::get_russh_session;
-use super::ssh_russh_file::map_sftp_err;
 use crate::state::AppState;
 
 enum Content {
@@ -84,9 +82,22 @@ pub async fn ssh_clipboard_upload_home(
     }
     let link = fetch_link(&state, &connection_id).await?;
     let creds = resolve_link_secrets(&link, &state.data_dir)?;
-    let session = get_russh_session(&state, &link, creds).await?;
-    let home = session.sftp.canonicalize(".").await.map_err(map_sftp_err)?;
-    let home = home.to_string();
+    let home = super::ssh_russh_cmds::run_on_session(
+        &state,
+        &link,
+        creds,
+        "clipboard_home",
+        |session| async move {
+            let home = session
+                .sftp
+                .canonicalize(".")
+                .await
+                .map_err(super::ssh_russh_cmds::RusshError::from)?;
+            Ok::<_, super::ssh_russh_cmds::RusshError>(home.to_string())
+        },
+    )
+    .await
+    .map_err(|error| error.into_message())?;
     if !home.starts_with('/') {
         return Err("服务器未返回登录目录的绝对路径".into());
     }

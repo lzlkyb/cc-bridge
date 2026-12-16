@@ -140,6 +140,7 @@ export function QrPairBlock({ status, compact = false, active = true }: { status
           刷新
         </Button>
       </div>
+      <small>微信扫码后，点右上角菜单选择「在浏览器中打开」；iPhone 也可以用系统相机扫码。</small>
       {!compact && <small>二维码每分钟自动更新</small>}
       {entrance === "lan" && status.lan && status.lan.urls.length > 1 && (
         <details className="mb-qr-networks">
