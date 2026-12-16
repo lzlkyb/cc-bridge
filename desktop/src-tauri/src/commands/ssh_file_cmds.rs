@@ -1998,6 +1998,9 @@ mod tests {
         let out = Command::new("python3")
             .arg("-c")
             .arg(&src)
+            // CI 的 Windows runner 默认管道编码是 cp1252，脚本里的中文诊断
+            // 会直接触发 UnicodeEncodeError；真机远端是 UTF-8。
+            .env("PYTHONIOENCODING", "utf-8")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -2036,6 +2039,7 @@ mod tests {
         let out2 = Command::new("python3")
             .arg("-c")
             .arg(&src2)
+            .env("PYTHONIOENCODING", "utf-8")
             .output()
             .unwrap();
         let stdout2 = String::from_utf8_lossy(&out2.stdout).to_string();
