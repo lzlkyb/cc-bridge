@@ -44,3 +44,17 @@ it("一个文件解码失败仍预览其余文件，并保留失败原因", asyn
   expect(mock.onFiles).toHaveBeenCalledWith([expect.objectContaining({ path: "损坏.ini", error: expect.stringContaining("无法解码") }), expect.objectContaining({ path: "有效.ini", content: "有效" })]);
   expect(files.busy).toBe(false);
 });
+it("拒绝目录访问后不会自动重试，重新选择只由用户触发", async () => {
+  mock.invoke.mockRejectedValueOnce(new Error("没有文稿目录访问权限"));
+  await act(async () => files.pickSecureCrt("folder"));
+  act(() => root.render(<Harness />));
+  expect(mock.invoke).toHaveBeenCalledTimes(1);
+  expect(mock.onFiles).not.toHaveBeenCalled();
+  expect(files.error).toContain("没有文稿目录访问权限");
+  expect(files.busy).toBe(false);
+  mock.invoke.mockResolvedValueOnce(null);
+  await act(async () => files.pickSecureCrt("folder"));
+  expect(mock.invoke).toHaveBeenCalledTimes(2);
+  expect(mock.onFiles).not.toHaveBeenCalled();
+  expect(files.error).toBe("");
+});

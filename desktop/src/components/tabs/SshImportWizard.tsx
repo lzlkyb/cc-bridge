@@ -129,6 +129,7 @@ export function SshImportWizard({
       {phase === "sources" && (
         <ImportSourcesStep
           sources={probe.sources}
+          platform={probe.platform}
           selected={chosen}
           onToggle={toggleSource}
           onPickFiles={(picked, sourceId) => void files.pickFiles(picked, sourceId)}

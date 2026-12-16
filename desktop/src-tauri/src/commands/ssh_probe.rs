@@ -60,24 +60,44 @@ fn probe() -> ProbeReport {
     let username =
         std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default();
 
-    let mut sources = vec![openssh_source(home.as_deref())];
-    sources.push(xshell_source(home.as_deref()));
-    sources.push(finalshell_source(home.as_deref()));
-    sources.push(mobaxterm_source(home.as_deref()));
-    sources.push(putty_source());
-    sources.push(securecrt_source(home.as_deref()));
-    sources.push(winscp_source());
-    sources.push(electerm_source(home.as_deref()));
-    sources.push(tabby_source());
-    sources.push(termius_source(home.as_deref()));
-    sources.push(scan_source("windterm", "WindTerm", vec![], &[], None, None));
-    sources.push(mremoteng_source());
+    let sources = sources_for_platform(home.as_deref(), cfg!(windows));
 
     ProbeReport {
         platform: std::env::consts::OS,
         username,
         sid: current_sid(),
         sources,
+    }
+}
+
+fn sources_for_platform(home: Option<&Path>, windows: bool) -> Vec<ProbeSource> {
+    vec![
+        openssh_source(home),
+        windows_source(windows, "xshell", "Xshell", || xshell_source(home)),
+        finalshell_source(home),
+        windows_source(windows, "mobaxterm", "MobaXterm", || mobaxterm_source(home)),
+        windows_source(windows, "putty", "PuTTY", putty_source),
+        securecrt_source(home),
+        windows_source(windows, "winscp", "WinSCP", winscp_source),
+        electerm_source(home),
+        tabby_source(),
+        termius_source(home),
+        scan_source("windterm", "WindTerm", vec![], &[], None, None),
+        windows_source(windows, "mremoteng", "mRemoteNG", mremoteng_source),
+    ]
+}
+
+fn windows_source(
+    windows: bool,
+    id: &'static str,
+    label: &'static str,
+    probe: impl FnOnce() -> ProbeSource,
+) -> ProbeSource {
+    // 不先执行 probe：探测 Windows 默认文稿路径本身就可能触发 macOS 授权。
+    if windows {
+        probe()
+    } else {
+        scan_source(id, label, vec![], &[], None, None)
     }
 }
 
@@ -331,6 +351,62 @@ fn mremoteng_source() -> ProbeSource {
 /// `name_suffix` 用于「同一目录里会话文件和别的东西混放」的情况：FinalShell 的 conn
 /// 目录里 `*_monitor_config.json` 与 `*_connect_config.json` 并列，只有后者是会话。
 fn scan_source(
+    id: &'static str,
+    label: &'static str,
+    candidates: Vec<PathBuf>,
+    exts: &[&str],
+    name_suffix: Option<&str>,
+    note: Option<String>,
+) -> ProbeSource {
+    let candidates = if cfg!(target_os = "macos") {
+        let home = env_path("HOME");
+        candidates
+            .into_iter()
+            .filter(|path| {
+                home.as_deref()
+                    .is_some_and(|home| macos_can_auto_probe(path, home))
+            })
+            .collect()
+    } else {
+        candidates
+    };
+    scan_candidates(id, label, candidates, exts, name_suffix, note)
+}
+
+/// 自动探测不申请受保护目录权限。路径检查必须先于 is_dir / is_file，
+/// 且逐级用不跟随链接的 metadata，避免默认配置目录被链接到文稿后仍触发授权。
+fn macos_can_auto_probe(candidate: &Path, home: &Path) -> bool {
+    if !home.is_absolute() || !candidate.is_absolute() {
+        return false;
+    }
+    let Ok(relative) = candidate.strip_prefix(home) else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(first)) = relative.components().next() else {
+        return false;
+    };
+    if ["Documents", "Desktop", "Downloads"]
+        .iter()
+        .any(|name| first.to_string_lossy().eq_ignore_ascii_case(name))
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let mut current = home.to_path_buf();
+    for part in relative.components() {
+        current.push(part);
+        if !std::fs::symlink_metadata(&current)
+            .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_candidates(
     id: &'static str,
     label: &'static str,
     candidates: Vec<PathBuf>,
@@ -606,7 +682,90 @@ pub(super) fn current_sid() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::scan_candidates as scan_source;
     use super::*;
+
+    #[test]
+    fn windows_sources_are_manual_only_on_other_platforms_without_running_the_probe() {
+        let source = windows_source(false, "xshell", "Xshell", || {
+            panic!("非 Windows 不应探测文稿中的 Xshell 默认目录")
+        });
+        assert_eq!(source.id, "xshell");
+        assert!(!source.found);
+        assert!(source.paths.is_empty());
+        assert!(source.files.is_empty());
+    }
+
+    #[test]
+    fn windows_documents_sources_are_still_discovered() {
+        let tmp = TempDir::new("windows-documents");
+        let directory = tmp.path().join("Documents").join("Xshell");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("prod.xsh"), "session").unwrap();
+        let source = windows_source(true, "xshell", "Xshell", || {
+            scan_source("xshell", "Xshell", vec![directory], &["xsh"], None, None)
+        });
+        assert_eq!(source.session_count, 1);
+        assert!(source.found);
+    }
+
+    #[test]
+    fn non_windows_report_does_not_discover_windows_documents_sources() {
+        let tmp = TempDir::new("platform-documents");
+        let sessions = tmp.path().join("Documents/NetSarang/Xshell/Sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("prod.xsh"), "session").unwrap();
+        let moba = tmp.path().join("Documents/MobaXterm");
+        std::fs::create_dir_all(&moba).unwrap();
+        std::fs::write(moba.join("MobaXterm.ini"), "session").unwrap();
+        let sources = sources_for_platform(Some(tmp.path()), false);
+        for id in ["xshell", "mobaxterm", "putty", "winscp", "mremoteng"] {
+            let source = sources.iter().find(|source| source.id == id).unwrap();
+            assert!(!source.found, "{id} 不应在非 Windows 自动探测");
+            assert!(source.paths.is_empty());
+            assert!(source.files.is_empty());
+        }
+    }
+
+    #[test]
+    fn macos_auto_probe_skips_protected_and_outside_paths_but_accepts_default_config() {
+        let tmp = TempDir::new("macos-scope");
+        let home = tmp.path().canonicalize().unwrap();
+        for directory in ["Documents", "Desktop", "Downloads", "documents"] {
+            let target = home.join(directory).join("config");
+            std::fs::create_dir_all(&target).unwrap();
+            assert!(!macos_can_auto_probe(&target, &home));
+        }
+        let config = home.join(".ssh/config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "Host prod").unwrap();
+        assert!(macos_can_auto_probe(&config, &home));
+        assert!(!macos_can_auto_probe(&home, &home));
+        assert!(!macos_can_auto_probe(
+            &home.join(".ssh/../Documents/config"),
+            &home
+        ));
+        assert!(!macos_can_auto_probe(&home.join("missing/config"), &home));
+        assert!(!macos_can_auto_probe(&home.with_file_name("other"), &home));
+        assert!(!macos_can_auto_probe(Path::new(".ssh/config"), &home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_auto_probe_never_follows_default_config_links_to_documents() {
+        let tmp = TempDir::new("macos-links");
+        let home = tmp.path().canonicalize().unwrap();
+        let protected = home.join("Documents/ssh");
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::write(protected.join("config"), "Host private").unwrap();
+        let ssh = home.join(".ssh");
+        std::os::unix::fs::symlink(&protected, &ssh).unwrap();
+        assert!(!macos_can_auto_probe(&ssh.join("config"), &home));
+        std::fs::remove_file(&ssh).unwrap();
+        std::fs::create_dir(&ssh).unwrap();
+        std::os::unix::fs::symlink(protected.join("config"), ssh.join("config")).unwrap();
+        assert!(!macos_can_auto_probe(&ssh.join("config"), &home));
+    }
 
     #[test]
     fn securecrt_custom_config_path_selects_sessions_without_double_appending() {

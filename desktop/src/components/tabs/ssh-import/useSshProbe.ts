@@ -11,6 +11,7 @@ import type { ProbeReport, ProbeSource } from "../../../lib/sshImport";
 export function useSshProbe() {
   const [sources, setSources] = useState<ProbeSource[]>([]);
   const [username, setUsername] = useState("");
+  const [platform, setPlatform] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -21,6 +22,7 @@ export function useSshProbe() {
         if (!alive) return;
         setSources(report.sources);
         setUsername(report.username);
+        setPlatform(report.platform);
       })
       .catch(reason => {
         if (alive) setError(String(reason));
@@ -33,5 +35,5 @@ export function useSshProbe() {
     };
   }, []);
 
-  return { sources, username, loading, error };
+  return { sources, username, platform, loading, error };
 }

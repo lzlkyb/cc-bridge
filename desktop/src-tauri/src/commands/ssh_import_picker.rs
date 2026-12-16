@@ -225,6 +225,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_selected_documents_are_read_without_requiring_automatic_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let chosen = temp.path().join("Documents/CRT");
+        let sessions = chosen.join("Sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("prod.ini");
+        std::fs::write(&file, b"Hostname=selected-host").unwrap();
+        let directory_result = read_selected(vec![chosen], true).unwrap();
+        assert_eq!(directory_result.files.len(), 1);
+        assert_eq!(directory_result.files[0].content, "Hostname=selected-host");
+        let file_result = read_selected(vec![file], false).unwrap();
+        assert_eq!(file_result.files.len(), 1);
+        assert_eq!(file_result.files[0].content, "Hostname=selected-host");
+    }
+
+    #[test]
     fn chosen_config_expands_sessions_preserving_groups_and_excluding_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let group = temp.path().join("Sessions").join("生产").join("华东");

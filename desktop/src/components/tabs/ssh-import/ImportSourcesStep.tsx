@@ -4,6 +4,7 @@ import type { ProbeSource } from "../../../lib/sshImport";
 
 type Props = {
   sources: ProbeSource[];
+  platform?: string;
   selected: string[];
   onToggle: (id: string) => void;
   onPickFiles: (files: File[], sourceId?: string) => void;
@@ -20,6 +21,7 @@ type Props = {
  */
 export function ImportSourcesStep({
   sources,
+  platform,
   selected,
   onToggle,
   onPickFiles,
@@ -37,6 +39,11 @@ export function ImportSourcesStep({
   return (
     <>
       <div className="max-h-[46vh] space-y-2 overflow-y-auto px-4 py-3">
+        {platform === "macos" && (
+          <p className="rounded-lg bg-muted p-2.5 text-xs leading-relaxed text-muted-foreground">
+            自动探测会跳过文稿、桌面、下载和链接目录。配置放在这些位置时，请手动选择文件；SecureCRT 也可选择配置目录。
+          </p>
+        )}
         {loading && (
           <p className="py-6 text-center text-xs text-muted-foreground">正在探测本机已安装的客户端…</p>
         )}
