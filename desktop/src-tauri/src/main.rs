@@ -1548,6 +1548,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ui_heartbeat,
             // 反馈用诊断包：版本 / 系统 / WebView2 状态 / 日志尾部，一次导出成文本。
             commands::export_diagnostics,
+            // 运行日志弹窗：只读读取三份日志尾部，并在文件管理器中定位日志目录。
+            commands::read_runtime_logs,
+            commands::open_logs_dir,
             // 前端主动推桌面通知（终端 OSC 7501 的 blocked）。受 notify_task_complete 开关控制。
             commands::notify_desktop,
             commands::get_storage_overview,

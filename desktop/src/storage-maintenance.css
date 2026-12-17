@@ -168,3 +168,39 @@ html[data-ui-style="glass"] .sm-dialog.modal-surface { background: hsl(var(--car
 .sm-history-details { padding: 6px 3px; color:hsl(var(--muted-foreground)); font-size: 11.5px; }
 .sm-history-details summary { cursor:pointer; }
 .sm-history-row[data-partial] svg { color:hsl(var(--warning-ink)); }
+
+/* ── 运行日志弹窗（RuntimeLogDialog）──────────────────────────────────────
+   只读文本面板。异常行用柔和底色 + 级别标签表达（AGENTS.md 禁止单侧色条），
+   级别靠 data-level 区分：error 用危险底色，warn 用警告底色，其余保持正文。 */
+.rl-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 10px; }
+.rl-file-meta { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 10px; }
+.rl-file-meta b { font-size: 12px; font-weight: 600; }
+.rl-file-meta span { margin-left: 6px; color: hsl(var(--muted-foreground)); font-size: 11.5px; }
+.rl-file-meta > div:first-child span { margin-left: 8px; }
+.rl-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.rl-stats span:first-child { margin-left: 0; font-variant-numeric: tabular-nums; }
+.rl-truncated { color: hsl(var(--warning-ink)); }
+.rl-file-choice[data-missing] { opacity: .55; }
+.rl-status { display: flex; align-items: flex-start; gap: 8px; padding: 14px 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 12px; color: hsl(var(--foreground)); background: hsl(var(--muted) / .4); }
+.rl-status > svg { flex: none; margin-top: 2px; color: hsl(var(--muted-foreground)); }
+.rl-status b { display: block; font-weight: 600; }
+.rl-status p { margin-top: 3px; color: hsl(var(--muted-foreground)); font-size: 11.5px; line-height: 1.6; }
+.rl-status button { margin-left: auto; flex: none; }
+.rl-lines { display: flex; flex-direction: column; max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; background: hsl(var(--muted) / .35); padding: 6px 8px; }
+.rl-lines:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+.rl-line { display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: baseline; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 11.5px; line-height: 1.55; }
+.rl-line + .rl-line { margin-top: 2px; }
+.rl-line code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 11.5px; color: hsl(var(--foreground)); }
+.rl-tag { color: hsl(var(--muted-foreground)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 700; letter-spacing: .02em; text-align: right; }
+.rl-line[data-abnormal] { background: hsl(var(--secondary) / .72); }
+.rl-line[data-level="error"] { background: hsl(var(--destructive) / .10); }
+.rl-line[data-level="error"] .rl-tag { color: hsl(var(--destructive-ink)); }
+.rl-line[data-level="warn"] { background: hsl(var(--warning) / .13); }
+.rl-line[data-level="warn"] .rl-tag { color: hsl(var(--warning-ink)); }
+.rl-note { display: flex; align-items: center; gap: 5px; margin-right: auto; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.5; text-align: left; }
+.rl-note svg { flex: none; }
+@media (max-width: 560px) {
+  .rl-line { grid-template-columns: 42px minmax(0, 1fr); gap: 6px; padding-inline: 4px; }
+  .rl-lines { max-height: 46dvh; }
+  .rl-note { flex-basis: 100%; order: 5; }
+}

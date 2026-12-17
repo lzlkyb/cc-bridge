@@ -12,10 +12,11 @@ import { cleanupKinds, type CleanupKind, type StoragePolicy, type StorageOvervie
 import { StorageOverviewPanels } from "./StorageOverviewPanels";
 import { StorageDetailDialog, StorageHistoryDialog, StoragePolicyDialog } from "./StorageDialogs";
 import { StorageCleanupDialog } from "./StorageCleanupDialog";
+import { RuntimeLogDialog } from "./RuntimeLogDialog";
 import "../../../../storage-maintenance.css";
 
 const queryKey = ["storage-maintenance"];
-type View = { mode: "policy" | "history" } | { mode: "detail"; usage: StorageUsage } | { mode: "cleanup"; kinds?: CleanupKind[] };
+type View = { mode: "policy" | "history" | "logs" } | { mode: "detail"; usage: StorageUsage } | { mode: "cleanup"; kinds?: CleanupKind[] };
 
 export function StorageMaintenancePage({ platform, onNavigate }: {
   platform?: string; onNavigate?: (tab: string, anchor?: string) => void;
@@ -65,7 +66,9 @@ export function StorageMaintenancePage({ platform, onNavigate }: {
     {data && <StorageOverviewPanels overview={data} platform={platform} scanning={overview.isFetching} rescan={() => void overview.refetch()}
       preview={() => open({ mode: "cleanup" })} showPolicy={() => { save.reset(); open({ mode: "policy" }); }} showHistory={() => open({ mode: "history" })}
       showDetail={usage => open({ mode: "detail", usage })} openBackups={() => navigate?.("security", "set-backup")}
-      exportDiagnostics={() => exportDiag.mutate()} exporting={exportDiag.isPending} />}
+      exportDiagnostics={() => exportDiag.mutate()} exporting={exportDiag.isPending} showRuntimeLogs={() => open({ mode: "logs" })} />}
+
+    {view?.mode === "logs" && <RuntimeLogDialog close={close} />}
 
     {view?.mode === "cleanup" && <StorageCleanupDialog initialKinds={view.kinds} close={close} changed={changed} />}
     {view?.mode === "policy" && data && <StoragePolicyDialog policy={data.policy} saving={save.isPending} error={save.error ? String(save.error) : null} close={close} save={policy => save.mutate(policy)} />}

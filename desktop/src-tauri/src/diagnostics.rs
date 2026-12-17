@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 ///
 /// `app.log` 上限 2MB，三份共 6MB；全带上会让文本大到粘不进聊天框。尾部才是现场 ——
 /// 出事前那几十行永远在文件末尾。
-const MAX_LOG_TAIL: u64 = 256 * 1024;
+pub(crate) const MAX_LOG_TAIL: u64 = 256 * 1024;
 
 /// 整个诊断文本的上限，防止极端情况（日志被外部写成巨无霸）撑爆 IPC。
 const MAX_TOTAL: usize = 1024 * 1024;
@@ -220,30 +220,77 @@ fn is_boundary(data: &[u8], index: usize) -> bool {
     index >= data.len() || data[index] & 0xC0 != 0x80
 }
 
-/// 读一份日志的尾部。文件不存在时返回一句说明而不是空串 —— 「文件没有」本身是信息。
-fn log_tail(path: &Path) -> String {
+/// 单份日志尾部的读取结果。
+///
+/// 诊断包只要拼成文本；运行日志弹窗还要知道截断前的规模与文件是否存在，
+/// 所以把「读」与「怎么展示」分开，两边共用这一份实现。
+pub(crate) struct LogTail {
+    /// 已解码的尾部文本；缺失或读取失败时为空串（原因在 `error`）。
+    pub text: String,
+    /// 文件总字节数（缺失/失败时为 0）。
+    pub bytes: u64,
+    /// 是否只取了尾部（前面还有内容被截掉）。
+    pub truncated: bool,
+    /// 文件缺失或读取失败的原因；`None` 表示正常读到。
+    pub error: Option<String>,
+}
+
+/// 读一份日志的尾部。
+///
+/// 与 `logging` 的写入侧同口径：每份最多取尾部 [`MAX_LOG_TAIL`] 字节。
+pub(crate) fn read_log_tail(path: &Path) -> LogTail {
     let bytes = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return "（文件不存在）".to_string();
+            return LogTail {
+                text: String::new(),
+                bytes: 0,
+                truncated: false,
+                error: Some("文件不存在".to_string()),
+            };
         }
-        Err(e) => return format!("（读取失败：{e}）"),
+        Err(e) => {
+            return LogTail {
+                text: String::new(),
+                bytes: 0,
+                truncated: false,
+                error: Some(format!("读取失败：{e}")),
+            };
+        }
     };
     let skip = bytes.saturating_sub(MAX_LOG_TAIL);
     match fs::read(path) {
         Ok(data) => {
             let start = skip.min(data.len() as u64) as usize;
-            let text = lossless_tail(&data, start);
-            if skip > 0 {
-                // 只带最后 MAX_LOG_TAIL 会让「出事前那几行」有被切掉的风险吗？
-                // 不会：截断点永远在文件末尾往前 MAX_LOG_TAIL，而现场就在末尾。
-                // 留痕是为了让人知道「前面还有内容」。
-                format!("（仅保留最后 {MAX_LOG_TAIL} 字节）\n{text}")
-            } else {
-                text
+            LogTail {
+                text: lossless_tail(&data, start),
+                bytes,
+                truncated: skip > 0,
+                error: None,
             }
         }
-        Err(e) => format!("（读取失败：{e}）"),
+        Err(e) => LogTail {
+            text: String::new(),
+            bytes: 0,
+            truncated: false,
+            error: Some(format!("读取失败：{e}")),
+        },
+    }
+}
+
+/// 诊断包里的日志段：文件缺失/失败时保留一句说明而不是空段 ——「文件没有」本身是信息。
+fn log_tail(path: &Path) -> String {
+    let tail = read_log_tail(path);
+    if let Some(error) = tail.error {
+        return format!("（{error}）");
+    }
+    if tail.truncated {
+        // 只带最后 MAX_LOG_TAIL 会让「出事前那几行」有被切掉的风险吗？
+        // 不会：截断点永远在文件末尾往前 MAX_LOG_TAIL，而现场就在末尾。
+        // 留痕是为了让人知道「前面还有内容」。
+        format!("（仅保留最后 {MAX_LOG_TAIL} 字节）\n{}", tail.text)
+    } else {
+        tail.text
     }
 }
 

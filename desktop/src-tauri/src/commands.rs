@@ -54,6 +54,8 @@ mod relay_deploy_cmds;
 mod relay_tunnel_cmds;
 mod remote_cmds;
 mod running;
+/// 运行日志弹窗：只读读取 ui.log / app.log / app.1.log 尾部，定位日志目录。
+mod runtime_log_cmds;
 mod server;
 mod service_control;
 /// SSH 终端（面板内交互终端，首版密码登录）。
@@ -139,6 +141,7 @@ pub use terminal_history_cmds::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；
 // 调用方（ssh_file_cmds / ssh_cmds）用 `super::ssh_russh_file::xxx` 访问。
 pub use diagnostics_cmds::*;
+pub use runtime_log_cmds::*;
 pub use ssh_russh_cmds::*;
 pub use ssh_tunnel_cmds::*;
 pub use stable_connect_cmds::*;

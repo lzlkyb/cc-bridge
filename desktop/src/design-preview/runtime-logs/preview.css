@@ -1,0 +1,12 @@
+/* 预览外壳：弹窗本体走正式组件与正式样式（storage-maintenance.css），这里只管页面底与工具条。 */
+body { margin: 0; }
+.rl-preview { min-height: 100vh; background: hsl(var(--background)); color: hsl(var(--foreground)); }
+.rl-preview-tools {
+  position: fixed; top: 12px; left: 12px; z-index: 1200;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: 9px; font-size: 12px;
+  background: hsl(var(--card)); border: 1px solid hsl(var(--border)); box-shadow: var(--shadow-pop);
+}
+.rl-preview-tools span { color: hsl(var(--muted-foreground)); margin-right: 6px; }
+.rl-preview-tools button { min-height: 30px; padding: 4px 10px; border-radius: 7px; background: hsl(var(--card)); border: 1px solid hsl(var(--border)); color: hsl(var(--foreground)); cursor: pointer; font-size: 12px; }
+.rl-preview-tools button:hover { background: hsl(var(--accent)); }
