@@ -54,9 +54,9 @@ export function collectWorkflowRefs(workflowText) {
 /**
  * 判定两边是否一致。返回 `{ errors, tomlChannel, refs }`，errors 为空才算通过。
  *
- * `workflowLabel` 只用于错误信息里的文件名。2026-12-03 增了第二个 workflow
- * （`mac-window-geometry.yml`）后，两个文件要分别校验——把两段文本拼起来校验会让
- * 行号失去意义，而「哪一行漂了」正是这条守卫最有用的时候。
+ * `workflowLabel` 只用于错误信息里的文件名。存在多个 workflow 时要分别校验——
+ * 把两段文本拼起来校验会让行号失去意义，而「哪一行漂了」正是这条守卫最有用的时候。
+ * （2026-12-03 曾因此加入第二个 workflow `mac-window-geometry.yml`，2026-12-18 已删。）
  *
  * 🔴 特意加了「一个引用都没找到」也算错：否则一旦 action 被改名/换掉，
  * 正则失配会让守卫**永远绿**，那比没有守卫更糟。

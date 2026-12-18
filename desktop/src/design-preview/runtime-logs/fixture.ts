@@ -38,7 +38,7 @@ export const SAMPLE = [
       "[2026-12-17T01:40:32Z INFO  cc_bridge_desktop::logging] 日志文件：C:\\Users\\demo\\AppData\\Roaming\\com.ccbridge.desktop\\logs\\app.log",
       "[2026-12-17T01:40:33Z INFO  mcp::probe] 客户端能力 method=tools/list protocol=2026-07-28 client=claude-code/2.1.332",
       "[2026-12-17T01:44:23Z INFO  cc_bridge_desktop::mobile::tunnel] [mobile] 外网入口已建立：demo.trycloudflare.com",
-      "[2026-12-17T01:44:24Z WARN  cc_bridge_desktop::window_guard] 窗口跑出工作区，已拉回",
+      "[2026-12-17T01:44:24Z WARN  cc_bridge_desktop::mac_window::appkit] macOS main window fullscreen transition did not complete",
       "[2026-12-17T01:44:25Z ERROR cc_bridge_desktop::ssh_cmds] SSH 通道中断：connection reset by peer",
     ].join("\n"),
   },

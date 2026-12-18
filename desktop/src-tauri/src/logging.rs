@@ -59,7 +59,6 @@ pub const UI_FILE_NAME: &str = "ui.log";
 const DEFAULT_FILTER: &str = concat!(
     "error,mcp::probe=info,cc_bridge_desktop::logging=info,",
     "cc_bridge_desktop::commands::update_safety=info,",
-    "cc_bridge_desktop::window_guard=info,",
     "cc_bridge_desktop::path_env=info,",
     // 手机连接：设备配对、读不到会话记录的原因、入口起停。日志里有会话标签名与
     // 远端错误原文，但**没有**配对码、令牌与正文，落盘是安全的。没有这一行，
@@ -553,12 +552,6 @@ mod tests {
                 log::Level::Info
             )),
             "重启判定那条 info 必须真的能写进 app.log"
-        );
-        // 窗口自愈只在真的修过几何时记一条，频率极低但排障必需 ——
-        // 没有它，「窗口自己变大了」的反馈就只能靠猜。
-        assert!(
-            logger.matches(&record("cc_bridge_desktop::window_guard", log::Level::Info)),
-            "窗口几何修正那条 info 必须真的能写进 app.log"
         );
         // PATH 补全只在启动时记一条（成功/无需补偿/失败），但它是 mac 上
         // 「装了 claude 却说找不到」唯一的现场证据，必须放行。

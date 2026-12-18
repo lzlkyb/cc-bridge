@@ -57,5 +57,3 @@ pub mod tray_shape;
 /// 托管隧道的本地转发中继：统计双向字节，供接入卡片展示实时流量。
 mod tunnel_traffic;
 pub mod utf8_stream;
-/// macOS 主窗口几何自愈（切换 Space 或工作区后可能越界）。
-pub mod window_guard;

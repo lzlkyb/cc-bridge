@@ -281,7 +281,7 @@ tempfile = "3"
 #   `cc-bridge-desktop` (manifest) generated 1 warning: unused_dependencies
 # —— 这类 **cargo 级**警告不受 `-D warnings` 管（所以那份 job 仍是绿的），
 # 而 Windows 上 png 有人用、永远看不见，只能在依赖声明层修。
-# 2026-12-03 由 verify-mac-window-geometry 的 mac job 首次暴露。
+# 2026-12-03 由 macOS 烟雾测试的 mac job 首次暴露。
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 png = "0.17"
 

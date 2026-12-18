@@ -19,9 +19,9 @@ const workflow = (ref, count = 2) =>
  *
  * 🔴 新增 workflow 文件时必须加进来：`checkToolchainPin` 只看得见你喂给它的文本，
  * 漏登记的文件里 pin 漂了也没人拦（2026-12-03 加的 mac-window-geometry.yml 就是
- * 靠这条清单才被覆盖到的）。
+ * 靠这条清单才被覆盖到的；该 workflow 已于 2026-12-18 随 window_guard 一起删除）。
  */
-const WORKFLOWS = ["build.yml", "mac-window-geometry.yml"];
+const WORKFLOWS = ["build.yml"];
 
 describe("真实仓库：CI 与本地钉同一个具体版本", () => {
   const tomlText = read("desktop/rust-toolchain.toml");

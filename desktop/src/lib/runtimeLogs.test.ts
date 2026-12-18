@@ -38,7 +38,8 @@ describe("运行日志解析", () => {
     expect(lineTag(line)).toBe("ERROR");
     expect(classifyLogLine(line)).toBe("error");
     expect(isAbnormalLine(line)).toBe(true);
-    const warn = "[2026-12-17T01:44:24Z WARN  cc_bridge_desktop::window_guard] 窗口跑出工作区";
+    const warn =
+      "[2026-12-17T01:44:24Z WARN  cc_bridge_desktop::mac_window::appkit] macOS main window fullscreen transition did not complete";
     expect(lineTag(warn)).toBe("WARN");
   });
 
