@@ -184,7 +184,7 @@ function device(id: string, name: string, connected: boolean, permission: Mobile
 }
 
 export type FixtureScenario =
-  | "off" | "ready" | "firewall" | "devices" | "multi" | "lan-off" | "lan-failed" | "tunnel-connecting" | "tunnel-retry" | "stuck" | "broken";
+  | "off" | "ready" | "firewall" | "devices" | "multi" | "lan-off" | "lan-failed" | "tunnel-connecting" | "tunnel-verifying" | "tunnel-retry" | "stuck" | "broken";
 
 /** 页面工具条与浏览器控制台共用的开关：`window.__mobileFixture.scenario("firewall")`。 */
 export const fixture = {
@@ -224,6 +224,16 @@ export const fixture = {
     }
     if (name === "tunnel-connecting") {
       state.tunnel = { state: "connecting", host: null, readyAtMs: null, retryAtMs: null, attempt: 0, lastError: null };
+    }
+    if (name === "tunnel-verifying") {
+      state.tunnel = {
+        state: "verifying",
+        host: hostOf(),
+        readyAtMs: null,
+        retryAtMs: Date.now() + 9_000,
+        attempt: 1,
+        lastError: "域名解析失败（DNS 查不到这个地址）",
+      };
     }
     if (name === "tunnel-retry") {
       state.tunnel = {

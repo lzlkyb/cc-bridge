@@ -26,6 +26,7 @@ use super::http::{self, Listener};
 use super::input::Inputs;
 use super::pair::{Pairing, QrInfo, QrKind};
 use super::ratelimit::RateLimiter;
+use super::reach::Reachability;
 use super::sessions::Sessions;
 use super::store::{self, DeviceView};
 use super::tunnel::{self, TunnelCell, TunnelState, TunnelStatus};
@@ -105,6 +106,8 @@ pub struct MobileRuntime {
     tunnel: Arc<TunnelCell>,
     /// 起隧道的方式。生产是库引擎；单测换成不出网的假引擎。
     engine: Arc<dyn Engine>,
+    /// 拿到外网域名后确认它真的能访问到手机入口。生产走网络；单测换成假校验。
+    reach: Arc<dyn Reachability>,
     pairing: Pairing,
     handoffs: Handoffs,
     limiter: RateLimiter,
@@ -149,7 +152,33 @@ impl MobileRuntime {
     }
 
     /// 换一个起隧道的方式。只有单测会传别的东西。
+    ///
+    /// 单测里的假隧道不会被真的解析到，所以可达性校验也默认换成「立刻通过」——
+    /// 只想验证校验过程的用例改用 [`Self::with_engine_and_reach`] 自己写剧本。
     pub(crate) fn with_engine(engine: Arc<dyn Engine>) -> Self {
+        #[cfg(test)]
+        {
+            Self::with_parts(
+                engine,
+                Arc::new(super::reach::test_support::AssumeReachable),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            Self::with_parts(engine, Arc::new(super::reach::HttpReachability))
+        }
+    }
+
+    /// 换一套引擎与可达性校验：单测用假剧本，二者都可以不出网。
+    #[cfg(test)]
+    pub(crate) fn with_engine_and_reach(
+        engine: Arc<dyn Engine>,
+        reach: Arc<dyn Reachability>,
+    ) -> Self {
+        Self::with_parts(engine, reach)
+    }
+
+    fn with_parts(engine: Arc<dyn Engine>, reach: Arc<dyn Reachability>) -> Self {
         let (threshold, window_min) = ban_policy();
         let frames = Arc::new(Frames::new());
         let history = Arc::new(History::new());
@@ -161,6 +190,7 @@ impl MobileRuntime {
             demand: Demand::with_screens(Arc::clone(&frames), Arc::clone(&history)),
             tunnel: Arc::new(TunnelCell::default()),
             engine,
+            reach,
             pairing: Pairing::new(),
             handoffs: Handoffs::new(),
             limiter: RateLimiter::new(),
@@ -281,7 +311,19 @@ impl MobileRuntime {
     }
 
     /// 当前隧道域名；隧道没建立时为 `None`。守卫每次请求都来问一遍，所以不能上异步锁。
+    ///
+    /// `Verifying` 也算：出码前校验会经外网域名打回本机入口，`Host` 就是这个域名；
+    /// 校验期间若不认它，校验请求会被守卫当成 DNS rebinding 挡掉。能不能出二维码是另一回事，
+    /// 见 [`Self::ready_host`]。
     pub fn tunnel_host(&self) -> Option<String> {
+        self.tunnel
+            .get()
+            .filter(|status| matches!(status.state, TunnelState::Ready | TunnelState::Verifying))
+            .and_then(|status| status.host)
+    }
+
+    /// 已经确认可访问（`Ready`）的隧道域名；校验中、重试中都不算。
+    fn ready_host(&self) -> Option<String> {
         self.tunnel
             .get()
             .filter(|status| status.state == TunnelState::Ready)
@@ -324,6 +366,7 @@ impl MobileRuntime {
             Err(e) => {
                 // 回环入口起不来，隧道就没有可指的地方：连同它一起停掉，别留一个只会转发失败的地址。
                 self.stop_tunnel_locked(&mut inner);
+                super::keepawake::release();
                 inner.last_error = Some(format!("手机入口没有启动：{e}"));
                 return Err(e);
             }
@@ -343,6 +386,7 @@ impl MobileRuntime {
             let task = tunnel::spawn(
                 state.clone(),
                 Arc::clone(&self.engine),
+                Arc::clone(&self.reach),
                 loopback_port,
                 Arc::clone(&self.tunnel),
             );
@@ -361,6 +405,9 @@ impl MobileRuntime {
             }
         }
         self.demand.set_enabled(!inner.listeners.is_empty());
+        // 手机连接开着期间别让系统把进程挂起/降频（mac 的 App Nap 会让隧道保活断掉、
+        // 重建后换域名）。幂等：改局域网开关重起监听不会重复申请。
+        super::keepawake::acquire();
         Ok(())
     }
 
@@ -389,6 +436,7 @@ impl MobileRuntime {
     }
 
     /// 停隧道并立刻撤下它的地址。监督任务收到信号后自己退出，这里不等它。
+    /// 保活不随隧道停：改局域网开关只重起监听、隧道仍跑着，保活要一直持到入口全停。
     fn stop_tunnel_locked(&self, inner: &mut Inner) {
         inner.tunnel_port = None;
         if let Some(task) = inner.tunnel.take() {
@@ -398,6 +446,7 @@ impl MobileRuntime {
     }
 
     fn stop_locked(&self, inner: &mut Inner) {
+        super::keepawake::release();
         drop(self.stop_listeners_locked(inner));
         self.stop_tunnel_locked(inner);
         self.handoffs.clear();
@@ -431,6 +480,9 @@ impl MobileRuntime {
             // 隧道指向的就是它。入口没了，外网地址只会转发失败——当场撤下，不等下一轮巡检。
             inner.loopback_port = None;
             self.stop_tunnel_locked(&mut inner);
+        }
+        if inner.listeners.is_empty() {
+            super::keepawake::release();
         }
         inner.last_error = Some(message);
         self.demand.set_enabled(!inner.listeners.is_empty());
@@ -507,7 +559,7 @@ impl MobileRuntime {
         if inner.listeners.is_empty() {
             return Err("手机连接没有开启".into());
         }
-        if let Some(host) = self.tunnel_host() {
+        if let Some(host) = self.ready_host() {
             let base = format!("https://{host}");
             if !force {
                 if let Some(current) = self.pairing.current(now) {
@@ -525,10 +577,13 @@ impl MobileRuntime {
         Err(self.no_entrance_message())
     }
 
-    /// 二维码只能编码局域网地址、而局域网入口又没开时，说明外网入口此刻为什么顶不上。
+    /// 外网入口此刻为什么顶不上出二维码。
     fn no_entrance_message(&self) -> String {
         match self.tunnel.get().map(|status| status.state) {
             Some(TunnelState::Connecting) => "外网入口正在建立，请稍候再试".to_string(),
+            Some(TunnelState::Verifying) => {
+                "外网入口地址还在生效，正在确认能不能访问，请稍候再试".to_string()
+            }
             Some(TunnelState::Retry) => {
                 "HTTPS 外网入口暂时连不上，稍后会自动重试；已配对的手机可以先切到局域网直连"
                     .to_string()
@@ -804,6 +859,58 @@ mod tests {
             runtime.snapshot(&state).await.tunnel.is_none(),
             "全停之后不再报外网入口"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_still_being_verified_is_never_put_on_a_qr_code() {
+        use super::super::engine::test_support::Scripted;
+        use super::super::reach::test_support::Scripted as Reach;
+        use super::super::testing::state as fresh_state;
+
+        // 校验一轮挂着不回来：域名已分配，但还没确认它能不能访问。
+        let state = fresh_state("verifying");
+        *state.lan_ips.lock().unwrap() = vec!["192.0.2.10".to_string()];
+        let runtime = MobileRuntime::with_engine_and_reach(
+            Scripted::new(vec![Scripted::up("pending-001.trycloudflare.com")]),
+            Reach::new(vec![Reach::pending()]),
+        );
+        runtime.start_on(&state, false, 0, 0).await.unwrap();
+        wait_tunnel(&runtime, |s| {
+            s.is_some_and(|s| s.state == TunnelState::Verifying)
+        })
+        .await;
+
+        // 校验中的域名守卫必须认（校验请求经它打回本机入口），但绝不能拿去出二维码。
+        assert_eq!(
+            runtime.tunnel_host().as_deref(),
+            Some("pending-001.trycloudflare.com"),
+            "校验中的域名也要放行守卫，否则校验自己会被挡掉"
+        );
+        assert_eq!(runtime.tunnel_ready_since_ms(), None);
+        let err = runtime.issue_code(&state, false, None).await.unwrap_err();
+        assert!(err.contains("还在生效"), "{err}");
+        runtime.stop().await;
+
+        // 换成会立刻通过的校验：确认之后才出码。
+        let state2 = fresh_state("verified");
+        *state2.lan_ips.lock().unwrap() = vec!["192.0.2.10".to_string()];
+        let runtime = MobileRuntime::with_engine_and_reach(
+            Scripted::new(vec![Scripted::up("ready-001.trycloudflare.com")]),
+            Reach::new(vec![Reach::ok()]),
+        );
+        runtime.start_on(&state2, false, 0, 0).await.unwrap();
+        wait_tunnel(&runtime, |s| {
+            s.is_some_and(|s| s.state == TunnelState::Ready)
+        })
+        .await;
+        let qr = runtime.issue_code(&state2, false, None).await.unwrap();
+        assert!(
+            qr.url
+                .starts_with("https://ready-001.trycloudflare.com/pair/#code="),
+            "{}",
+            qr.url
+        );
+        runtime.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

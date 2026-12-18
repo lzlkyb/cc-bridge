@@ -43,17 +43,17 @@ export interface MobileLanStatus {
 }
 
 /** 外网入口此刻的状态（`mobile::tunnel::TunnelState`）。 */
-export type MobileTunnelState = "connecting" | "ready" | "retry";
+export type MobileTunnelState = "connecting" | "verifying" | "ready" | "retry";
 
 export interface MobileTunnelStatus {
   state: MobileTunnelState;
-  /** 外网主机名；只有 `ready` 时有。 */
+  /** 外网主机名；`verifying` 与 `ready` 时有。 */
   host: string | null;
-  /** 这条隧道建立起来的时刻；只有 `ready` 时有。 */
+  /** 这条隧道确认可用的时刻；只有 `ready` 时有。 */
   readyAtMs: number | null;
-  /** 下一轮重试的时刻；只有 `retry` 时有。 */
+  /** 下一轮重试或再次确认的时刻；`retry` 时总有，`verifying` 等下一轮确认时有。 */
   retryAtMs: number | null;
-  /** 已经连续失败几次。 */
+  /** 已经连续失败（或校验失败）几次。 */
   attempt: number;
   /** 最近一次失败的原因。 */
   lastError: string | null;
@@ -137,12 +137,14 @@ export function summarizeMobile(status: MobileStatus | null, error: string | nul
 }
 
 /**
- * 二维码此刻能把手机带到哪个入口：外网地址可用就是外网（哪个网络都扫得开），
- * 否则是局域网直连；两个都没有时为 `null`。
+ * 二维码此刻能把手机带到哪个入口：外网地址确认可用就是外网（哪个网络都扫得开），
+ * 否则是局域网直连；正在确认外网地址能否访问时不出二维码——那个地址可能还没生效，
+ * 扫了只会得到解析失败。两个入口都没有时为 `null`。
  */
 export function qrTarget(status: MobileStatus): MobileQrKind | null {
   if (!status.enabled || !status.running) return null;
   if (status.tunnel?.state === "ready") return "tunnel";
+  if (status.tunnel?.state === "verifying") return null;
   return status.lan ? "lan" : null;
 }
 
@@ -159,7 +161,7 @@ export interface MobileEntranceBlock {
 export function entranceBlock(status: MobileStatus): MobileEntranceBlock {
   if (!status.enabled) return { title: "未开启", text: "", tone: "" };
   if (!status.running) return { title: "入口没有启动", text: status.lastError ?? "可能是端口被占用。", tone: "bad" };
-  if (status.lanEnabled) {
+  if (status.lanEnabled && !status.lan) {
     return {
       title: "局域网直连没有启动",
       text: status.lastError ?? "没有找到可用的局域网地址。",
@@ -170,6 +172,12 @@ export function entranceBlock(status: MobileStatus): MobileEntranceBlock {
   switch (status.tunnel?.state) {
     case "connecting":
       return { title: "外网入口正在建立", text: `建好后手机在任何网络下都能扫码；${fallback}`, tone: "" };
+    case "verifying":
+      return {
+        title: "外网地址还在生效",
+        text: `${status.tunnel.lastError ?? "正在确认这个地址能不能访问到手机入口"}，稍候会自动确认；${fallback}`,
+        tone: "",
+      };
     case "retry":
       return {
         title: "外网入口稍后再试",
@@ -218,6 +226,7 @@ export function entranceNote(status: MobileStatus): string {
   if (status.tunnel?.state === "ready") return "外网入口已就绪：手机在任何网络下都能扫码。";
   if (!status.lan) return "没有可用的入口：请开启「允许同一网络直连」。";
   if (status.tunnel?.state === "connecting") return "外网入口正在建立；现在扫码仅同一网络可用。";
+  if (status.tunnel?.state === "verifying") return "外网地址还在生效；现在扫码仅同一网络可用。";
   if (status.tunnel?.state === "retry") return "外网入口暂时连不上，会自动重试；现在扫码仅同一网络可用。";
   return "当前仅同一网络可用：手机需与电脑连同一个 Wi‑Fi。";
 }
@@ -232,6 +241,13 @@ export function tunnelLabel(tunnel: MobileTunnelStatus | null, now: number): str
       return `已连接 · ${tunnel.host}`;
     case "connecting":
       return tunnel.attempt > 0 ? `正在重试（第 ${tunnel.attempt + 1} 次）…` : "正在连接…";
+    case "verifying": {
+      const seconds = Math.ceil(Math.max(0, (tunnel.retryAtMs ?? 0) - now) / 1000);
+      if (tunnel.retryAtMs === null) return `地址生效中 · ${tunnel.host ?? ""} · 正在确认能否访问…`;
+      return tunnel.lastError
+        ? `地址还没生效 · ${tunnel.host ?? ""} · 约 ${seconds} 秒后再次确认`
+        : `正在确认外网地址能否访问…`;
+    }
     case "retry": {
       const seconds = Math.ceil(Math.max(0, (tunnel.retryAtMs ?? 0) - now) / 1000);
       return `稍后再试 · 约 ${seconds} 秒后自动重试`;

@@ -17,6 +17,7 @@ export function PairTab() {
   const [saving, setSaving] = useState(false);
   const permission = choice || (status?.defaultPermission === "read" ? "read" : "approve");
   const target = status ? qrTarget(status) : null;
+  const verifying = status?.tunnel?.state === "verifying";
   const savePermission = async (value: MobilePermission) => {
     setChoice(value);
     setSaving(true);
@@ -51,12 +52,17 @@ export function PairTab() {
         <div className="mb-address-list">
           {target === "tunnel" && <div className="mb-address"><Icon name="external" size={14} />
             <span title={`https://${status.tunnel?.host}`}>{status.tunnel?.host}</span></div>}
+          {verifying && <div className="mb-address"><Icon name="clock" size={14} />
+            <span title={status.tunnel?.host ? `https://${status.tunnel.host}` : undefined}>{status.tunnel?.host ?? "外网地址"}</span>
+            <span className="mb-caption">生效中</span></div>}
           {status.lan && <div className="mb-address"><Icon name="plug" size={14} />
             <span title={status.lan.urls[0]}>{status.lan.urls[0]}</span>
             <span className="mb-caption">仅同一网络</span></div>}
           <p className="mb-caption mb-address-help">{target === "tunnel"
             ? "临时外网地址随隧道重建而改变。地址变更后，已配对手机需要重新扫码确认。"
-            : "手机与电脑连接同一个 Wi-Fi 或局域网时可使用直连入口。"}</p>
+            : verifying
+              ? "外网地址正在确认能不能访问，确认后手机在任何网络下都能扫码。"
+              : "手机与电脑连接同一个 Wi-Fi 或局域网时可使用直连入口。"}</p>
           <Button size="sm" variant="outline" onClick={() => manage("diagnostics")}>检查网络与防火墙</Button>
         </div>
       )}

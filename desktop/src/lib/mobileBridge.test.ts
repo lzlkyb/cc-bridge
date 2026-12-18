@@ -551,6 +551,15 @@ describe("手机连接的状态文案", () => {
     ...patch,
   });
   const noHost = { host: null, readyAtMs: null };
+  const verifying = (patch: Partial<MobileTunnelStatus> = {}): MobileTunnelStatus =>
+    tunnelUp({
+      state: "verifying",
+      host: "pending-001.trycloudflare.com",
+      readyAtMs: null,
+      attempt: 0,
+      lastError: null,
+      ...patch,
+    });
 
   it("先说有没有手机连着，再说入口能不能用，最后才是等人扫码", () => {
     expect(summarizeMobile(null)).toEqual({ text: "读取状态中", tone: "", connected: 0 });
@@ -639,6 +648,49 @@ describe("手机连接的状态文案", () => {
     expect(summarizeMobile(retry)).toMatchObject({ text: "等待扫码" });
     // 连外网的入口都没有时，标题不能还写着「等待扫码」。
     expect(entranceNote({ ...ready, lan: null })).toContain("没有可用的入口");
+  });
+
+  it("外网地址还没确认可访问：不出二维码，即使局域网直连开着，也不把可能解析不了的地址当可用", () => {
+    const pending = { ...ready, tunnel: verifying() };
+    expect(qrTarget(pending)).toBeNull();
+    expect(hasEntrance(pending)).toBe(false);
+    expect(entranceNote(pending)).toContain("还在生效");
+    // 局域网入口在跑也不能拿它顶替：正在确认外网地址时，用户不该扫到一张可能打不开的码。
+    expect(qrTarget({ ...ready, lan: null, tunnel: verifying() })).toBeNull();
+    expect(summarizeMobile(pending)).toMatchObject({ text: "外网地址还在生效", tone: "" });
+    // 有手机连着的时候，「N 台手机已连接」优先，不报地址生效中。
+    expect(summarizeMobile({ ...pending, devices: [phone({ connected: true })] })).toMatchObject({
+      text: "1 台手机已连接",
+      tone: "ok",
+    });
+    // 外网地址确认可用之后才回到等待扫码。
+    expect(qrTarget({ ...ready, tunnel: tunnelUp() })).toBe("tunnel");
+  });
+
+  it("外网地址还在生效的说明：初次确认与再次确认的文案不同，带域名与剩余秒数", () => {
+    const now = 1_000_000;
+    expect(tunnelLabel(verifying(), now)).toBe("地址生效中 · pending-001.trycloudflare.com · 正在确认能否访问…");
+    expect(
+      tunnelLabel(
+        verifying({ attempt: 1, retryAtMs: now + 9_000, lastError: "域名解析失败（DNS 查不到这个地址）" }),
+        now
+      )
+    ).toBe("地址还没生效 · pending-001.trycloudflare.com · 约 9 秒后再次确认");
+    expect(tunnelLabel(verifying({ attempt: 1, retryAtMs: now + 9_000 }), now)).toBe(
+      "正在确认外网地址能否访问…"
+    );
+    // 出不了码时的说明块也要说清原因，且不把 null 甩给用户。
+    const block = entranceBlock({ ...ready, lan: null, lanEnabled: false, tunnel: verifying() });
+    expect(block.title).toBe("外网地址还在生效");
+    expect(block.text).not.toContain("null");
+    const failed = entranceBlock({
+      ...ready,
+      lan: null,
+      lanEnabled: false,
+      tunnel: verifying({ attempt: 1, retryAtMs: now + 9_000, lastError: "域名解析失败（DNS 查不到这个地址）" }),
+    });
+    expect(failed.text).toContain("域名解析失败");
+    expect(failed.tone).toBe("");
   });
 
   it("出不了二维码时，入口按钮、浮层、抽屉说的是同一句话", () => {

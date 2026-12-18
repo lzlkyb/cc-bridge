@@ -107,6 +107,14 @@ async fn try_once(client: &reqwest::Client, url: &str) -> Result<QuickTunnel, Tu
         .await?;
 
     let status = resp.status();
+    // CC Bridge patch 5: the Cloudflare rate limiter answers 429 with a plain-text
+    // body and a `Retry-After` header (seconds). Host apps want to tell the user how
+    // long to wait instead of lumping it into a generic failure.
+    let retry_after_secs = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let body = resp.bytes().await?;
 
     // 5xx with non-JSON body must surface as a transient error so
@@ -118,6 +126,7 @@ async fn try_once(client: &reqwest::Client, url: &str) -> Result<QuickTunnel, Tu
         return Err(TunnelError::ApiNonJson {
             status: status.as_u16(),
             body_snippet,
+            retry_after_secs,
         });
     }
 
@@ -130,6 +139,7 @@ async fn try_once(client: &reqwest::Client, url: &str) -> Result<QuickTunnel, Tu
         return Err(TunnelError::ApiNonJson {
             status: status.as_u16(),
             body_snippet,
+            retry_after_secs,
         });
     }
 
@@ -264,9 +274,41 @@ mod tests {
             TunnelError::ApiNonJson {
                 status,
                 body_snippet,
+                retry_after_secs,
             } => {
                 assert_eq!(status, 429);
                 assert!(body_snippet.contains("rate limited"));
+                assert_eq!(retry_after_secs, None);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retry_after_header_is_carried_on_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tunnel"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "45")
+                    .set_body_string("error code: 1015"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = request_tunnel(&server.uri(), DEFAULT_USER_AGENT)
+            .await
+            .expect_err("should fail");
+        match err {
+            TunnelError::ApiNonJson {
+                status,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(retry_after_secs, Some(45));
             }
             other => panic!("unexpected error: {other:?}"),
         }

@@ -33,7 +33,7 @@ import './harness.css';
 const query = new URLSearchParams(location.search);
 const scenarios: Record<FixtureScenario, string> = {
   off: '未开启', ready: '等待扫码', firewall: '防火墙未放行', devices: '已配对设备', multi: '多网卡',
-  'lan-off': '仅外网入口', 'lan-failed': '直连起不来', 'tunnel-connecting': '外网建立中', 'tunnel-retry': '外网连不上',
+  'lan-off': '仅外网入口', 'lan-failed': '直连起不来', 'tunnel-connecting': '外网建立中', 'tunnel-verifying': '外网地址生效中', 'tunnel-retry': '外网连不上',
   stuck: '入口被占用', broken: 'IPC 不可用',
 };
 

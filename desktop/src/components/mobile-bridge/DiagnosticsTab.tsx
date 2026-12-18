@@ -66,9 +66,15 @@ export function DiagnosticsTab() {
       "外网入口",
       <>
         <span className={tunnel?.state === "retry" ? "mb-text-warn" : ""}>{tunnelLabel(tunnel, Date.now())}</span>
-        {/* 起不来的时候把原因摆在这儿：用户要看的就是这句话。 */}
+        {/* 起不来、或地址还在生效时把原因摆在这儿：用户要看的就是这句话。 */}
         {tunnel?.lastError && tunnel.state !== "ready" && (
           <span className="mb-caption mb-diagnostic-note">{tunnel.lastError}</span>
+        )}
+        {/* 外网地址能被本机解析、但手机解析不到的情况常见于部分网络：提示先换网络。 */}
+        {tunnel?.state === "verifying" && (
+          <span className="mb-caption mb-diagnostic-note">
+            扫码打不开时，可让手机切换 Wi‑Fi 或移动网络后重试。
+          </span>
         )}
       </>,
     ],

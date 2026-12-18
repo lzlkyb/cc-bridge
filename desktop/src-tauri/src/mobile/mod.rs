@@ -12,9 +12,10 @@
 //!   隧道代理对 Upgrade 的逐跳头有本地补丁，普通流式响应仍不使用。
 //!
 //! 模块划分：`guard`（谁来、能不能进）→ `http`（路由与处理器）→ `pair` / `store` / `handoff`
-//! （配对码、设备与令牌、局域网交接票）；`engine` + `tunnel` 管外网入口（起隧道、盯着它活没活）；
-//! `sessions` 留着桌面前端上报的会话快照并读会话记录；`runtime` 把监听、隧道与快照收在一处
-//! 放进 `AppState`。
+//! （配对码、设备与令牌、局域网交接票）；`engine` + `tunnel` + `reach` 管外网入口
+//! （起隧道、盯着它活没活、确认地址真的能访问到）、`keepawake` 在开启期间阻止 mac 把进程
+//! 降频导致隧道重建；`sessions` 留着桌面前端上报的会话快照并读会话记录；`runtime` 把监听、
+//! 隧道与快照收在一处放进 `AppState`。
 
 mod activity;
 pub mod approval;
@@ -32,9 +33,11 @@ mod http_live;
 pub mod http_session_actions;
 mod http_write;
 pub mod input;
+mod keepawake;
 pub mod mouse;
 pub mod pair;
 pub mod ratelimit;
+pub mod reach;
 pub mod runtime;
 pub mod session_actions;
 mod session_report;

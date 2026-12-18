@@ -198,3 +198,96 @@ diff -ruN a/src/quic_dial.rs b/src/quic_dial.rs
      }
      let native_count = roots.len();
  
+diff -ruN a/src/api.rs b/src/api.rs
+--- a/src/api.rs	2026-12-18 20:38:19.956073200 +0800
++++ b/src/api.rs	2026-12-18 20:38:20.138065900 +0800
+@@ -107,6 +107,14 @@
+         .await?;
+ 
+     let status = resp.status();
++    // CC Bridge patch 5: the Cloudflare rate limiter answers 429 with a plain-text
++    // body and a `Retry-After` header (seconds). Host apps want to tell the user how
++    // long to wait instead of lumping it into a generic failure.
++    let retry_after_secs = resp
++        .headers()
++        .get("retry-after")
++        .and_then(|v| v.to_str().ok())
++        .and_then(|v| v.trim().parse::<u64>().ok());
+     let body = resp.bytes().await?;
+ 
+     // 5xx with non-JSON body must surface as a transient error so
+@@ -118,6 +126,7 @@
+         return Err(TunnelError::ApiNonJson {
+             status: status.as_u16(),
+             body_snippet,
++            retry_after_secs,
+         });
+     }
+ 
+@@ -130,6 +139,7 @@
+         return Err(TunnelError::ApiNonJson {
+             status: status.as_u16(),
+             body_snippet,
++            retry_after_secs,
+         });
+     }
+ 
+@@ -264,9 +274,41 @@
+             TunnelError::ApiNonJson {
+                 status,
+                 body_snippet,
++                retry_after_secs,
+             } => {
+                 assert_eq!(status, 429);
+                 assert!(body_snippet.contains("rate limited"));
++                assert_eq!(retry_after_secs, None);
++            }
++            other => panic!("unexpected error: {other:?}"),
++        }
++    }
++
++    #[tokio::test]
++    async fn rate_limit_retry_after_header_is_carried_on_the_error() {
++        let server = MockServer::start().await;
++        Mock::given(method("POST"))
++            .and(path("/tunnel"))
++            .respond_with(
++                ResponseTemplate::new(429)
++                    .insert_header("retry-after", "45")
++                    .set_body_string("error code: 1015"),
++            )
++            .expect(1)
++            .mount(&server)
++            .await;
++
++        let err = request_tunnel(&server.uri(), DEFAULT_USER_AGENT)
++            .await
++            .expect_err("should fail");
++        match err {
++            TunnelError::ApiNonJson {
++                status,
++                retry_after_secs,
++                ..
++            } => {
++                assert_eq!(status, 429);
++                assert_eq!(retry_after_secs, Some(45));
+             }
+             other => panic!("unexpected error: {other:?}"),
+         }
+diff -ruN a/src/error.rs b/src/error.rs
+--- a/src/error.rs	2026-12-18 20:38:19.922065900 +0800
++++ b/src/error.rs	2026-12-18 20:38:20.139065500 +0800
+@@ -22,7 +22,12 @@
+     ApiBusiness(Vec<QuickTunnelApiError>),
+ 
+     #[error("quick-tunnel API responded non-JSON ({status}): {body_snippet}")]
+-    ApiNonJson { status: u16, body_snippet: String },
++    ApiNonJson {
++        status: u16,
++        body_snippet: String,
++        /// CC Bridge patch 5: `Retry-After` header value in seconds, when present.
++        retry_after_secs: Option<u64>,
++    },
+ 
+     #[error("edge discovery failed: {0}")]
+     Discovery(String),

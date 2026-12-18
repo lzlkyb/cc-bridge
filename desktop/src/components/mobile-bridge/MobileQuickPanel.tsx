@@ -118,13 +118,14 @@ export function MobileQuickPanel({
       />
     );
   } else if (qrTarget(status) === null) {
+    const verifying = status.tunnel?.state === "verifying";
     const block = entranceBlock(status);
     body = (
       <StateBlock
         className="mb-quick-state"
         icon={block.tone === "bad" ? "alertTriangle" : "plug"}
         title={block.title}
-        text={block.text}
+        text={verifying ? <>{block.text}<br />扫码打不开时，可让手机切换 Wi‑Fi 或移动网络后重试。</> : block.text}
         action={
           status.lanEnabled ? (
             { label: "打开连接诊断", onClick: () => manage("diagnostics") }

@@ -1,7 +1,7 @@
 # cloudflare-quick-tunnel 0.3.1 —— CC Bridge 的本地补丁
 
 `cloudflare-quick-tunnel/` 是 crates.io 上 [`cloudflare-quick-tunnel` 0.3.1](https://github.com/lordmacu/cloudflare-quick-tunnel-rs)
-（MIT OR Apache-2.0）的源码副本，外加下面四处改动。它是「手机扫码连桥」外网入口的引擎：
+（MIT OR Apache-2.0）的源码副本，外加下面五处改动。它是「手机扫码连桥」外网入口的引擎：
 直接讲 QUIC + Cap'n Proto RPC 连 Cloudflare 边缘，不带 `cloudflared` 子进程（方案 §十七）。
 
 - **基线**：crates.io 原包原样，只去掉了 `Cargo.lock` 与 `.cargo_vcs_info.json`（锁文件由宿主工程统一管）。
@@ -17,6 +17,7 @@
 | 2 | `src/proxy.rs` | 池化路径记住请求是不是 `HEAD`，是就不等响应体 | `HEAD` 只有头没有体，等 `Content-Length` 个字节会一直挂到流超时。spike 实测 |
 | 3 | `src/manager.rs` | 新增 `QuickTunnelHandle::live_connections()` 与一条库内单测 | 每条 HA 反应器把重连预算（10 次）用完就会退出，而句柄上没有任何字段记录这件事——宿主只看 `url` 的话，会一直对外广播一个边缘已经不再路由的域名。隧道监督每一秒问它一次，归零就撤下地址、另起一条 |
 | 4 | `Cargo.toml`、`src/quic_dial.rs` | `reqwest` 0.12 → 0.13（特性 `rustls-tls` → `rustls`）；`rustls-native-certs` 0.7 → 0.8，调用处改用 0.8 的结果 API（`CertificateResult`） | 版本对齐：宿主工程已经链了 reqwest 0.13 与 rustls-native-certs 0.8。照上游的版本走，会为了库里的**一次** `POST /tunnel` 再链一整份 reqwest 0.12，外加另一份 rustls-webpki——工程明确不并存两份 reqwest（见宿主 `Cargo.toml` 正式依赖处的说明）。TLS 后端没换，仍是 ring，宿主里本来就启用着 |
+| 5 | `src/error.rs`、`src/api.rs` | `TunnelError::ApiNonJson` 增加 `retry_after_secs: Option<u64>`，从 429 响应的 `Retry-After` 头读出并带上（含一条库内单测：`rate_limit_retry_after_header_is_carried_on_the_error`） | 2026-12-18 实测 `POST /tunnel` 限流时回 `429` + 纯文本 `error code: 1015` + `Retry-After` 头。宿主据此把「被限流」和普通建隧道失败分开说，并告诉用户大约多久后重试 |
 
 第 4 条严格说不是 bug 修复，而是「不让宿主的二进制变大」。它只动了依赖声明和一处调用；
 实际效果是在**宿主的构建**里拉起真实隧道、经公网域名访问本机入口验证过的
@@ -33,7 +34,7 @@
 ## 升级库版本时
 
 1. 用新版本的源码替换本目录（同样去掉 `Cargo.lock` 与 `.cargo_vcs_info.json`）。
-2. `patch -p1 --dry-run < ../cloudflare-quick-tunnel-0.3.1-cc-bridge.patch`，四处逐条确认：上游可能已经修了其中几条，
+2. `patch -p1 --dry-run < ../cloudflare-quick-tunnel-0.3.1-cc-bridge.patch`，五处逐条确认：上游可能已经修了其中几条，
    也可能改了周边代码让补丁打不上。
 3. 在宿主构建里重跑上面那条真实隧道用例。
 4. 更新本文件与补丁文件。

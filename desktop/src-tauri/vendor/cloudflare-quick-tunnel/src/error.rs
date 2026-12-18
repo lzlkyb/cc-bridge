@@ -22,7 +22,12 @@ pub enum TunnelError {
     ApiBusiness(Vec<QuickTunnelApiError>),
 
     #[error("quick-tunnel API responded non-JSON ({status}): {body_snippet}")]
-    ApiNonJson { status: u16, body_snippet: String },
+    ApiNonJson {
+        status: u16,
+        body_snippet: String,
+        /// CC Bridge patch 5: `Retry-After` header value in seconds, when present.
+        retry_after_secs: Option<u64>,
+    },
 
     #[error("edge discovery failed: {0}")]
     Discovery(String),

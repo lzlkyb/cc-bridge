@@ -67,9 +67,16 @@ impl Tunnel for LibraryTunnel {
 /// 把库的错误翻成诊断页上的一句话。库的原文是英文技术描述，原始错误由调用方另行写进日志。
 fn describe(err: TunnelError) -> String {
     match &err {
-        TunnelError::ApiNonJson { status: 429, .. } => {
-            "Cloudflare 限制了我们申请外网地址的频率，稍后会自动重试".into()
-        }
+        TunnelError::ApiNonJson {
+            status: 429,
+            retry_after_secs,
+            ..
+        } => match retry_after_secs {
+            Some(secs) if *secs > 0 => {
+                format!("Cloudflare 限制了我们申请外网地址的频率，约 {secs} 秒后会自动重试")
+            }
+            _ => "Cloudflare 限制了我们申请外网地址的频率，稍后会自动重试".into(),
+        },
         TunnelError::ApiNonJson { .. } | TunnelError::ApiBusiness(_) => {
             "Cloudflare 没有答应建立外网入口，稍后会自动重试".into()
         }
@@ -171,8 +178,15 @@ mod tests {
         assert!(text(TunnelError::ApiNonJson {
             status: 429,
             body_snippet: String::new(),
+            retry_after_secs: None,
         })
         .contains("限制了我们申请"));
+        assert!(text(TunnelError::ApiNonJson {
+            status: 429,
+            body_snippet: String::new(),
+            retry_after_secs: Some(30),
+        })
+        .contains("约 30 秒后"));
         assert!(text(TunnelError::QuicDial {
             attempts: 3,
             last: "handshake timed out".into(),

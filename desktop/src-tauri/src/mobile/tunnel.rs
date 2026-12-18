@@ -1,7 +1,9 @@
 //! 隧道监督：把「起一条隧道」变成本机常驻的一个外网入口。
 //!
-//! 库自己会扛短暂掉线（同一条隧道内重连，地址不变）。这里管的是库管不了的两件事：
+//! 库自己会扛短暂掉线（同一条隧道内重连，地址不变）。这里管的是库管不了的三件事：
 //! 库的重连预算用完、整条隧道死掉——那时要另起一条，外网地址随之改变；
+//! 拿到域名之后先确认它真的能访问到手机入口（可达性校验，见 `reach.rs`），
+//! 确认之前不置 `Ready`、不出二维码；
 //! 以及起不来的时候按 5 秒 / 15 秒 / 45 秒 / 2 分钟 / 5 分钟（封顶）退避，而不是空转着敲接口。
 //!
 //! 决策（[`TunnelPlan`]）不含定时器与网络，时钟由调用方传入，可以完整单测；
@@ -15,6 +17,7 @@ use tokio::sync::watch;
 
 use super::engine::{Engine, Tunnel};
 use super::http::audit;
+use super::reach::{Reachability, RECHECK_INTERVAL};
 use super::runtime::unix_ms;
 use crate::state::AppState;
 
@@ -31,6 +34,8 @@ const TICK: Duration = Duration::from_secs(1);
 pub enum TunnelState {
     /// 正在申请地址、握手。
     Connecting,
+    /// 拿到了外网地址，正在确认它此刻能不能真的访问到；还不能出二维码。
+    Verifying,
     /// 外网地址可用。
     Ready,
     /// 起不来或断了，等下一轮重试。
@@ -42,11 +47,11 @@ pub enum TunnelState {
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
     pub state: TunnelState,
-    /// 外网主机名；只有 `Ready` 时有。
+    /// 外网主机名；`Verifying` 与 `Ready` 时有。校验中的域名守卫也要认，校验请求本身要经它进来。
     pub host: Option<String>,
-    /// 这条隧道是什么时候建立起来的（毫秒）；只有 `Ready` 时有。设备列表据此判断谁要重扫。
+    /// 这条隧道是什么时候确认可用的（毫秒）；只有 `Ready` 时有。设备列表据此判断谁要重扫。
     pub ready_at_ms: Option<i64>,
-    /// 下一轮重试的时刻（毫秒）；只有 `Retry` 时有。
+    /// 下一轮重试或再次确认的时刻（毫秒）；`Retry` 时总有，`Verifying` 等下一轮确认时有。
     pub retry_at_ms: Option<u64>,
     /// 已经连续失败几次。
     pub attempt: u32,
@@ -187,21 +192,36 @@ impl TunnelPlan {
     }
 }
 
-/// 监督任务跑多勤、退避多陡。生产用默认值；单测把它压到毫秒级。
+/// 监督任务跑多勤、退避多陡、校验不过隔多久再确认。生产用默认值；单测把它压到毫秒级。
 #[derive(Debug, Clone, Copy)]
 struct Cadence {
     backoff: Backoff,
     tick: Duration,
+    recheck: Duration,
 }
 
 const PRODUCTION_CADENCE: Cadence = Cadence {
     backoff: PRODUCTION,
     tick: TICK,
+    recheck: RECHECK_INTERVAL,
 };
 
 enum Phase {
     /// 一次建立尝试在跑。另起一个任务，停止时才能当场掐掉一次卡住的握手。
     Starting(tokio::task::JoinHandle<Result<Arc<dyn Tunnel>, String>>),
+    /// 拿到地址之后的一轮可达性校验在跑；`rounds` 是此前失败的轮数。
+    Verifying {
+        tunnel: Arc<dyn Tunnel>,
+        attempt: tokio::task::JoinHandle<Result<(), String>>,
+        rounds: u32,
+    },
+    /// 隧道还活着，但上一轮校验没过：等到这个时刻再校一轮。
+    Recheck {
+        tunnel: Arc<dyn Tunnel>,
+        until: Instant,
+        rounds: u32,
+        last_error: String,
+    },
     Running(Arc<dyn Tunnel>),
     /// 等到这个时刻再试。
     Waiting(Instant),
@@ -224,12 +244,22 @@ impl TunnelTask {
 pub(super) fn spawn(
     state: Arc<AppState>,
     engine: Arc<dyn Engine>,
+    reach: Arc<dyn Reachability>,
     local_port: u16,
     cell: Arc<TunnelCell>,
 ) -> TunnelTask {
     let (stop, rx) = watch::channel(false);
     let handle = tauri::async_runtime::spawn(async move {
-        supervise(state, engine, local_port, cell, rx, PRODUCTION_CADENCE).await;
+        supervise(
+            state,
+            engine,
+            reach,
+            local_port,
+            cell,
+            rx,
+            PRODUCTION_CADENCE,
+        )
+        .await;
     });
     TunnelTask {
         stop,
@@ -241,6 +271,7 @@ struct Ctx {
     state: Arc<AppState>,
     cell: Arc<TunnelCell>,
     engine: Arc<dyn Engine>,
+    reach: Arc<dyn Reachability>,
     local_port: u16,
     cadence: Cadence,
     plan: TunnelPlan,
@@ -249,6 +280,7 @@ struct Ctx {
 async fn supervise(
     state: Arc<AppState>,
     engine: Arc<dyn Engine>,
+    reach: Arc<dyn Reachability>,
     local_port: u16,
     cell: Arc<TunnelCell>,
     mut stop: watch::Receiver<bool>,
@@ -258,6 +290,7 @@ async fn supervise(
         state,
         cell,
         engine,
+        reach,
         local_port,
         cadence,
         plan: TunnelPlan::new(cadence.backoff),
@@ -302,6 +335,50 @@ async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> 
                 result = &mut attempt => Step::Continue(finish_attempt(ctx, result).await),
             }
         }
+        Phase::Verifying {
+            tunnel,
+            mut attempt,
+            rounds,
+        } => {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {
+                    attempt.abort();
+                    Step::Stop
+                }
+                result = &mut attempt => Step::Continue(finish_verify(ctx, tunnel, rounds, result).await),
+            }
+        }
+        Phase::Recheck {
+            tunnel,
+            until,
+            rounds,
+            last_error,
+        } => {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Step::Stop,
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
+            if !tunnel.is_alive() {
+                return Step::Continue(lost_tunnel(ctx, tunnel).await);
+            }
+            let host = tunnel.host().to_string();
+            publish(
+                &ctx.cell,
+                Some(verifying(
+                    host.clone(),
+                    rounds,
+                    None,
+                    Some(last_error.clone()),
+                )),
+            );
+            Step::Continue(Phase::Verifying {
+                attempt: start_verify(&ctx.reach, host),
+                tunnel,
+                rounds,
+            })
+        }
         Phase::Running(tunnel) => {
             tokio::select! {
                 biased;
@@ -311,25 +388,7 @@ async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> 
             if tunnel.is_alive() {
                 return Step::Continue(Phase::Running(tunnel));
             }
-            let now = unix_ms();
-            log::warn!("[mobile] 外网入口已断开：{}", tunnel.host());
-            audit(
-                &ctx.state,
-                "mobile_tunnel_lost",
-                serde_json::json!({ "host": tunnel.host() }),
-                true,
-                None,
-                None,
-            )
-            .await;
-            drop(tunnel);
-            let delay = ctx.plan.on_lost(now);
-            Step::Continue(Phase::Waiting(schedule(
-                ctx,
-                now,
-                delay,
-                "外网入口已断开，正在重连".into(),
-            )))
+            Step::Continue(lost_tunnel(ctx, tunnel).await)
         }
         Phase::Waiting(until) => {
             tokio::select! {
@@ -344,12 +403,38 @@ async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> 
     }
 }
 
+/// 隧道死了或心跳断了：撤下状态、记一次失败并按退避排出下一轮重建。
+async fn lost_tunnel(ctx: &mut Ctx, tunnel: Arc<dyn Tunnel>) -> Phase {
+    let now = unix_ms();
+    log::warn!("[mobile] 外网入口已断开：{}", tunnel.host());
+    audit(
+        &ctx.state,
+        "mobile_tunnel_lost",
+        serde_json::json!({ "host": tunnel.host() }),
+        true,
+        None,
+        None,
+    )
+    .await;
+    drop(tunnel);
+    let delay = ctx.plan.on_lost(now);
+    Phase::Waiting(schedule(ctx, now, delay, "外网入口已断开，正在重连".into()))
+}
+
 fn start_attempt(
     engine: &Arc<dyn Engine>,
     local_port: u16,
 ) -> tokio::task::JoinHandle<Result<Arc<dyn Tunnel>, String>> {
     let engine = Arc::clone(engine);
     tokio::spawn(async move { engine.start(local_port).await })
+}
+
+fn start_verify(
+    reach: &Arc<dyn Reachability>,
+    host: String,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let reach = Arc::clone(reach);
+    tokio::spawn(async move { reach.verify(host).await })
 }
 
 async fn finish_attempt(
@@ -359,27 +444,16 @@ async fn finish_attempt(
     let now = unix_ms();
     match result {
         Ok(Ok(tunnel)) => {
-            ctx.plan.on_ready(now);
-            let status = TunnelStatus {
-                state: TunnelState::Ready,
-                host: Some(tunnel.host().to_string()),
-                ready_at_ms: Some(now as i64),
-                retry_at_ms: None,
-                attempt: 0,
-                last_error: None,
-            };
-            log::info!("[mobile] 外网入口已建立：{}", tunnel.host());
-            audit(
-                &ctx.state,
-                "mobile_tunnel_ready",
-                serde_json::json!({ "host": tunnel.host() }),
-                true,
-                None,
-                None,
-            )
-            .await;
-            publish(&ctx.cell, Some(status));
-            Phase::Running(tunnel)
+            // 拿到域名还不算可用：先经过一轮可达性校验，确认本机能解析、边缘能打到手机入口，
+            // 才置 Ready 并出二维码。见 `reach.rs` 头注释。
+            let host = tunnel.host().to_string();
+            log::info!("[mobile] 外网入口已分配地址，开始确认可达性：{host}");
+            publish(&ctx.cell, Some(verifying(host.clone(), 0, None, None)));
+            Phase::Verifying {
+                attempt: start_verify(&ctx.reach, host),
+                tunnel,
+                rounds: 0,
+            }
         }
         Ok(Err(message)) => {
             log::warn!("[mobile] 外网入口没有建立：{message}");
@@ -393,6 +467,75 @@ async fn finish_attempt(
             log::error!("[mobile] {message}");
             let delay = ctx.plan.on_failed();
             Phase::Waiting(schedule(ctx, now, delay, message))
+        }
+    }
+}
+
+async fn finish_verify(
+    ctx: &mut Ctx,
+    tunnel: Arc<dyn Tunnel>,
+    rounds: u32,
+    result: Result<Result<(), String>, tokio::task::JoinError>,
+) -> Phase {
+    let now = unix_ms();
+    let host = tunnel.host().to_string();
+    let outcome = match result {
+        Ok(inner) => inner,
+        Err(e) => Err(format!("可达性校验任务异常退出：{e}")),
+    };
+    match outcome {
+        Ok(()) if tunnel.is_alive() => {
+            ctx.plan.on_ready(now);
+            let status = TunnelStatus {
+                state: TunnelState::Ready,
+                host: Some(host.clone()),
+                ready_at_ms: Some(now as i64),
+                retry_at_ms: None,
+                attempt: 0,
+                last_error: None,
+            };
+            log::info!("[mobile] 外网入口已建立：{host}");
+            audit(
+                &ctx.state,
+                "mobile_tunnel_ready",
+                serde_json::json!({ "host": host }),
+                true,
+                None,
+                None,
+            )
+            .await;
+            publish(&ctx.cell, Some(status));
+            Phase::Running(tunnel)
+        }
+        Ok(()) => lost_tunnel(ctx, tunnel).await,
+        Err(_reason) if !tunnel.is_alive() => {
+            log::warn!("[mobile] 外网入口校验期间断开：{host}");
+            lost_tunnel(ctx, tunnel).await
+        }
+        Err(reason) => {
+            // 域名已经分配、隧道连接也还在，只是此刻还访问不到：不重建隧道、不换域名，
+            // 隔一会儿再校一轮。界面据此区分「隧道没建好」与「地址还在生效」。
+            let next_rounds = rounds.saturating_add(1);
+            let delay_ms = ctx.cadence.recheck.as_millis() as u64;
+            log::warn!(
+                "[mobile] 外网入口校验失败：{host}：{reason}；{} 毫秒后再次确认",
+                delay_ms
+            );
+            publish(
+                &ctx.cell,
+                Some(verifying(
+                    host,
+                    next_rounds,
+                    Some(now + delay_ms),
+                    Some(reason.clone()),
+                )),
+            );
+            Phase::Recheck {
+                tunnel,
+                until: Instant::now() + ctx.cadence.recheck,
+                rounds: next_rounds,
+                last_error: reason,
+            }
         }
     }
 }
@@ -423,6 +566,24 @@ fn connecting(attempt: u32, last_error: Option<String>) -> TunnelStatus {
         ready_at_ms: None,
         retry_at_ms: None,
         attempt,
+        last_error,
+    }
+}
+
+/// 拿到域名后、确认可访问之前的状态。`host` 此时就已经给出来：界面要显示「这个地址还在生效」，
+/// 守卫也要据此放行校验请求（它经隧道进来时 `Host` 就是这个域名）。`attempt` 是已失败的轮数。
+fn verifying(
+    host: String,
+    rounds: u32,
+    retry_at_ms: Option<u64>,
+    last_error: Option<String>,
+) -> TunnelStatus {
+    TunnelStatus {
+        state: TunnelState::Verifying,
+        host: Some(host),
+        ready_at_ms: None,
+        retry_at_ms,
+        attempt: rounds,
         last_error,
     }
 }
@@ -657,6 +818,10 @@ mod tests {
             "\"connecting\""
         );
         assert_eq!(
+            serde_json::to_string(&TunnelState::Verifying).unwrap(),
+            "\"verifying\""
+        );
+        assert_eq!(
             serde_json::to_string(&TunnelState::Retry).unwrap(),
             "\"retry\""
         );
@@ -719,7 +884,13 @@ mod tests {
         Cadence {
             backoff: small(),
             tick: Duration::from_millis(5),
+            recheck: Duration::from_millis(20),
         }
+    }
+
+    /// 立刻判定可达的假校验：只关心监督循环本身、不关心校验过程的用例用。
+    fn reachable() -> Arc<dyn super::super::reach::Reachability> {
+        Arc::new(super::super::reach::test_support::AssumeReachable)
     }
 
     /// 等某个状态**出现过**（不要求此刻仍然是它）。
@@ -780,6 +951,7 @@ mod tests {
         let task = tokio::spawn(supervise(
             state("curve"),
             engine.clone(),
+            reachable(),
             7824,
             cell.clone(),
             rx,
@@ -830,6 +1002,7 @@ mod tests {
         let task = tokio::spawn(supervise(
             state("stop-mid-attempt"),
             engine,
+            reachable(),
             7824,
             cell.clone(),
             rx,
@@ -857,6 +1030,7 @@ mod tests {
             supervise(
                 state("stop-early"),
                 engine.clone(),
+                reachable(),
                 7824,
                 cell.clone(),
                 rx,
@@ -866,6 +1040,149 @@ mod tests {
         .await
         .expect("prompt exit");
         assert_eq!(engine.starts(), 0);
+        assert_eq!(cell.get(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_is_not_ready_until_it_actually_reaches_the_mobile_entry() {
+        let cell = Arc::new(TunnelCell::default());
+        let tunnel = Scripted::tunnel("fresh-001.trycloudflare.com");
+        let engine = Scripted::new(vec![Scripted::ok(&tunnel)]);
+        let reach = super::super::reach::test_support::Scripted::new(vec![
+            super::super::reach::test_support::Scripted::fail("域名解析失败（DNS 查不到这个地址）"),
+            super::super::reach::test_support::Scripted::fail(
+                "外网地址返回 HTTP 530（可能还在生效）",
+            ),
+            super::super::reach::test_support::Scripted::ok(),
+        ]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("verify"),
+            engine.clone(),
+            reach.clone(),
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+
+        let mut cursor = Cursor::new();
+        // 拿到域名先报「校验中」：域名已经给出来，但还不能出二维码。
+        let first = wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Verifying).await;
+        assert_eq!(first.host.as_deref(), Some("fresh-001.trycloudflare.com"));
+        assert!(
+            first.ready_at_ms.is_none(),
+            "没确认可访问之前不能给 ready_at_ms"
+        );
+        assert_eq!(first.last_error, None);
+
+        // 第一轮没过：不重建隧道、不换域名，隔一会儿再校一轮。
+        let missed = wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Verifying && s.last_error.is_some()
+        })
+        .await;
+        assert_eq!(missed.attempt, 1);
+        assert!(missed
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("域名解析失败"));
+        assert!(missed.retry_at_ms.is_some(), "界面要显示多久后再确认");
+        assert_eq!(missed.host.as_deref(), Some("fresh-001.trycloudflare.com"));
+
+        let ready = wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Ready).await;
+        assert_eq!(ready.host.as_deref(), Some("fresh-001.trycloudflare.com"));
+        assert!(ready.ready_at_ms.is_some());
+        assert_eq!(ready.last_error, None, "确认成功之后不再挂着旧错误");
+        assert_eq!(engine.starts(), 1, "校验失败不重建隧道，域名不变");
+        assert!(reach.calls() >= 3);
+
+        stop.send(true).expect("signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("监督任务要及时退出")
+            .expect("join");
+        assert_eq!(cell.get(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_interrupts_a_verification_that_never_comes_back() {
+        let cell = Arc::new(TunnelCell::default());
+        let engine = Scripted::new(vec![Scripted::up("hang-001.trycloudflare.com")]);
+        let reach = super::super::reach::test_support::Scripted::new(vec![
+            super::super::reach::test_support::Scripted::pending(),
+        ]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("stop-mid-verify"),
+            engine,
+            reach,
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+        let mut cursor = Cursor::new();
+        wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Verifying).await;
+
+        stop.send(true).expect("signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("停止不必等那次卡住的校验")
+            .expect("join");
+        assert_eq!(cell.get(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verification_keeps_rechecking_a_standing_tunnel_without_changing_its_host() {
+        let cell = Arc::new(TunnelCell::default());
+        let tunnel = Scripted::tunnel("pending-001.trycloudflare.com");
+        let engine = Scripted::new(vec![Scripted::ok(&tunnel)]);
+        let reach = super::super::reach::test_support::Scripted::new(vec![
+            super::super::reach::test_support::Scripted::fail("域名解析失败（DNS 查不到这个地址）"),
+            super::super::reach::test_support::Scripted::fail("域名解析失败（DNS 查不到这个地址）"),
+            super::super::reach::test_support::Scripted::fail("域名解析失败（DNS 查不到这个地址）"),
+        ]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("verify-loop"),
+            engine.clone(),
+            reach.clone(),
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+
+        let mut cursor = Cursor::new();
+        for round in 1..=3 {
+            let missed = wait_for(&cell, &mut cursor, |s| {
+                s.state == TunnelState::Verifying && s.attempt == round
+            })
+            .await;
+            assert_eq!(
+                missed.host.as_deref(),
+                Some("pending-001.trycloudflare.com")
+            );
+            assert!(missed.last_error.is_some());
+            assert!(missed.retry_at_ms.is_some());
+        }
+        assert_eq!(reach.calls(), 3, "每轮确认失败后应再校一轮");
+        assert_eq!(
+            engine.starts(),
+            1,
+            "确认失败不重建隧道：域名不变，手机不必反复重扫"
+        );
+        assert!(
+            cell.history().iter().all(|s| s.state != TunnelState::Ready),
+            "三轮都没通过，绝不能出现过 Ready"
+        );
+
+        stop.send(true).expect("signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("监督任务要及时退出")
+            .expect("join");
         assert_eq!(cell.get(), None);
     }
 }
