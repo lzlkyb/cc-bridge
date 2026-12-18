@@ -16,6 +16,7 @@ enum Mode {
 }
 
 impl Mode {
+    #[cfg(target_os = "macos")]
     fn transitioning(self) -> bool {
         matches!(self, Self::Entering | Self::Exiting)
     }
@@ -28,8 +29,23 @@ pub enum Action {
     #[cfg_attr(target_os = "macos", serde(skip))]
     Hide,
     Minimize,
-    ToggleFullscreen,
-    ToggleMaximize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitlebarDoubleClick {
+    Zoom,
+    Minimize,
+    None,
+}
+
+fn titlebar_double_click_action(value: Option<&str>, legacy_minimize: bool) -> TitlebarDoubleClick {
+    match value {
+        Some("Minimize") => TitlebarDoubleClick::Minimize,
+        Some("None") => TitlebarDoubleClick::None,
+        Some(_) => TitlebarDoubleClick::Zoom,
+        None if legacy_minimize => TitlebarDoubleClick::Minimize,
+        _ => TitlebarDoubleClick::Zoom,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +53,6 @@ enum Effect {
     Hide,
     Minimize,
     SetFullscreen(bool),
-    ToggleMaximize,
 }
 
 #[derive(Default)]
@@ -64,15 +79,6 @@ impl WindowFlow {
                 });
                 self.after_transition()
             }
-            Action::ToggleFullscreen if !self.mode.transitioning() && self.deferred.is_none() => {
-                let enter = self.mode == Mode::Windowed;
-                self.mode = if enter { Mode::Entering } else { Mode::Exiting };
-                Some(Effect::SetFullscreen(enter))
-            }
-            Action::ToggleMaximize if self.mode == Mode::Windowed && self.deferred.is_none() => {
-                Some(Effect::ToggleMaximize)
-            }
-            _ => None,
         }
     }
 
@@ -140,13 +146,8 @@ mod tests {
     #[test]
     fn minimize_requested_while_entering_finishes_both_transitions() {
         let mut flow = WindowFlow::default();
-        assert_eq!(
-            flow.request(Action::ToggleFullscreen),
-            Some(Effect::SetFullscreen(true))
-        );
+        flow.observe_start(Mode::Entering);
         assert_eq!(flow.request(Action::Minimize), None);
-        assert_eq!(flow.request(Action::ToggleFullscreen), None);
-        assert_eq!(flow.request(Action::ToggleMaximize), None);
         flow.mode = Mode::Fullscreen;
         assert_eq!(flow.after_transition(), Some(Effect::SetFullscreen(false)));
         flow.mode = Mode::Windowed;
@@ -215,9 +216,37 @@ mod tests {
         let mut flow = WindowFlow::default();
         assert_eq!(flow.request(Action::Minimize), Some(Effect::Minimize));
         assert_eq!(flow.request(Action::Hide), Some(Effect::Hide));
+    }
+
+    #[test]
+    fn titlebar_double_click_uses_system_choice_and_legacy_fallback() {
         assert_eq!(
-            flow.request(Action::ToggleMaximize),
-            Some(Effect::ToggleMaximize)
+            titlebar_double_click_action(Some("Fill"), false),
+            TitlebarDoubleClick::Zoom
+        );
+        assert_eq!(
+            titlebar_double_click_action(Some("Maximize"), false),
+            TitlebarDoubleClick::Zoom
+        );
+        assert_eq!(
+            titlebar_double_click_action(Some("Minimize"), false),
+            TitlebarDoubleClick::Minimize
+        );
+        assert_eq!(
+            titlebar_double_click_action(Some("None"), true),
+            TitlebarDoubleClick::None
+        );
+        assert_eq!(
+            titlebar_double_click_action(None, true),
+            TitlebarDoubleClick::Minimize
+        );
+        assert_eq!(
+            titlebar_double_click_action(None, false),
+            TitlebarDoubleClick::Zoom
+        );
+        assert_eq!(
+            titlebar_double_click_action(Some("unknown"), true),
+            TitlebarDoubleClick::Zoom
         );
     }
 }

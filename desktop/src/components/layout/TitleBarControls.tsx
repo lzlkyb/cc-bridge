@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Icon } from "../ui/icon";
 import { isMacRuntime } from "../../lib/platform";
-import { requestMacWindowAction, watchMacWindowMode, type MacWindowMode } from "../../lib/macWindow";
 
 /**
  * 自定义窗口控件：最小化、最大化/还原、关闭（隐藏到托盘）。
@@ -20,11 +19,10 @@ function tryWin(): ReturnType<typeof getCurrentWindow> | null {
 
 export function TitleBarControls() {
   const [maximized, setMaximized] = useState(false);
-  const [mode, setMode] = useState<MacWindowMode>("windowed");
   const mac = isMacRuntime(typeof navigator === "undefined" ? undefined : navigator.userAgent);
-  const transitioning = mode === "entering" || mode === "exiting";
 
   useEffect(() => {
+    if (mac) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const win = tryWin();
@@ -39,10 +37,6 @@ export function TitleBarControls() {
       }
     };
 
-    const stopMode = mac ? watchMacWindowMode(win, (next) => {
-      setMode(next);
-      if (next === "windowed") void sync();
-    }) : undefined;
     void sync();
 
     // 拖拽时 onResized 每像素触发，避免反复请求窗口状态。
@@ -54,25 +48,19 @@ export function TitleBarControls() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
-      stopMode?.();
       void unlisten.then((fn) => fn()).catch(() => {});
     };
-    // mac 是每次渲染重算的 boolean，值稳定 ⇒ 不会因为加进依赖而重跑订阅。
   }, [mac]);
 
-  const minimize = useCallback(() => {
+  const minimize = () => {
     const win = tryWin();
-    if (win) void (mac ? requestMacWindowAction("minimize") : win.minimize()).catch(() => {});
-  }, [mac]);
+    if (win) void win.minimize().catch(() => {});
+  };
 
-  const toggleMaximize = useCallback(() => {
+  const toggleMaximize = () => {
     const win = tryWin();
-    if (win) void (mac ? requestMacWindowAction("toggle-maximize") : win.toggleMaximize()).catch(() => {});
-  }, [mac]);
-
-  const toggleFullscreen = useCallback(() => {
-    if (tryWin()) void requestMacWindowAction("toggle-fullscreen").catch(() => {});
-  }, []);
+    if (win) void win.toggleMaximize().catch(() => {});
+  };
 
   const close = useCallback(() => {
     // 必须是 close() 而不是 hide()。
@@ -86,13 +74,9 @@ export function TitleBarControls() {
     tryWin()?.close().catch(() => {});
   }, []);
 
+  if (mac) return null;
+
   const btnCls = "flex items-center justify-center w-8 h-8 rounded-lg transition-[color,background-color,border-color,transform,box-shadow,opacity] hover:bg-accent hover:text-accent-foreground active:scale-95";
-  const fullscreenLabel = {
-    windowed: null,
-    entering: "正在进入全屏",
-    fullscreen: "退出全屏",
-    exiting: "正在退出全屏",
-  }[mode];
 
   return (
     <div className="flex items-center gap-0.5" data-tauri-drag-region="false">
@@ -106,27 +90,15 @@ export function TitleBarControls() {
         <Icon name="minimize" size={16} />
       </button>
 
-      {/* 日常放大只用最大化，避免收起时先退出全屏 Space。原生全屏从 View 菜单或 ⌃⌘F 进入。 */}
-      {!fullscreenLabel ? (
-        <button
-          className={btnCls}
-          onClick={toggleMaximize}
-          title={maximized ? "还原" : "最大化"}
-          aria-label={maximized ? "还原" : "最大化"}
-        >
-          <Icon name={maximized ? "restore" : "maximize"} size={16} />
-        </button>
-      ) : (
-        <button
-          className={`${btnCls} disabled:opacity-50`}
-          onClick={toggleFullscreen}
-          disabled={transitioning}
-          title={transitioning ? fullscreenLabel : `${fullscreenLabel} (⌃⌘F)`}
-          aria-label={fullscreenLabel}
-        >
-          <Icon name={mode === "fullscreen" || mode === "exiting" ? "collapse" : "expand"} size={16} />
-        </button>
-      )}
+      {/* 系统最大化 / 还原。 */}
+      <button
+        className={btnCls}
+        onClick={toggleMaximize}
+        title={maximized ? "还原" : "最大化"}
+        aria-label={maximized ? "还原" : "最大化"}
+      >
+        <Icon name={maximized ? "restore" : "maximize"} size={16} />
+      </button>
 
       {/* 关闭（隐藏到托盘） */}
       <button

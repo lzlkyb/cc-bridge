@@ -1536,7 +1536,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
-            mac_window::mac_main_window_action,
+            mac_window::mac_center_traffic_lights,
+            #[cfg(target_os = "macos")]
+            mac_window::mac_titlebar_double_click,
             #[cfg(target_os = "macos")]
             mac_window::mac_main_window_mode,
             commands::get_status,
@@ -1823,36 +1825,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let minimized = window.is_minimized().unwrap_or(false);
                     set_main_window_hidden(window.app_handle(), minimized);
                 }
-                // Dock 显隐或台前调度改变 visibleFrame 后，复核窗口仍在工作区内。
-                // 详见 `window_guard` 头注释；防抖在 guard 内部。
-                //
-                // `Trigger::Resize` 只「收尺寸 / 救回整块跑丢」，**不**把「铺满但
-                // 偏移」的窗口摆回原点：拖边框、系统换屏、台前调度收缩全都挤在这
-                // 条事件上，此刻移动窗口是在跟用户/系统抢方向盘。摆正交给下面的
-                // `Focused(true)`。
-                //
-                // `cfg` 只包住**调用**、不包住整个 `if`：包住整条语句的话，
-                // Windows 上这段代码（包括 `guard` 的实参类型）连编译都不过一遍，
-                // mac 专属分支就只剩「推上去等 CI 才发现」这一种验证方式。
-                if window.label() == "main" {
-                    #[cfg(target_os = "macos")]
-                    window_guard::guard(window, window_guard::Trigger::Resize);
-                }
             }
+            // 原生标题栏的几何交给 AppKit，避免旧的无边框自愈打断平铺与全屏动画。
             #[cfg(target_os = "macos")]
-            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-                if window.label() == "main" =>
-            {
-                window_guard::guard(window, window_guard::Trigger::Resize);
-            }
-            // macOS：切回前台时系统可能已经改过 frame，而这一步不一定补发
-            // Resized（台前调度/切 Space 时尤其），所以焦点回来也复核一次。
-            tauri::WindowEvent::Focused(true) if window.label() == "main" => {
-                // 这里要立刻修：切应用回来可能只来这一个事件，等不到第二次。
-                // `Trigger::Focus` 允许把铺满但偏移的窗口摆回工作区原点 ——
-                // 「点最大化 → 切走 → 回来按钮点不到」正是这条路径修掉的。
-                #[cfg(target_os = "macos")]
-                window_guard::guard(window, window_guard::Trigger::Focus);
+            tauri::WindowEvent::ThemeChanged(_) if window.label() == "main" => {
+                mac_window::recenter_traffic_lights();
             }
             _ => {}
         })

@@ -1,4 +1,8 @@
+import { useEffect } from "react";
 import { useTitlebarDrag } from "../../hooks/useTitlebarDrag";
+import { setMacTitlebarHeight } from "../../lib/macWindow";
+import { isMacRuntime } from "../../lib/platform";
+import { useViewActive } from "../../lib/viewActivity";
 
 /**
  * 终端全屏时顶部的窗口拖拽条（H8，2026-11-10）。
@@ -9,6 +13,15 @@ import { useTitlebarDrag } from "../../hooks/useTitlebarDrag";
  */
 export function TerminalFullscreenDragStrip() {
   const onMouseDown = useTitlebarDrag();
+  const viewActive = useViewActive();
+  useEffect(() => {
+    if (!isMacRuntime(navigator.userAgent)) return;
+    void setMacTitlebarHeight(viewActive ? 48 : 52).catch(() => {});
+  }, [viewActive]);
+  useEffect(() => {
+    if (!isMacRuntime(navigator.userAgent)) return;
+    return () => { void setMacTitlebarHeight(52).catch(() => {}); };
+  }, []);
   return (
     <div
       className="terminal-fullscreen-drag"

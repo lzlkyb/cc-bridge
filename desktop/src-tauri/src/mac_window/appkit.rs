@@ -7,12 +7,16 @@ use objc2::{
     MainThreadMarker,
 };
 use objc2_app_kit::{
-    NSWindow, NSWindowButton, NSWindowDidDeminiaturizeNotification,
+    NSWindow, NSWindowButton, NSWindowDidBecomeKeyNotification,
+    NSWindowDidChangeBackingPropertiesNotification, NSWindowDidDeminiaturizeNotification,
     NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-    NSWindowDidMiniaturizeNotification, NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
+    NSWindowDidMiniaturizeNotification, NSWindowDidResignKeyNotification,
+    NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
     NSWindowWillExitFullScreenNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSString, NSUserDefaults,
+};
 use std::{
     cell::RefCell,
     ptr::NonNull,
@@ -31,6 +35,7 @@ struct Controller {
     native: Retained<NSWindow>,
     window: WebviewWindow,
     flow: WindowFlow,
+    titlebar_height: f64,
     report_visibility: Visibility,
     observers: Vec<Observer>,
 }
@@ -84,18 +89,6 @@ pub fn configure(context: &mut tauri::Context<Wry>) {
 fn native_window(window: &WebviewWindow, _main: MainThreadMarker) -> Option<Retained<NSWindow>> {
     // SAFETY: Tauri returns this live window's NSWindow. The caller is on the AppKit thread.
     unsafe { Retained::retain(window.ns_window().ok()?.cast::<NSWindow>()) }
-}
-
-fn hide_system_buttons(window: &NSWindow) {
-    for kind in [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ] {
-        if let Some(button) = window.standardWindowButton(kind) {
-            button.setHidden(true);
-        }
-    }
 }
 
 fn stable_mode(window: &NSWindow) -> Mode {
@@ -158,6 +151,18 @@ fn install(window: &WebviewWindow, native: &Retained<NSWindow>, report_visibilit
             observe(native, NSWindowDidDeminiaturizeNotification, move || {
                 visibility_changed(id, false)
             }),
+            observe(native, NSWindowDidResizeNotification, move || recenter(id)),
+            observe(native, NSWindowDidBecomeKeyNotification, move || {
+                recenter(id)
+            }),
+            observe(native, NSWindowDidResignKeyNotification, move || {
+                recenter(id)
+            }),
+            observe(
+                native,
+                NSWindowDidChangeBackingPropertiesNotification,
+                move || recenter(id),
+            ),
         ]
     };
     MAIN.with(|slot| {
@@ -170,11 +175,87 @@ fn install(window: &WebviewWindow, native: &Retained<NSWindow>, report_visibilit
                 mode,
                 ..Default::default()
             },
+            titlebar_height: 52.0,
             report_visibility,
             observers,
         })));
     });
     publish_mode(window, mode);
+    if mode == Mode::Windowed {
+        center_buttons(native, 52.0);
+    }
+}
+
+fn center_buttons(window: &NSWindow, titlebar_height: f64) {
+    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else {
+        return;
+    };
+    let Some(minimize) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) else {
+        return;
+    };
+    let Some(parent) = (unsafe { close.superview() }) else {
+        return;
+    };
+    let Some(container) = (unsafe { parent.superview() }) else {
+        return;
+    };
+    let spacing = minimize.frame().origin.x - close.frame().origin.x;
+
+    // Tao's inset implementation adjusts this AppKit-owned container. Keeping the buttons
+    // inside it avoids clipping when the overlay title bar is shorter than AppKit's default.
+    let window_height = window.frame().size.height;
+    let mut container_frame = container.frame();
+    container_frame.size.height = titlebar_height;
+    container_frame.origin.y = window_height - titlebar_height;
+    container.setFrame(container_frame);
+
+    for (index, kind) in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(button) = window.standardWindowButton(kind) else {
+            continue;
+        };
+        let Some(parent) = (unsafe { button.superview() }) else {
+            continue;
+        };
+        let center = parent.convertPoint_fromView(
+            NSPoint {
+                x: 14.0 + index as f64 * spacing + button.frame().size.width / 2.0,
+                y: titlebar_height / 2.0,
+            },
+            Some(&container),
+        );
+        button.setFrameOrigin(NSPoint {
+            x: center.x - button.frame().size.width / 2.0,
+            y: center.y - button.frame().size.height / 2.0,
+        });
+    }
+}
+
+pub fn recenter_traffic_lights() {
+    DispatchQueue::main().exec_async(|| {
+        let id = MAIN.with_borrow(|slot| slot.as_ref().map(|controller| controller.id));
+        if let Some(id) = id {
+            recenter(id);
+        }
+    });
+}
+
+fn recenter(id: u64) {
+    MAIN.with_borrow(|slot| {
+        if let Some(controller) = slot.as_ref().filter(|controller| {
+            controller.id == id
+                && !controller.flow.mode.transitioning()
+                && controller.flow.mode == Mode::Windowed
+        }) {
+            center_buttons(&controller.native, controller.titlebar_height);
+        }
+    });
 }
 
 pub fn show(window: &WebviewWindow, report_visibility: Visibility) {
@@ -183,7 +264,6 @@ pub fn show(window: &WebviewWindow, report_visibility: Visibility) {
         let main = MainThreadMarker::new().expect("main dispatch queue");
         if let Some(native) = native_window(&window, main) {
             install(&window, &native, report_visibility);
-            hide_system_buttons(&native);
         }
         let _ = window.unminimize();
         if window.show().is_ok() {
@@ -196,6 +276,23 @@ pub fn show(window: &WebviewWindow, report_visibility: Visibility) {
 pub fn detach() {
     MAIN.with(|slot| drop(slot.take()));
     MODE.store(Mode::Windowed as u8, Ordering::Release);
+}
+
+#[tauri::command]
+pub fn mac_center_traffic_lights(height: f64) {
+    if !matches!(height, 48.0 | 52.0) {
+        return;
+    }
+    DispatchQueue::main().exec_async(move || {
+        MAIN.with_borrow_mut(|slot| {
+            if let Some(controller) = slot.as_mut() {
+                controller.titlebar_height = height;
+                if controller.flow.mode == Mode::Windowed {
+                    center_buttons(&controller.native, height);
+                }
+            }
+        });
+    });
 }
 
 pub fn cancel_pending() {
@@ -258,13 +355,6 @@ fn execute(id: u64, window: &WebviewWindow, effect: Effect) {
         Effect::SetFullscreen(enter) => window.set_fullscreen(enter),
         Effect::Hide => window.hide().map(|()| visibility_changed(id, true)),
         Effect::Minimize => window.minimize(),
-        Effect::ToggleMaximize => window.is_maximized().and_then(|maximized| {
-            if maximized {
-                window.unmaximize()
-            } else {
-                window.maximize()
-            }
-        }),
     };
     if let Err(error) = result {
         log::warn!("macOS main window {effect:?} failed: {error}");
@@ -288,15 +378,8 @@ fn finished(id: u64, mode: Mode) {
     });
     // Let Tao's NSWindow delegate restore the style and normal frame before hiding or minimizing.
     DispatchQueue::main().exec_async(move || {
-        let native = MAIN.with_borrow(|slot| {
-            slot.as_ref()
-                .filter(|controller| controller.id == id && controller.flow.completed.is_some())
-                .map(|controller| controller.native.clone())
-        });
-        if let Some(native) = native {
-            hide_system_buttons(&native);
-        }
         update(id, WindowFlow::finish_observed);
+        recenter(id);
     });
 }
 
@@ -346,10 +429,30 @@ pub fn hide() {
 }
 
 #[tauri::command]
-pub fn mac_main_window_action(window: WebviewWindow, action: Action) {
-    if window.label() == "main" {
-        dispatch_action(action);
+pub fn mac_titlebar_double_click(window: WebviewWindow) {
+    if window.label() != "main" {
+        return;
     }
+    DispatchQueue::main().exec_async(move || {
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(native) = native_window(&window, main) else {
+            return;
+        };
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key = NSString::from_str("AppleActionOnDoubleClick");
+        let action = defaults.stringForKey(&key).map(|value| value.to_string());
+        let legacy_key = NSString::from_str("AppleMiniaturizeOnDoubleClick");
+        match super::titlebar_double_click_action(
+            action.as_deref(),
+            defaults.boolForKey(&legacy_key),
+        ) {
+            super::TitlebarDoubleClick::Zoom => native.performZoom(None),
+            super::TitlebarDoubleClick::Minimize => dispatch_action(Action::Minimize),
+            super::TitlebarDoubleClick::None => {}
+        }
+    });
 }
 
 #[tauri::command]

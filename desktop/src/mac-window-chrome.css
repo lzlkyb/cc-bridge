@@ -1,0 +1,35 @@
+/* Native AppKit traffic lights occupy the left side of the overlaid title bar. */
+html[data-mac-window-mode] .app-side:not([data-collapsed]) .app-side-head {
+  gap: 8px;
+  padding-right: 12px;
+  padding-left: 80px;
+}
+html[data-mac-window-mode] .app-side:not([data-collapsed]) .app-side-logo {
+  width: 26px;
+  height: 26px;
+}
+html[data-mac-window-mode] .app-side:not([data-collapsed]) .app-side-name {
+  font-size: 14.5px;
+  font-weight: 650;
+}
+html[data-mac-window-mode] .app-side[data-collapsed] .app-side-head > * {
+  visibility: hidden;
+}
+html[data-mac-window-mode="windowed"] .app-side[data-collapsed] + .app-main > .app-topbar {
+  padding-left: 24px;
+}
+html[data-mac-window-mode="fullscreen"] .app-side:not([data-collapsed]) .app-side-head {
+  gap: 12px;
+  padding: 0 16px;
+}
+html[data-mac-window-mode="fullscreen"] .app-side:not([data-collapsed]) .app-side-logo {
+  width: 32px;
+  height: 32px;
+}
+html[data-mac-window-mode="fullscreen"] .app-side:not([data-collapsed]) .app-side-name {
+  font-size: 16px;
+  font-weight: 700;
+}
+html[data-mac-window-mode="windowed"] .terminal-tabs-header[data-fullscreen] {
+  padding-left: 80px;
+}

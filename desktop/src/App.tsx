@@ -1,4 +1,5 @@
 import { shouldOpenCommandPalette } from "./lib/terminalKeyRouting";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, useCallback, useMemo, lazy, Suspense } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "./lib/tauri";
@@ -18,6 +19,7 @@ import { SETTINGS_CATEGORIES } from "./lib/settingsCategories";
 import { settingsSectionForAnchor } from "./lib/settingsNavigation";
 import { transitionPage } from "./lib/pageTransition";
 import { isMacRuntime, isWindows } from "./lib/platform";
+import { watchMacWindowChrome } from "./lib/macWindowChrome";
 import { Header } from "./components/layout/Header";
 import { SideNav, visibleNav } from "./components/layout/SideNav";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -62,10 +64,19 @@ import { ShortcutSheet } from "./components/modals/ShortcutSheet";
 import { UpgradeWelcomeBar } from "./components/update/UpgradeWelcomeBar";
 import { MobileBridge } from "./components/mobile-bridge/MobileBridge";
 import "./terminal-workspace.css";
+import "./mac-window-chrome.css";
 import "./connection-access.css";
 import "./mobile-bridge.css";
 
 function AppContent() {
+  useEffect(() => {
+    if (!isMacRuntime(navigator.userAgent)) return;
+    try {
+      return watchMacWindowChrome(getCurrentWindow());
+    } catch {
+      return;
+    }
+  }, []);
   // 窗口收进托盘/最小化时给 <html> 打 data-app-hidden，暂停循环动效。
   // WebView2 不会自己为隐藏窗口节流动画，实测不做这事会白烧约 0.6 个 CPU 核。
   useAppHiddenFlag();

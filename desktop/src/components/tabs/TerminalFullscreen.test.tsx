@@ -9,7 +9,11 @@ import { SshTerminalToolbar, type SshTerminalToolbarProps } from "./SshTerminalT
 import type { SshConnection, StaticStatus } from "../../lib/types";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 
-const h = vi.hoisted(() => ({ invoke: vi.fn(), navigate: vi.fn(), exit: vi.fn(), changed: vi.fn(), search: vi.fn(), paste: vi.fn() }));
+const h = vi.hoisted(() => ({ mac: false, invoke: vi.fn(), navigate: vi.fn(), exit: vi.fn(), changed: vi.fn(), search: vi.fn(), paste: vi.fn() }));
+vi.mock("../../lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/platform")>(),
+  isMacRuntime: () => h.mac,
+}));
 vi.mock("../../lib/tauri", () => ({ invoke: h.invoke }));
 vi.mock("../ui/toast", () => ({ toast: vi.fn() }));
 vi.mock("../../hooks/usePrefersReducedMotion", () => ({ usePrefersReducedMotion: () => true }));
@@ -33,7 +37,20 @@ async function click(selector: string) { await act(async () => document.querySel
 function item(label:string) { return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b=>b.textContent?.startsWith(label))!; }
 async function choose(label:string) { await act(async () => item(label).click()); }
 beforeEach(() => { vi.clearAllMocks(); h.invoke.mockResolvedValue(undefined); vi.stubGlobal("ResizeObserver",class {observe(){}disconnect(){}}); Element.prototype.scrollIntoView=vi.fn(); container=document.createElement("div"); document.body.append(container); root=createRoot(container); });
-afterEach(async()=>{await act(async()=>root.unmount());container.remove();vi.unstubAllGlobals();});
+afterEach(async()=>{await act(async()=>root.unmount());container.remove();vi.unstubAllGlobals();h.mac=false;});
+
+it("macOS F11 使用原生红绿灯，进入、退出与卸载时同步标题栏高度", async () => {
+  h.mac = true;
+  await render();
+  expect(h.invoke).toHaveBeenLastCalledWith("mac_center_traffic_lights", { height: 48 });
+  expect(container.querySelector('[aria-label="关闭窗口"]')).toBeNull();
+  expect(container.querySelector('[aria-label="退出终端全屏（F11）"]')).toBeTruthy();
+  await render({ fullscreen: false });
+  expect(h.invoke).toHaveBeenLastCalledWith("mac_center_traffic_lights", { height: 52 });
+  await render();
+  await act(async () => root.render(null));
+  expect(h.invoke).toHaveBeenLastCalledWith("mac_center_traffic_lights", { height: 52 });
+});
 
 it("全屏只有一个退出入口和一组窗口控件，恢复普通模式时去掉专用窗口控件", async()=>{
   await render(); expect(container.querySelectorAll('[aria-label="退出终端全屏（F11）"]')).toHaveLength(1);

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { shouldStartDrag } from "../lib/titlebarDrag";
-import { requestMacWindowAction } from "../lib/macWindow";
+import { performMacTitlebarDoubleClick } from "../lib/macWindow";
 import { isMacRuntime } from "../lib/platform";
 
 /**
@@ -85,7 +85,7 @@ export function useTitlebarDrag() {
     if (!win) return;
     if (e.detail === 2) {
       const mac = isMacRuntime(navigator.userAgent);
-      void (mac ? requestMacWindowAction("toggle-maximize") : win.toggleMaximize()).catch(() => {});
+      void (mac ? performMacTitlebarDoubleClick() : win.toggleMaximize()).catch(() => {});
     } else {
       void win.startDragging().catch(() => {});
     }

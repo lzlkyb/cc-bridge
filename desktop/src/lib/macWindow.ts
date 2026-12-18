@@ -2,10 +2,12 @@ import type { Window } from "@tauri-apps/api/window";
 import { invoke } from "./tauri";
 
 export type MacWindowMode = "windowed" | "entering" | "fullscreen" | "exiting";
-type MacWindowAction = "minimize" | "toggle-fullscreen" | "toggle-maximize";
+export function setMacTitlebarHeight(height: 48 | 52): Promise<void> {
+  return invoke("mac_center_traffic_lights", { height });
+}
 
-export function requestMacWindowAction(action: MacWindowAction): Promise<void> {
-  return invoke("mac_main_window_action", { action });
+export function performMacTitlebarDoubleClick(): Promise<void> {
+  return invoke("mac_titlebar_double_click");
 }
 
 export function readMacWindowMode(): Promise<MacWindowMode> {
