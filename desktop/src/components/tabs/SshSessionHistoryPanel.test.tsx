@@ -48,6 +48,17 @@ it("读取真实接口、复制整轮、原生导出，按钮之间没有嵌套"
   expect(host.textContent).toContain("Shell 命令列表");
 });
 
+it("转录目录不存在时说明原因（Claude Code 以另一个账号运行），目录存在但没有记录时保持原提示", async () => {
+  mocks.invoke.mockResolvedValue({ rows: [], failed: 0, dirFound: false });
+  await render();
+  expect(host.textContent).toContain("没有可读取的对话记录");
+  expect(host.textContent).toContain("另一个账号运行");
+  mocks.invoke.mockResolvedValue({ rows: [], failed: 0, dirFound: true });
+  await render("conn2");
+  expect(host.textContent).not.toContain("另一个账号运行");
+  expect(host.textContent).toContain("普通 Shell 命令请切换到命令历史");
+});
+
 it("多个同目录候选时等待明确选择", async () => {
   mocks.invoke.mockResolvedValue({ rows: [row("a"), row("b")], failed: 0, dirFound: true });
   await render();

@@ -97,7 +97,7 @@ function DialogueHistory({ connectionId, cwd, name, termRef, tabs }: Omit<Props,
     <div className="sh-record-list" aria-busy={history.loading}>
       {history.error ? <HistoryState title="读取记录失败" detail={history.error} retry={history.refresh} />
         : history.loading ? <HistoryState title="正在读取会话记录…" detail="首次读取需要扫描远端 Claude Code 转录目录。" />
-        : !history.selected ? <HistoryState title={history.list?.rows.length ? "请选择一个对话来源" : "没有可读取的对话记录"} detail={history.list?.rows.length ? "当前目录未唯一对应一个会话，请在上方选择来源。" : "对话记录读取 Claude Code 的本机或远端转录文件。普通 Shell 命令请切换到命令历史。"} />
+        : !history.selected ? <HistoryState title={history.list?.rows.length ? "请选择一个对话来源" : "没有可读取的对话记录"} detail={history.list?.rows.length ? "当前目录未唯一对应一个会话，请在上方选择来源。" : history.list?.dirFound === false ? "读取的是终端登录账号下的 ~/.claude/projects，该目录不存在。Claude Code 可能以另一个账号运行，转录文件在那个账号下，需要管理员授权读取。" : "对话记录读取 Claude Code 的本机或远端转录文件。普通 Shell 命令请切换到命令历史。"} />
         : !shown.length ? <HistoryState title={turns.length ? "没有匹配的记录" : "这份转录暂无对话"} detail={turns.length ? "试试其他关键词，或切换到全部内容。" : "完成一轮对话后，点击刷新重新读取。"} />
         : shown.map(turn => <TerminalHistoryTurnRow key={(history.document?.sessionId ?? "") + ":" + turn.id} turn={turn} round={turns.indexOf(turn) + 1} selected={selected === turn} query={view.query} mine={view.mine} onSelect={() => setSelectedId(turn.id)} onCopy={copy} onLocate={() => locate(turn)} />)}
       {filtered.length > shown.length && <button className="sh-load-more" onClick={() => setView({ ...view, limit: view.limit + 100 })}>已显示 {shown.length} / {filtered.length} 轮 · 加载更多</button>}
