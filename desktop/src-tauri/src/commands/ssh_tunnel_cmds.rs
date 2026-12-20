@@ -1085,6 +1085,11 @@ fn attach_traffic_relay(
             return;
         }
         let Some(state) = state.upgrade() else { return };
+        // 窗口隐藏时不推：MCP 跑起来每条隧道每秒 5 次，每次都要在页面里执行一遍脚本；
+        // 流量只是活动指示，恢复显示后不需要补发。
+        if state.ui_hidden.load(Ordering::Relaxed) {
+            return;
+        }
         // Telemetry can skip a batch during a config write. Forwarding never waits for UI state.
         let selected = state.config.try_read().is_ok_and(|config| {
             crate::stable_connect::selected_saved(&config)

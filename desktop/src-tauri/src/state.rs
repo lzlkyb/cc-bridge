@@ -223,6 +223,9 @@ pub struct AppState {
     pub mcp_server_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     // MCP 服务是否在运行（供 UI 显示启停状态）。用户可手动停止/启动。
     pub mcp_running: AtomicBool,
+    /// 主窗口对用户不可见（收进托盘 / 最小化）。由 `main.rs` 的 `set_main_window_hidden`
+    /// 唯一写入；高频的界面推送（隧道流量）据此在隐藏时跳过。
+    pub ui_hidden: AtomicBool,
     /// 强制更新期间为 true：托盘菜单只保留「打开面板 / 退出」。
     ///
     /// 前端在 `check_update_policy` 判为 mandatory 后置位。没有它的话，用户可以从托盘
@@ -484,6 +487,7 @@ impl AppState {
             data_dir,
             mcp_server_handle: Mutex::new(None),
             mcp_running: AtomicBool::new(false),
+            ui_hidden: AtomicBool::new(false),
             force_update_active: AtomicBool::new(false),
             update_minimum: tokio::sync::watch::channel(None).0,
             service_operation: Mutex::new(()),

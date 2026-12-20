@@ -72,8 +72,11 @@ pub async fn cc_history_list(
     let out = tauri::async_runtime::spawn_blocking(move || {
         // `blocking_lock` 只能在非 runtime 线程用 —— 这里正是 spawn_blocking
         // 的线程池，所以安全。
+        // 解析在锁外做（见 `cc_history::begin_scan`）：搜索框每停手一次就调一次这里。
+        let pending = cc_history::begin_scan(&st.db.blocking_lock());
+        let parsed = pending.parse();
         let conn = st.db.blocking_lock();
-        let scanned = cc_history::scan_local(&conn)?;
+        let scanned = cc_history::finish_scan(&conn, parsed)?;
         let rows = match query.as_deref().map(str::trim) {
             Some(q) if !q.is_empty() => index::search(&conn, "", q)?,
             _ => scanned.rows,

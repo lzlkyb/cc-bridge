@@ -50,6 +50,10 @@ function FullCommandRow({ command }: { command: string }) {
   );
 }
 
+/** 前端只留尾部，与后端 1MB 的输出缓冲同口径：命令一直刷屏时，增量拼接会让字符串无限变长。 */
+const OUTPUT_TAIL_CHARS = 1_000_000;
+const keepTail = (text: string) => text.slice(-OUTPUT_TAIL_CHARS);
+
 /**
  * 单条后台命令的实时输出面板。
  * 点「查看输出」展开时挂载：每 3s 增量拉取 get_command_output，按 stdoutOffset /
@@ -95,8 +99,8 @@ export function CommandOutputPanel({
           stderrOffset: offsets.current.stderr,
         });
         if (cancelled) return;
-        if (out.stdout) setStdout((s) => s + out.stdout);
-        if (out.stderr) setStderr((s) => s + out.stderr);
+        if (out.stdout) setStdout((s) => keepTail(s + out.stdout));
+        if (out.stderr) setStderr((s) => keepTail(s + out.stderr));
         offsets.current.stdout = out.stdoutTotalBytes;
         offsets.current.stderr = out.stderrTotalBytes;
         setMeta({

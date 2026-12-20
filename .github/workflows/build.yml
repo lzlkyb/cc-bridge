@@ -189,6 +189,9 @@ jobs:
       - name: vite build
         run: npm run vite:build
         working-directory: desktop
+      - name: 前端产物体量门禁
+        run: node scripts/check-bundle-size.mjs
+        working-directory: desktop
 
   # 远端恢复与配置脚本只使用本地模拟，不访问用户保存的 SSH 服务器。
   python-remote:

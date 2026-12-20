@@ -9,6 +9,7 @@ import { getStoredTheme } from "./lib/theme";
 import { initializeAppearance } from "./lib/appearance";
 import { installGlobalErrorReporting, reportUiError } from "./lib/uiErrorReport";
 import { startHeartbeat } from "./lib/uiHeartbeat";
+import { startPerfDiag } from "./lib/uiPerfDiag";
 import "./index.css";
 // 独立模块导入保证 Vite 开发注入与生产构建都包含补充样式。
 import "./interaction-refinements.css";
@@ -22,6 +23,7 @@ installGlobalErrorReporting();
 // 白屏检测的另一半：前端活着就每 15 秒报一声，后端发现「该报没报」才判定白屏。
 // 放在上报通道之后、渲染之前 —— 渲染本身崩掉时，心跳的缺席就是证据。
 startHeartbeat();
+startPerfDiag();
 
 // 启动即应用已保存的主题，避免首帧闪烁。
 document.documentElement.classList.toggle("dark", getStoredTheme() === "dark");

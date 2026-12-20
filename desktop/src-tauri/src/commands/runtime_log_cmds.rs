@@ -73,7 +73,8 @@ pub async fn read_runtime_logs(app: tauri::AppHandle) -> Result<Vec<RuntimeLogFi
 }
 
 /// 在系统文件管理器中定位日志目录（优先选中 `ui.log`，不存在则打开目录本身）。
-#[tauri::command]
+// `async`：同 `reveal_install_dir`，资源管理器忙时会卡住主线程。
+#[tauri::command(async)]
 pub fn open_logs_dir(app: tauri::AppHandle) -> Result<String, String> {
     let dir = resolve_logs_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录：{e}"))?;

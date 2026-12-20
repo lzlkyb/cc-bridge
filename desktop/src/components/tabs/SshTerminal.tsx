@@ -15,8 +15,6 @@ import { useWheelGuide } from "../../hooks/useWheelGuide";
 import { registerPathLinkProvider } from "../../lib/terminalPathLink";
 import { registerTerminal } from "../../lib/terminalRegistry";
 import { useTerminalExport } from "./useTerminalExport";
-import { SshSessionHistoryPanel } from "./SshSessionHistoryPanel";
-import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import { useTerminalTabMeta, type TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
 import { useSshClipboardPaste } from "./useSshClipboardPaste";
 import { SshImagePasteConfirm } from "./SshImagePasteConfirm";
@@ -204,8 +202,6 @@ export function SshTerminal({
 
   // 导出整个滚动历史（「更多」菜单里的「导出终端内容…」）。断开态也能用。
   const exportSession = useTerminalExport(termRef, conn.name || conn.host);
-  // 命令历史面板：开关在模块级 store（触发按钮在工具栏），面板挂在本会话容器内。
-  const cmdOpen = useCmdPanelOpen();
 
   const surface = TERMINAL_SURFACE[preset][mode];
   return (
@@ -262,9 +258,6 @@ export function SshTerminal({
             全靠 `top/bottom/right` 的魔法数字去抵消 padding，改内边距就错位。 */}
         <div ref={containerRef} className="relative h-full w-full" />
         <SshTerminalFind search={search} />
-        {cmdOpen && toolbarActive && visible && (
-          <SshSessionHistoryPanel key={sessionId} termRef={termRef} connectionId={conn.id} cwd={status.cwd} name={conn.name || conn.host} closed={closed} onClose={() => setCmdPanelOpen(false)} />
-        )}
         {/* 不占布局，避免远端 TUI 重排。 */}
         {wheel.popoverOpen && !closed && (
           <WheelOwnerPopover onClose={wheel.closePopover} />

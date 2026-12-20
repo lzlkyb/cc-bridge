@@ -1,49 +1,24 @@
-//! Read-only, bounded CLI transcripts for the SSH terminal history drawer.
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-
+//! 只读、有界地解析 Claude Code CLI 转录，供手机入口查看会话记录。
 use serde::Serialize;
 use serde_json::Value;
 
-use super::parse::{Meta, Parser};
+use super::parse::Parser;
 use crate::cc_session::proto::CcEvent;
 
-pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_FILES: usize = 1024;
-pub const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-pub const PREFIX_BYTES: u64 = 64 * 1024;
+pub(crate) const PREFIX_BYTES: u64 = 64 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct HistoryFile {
+pub(crate) struct HistoryFile {
     pub session_id: String,
     pub path: String,
     pub size: u64,
     pub mtime_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryRow {
-    pub session_id: String,
-    pub path: String,
-    pub cwd: Option<String>,
-    pub title: String,
-    pub file_mtime_ms: i64,
-    pub message_count: usize,
-}
-
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryList {
-    pub rows: Vec<HistoryRow>,
-    pub failed: usize,
-    pub dir_found: bool,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HistoryTurn {
+pub(crate) struct HistoryTurn {
     pub id: String,
     pub prompt: String,
     pub reply: String,
@@ -53,7 +28,7 @@ pub struct HistoryTurn {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HistoryRead {
+pub(crate) struct HistoryRead {
     pub session_id: String,
     pub path: String,
     pub cwd: Option<String>,
@@ -61,23 +36,11 @@ pub struct HistoryRead {
     pub truncated: bool,
 }
 
-pub fn session_id(name: &str) -> Option<String> {
+pub(crate) fn session_id(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".jsonl")?;
     uuid::Uuid::parse_str(stem).ok()?;
     // Only the canonical filename shape belongs to CLI session history.
     (stem.len() == 36).then(|| stem.to_owned())
-}
-
-pub fn row(file: &HistoryFile, meta: Meta, count: usize) -> HistoryRow {
-    let title = meta.title();
-    HistoryRow {
-        session_id: file.session_id.clone(),
-        path: file.path.clone(),
-        cwd: meta.cwd,
-        title,
-        file_mtime_ms: file.mtime_ms,
-        message_count: count,
-    }
 }
 
 #[derive(Default)]
@@ -240,36 +203,17 @@ fn parse_at(
     }
 }
 
-pub fn parse(file: &HistoryFile, bytes: &[u8]) -> HistoryRead {
-    let truncated = (bytes.len() as u64) < file.size;
-    let bytes = if truncated {
-        bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map(|end| &bytes[..=end])
-            .unwrap_or_default()
-    } else {
-        bytes
-    };
-    parse_at(file, bytes, 0, None, truncated)
-}
-
-/// Start one byte before the tail so a cut exactly at a line boundary is kept.
-pub fn tail_start(size: u64) -> u64 {
-    tail_start_within(size, MAX_READ_BYTES)
-}
-
-/// [`tail_start`] with a smaller tail budget (the phone entry reads less per poll).
-pub fn tail_start_within(size: u64, limit: u64) -> u64 {
+/// 尾部读取的起点：往前留 `limit` 字节再多退一字节，切点正好落在行边界时那一行也保得住。
+pub(crate) fn tail_start_within(size: u64, limit: u64) -> u64 {
     size.saturating_sub(limit).saturating_sub(1)
 }
 
-pub fn prefix_cwd(bytes: &[u8]) -> Option<String> {
+pub(crate) fn prefix_cwd(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     Parser::parse_text(&text, "", false).0.cwd
 }
 
-pub fn parse_tail(
+pub(crate) fn parse_tail(
     file: &HistoryFile,
     bytes: &[u8],
     start: u64,
@@ -286,165 +230,15 @@ pub fn parse_tail(
     parse_at(file, &bytes[skip..], start + skip as u64, cwd, true)
 }
 
-pub fn metadata(file: &HistoryFile, bytes: &[u8]) -> HistoryRow {
-    let read = parse(file, bytes);
-    let text = String::from_utf8_lossy(bytes);
-    let (mut meta, _) = Parser::parse_text(&text, &file.session_id, false);
-    meta.cwd = read.cwd;
-    meta.first_user = read.turns.first().map(|turn| {
-        if turn.prompt.is_empty() && turn.images > 0 {
-            "（图片消息）".to_owned()
-        } else {
-            turn.prompt.chars().take(60).collect()
-        }
-    });
-    row(file, meta, read.turns.len())
-}
-
-pub fn local_root() -> Result<PathBuf, String> {
-    super::local::config_root()
-        .map(|root| root.join("projects"))
-        .ok_or_else(|| "无法定位本机用户目录".to_owned())
-}
-
-/// No symlinks are followed: a discovered UUID cannot read outside projects.
-pub fn discover_local(root: &Path) -> Result<(Vec<HistoryFile>, usize, bool), String> {
-    let dirs = match std::fs::read_dir(root) {
-        Ok(dirs) => dirs,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0, false)),
-        Err(e) => return Err(format!("无法读取会话目录 {}：{e}", root.display())),
-    };
-    let mut found = Vec::new();
-    let mut failed = 0;
-    'projects: for (index, entry) in dirs.take(MAX_FILES + 1).enumerate() {
-        if index == MAX_FILES {
-            failed += 1;
-            break;
-        }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                failed += 1;
-                continue;
-            }
-        };
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let files = match std::fs::read_dir(entry.path()) {
-            Ok(files) => files,
-            Err(_) => {
-                failed += 1;
-                continue;
-            }
-        };
-        for (index, entry) in files.take(MAX_FILES + 1).enumerate() {
-            if found.len() == MAX_FILES {
-                failed += 1;
-                break 'projects;
-            }
-            if index == MAX_FILES {
-                failed += 1;
-                break;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
-            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Some(id) = session_id(&entry.file_name().to_string_lossy()) else {
-                continue;
-            };
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|time| time.as_millis() as i64)
-                .unwrap_or(0);
-            found.push(HistoryFile {
-                session_id: id,
-                path: entry.path().to_string_lossy().into_owned(),
-                size: meta.len(),
-                mtime_ms,
-            });
-        }
-    }
-    found.sort_by_key(|file| std::cmp::Reverse(file.mtime_ms));
-    Ok((found, failed, true))
-}
-
-pub fn resolve<'a>(files: &'a [HistoryFile], id: &str) -> Result<&'a HistoryFile, String> {
-    let mut matches = files.iter().filter(|file| file.session_id == id);
-    let file = matches
-        .next()
-        .ok_or_else(|| "会话记录已不存在，请刷新列表".to_owned())?;
-    if matches.next().is_some() {
-        return Err("发现重复会话编号，无法确定记录文件".to_owned());
-    }
-    Ok(file)
-}
-
-pub fn read_local(file: &HistoryFile) -> Result<Vec<u8>, String> {
-    let path = Path::new(&file.path);
-    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
-        return Err("会话记录不是普通文件，请刷新列表".to_owned());
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|input| input.take(MAX_READ_BYTES).read_to_end(&mut bytes))
-        .map_err(|e| format!("无法读取会话记录：{e}"))?;
-    Ok(bytes)
-}
-
-pub fn read_local_tail(
-    file: &HistoryFile,
-    cached_cwd: Option<String>,
-) -> Result<HistoryRead, String> {
-    if !std::fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.file_type().is_file()) {
-        return Err("会话记录不是普通文件，请刷新列表".to_owned());
-    }
-    let mut input =
-        std::fs::File::open(&file.path).map_err(|e| format!("无法读取会话记录：{e}"))?;
-    let mut current = file.clone();
-    current.size = input.metadata().map_err(|e| e.to_string())?.len();
-    let start = tail_start(current.size);
-    let cwd = if cached_cwd.is_some() {
-        cached_cwd
-    } else {
-        let mut prefix = Vec::new();
-        (&mut input)
-            .take(PREFIX_BYTES)
-            .read_to_end(&mut prefix)
-            .map_err(|e| e.to_string())?;
-        prefix_cwd(&prefix)
-    };
-    input
-        .seek(SeekFrom::Start(start))
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_READ_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(parse_tail(&current, &bytes, start, cwd))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 整份转录从头解析（手机入口读尾部时走的也是这条路，只是起点不同）。
+    fn parse(file: &HistoryFile, bytes: &[u8]) -> HistoryRead {
+        parse_tail(file, bytes, 0, None)
+    }
 
     fn fixture(lines: &[Value]) -> (HistoryFile, Vec<u8>) {
         let bytes = lines
@@ -480,9 +274,6 @@ mod tests {
         assert_eq!(read.turns[0].images, 1);
         assert_eq!(read.cwd.as_deref(), Some("/项目"));
         assert_eq!(read.turns[0].id, parse(&file, &bytes).turns[0].id);
-        let row = metadata(&file, &bytes);
-        assert_eq!(row.message_count, 1);
-        assert_eq!(row.cwd.as_deref(), Some("/项目"));
     }
 
     #[test]
@@ -495,9 +286,6 @@ mod tests {
         ]);
         bytes.extend_from_slice(b"\n{\"type\":\"user\",\"message\":");
         file.size = bytes.len() as u64;
-        assert_eq!(parse(&file, &bytes).turns.len(), 1);
-        file.size += 100;
-        assert!(parse(&file, &bytes).truncated);
         assert_eq!(parse(&file, &bytes).turns.len(), 1);
     }
 
@@ -518,11 +306,10 @@ mod tests {
         assert_eq!(read.turns[1].reply, "A2");
         assert_eq!(read.turns[1].at.as_deref(), Some("2026-12-04T01:02:03Z"));
         assert!(read.turns[1].id.ends_with(":image-question"));
-        assert_eq!(metadata(&file, &bytes).message_count, 2);
     }
 
     #[test]
-    fn first_image_only_question_keeps_its_reply_and_metadata() {
+    fn first_image_only_question_keeps_its_reply() {
         let (file, bytes) = fixture(&[
             json!({"type":"user","cwd":"/image-project","message":{"content":[{"type":"image"},{"type":"image"}]}}),
             json!({"type":"assistant","message":{"content":[{"type":"text","text":"图片回复"}]}}),
@@ -533,9 +320,6 @@ mod tests {
         assert_eq!(read.turns[0].images, 2);
         assert_eq!(read.turns[0].reply, "图片回复");
         assert_eq!(read.cwd.as_deref(), Some("/image-project"));
-        let row = metadata(&file, &bytes);
-        assert_eq!(row.message_count, 1);
-        assert_eq!(row.title, "（图片消息）");
     }
 
     #[test]
@@ -603,69 +387,12 @@ mod tests {
     }
 
     #[test]
-    fn local_tail_reads_latest_turn_and_recovers_cwd_from_prefix() {
-        let path =
-            std::env::temp_dir().join(format!("terminal-history-{}.jsonl", uuid::Uuid::new_v4()));
-        let (mut file, mut bytes) =
-            fixture(&[json!({"type":"user","cwd":"/prefix-project","message":{"content":"old"}})]);
-        bytes.push(b'\n');
-        bytes.extend(std::iter::repeat_n(b'x', MAX_READ_BYTES as usize));
-        bytes.push(b'\n');
-        let (_, newest) = fixture(&[
-            json!({"type":"user","uuid":"latest-user","message":{"content":"latest"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"latest reply"}]}}),
-        ]);
-        bytes.extend(newest);
-        std::fs::write(&path, &bytes).unwrap();
-        file.path = path.to_string_lossy().into_owned();
-        file.size = bytes.len() as u64;
-        let tail = read_local_tail(&file, None).unwrap();
-        assert!(tail.truncated);
-        assert_eq!(tail.cwd.as_deref(), Some("/prefix-project"));
-        assert_eq!(tail.turns.len(), 1);
-        assert_eq!(tail.turns[0].prompt, "latest");
-        assert_eq!(tail.turns[0].reply, "latest reply");
-        assert!(tail.turns[0].id.ends_with(":latest-user"));
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn discovery_distinguishes_missing_and_unreadable_roots_and_rejects_arbitrary_ids() {
-        let root = std::env::temp_dir().join(format!("terminal-history-{}", uuid::Uuid::new_v4()));
-        assert!(!discover_local(&root).unwrap().2);
-        std::fs::write(&root, b"not a directory").unwrap();
-        assert!(discover_local(&root).is_err());
-        std::fs::remove_file(&root).unwrap();
-        assert!(resolve(&[], "../../secrets").is_err());
+    fn only_canonical_uuid_filenames_count_as_sessions() {
         assert!(session_id("history.jsonl").is_none());
-    }
-
-    #[test]
-    fn local_discovery_reads_only_uuid_files_and_resolve_rejects_duplicate_ids() {
-        let root = std::env::temp_dir().join(format!("terminal-history-{}", uuid::Uuid::new_v4()));
-        let project = root.join("项目");
-        std::fs::create_dir_all(&project).unwrap();
-        let path = project.join("021d92e5-3260-42dc-a40c-aeece70e6207.jsonl");
-        let noise = project.join("history.jsonl");
-        std::fs::write(
-            &path,
-            br#"{"type":"user","cwd":"/project","message":{"content":"hello"}}"#,
-        )
-        .unwrap();
-        std::fs::write(&noise, b"ignored").unwrap();
-        let (files, failed, found) = discover_local(&root).unwrap();
-        assert!(found);
-        assert_eq!(failed, 0);
-        assert_eq!(files.len(), 1);
-        let file = resolve(&files, &files[0].session_id).unwrap();
+        assert!(session_id("../../secrets.jsonl").is_none());
         assert_eq!(
-            parse(file, &read_local(file).unwrap()).turns[0].prompt,
-            "hello"
+            session_id("021d92e5-3260-42dc-a40c-aeece70e6207.jsonl").as_deref(),
+            Some("021d92e5-3260-42dc-a40c-aeece70e6207")
         );
-        assert!(resolve(&[file.clone(), file.clone()], &file.session_id).is_err());
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(noise).unwrap();
-        std::fs::remove_dir(project).unwrap();
-        std::fs::remove_dir(root).unwrap();
     }
 }

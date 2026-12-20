@@ -77,7 +77,10 @@ export function useTerminalPaneDrag(ssh: ReturnType<typeof useSshSessions>, ctl:
   }
   function move(e: PointerEvent<HTMLElement>) {
     const d = drag.current;
-    if (d?.pointer === e.pointerId) setTarget(destination(e, d));
+    if (d?.pointer !== e.pointerId) return;
+    // 落点没变就沿用原对象：每个 pointermove 都换新对象会让整个终端页跟着重渲染。
+    const next = destination(e, d);
+    setTarget(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
   }
   function finish(e: PointerEvent<HTMLElement>) {
     const d = drag.current;

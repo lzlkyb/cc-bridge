@@ -13,6 +13,9 @@ use tauri_plugin_notification::NotificationExt;
 
 use cc_bridge_desktop::*;
 
+#[cfg(target_os = "windows")]
+mod webview_crash;
+
 /// 统一 toast 通知辅助：notifications feature 关闭时为 no-op。
 /// 集中一处门控，避免每个调用点重复 #[cfg]。
 #[cfg(feature = "notifications")]
@@ -104,6 +107,10 @@ fn set_main_window_hidden(app: &tauri::AppHandle, hidden: bool) {
     if MAIN_HIDDEN.swap(hidden, std::sync::atomic::Ordering::Relaxed) == hidden {
         return;
     }
+    if let Some(st) = app.try_state::<Arc<state::AppState>>() {
+        st.ui_hidden
+            .store(hidden, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.emit("app:visibility", !hidden);
     }
@@ -192,14 +199,7 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
             log::warn!(
                 "[WebView2] 劫持变量仍在被写入，销毁现有窗口后重建，让新环境用自己的 profile"
             );
-            // 先置标志再 destroy：`Destroyed` 可能在 destroy 返回前就投递到回调，
-            // 顺序反过来会漏掉这一次。
-            REBUILD_AFTER_DESTROY.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Err(e) = w.destroy() {
-                // 销毁没投出去，标志必须撤掉，否则下一次「真正」的销毁会被误当成劫持自救。
-                REBUILD_AFTER_DESTROY.store(false, std::sync::atomic::Ordering::SeqCst);
-                log::error!("[WebView2] 销毁待重建的窗口失败：{e}");
-            }
+            rebuild_main_window(&w);
         }
         // 本次到此为止。非 Windows 平台本来就只有「显示已有窗口」这一条语义
         // （没有劫持这个概念）；Windows 上即使真的投递了销毁，重建也由 `Destroyed`
@@ -232,6 +232,39 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
             Err(e) => log::error!("重建主窗口失败: {e}"),
         },
         Err(e) => log::error!("从配置构造窗口 builder 失败: {e}"),
+    }
+}
+
+/// 销毁主窗口，等 `Destroyed` 事件到了再按原配置重建（劫持自救与崩溃自救共用）。
+#[cfg(target_os = "windows")]
+fn rebuild_main_window(w: &tauri::WebviewWindow) {
+    // 先置标志再 destroy：`Destroyed` 可能在 destroy 返回前就投递到回调，
+    // 顺序反过来会漏掉这一次。
+    REBUILD_AFTER_DESTROY.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Err(e) = w.destroy() {
+        // 销毁没投出去，标志必须撤掉，否则下一次「真正」的销毁会被误当成自救重建。
+        REBUILD_AFTER_DESTROY.store(false, std::sync::atomic::Ordering::SeqCst);
+        log::error!("[WebView2] 销毁待重建的窗口失败：{e}");
+    }
+}
+
+/// WebView2 进程崩溃后的自救（由 `webview_crash` 回调）。
+///
+/// 收在托盘里时只销毁、不重建：重建会把窗口弹出来，替用户做了他没要求的事。
+/// 用户下次从托盘打开时，`show_or_create_main_window` 的重建分支会建一个新的。
+/// 最小化时 `is_visible()` 仍为 true，照常重建——只销毁的话任务栏按钮会跟着消失。
+#[cfg(target_os = "windows")]
+fn recover_crashed_main_window(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    if w.is_visible().unwrap_or(true) {
+        log::warn!("[WebView2] 界面进程已崩溃，销毁窗口后重建");
+        rebuild_main_window(&w);
+    } else if let Err(e) = w.destroy() {
+        log::error!("[WebView2] 销毁已崩溃的窗口失败：{e}");
+    } else {
+        log::warn!("[WebView2] 界面进程在后台崩溃，已销毁窗口，下次打开时重建");
     }
 }
 
@@ -268,6 +301,8 @@ fn apply_window_decorations(window: &tauri::WebviewWindow) {
 }
 
 fn show_new_main_window(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    webview_crash::watch(window);
     #[cfg(target_os = "macos")]
     mac_window::show(window, set_main_window_hidden);
     #[cfg(not(target_os = "macos"))]
@@ -1754,8 +1789,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cc_polish,
             commands::cc_history_list,
             commands::cc_history_open,
-            commands::terminal_history_list,
-            commands::terminal_history_read,
             // 会话用量账（对话侧真实 token / 成本，按 session id）。
             commands::cc_session_usage,
             // 批 4-1：一条会话的上下文构成（工具结果按工具名分解 + 越线告警）。

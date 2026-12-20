@@ -5,6 +5,7 @@ import {
   ccReducer,
   initialCcView,
   pendingApprovals,
+  TOOL_RESULT_MAX_CHARS,
   type CcView,
 } from "./ccReducer";
 import type { CcEvent } from "./ccEventTypes";
@@ -54,6 +55,21 @@ describe("ccReducer", () => {
     const tool = v.messages.find((m) => m.kind === "tool");
     expect(tool).toMatchObject({ tool: { name: "Read", status: "ok", result: "1 行" } });
     expect(v.messages).toHaveLength(1);
+  });
+
+  it("超大工具结果只留头尾，日常大小原样保留", () => {
+    const huge = `头${"x".repeat(TOOL_RESULT_MAX_CHARS)}尾`;
+    const v = run([
+      { kind: "toolUse", toolUseId: "t1", name: "Read", input: {} },
+      { kind: "toolResult", toolUseId: "t1", content: huge, isError: false },
+      { kind: "toolUse", toolUseId: "t2", name: "Bash", input: {} },
+      { kind: "toolResult", toolUseId: "t2", content: "y".repeat(TOOL_RESULT_MAX_CHARS), isError: false },
+    ]);
+    const results = v.messages.map((m) => (m.kind === "tool" ? m.tool.result ?? "" : ""));
+    expect(results[0].startsWith("头")).toBe(true);
+    expect(results[0].endsWith("尾")).toBe(true);
+    expect(results[0]).toContain("中间省略 2 字");
+    expect(results[1]).toHaveLength(TOOL_RESULT_MAX_CHARS);
   });
 
   it("工具失败标红（is_error 而不是靠文本猜）", () => {

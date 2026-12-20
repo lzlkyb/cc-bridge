@@ -14,7 +14,6 @@ import { FitAddon } from "@xterm/addon-fit";
 // 结果就是 TUI（尤其是大量用框线 + emoji 的 Claude Code）排版串位。
 // 这个插件依赖 `allowProposedApi: true`——下面已经开了。
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 // 终端里的链接用系统浏览器打开（项目里已有 opener 插件与 `opener:default` 权限）。
@@ -26,6 +25,7 @@ import { healMouseTracking } from "../../lib/terminalMouse";
 import { setInputHoldBase } from "../../lib/terminalInputHold";
 import { paletteColors } from "../../lib/terminalOscQuery";
 import { watchResolutionChanges } from "../../lib/terminalDpr";
+import { createTerminalWebgl, type TerminalWebgl } from "../../lib/terminalWebgl";
 import { attachTerminalKeymap, type TerminalKeyActions } from "./terminalKeymap";
 import { listenTerminalOutput } from "../../lib/terminalOutput";
 import { createTerminalOutputPipe } from "../../lib/terminalOutputPipe";
@@ -98,6 +98,7 @@ export function useSshTerminalSession({
   openSearch,
 }: Args) {
   const fitRef = useRef<FitAddon | null>(null);
+  const webglRef = useRef<TerminalWebgl | null>(null);
   // 以下回调/标志都用 ref 承接：它们每次渲染都可能是新引用，直接进创建 effect 依赖
   // 会导致每次父组件状态变化都 dispose/重建 xterm（丢历史输出）。
   const closed = closedReason !== null;
@@ -181,22 +182,9 @@ export function useSshTerminalSession({
     );
     term.open(container);
     // WebGL 渲染：DOM 渲染在大量输出（tail -f / 构建日志）时会明显掉帧。
-    // 🔴 必须处理上下文丢失：部分显卡/驱动（尤其虚拟机、远程桌面）会回收 WebGL context，
-    // 不 dispose 就是一片白屏。dispose 后 xterm 自动退回 DOM 渲染，用户无感。
-    // 必须在 open() 之后加载：它需要已挂载的 DOM 才能拿到 canvas 上下文。
-    let webgl: WebglAddon | null = null;
-    try {
-      const addon = new WebglAddon();
-      addon.onContextLoss(() => {
-        addon.dispose();
-        webgl = null;
-      });
-      term.loadAddon(addon);
-      webgl = addon;
-    } catch {
-      // WebGL 不可用（虚拟机 / 禁用 GPU / 驱动太旧）：静默用 DOM 渲染，不打扰用户。
-      webgl = null;
-    }
+    // 挂/摘跟随可见性（下面单独一个 effect），上下文丢失与泄漏绕行见 lib/terminalWebgl.ts。
+    const webgl = createTerminalWebgl(term);
+    webglRef.current = webgl;
     termRef.current = term;
     fitRef.current = fit;
     doFit();
@@ -260,7 +248,8 @@ export function useSshTerminalSession({
       container.removeEventListener("mousedown", grabFocus);
       container.removeEventListener("pointerdown", grabFocus);
       ro.disconnect();
-      webgl?.dispose();
+      webgl.detach();
+      webglRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -271,6 +260,16 @@ export function useSshTerminalSession({
     // 会话相关的接线（输入/输出/断开事件）在下面另一个 effect 里按 sessionId 重挂。
     // 其余依赖均为稳定引用（ref / useCallback）。
   }, [doFit, scheduleFit, attachSelect, attachSearch, containerRef, termRef, focusedRef, canFocusRef]);
+
+  // 隐藏的终端摘掉 WebGL：每个上下文都占显存，浏览器还限制同时存活的个数，超了会强行
+  // 回收最早的那个（getpaseo/paseo#468）。切回来再挂，重建字形缓存只要几十毫秒。
+  // 声明在创建 effect 之后：同一组件内 effect 按声明顺序执行，这时终端已经 open()。
+  useEffect(() => {
+    const webgl = webglRef.current;
+    if (!visible || !webgl) return;
+    webgl.attach();
+    return webgl.detach;
+  }, [visible]);
 
   // ── 会话接线：按 sessionId 重挂，终端实例不动 ──
   //

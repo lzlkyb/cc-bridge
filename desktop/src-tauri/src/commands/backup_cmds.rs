@@ -379,10 +379,14 @@ pub async fn restore_file(
     // 3) 还原前再备一次（可继续撤销）——仅当目标已存在
     let mut new_backup: Option<PathBuf> = None;
     if resolved.exists() {
-        let db = state.db.lock().await;
-        new_backup = backup::backup_before_overwrite(&resolved, &backup_dir, &data_dir, &db)?;
-        backup::prune_backups(&resolved, &backup_dir, &data_dir, backup_retention, &db)?;
-        drop(db);
+        new_backup = backup::backup_and_prune(
+            &state.db,
+            &resolved,
+            &backup_dir,
+            &data_dir,
+            backup_retention,
+        )
+        .await?;
     }
 
     // 4) 原子写回：临时文件 + rename（保留原始字节 / 编码）

@@ -125,6 +125,20 @@ function capStderr(lines: string[]): string[] {
   return lines.length <= MAX_STDERR_LINES ? lines : lines.slice(-MAX_STDERR_LINES);
 }
 
+/**
+ * 单条工具结果在前端最多留多少字。消息数组整场会话只增不减，偶发的超大结果
+ * （大文件 Read、整屏 MCP 返回）会一直驻留在每个打开的对话面板里。
+ * 日常结果远小于这个值（Claude Code 自己就把 Bash 输出截在约 3 万字），只截离群值；
+ * 头尾各留一半：Read 要看开头，Bash 要看结尾的报错。
+ */
+export const TOOL_RESULT_MAX_CHARS = 200_000;
+
+function capToolResult(text: string): string {
+  if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
+  const half = TOOL_RESULT_MAX_CHARS / 2;
+  return `${text.slice(0, half)}\n\n…（中间省略 ${text.length - TOOL_RESULT_MAX_CHARS} 字）…\n\n${text.slice(-half)}`;
+}
+
 /** 前端错误最多留几条。不设上限的话，一个坏配置会让每轮都失败一次，
  *  横幅一叠十几条，把消息区挤到看不见。 */
 const MAX_ERRORS = 5;
@@ -461,7 +475,7 @@ function applyEvent(view: CcView, event: CcEvent, at?: string): CcView {
                 tool: {
                   ...m.tool,
                   status: event.isError ? "error" : "ok",
-                  result: event.content,
+                  result: capToolResult(event.content),
                   isError: event.isError,
                   // 老流水没有这个字段 ⇒ `undefined`，卡片不显示耗时。
                   durationMs: event.durationMs ?? undefined,

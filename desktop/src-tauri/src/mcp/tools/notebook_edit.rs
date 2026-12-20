@@ -140,17 +140,14 @@ pub async fn handle(args: NotebookEditArgs, state: &Arc<AppState>) -> Result<Val
     crate::journal::note(crate::journal::Op::Edit, &resolved, None);
     // M11：覆写前备份（受 backup_enabled 控制）+ 记录审计关联，支撑一键回滚，与 edit_files 一致。
     if backup_enabled {
-        let db = state.db.lock().await;
-        let bp =
-            crate::backup::backup_before_overwrite(&resolved, &backup_dir, &state.data_dir, &db)?;
-        crate::backup::prune_backups(
+        let bp = crate::backup::backup_and_prune(
+            &state.db,
             &resolved,
             &backup_dir,
             &state.data_dir,
             backup_retention,
-            &db,
-        )?;
-        drop(db);
+        )
+        .await?;
         crate::audit::record_op_backup(bp, Some(resolved.clone()));
     }
     crate::mcp::tools::edit_files::write_atomic(&resolved, out.as_bytes())

@@ -419,10 +419,15 @@ function AppContent() {
   // 不等下一个 5s 周期。5s 轮询保留 —— uptime 等实时字段仍靠它跳动（ConnectHero）。
   useEffect(() => {
     let un: (() => void) | undefined;
+    let disposed = false;
     void listen("mcp-status-changed", () => void refetchStatus()).then((f) => {
-      un = f;
+      if (disposed) f();
+      else un = f;
     });
-    return () => un?.();
+    return () => {
+      disposed = true;
+      un?.();
+    };
   }, [refetchStatus]);
 
   useEffect(() => {

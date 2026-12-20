@@ -73,21 +73,14 @@ async fn copy_single(
     crate::journal::note(crate::journal::Op::Copy, &to_resolved, Some(&from_resolved));
 
     if to_resolved.exists() && config.backup_enabled {
-        let db = state.db.lock().await;
-        let bp = backup::backup_before_overwrite(
-            &to_resolved,
-            &config.backup_dir,
-            &state.data_dir,
-            &db,
-        )?;
-        backup::prune_backups(
+        let bp = backup::backup_and_prune(
+            &state.db,
             &to_resolved,
             &config.backup_dir,
             &state.data_dir,
             config.backup_retention,
-            &db,
-        )?;
-        drop(db);
+        )
+        .await?;
         // 关联审计：记录本次备份路径 + 目标路径（供一键回滚 / Diff 使用）。
         crate::audit::record_op_backup(bp, Some(to_resolved.clone()));
     }

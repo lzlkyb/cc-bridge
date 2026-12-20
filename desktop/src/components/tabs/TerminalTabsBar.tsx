@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../ui/icon";
 import { TerminalGlobalSearch } from "./TerminalGlobalSearch";
 import { TabRenameInput } from "./TerminalTabRename";
-import { setCmdPanelOpen } from "../../lib/terminalPanelStore";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { TermTabMeta } from "../../lib/terminalTabMeta";
 import { TerminalTabProgress } from "./TerminalTabProgress";
@@ -219,13 +218,7 @@ export function TerminalTabsBar({
                 type="button"
                 tabIndex={active ? 0 : -1}
                 aria-label={`关闭标签：${s.conn.name || s.conn.host}`}
-                onClick={() => {
-                  // 真正移除标签时顺手收起「命令历史」面板：那是个全局开关，而面板本体挂在
-                  // 各会话自己的容器里——不关的话，标签一消失它就在相邻标签上自己打开，
-                  // 用户没点过任何东西。
-                  setCmdPanelOpen(false);
-                  onCloseTab(s.sessionId);
-                }}
+                onClick={() => onCloseTab(s.sessionId)}
                 className="terminal-session-close rounded p-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive-ink"
                 title="关闭标签；8 秒内可撤销并恢复原输出，不会自动重连"
               >

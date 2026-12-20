@@ -194,7 +194,7 @@ fn apply_patches(text: &str, patches: &[EditPatchArg]) -> Result<String, String>
 /// 两条路的安全语义必须一致，所以白名单 / 只读 / 扩展名校验是从 `restore_file`
 /// 原样搬来的，一处不少。
 ///
-/// 写前再备份一次（`backup_before_overwrite`），所以**撤销本身也能再撤销**。
+/// 写前再备份一次（`backup_and_prune`），所以**撤销本身也能再撤销**。
 #[tauri::command]
 pub async fn restore_edit_patch(
     state: State<'_, Arc<AppState>>,
@@ -242,13 +242,14 @@ pub async fn restore_edit_patch(
     }
 
     // 写前备份：撤销也是写操作，必须能再撤销。
-    // 大括号只为了让 db 锁在这几句之后立刻释放，别扩到 fs 写。
-    let new_backup: Option<PathBuf> = {
-        let db = state.db.lock().await;
-        let made = backup::backup_before_overwrite(&resolved, &backup_dir, &data_dir, &db)?;
-        backup::prune_backups(&resolved, &backup_dir, &data_dir, backup_retention, &db)?;
-        made
-    };
+    let new_backup = backup::backup_and_prune(
+        &state.db,
+        &resolved,
+        &backup_dir,
+        &data_dir,
+        backup_retention,
+    )
+    .await?;
 
     // 原子写：临时文件 + rename（与 restore_file 同一做法，避免写一半留残文）。
     let tmp = resolved.with_extension("tmp_patch");
@@ -334,12 +335,14 @@ pub async fn restore_delete_created(
         );
     }
 
-    let new_backup: Option<PathBuf> = {
-        let db = state.db.lock().await;
-        let made = backup::backup_before_overwrite(&resolved, &backup_dir, &data_dir, &db)?;
-        backup::prune_backups(&resolved, &backup_dir, &data_dir, backup_retention, &db)?;
-        made
-    };
+    let new_backup = backup::backup_and_prune(
+        &state.db,
+        &resolved,
+        &backup_dir,
+        &data_dir,
+        backup_retention,
+    )
+    .await?;
     std::fs::remove_file(&resolved).map_err(|e| format!("删除文件失败：{e}"))?;
 
     let mut entry = audit::new_entry(

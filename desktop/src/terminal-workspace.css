@@ -83,8 +83,8 @@ body:has(.app-main-content[data-terminal]) .toast-countdown { display: none; }
   .terminal-workbench-compact-label { display: none; }
 }
 @container terminal-tabs (max-width: 580px) {
-  .terminal-workbench-label > span:not(.terminal-workbench-task-count), .terminal-history-entry span { display: none; }
-  .terminal-tabs-header .terminal-workbench-button, .terminal-tabs-header .terminal-history-entry { padding-inline: 5px; }
+  .terminal-workbench-label > span:not(.terminal-workbench-task-count) { display: none; }
+  .terminal-tabs-header .terminal-workbench-button { padding-inline: 5px; }
   .terminal-session-chip { padding-inline: 6px; gap: 3px; }
   .terminal-session-tab { gap: 4px; }
 }

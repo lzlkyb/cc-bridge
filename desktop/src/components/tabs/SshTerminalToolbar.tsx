@@ -1,7 +1,6 @@
 import { Icon } from "../ui/icon";
 import { MenuItem } from "../ui/Menu";
 import { terminalClipboardHint } from "../../lib/platform";
-import { setCmdPanelOpen, useCmdPanelOpen } from "../../lib/terminalPanelStore";
 import type { SshConnection } from "../../lib/types";
 import { MoreMenu, ButtonIcon } from "./SshTerminalMoreMenu";
 import { TerminalAppearanceMenu } from "./TerminalAppearanceMenu";
@@ -81,11 +80,8 @@ export function SshTerminalToolbar({
   onToggleFullscreen,
   onExport,
 }: SshTerminalToolbarProps) {
-  // 命令历史面板的开关在模块级 store 里：按钮在每个会话自己的工具栏上，面板本体挂在
-  // 会话容器（SshTerminal）里——两端不同子树，靠 props 串会把 SshTerminal.tsx 撑破 300 行线。
-  const cmdOpen = useCmdPanelOpen();
-  if (fullscreen && compact) return <TerminalFullscreenTools {...{ pane, conn, closed, focused, inputErr, selectMode, shiftActive, dragSelecting, fullscreen, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onToggleFullscreen, onExport, onDisconnect, cmdOpen }}/>;
-  if (pane && !onSearchAll) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onExport, fullscreen, onToggleFullscreen, onDisconnect, cmdOpen }}/>;
+  if (fullscreen && compact) return <TerminalFullscreenTools {...{ pane, conn, closed, focused, inputErr, selectMode, shiftActive, dragSelecting, fullscreen, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onToggleFullscreen, onExport, onDisconnect }}/>;
+  if (pane && !onSearchAll) return <TerminalPaneActions {...{ conn, closed, inputErr, selectMode, shiftActive, dragSelecting, onCopy, onCopyRaw, onCopyScreen, onPaste, onPasteImage, imgBusy, onRepaint, onSearch, onToggleSelectMode, onClear, onExport, fullscreen, onToggleFullscreen, onDisconnect }}/>;
   return (
     <div className="terminal-session-toolbar flex shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-2" data-compact={compact || undefined} data-focused={focused || undefined} aria-label={`${conn.name || conn.host}终端操作${focused ? "" : "（未聚焦，点击终端可继续输入）"}`}>
       {!compact && <><Icon name="terminal" size={14} className="shrink-0 text-muted-foreground" />
@@ -162,14 +158,6 @@ export function SshTerminalToolbar({
         <ButtonIcon title="搜索（Ctrl+Shift+F）" onClick={onSearch}>
           <Icon name="search" size={14} />
         </ButtonIcon>
-        {/* 会话记录包含只读对话转录与普通 Shell 命令。 */}
-        <ButtonIcon
-          title="会话记录（Ctrl+Shift+H）"
-          highlight={cmdOpen}
-          onClick={() => setCmdPanelOpen(!cmdOpen)}
-        >
-          <Icon name="history" size={14} />
-        </ButtonIcon>
         <ButtonIcon
           title={fullscreen ? "退出全屏（F11）" : "全屏（F11）"}
           highlight={fullscreen}
@@ -178,7 +166,6 @@ export function SshTerminalToolbar({
           <Icon name={fullscreen ? "collapse" : "expand"} size={14} />
         </ButtonIcon>
         <TerminalAppearanceMenu /></>}
-        {onSearchAll && <button type="button" className="terminal-history-entry" aria-pressed={cmdOpen} title="会话记录（Ctrl+Shift+H）" onClick={() => setCmdPanelOpen(!cmdOpen)}><Icon name="history" size={14} /><span>记录</span></button>}
         <MoreMenu
           onCopyRaw={onCopyRaw}
           appearance={!!onSearchAll}
@@ -189,7 +176,6 @@ export function SshTerminalToolbar({
             <MenuItem label="粘贴" icon="clipboard" hint="Ctrl+V" disabled={closed} onClick={() => { close(); onPaste(); }}/>
             <MenuItem label="粘贴剪贴板图片" icon="image" disabled={closed || imgBusy} onClick={() => { close(); onPasteImage(); }}/>
             <div className="my-1 border-t border-border" role="separator"/>
-            <MenuItem label="会话记录" icon="history" active={cmdOpen} onClick={() => { close(); setCmdPanelOpen(!cmdOpen); }}/>
             <MenuItem label="全屏" icon="expand" hint="F11" onClick={() => { close(); onToggleFullscreen(); }}/>
             {onOpenPersistent && <MenuItem label="打开可续接的 tmux 终端…" icon="terminal" onClick={() => { close(); onOpenPersistent(); }}/>}
           </>)}

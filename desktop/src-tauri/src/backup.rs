@@ -7,11 +7,30 @@ use chrono::Local;
 use rusqlite::{params, Connection};
 use tokio::sync::OnceCell;
 
-pub fn backup_before_overwrite(
+/// 覆盖 / 删除前先备份，再按保留份数裁掉这个文件最旧的备份。
+///
+/// 复制文件放在数据库锁**外面**：全局只有一个连接、一把锁，多个 agent 同时写大文件时，
+/// 锁里复制会让它们一个个排队，连界面上读配置、读状态也跟着等。锁里只剩写索引和裁旧。
+pub async fn backup_and_prune(
+    db: &tokio::sync::Mutex<Connection>,
     file_path: &Path,
     backup_dir_name: &str,
     data_dir: &Path,
-    db: &Connection,
+    retention: u32,
+) -> Result<Option<PathBuf>, String> {
+    let backup = copy_backup(file_path, backup_dir_name, data_dir)?;
+    let db = db.lock().await;
+    if let Some(backup) = &backup {
+        index_backup(&db, backup, file_path);
+    }
+    prune_backups(file_path, backup_dir_name, data_dir, retention, &db)?;
+    Ok(backup)
+}
+
+fn copy_backup(
+    file_path: &Path,
+    backup_dir_name: &str,
+    data_dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
     if !file_path.exists() {
         return Ok(None);
@@ -36,7 +55,10 @@ pub fn backup_before_overwrite(
     invalidate_backup_stats(&backup_dir);
     copied.map_err(|e| format!("Failed to create backup: {e}"))?;
     crate::timing::record_io(t0.elapsed());
+    Ok(Some(backup_path))
+}
 
+fn index_backup(db: &Connection, backup_path: &Path, file_path: &Path) {
     // 记录原始绝对路径，供还原时精确定位（非致命：备份文件本身已落盘成功，
     // 索引写入失败只影响后续 UI 还原/看改了什么按钮可用性，不影响数据安全）。
     if let Err(e) = db.execute(
@@ -48,8 +70,6 @@ pub fn backup_before_overwrite(
     ) {
         log::warn!("记录备份索引失败（不影响备份本身）: {e}");
     }
-
-    Ok(Some(backup_path))
 }
 
 /// M2 修复：严格校验一个备份文件名是否属于本文件——去掉 `{file_name}.` 前缀后，

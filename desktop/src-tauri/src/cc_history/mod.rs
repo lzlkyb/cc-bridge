@@ -72,31 +72,58 @@ pub struct Opened {
 /// 实测 62 个文件 / 24MB，首次全解析约 200ms；之后只要没有新会话，
 /// 每次进对话页都是纯查库。
 pub fn scan_local(conn: &Connection) -> Result<ScanOutcome, String> {
-    let found = local::scan();
-    let dir_found = local::projects_root().is_some();
-    let sigs = index::signatures(conn, "");
-    let mut failed = 0usize;
+    finish_scan(conn, begin_scan(conn).parse())
+}
 
-    for f in &found {
-        // 第一级门禁：签名没变就跳过（不打开文件）。
-        if sigs.get(&f.session_id) == Some(&(f.size, f.mtime_ms)) {
-            continue;
-        }
-        let text = match local::read_text(&f.path) {
-            Ok(t) => t,
-            Err(e) => {
-                log::warn!("读历史转录失败：{e}");
-                failed += 1;
+/// 扫描的第一步：列文件、读签名（要数据库锁，很快）。
+///
+/// 拆成三步是为了让调用方**只在读写索引时持锁**：中间的解析可能要几百毫秒
+/// （进行中的会话文件每轮都在变，签名门禁拦不住，每次都整份重读），
+/// 持锁期间所有要用数据库的命令都在排队，界面表现为点了没反应。
+pub fn begin_scan(conn: &Connection) -> PendingScan {
+    PendingScan {
+        found: local::scan(),
+        dir_found: local::projects_root().is_some(),
+        sigs: index::signatures(conn, ""),
+    }
+}
+
+pub struct PendingScan {
+    found: Vec<local::Found>,
+    dir_found: bool,
+    sigs: std::collections::HashMap<String, (i64, i64)>,
+}
+
+pub struct ParsedScan {
+    found: Vec<local::Found>,
+    dir_found: bool,
+    rows: Vec<index::Row>,
+    failed: usize,
+}
+
+impl PendingScan {
+    /// 第二步：解析签名变了的文件（不碰数据库，调用方应已放开锁）。
+    pub fn parse(self) -> ParsedScan {
+        let mut rows = Vec::new();
+        let mut failed = 0usize;
+        for f in &self.found {
+            // 第一级门禁：签名没变就跳过（不打开文件）。
+            if self.sigs.get(&f.session_id) == Some(&(f.size, f.mtime_ms)) {
                 continue;
             }
-        };
-        // 列表只要元信息，不建事件数组 —— 24MB 全建出来纯属浪费。
-        let (meta, _) = parse::Parser::parse_text(&text, &f.session_id, false);
-        // 先算标题：`meta.title()` 借 `meta`，而下面的结构体表达式会把它的字段移走。
-        let title = meta.title();
-        index::upsert(
-            conn,
-            &index::Row {
+            let text = match local::read_text(&f.path) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::warn!("读历史转录失败：{e}");
+                    failed += 1;
+                    continue;
+                }
+            };
+            // 列表只要元信息，不建事件数组 —— 24MB 全建出来纯属浪费。
+            let (meta, _) = parse::Parser::parse_text(&text, &f.session_id, false);
+            // 先算标题：`meta.title()` 借 `meta`，而下面的结构体表达式会把它的字段移走。
+            let title = meta.title();
+            rows.push(index::Row {
                 connection_id: String::new(),
                 session_id: f.session_id.clone(),
                 path: f.path.to_string_lossy().into_owned(),
@@ -109,8 +136,27 @@ pub fn scan_local(conn: &Connection) -> Result<ScanOutcome, String> {
                 file_mtime_ms: f.mtime_ms,
                 last_used_at: f.mtime_ms / 1000,
                 cached: false,
-            },
-        )?;
+            });
+        }
+        ParsedScan {
+            found: self.found,
+            dir_found: self.dir_found,
+            rows,
+            failed,
+        }
+    }
+}
+
+/// 第三步：写索引、清掉已不存在的条目、返回列表（要数据库锁，很快）。
+pub fn finish_scan(conn: &Connection, parsed: ParsedScan) -> Result<ScanOutcome, String> {
+    let ParsedScan {
+        found,
+        dir_found,
+        rows,
+        failed,
+    } = parsed;
+    for row in &rows {
+        index::upsert(conn, row)?;
     }
 
     // 🔴 空扫描不做清理。`projects` 不存在、或 `CLAUDE_CONFIG_DIR` 临时指向别处时，

@@ -7,9 +7,7 @@ import { TerminalSidebar } from "../components/tabs/TerminalSidebar";
 import { TerminalTabsBar } from "../components/tabs/TerminalTabsBar";
 import { SshTerminalToolbar } from "../components/tabs/SshTerminalToolbar";
 import { TerminalStatusBar } from "../components/tabs/TerminalStatusBar";
-import { SshCommandBlocksPanel } from "../components/tabs/SshCommandBlocksPanel";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
-import { useCmdPanelOpen, setCmdPanelOpen } from "../lib/terminalPanelStore";
 import { APP_INFO } from "../lib/about";
 import { applyTheme } from "../lib/theme";
 import { useThemeMode } from "../hooks/useThemeMode";
@@ -134,7 +132,6 @@ function SessionPane({ session, candidate, workspace, toolbarHost, paneHeader, f
   const [findText, setFindText] = useState("");
   const termRef = useRef<import("@xterm/xterm").Terminal | null>(null);
   const { mode, preset } = useSampleAppearance();
-  const cmdOpen = useCmdPanelOpen();
   const closed = !!session.closedReason;
   const toolbar = <div className="review-session-toolbar"><SshTerminalToolbar conn={session.conn} closed={closed} focused selectMode={selectMode} shiftActive={false} dragSelecting={false} inputErr={null} fullscreen={fullscreen} onCopy={() => { void navigator.clipboard?.writeText(termRef.current?.getSelection() ?? ""); notify("已复制示例终端选区。"); }} onCopyScreen={() => notify("示例终端可选中、复制；不读取真实会话。") } onPaste={() => notify("此稿没有远端输入通道。") } onPasteImage={() => notify("此稿不上传文件。") } imgBusy={false} onRepaint={() => termRef.current?.refresh(0, termRef.current.rows - 1)} onSearch={() => setFind(!find)} onToggleSelectMode={() => setSelectMode(!selectMode)} onClear={() => termRef.current?.clear()} onToggleFullscreen={toggleFullscreen} onExport={() => notify("导出终端内容沿用现有实现。") }/></div>;
   return <div className={`review-pane ${secondary ? "secondary-pane" : ""}`} data-focused={focused || undefined} onPointerDown={onFocus} onFocusCapture={onFocus} style={{ background: terminalTheme(mode, preset).background }}>
@@ -142,7 +139,7 @@ function SessionPane({ session, candidate, workspace, toolbarHost, paneHeader, f
     {workspace ? toolbarHost && focused && createPortal(toolbar, toolbarHost) : toolbar}
     <div className={`review-status ${candidate ? "at-bottom" : ""}`}><Status session={session}/></div>
     {closed && <div className="review-disconnected">已断开 · 历史输出保留，此处展示断开态样式</div>}
-    <div className="review-canvas"><TerminalSample session={session} termRef={termRef}/>{find && <div className="review-find"><input aria-label="查找终端内容" placeholder="查找终端内容" value={findText} onChange={e => setFindText(e.target.value)}/><span>{findText ? "示例查找" : ""}</span><button title="关闭查找" onClick={() => setFind(false)}><Icon name="close" size={14}/></button></div>}{cmdOpen && !secondary && <SshCommandBlocksPanel termRef={termRef} name={session.conn.name} closed={closed} onClose={() => setCmdPanelOpen(false)}/>}</div>
+    <div className="review-canvas"><TerminalSample session={session} termRef={termRef}/>{find && <div className="review-find"><input aria-label="查找终端内容" placeholder="查找终端内容" value={findText} onChange={e => setFindText(e.target.value)}/><span>{findText ? "示例查找" : ""}</span><button title="关闭查找" onClick={() => setFind(false)}><Icon name="close" size={14}/></button></div>}</div>
   </div>;
 }
 

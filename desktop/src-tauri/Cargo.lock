@@ -943,6 +943,7 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
+ "webview2-com",
  "windows 0.56.0",
 ]
 

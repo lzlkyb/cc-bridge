@@ -137,7 +137,6 @@ pub use ssh_import::*;
 pub use ssh_import_picker::*;
 pub use ssh_output_cmds::*;
 pub use ssh_probe::*;
-pub use terminal_history_cmds::*;
 // `ssh_russh_file` 全是 pub(super)，glob 重导出不了任何东西，只声明模块即可；
 // 调用方（ssh_file_cmds / ssh_cmds）用 `super::ssh_russh_file::xxx` 访问。
 pub use diagnostics_cmds::*;

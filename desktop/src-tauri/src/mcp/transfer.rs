@@ -477,24 +477,14 @@ async fn upload(
 
     // 备份：必须在改名前，否则旧版本已被覆盖。
     let backup_path = if resolved.exists() && cfg.backup_enabled {
-        let db = state.db.lock().await;
-        let bp = crate::backup::backup_before_overwrite(
+        let bp = crate::backup::backup_and_prune(
+            &state.db,
             &resolved,
             &cfg.backup_dir,
             &state.data_dir,
-            &db,
+            cfg.backup_retention,
         )
-        .and_then(|opt| {
-            crate::backup::prune_backups(
-                &resolved,
-                &cfg.backup_dir,
-                &state.data_dir,
-                cfg.backup_retention,
-                &db,
-            )?;
-            Ok(opt)
-        });
-        drop(db);
+        .await;
         match bp {
             Ok(opt) => opt,
             Err(e) => {

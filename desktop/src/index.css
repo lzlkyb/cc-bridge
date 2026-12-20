@@ -354,11 +354,21 @@ body {
 .animate-shake { animation: shake 0.4s ease; }
 
 /* 通知图标呼吸光圈（ActionCard 折叠细条未处理态）：currentColor 随语义色，减弱动效由全局守卫降级 */
+/* 光圈画在伪元素上、只动 opacity：动 box-shadow 每帧都要主线程重算样式并重绘，而它常驻不停。 */
 @keyframes notice-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 28%, transparent); }
-  50%      { box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 0%, transparent); }
+  0%, 100% { opacity: 0; }
+  50%      { opacity: .5; }
 }
-.notice-pulse { animation: notice-pulse 2.4s ease-in-out infinite; }
+.notice-pulse { position: relative; }
+.notice-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 28%, transparent);
+  animation: notice-pulse 2.4s ease-in-out infinite;
+}
 
 /* 倒计时只缩放，不在每帧重排通知及其相邻元素。 */
 @keyframes toast-progress {
@@ -1690,9 +1700,9 @@ select:focus-visible,
    新增 infinite 动画时记得往下面补一行。 */
 :root[data-app-hidden] .chain-ripple,
 :root[data-app-hidden] .indet-fill,
-:root[data-app-hidden] .notice-pulse,
+:root[data-app-hidden] .notice-pulse::after,
 :root[data-app-hidden] .changelog-dot,
-:root[data-app-hidden] .upd-dot::before,
+:root[data-app-hidden] .upd-dot::after,
 :root[data-app-hidden] .update-glow::after,
 :root[data-app-hidden] .skeleton::after,
 :root[data-app-hidden] .ur-sweep,
@@ -1979,8 +1989,25 @@ select:focus-visible,
   border-radius: 999px;
   box-shadow: 0 0 0 2px hsl(var(--card));
 }
-.upd-dot--available::before { background: hsl(var(--primary)); animation: upd-dot-ring 2.1s infinite; }
-.upd-dot--error::before     { background: hsl(var(--destructive)); animation: upd-dot-ring 1.2s infinite; --upd-ring: var(--destructive); }
+.upd-dot--available::before { background: hsl(var(--primary)); }
+.upd-dot--error::before     { background: hsl(var(--destructive)); }
+.upd-dot--error             { --upd-ring: var(--destructive); }
+/* 扩散光圈：独立伪元素只动 transform/opacity（交给合成线程），点心压在它上面。
+   放大 2.5 倍 = 原来 8px 点外扩 6px 的光圈。 */
+.upd-dot--available::before,
+.upd-dot--error::before { position: relative; z-index: 1; }
+.upd-dot--available::after,
+.upd-dot--error::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: hsl(var(--upd-ring, var(--primary)) / 0.45);
+  pointer-events: none;
+  animation: upd-dot-ring 2.1s infinite;
+}
+.upd-dot--error::after { animation-duration: 1.2s; }
 .upd-dot--ready::before     { background: hsl(var(--success)); }
 /* downloading：不可点（span），只有 11px 进度环，无点心 */
 .upd-dot--dl {
@@ -1990,9 +2017,8 @@ select:focus-visible,
 .upd-dot--dl::before { display: none; }
 .upd-dot--dl svg     { display: block; }
 @keyframes upd-dot-ring {
-  0%   { box-shadow: 0 0 0 0 hsl(var(--upd-ring, var(--primary)) / 0.45), 0 0 0 2px hsl(var(--card)); }
-  70%  { box-shadow: 0 0 0 6px hsl(var(--upd-ring, var(--primary)) / 0),    0 0 0 2px hsl(var(--card)); }
-  100% { box-shadow: 0 0 0 0 hsl(var(--upd-ring, var(--primary)) / 0),      0 0 0 2px hsl(var(--card)); }
+  0%        { transform: scale(1);   opacity: 1; }
+  70%, 100% { transform: scale(2.5); opacity: 0; }
 }
 
 /* 底部：设置入口 + 服务状态 */
@@ -2043,8 +2069,8 @@ select:focus-visible,
    走伪元素而不是 badge 自身的 box-shadow：后者已承载立体阴影与 hover 变化，
    被动画覆盖会丢。 */
 @keyframes upd-breathe {
-  0%, 100% { box-shadow: 0 0 0 0 var(--upd-glow); }
-  50%      { box-shadow: 0 0 0 6px color-mix(in srgb, var(--upd-glow) 0%, transparent); }
+  0%, 100% { opacity: 0; }
+  50%      { opacity: .5; }
 }
 .update-slot .header-badge-update::after,
 .update-slot .header-badge-ready::after {
@@ -2053,6 +2079,8 @@ select:focus-visible,
   inset: 0;
   border-radius: inherit;
   pointer-events: none;
+  /* 光环固定、只动 opacity：原来动 box-shadow，有更新提示期间主线程每帧都在重绘。 */
+  box-shadow: 0 0 0 3px var(--upd-glow);
   animation: upd-breathe 2.1s ease-in-out infinite;
 }
 .update-slot .header-badge-update { --upd-glow: color-mix(in srgb, hsl(var(--primary)) 42%, transparent); }

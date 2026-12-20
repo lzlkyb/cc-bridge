@@ -244,6 +244,8 @@ windows = { version = "0.56", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# 监听 WebView2 的 ProcessFailed（见 src/webview_crash.rs）。版本跟 wry 保持一致，不多编一份。
+webview2-com = "0.39"
 tempfile = "3"
 # 进程树治理（跨平台）：run_command 用其 JobObject wrapper 替换原手写 win32job
 # （KillOnJobClose）。stop 时显式 start_kill() 触发 TerminateJobObject 杀整树

@@ -44,6 +44,7 @@ export function useAuditLog(active = true) {
       return;
     }
     let un: (() => void) | undefined;
+    let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     void invoke("set_audit_stream", { on: true }).catch(() => {
       // 后端不存在这个命令（旧版本 / 测试环境）时不影响轮询兜底。
@@ -63,9 +64,12 @@ export function useAuditLog(active = true) {
         }
       }, 500);
     }).then((f) => {
-      un = f;
+      // listen 异步返回：切页 / 窗口隐藏时 effect 可能已经清理过，这时要立刻注销，否则监听器永久挂着。
+      if (disposed) f();
+      else un = f;
     });
     return () => {
+      disposed = true;
       un?.();
       if (timer != null) clearTimeout(timer);
       void invoke("set_audit_stream", { on: false }).catch(() => {});

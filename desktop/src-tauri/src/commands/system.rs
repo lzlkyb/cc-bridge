@@ -107,7 +107,8 @@ pub fn install_dir() -> Result<String, String> {
 /// macOS 走 NSWorkspace 在访达里选中目标），不产生子进程、不闪 cmd 窗口；
 /// 项目已依赖并注册 opener 插件（Cargo.toml:18 / main.rs:137）。
 /// 同时返回该路径字符串，便于前端展示。
-#[tauri::command]
+// `async`：同步命令在主线程执行，资源管理器忙时定位文件要卡零点几秒到数秒。
+#[tauri::command(async)]
 pub fn reveal_install_dir() -> Result<String, String> {
     let dir = resolve_install_dir()?;
     tauri_plugin_opener::reveal_item_in_dir(&dir).map_err(|e| format!("打开安装目录失败: {e}"))?;
@@ -115,7 +116,8 @@ pub fn reveal_install_dir() -> Result<String, String> {
 }
 
 /// 在桌面创建（或覆盖）指向本程序的快捷方式。**仅 Windows**，见下方两份 impl。
-#[tauri::command]
+// `async`：要等 powershell 跑完（平时约 1 秒、最长 15 秒），放主线程整个窗口都冻住。
+#[tauri::command(async)]
 pub fn create_desktop_shortcut(app: tauri::AppHandle) -> Result<(), String> {
     create_desktop_shortcut_impl(app)
 }

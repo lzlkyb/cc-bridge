@@ -73,20 +73,17 @@ pub async fn handle(args: RemoveDirectoryArgs, state: &Arc<AppState>) -> Result<
         }
         crate::journal::note(crate::journal::Op::Rmdir, &resolved, None);
         if backup_enabled {
-            let db = state.db.lock().await;
             for f in &files {
-                let bp =
-                    crate::backup::backup_before_overwrite(f, &backup_dir, &state.data_dir, &db)?;
-                crate::journal::attach_backup(f, bp.as_deref());
-                crate::backup::prune_backups(
+                let bp = crate::backup::backup_and_prune(
+                    &state.db,
                     f,
                     &backup_dir,
                     &state.data_dir,
                     backup_retention,
-                    &db,
-                )?;
+                )
+                .await?;
+                crate::journal::attach_backup(f, bp.as_deref());
             }
-            drop(db);
         }
 
         tokio::fs::remove_dir_all(&resolved)
