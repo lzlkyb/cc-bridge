@@ -14,6 +14,8 @@ import { ShellTypeRow } from "./ShellTypeRow";
 import { ResetModal } from "./modals";
 import { RemoteTlsPanel } from "./RemoteTlsPanel";
 import { BrowserSettings } from "./BrowserSettings";
+import { DesktopSettings } from "./DesktopSettings";
+import { isWindows } from "../../../lib/platform";
 
 /**
  * 「安全」卡（瘦身版）：远程访问相关（HTTPS / 封禁 / 壳层 / 重置）。
@@ -108,6 +110,7 @@ export function SecurityGroup({
           encodingDetectEnabled: false,
           shellEnabled: false,
           browserEnabled: false,
+          desktopEnabled: false,
         },
       });
       setConfirmReset(false);
@@ -197,6 +200,7 @@ export function SecurityGroup({
         </SubSetting></div>}
         {section !== "network" && errorFor("shelltype") && <p role="alert" className="text-xs text-destructive-ink">{errorFor("shelltype")}</p>}
         {section !== "network" && <BrowserSettings status={status} onSaved={onSaved} />}
+        {section !== "network" && isWindows(status?.platform) && <DesktopSettings status={status} onSaved={onSaved} />}
       </CardContent>
 
       {confirmReset && (

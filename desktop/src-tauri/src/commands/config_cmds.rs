@@ -121,6 +121,10 @@ pub struct ConfigPatch {
     pub browser_allow_all_sites: Option<bool>,
     #[serde(rename = "browserBlockedSites")]
     pub browser_blocked_sites: Option<Vec<String>>,
+    #[serde(rename = "desktopEnabled")]
+    pub desktop_enabled: Option<bool>,
+    #[serde(rename = "desktopBlockedApps")]
+    pub desktop_blocked_apps: Option<Vec<String>>,
     /// SSH 终端总开关（仅布尔，无凭据，可走通用 patch）。
     #[serde(rename = "sshEnabled")]
     pub ssh_enabled: Option<bool>,
@@ -301,15 +305,26 @@ pub async fn save_config(
         }
     }
     apply_field!(browser_kind, "browser_kind", &patch.browser_kind);
-    let allowed_patch = patch.browser_allowed_sites.as_deref().map(normalize_sites);
-    apply_field!(browser_allowed_sites, "browser_allowed_sites", &allowed_patch);
+    let allowed_patch = patch.browser_allowed_sites.as_deref().map(normalize_list);
+    apply_field!(
+        browser_allowed_sites,
+        "browser_allowed_sites",
+        &allowed_patch
+    );
     apply_field!(
         browser_allow_all_sites,
         "browser_allow_all_sites",
         &patch.browser_allow_all_sites
     );
-    let blocked_patch = patch.browser_blocked_sites.as_deref().map(normalize_sites);
-    apply_field!(browser_blocked_sites, "browser_blocked_sites", &blocked_patch);
+    let blocked_patch = patch.browser_blocked_sites.as_deref().map(normalize_list);
+    apply_field!(
+        browser_blocked_sites,
+        "browser_blocked_sites",
+        &blocked_patch
+    );
+    apply_field!(desktop_enabled, "desktop_enabled", &patch.desktop_enabled);
+    let apps_patch = patch.desktop_blocked_apps.as_deref().map(normalize_list);
+    apply_field!(desktop_blocked_apps, "desktop_blocked_apps", &apps_patch);
     // SSH 终端总开关（仅布尔，无凭据，安全可走通用 patch）。
     let ssh_was_enabled = config.ssh_enabled;
     apply_field!(ssh_enabled, "ssh_enabled", &patch.ssh_enabled);
@@ -499,10 +514,14 @@ pub async fn save_config(
 // 另一个要点：切换组 = 把该组 roots 写进 `allowed_roots`，然后跑与 `save_config`
 // 完全相同的收尾（持久化 → 刷新 canonicalize 缓存）。不新增任何安全关键路径。
 
-/// 浏览器网站名单统一成小写、去空行、去重：名单按域名不区分大小写匹配。
-fn normalize_sites(list: &[String]) -> Vec<String> {
+/// 网站名单、应用名单统一成小写、去空行、去重：名单都不区分大小写匹配。
+fn normalize_list(list: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for s in list.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+    for s in list
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
         if !out.contains(&s) {
             out.push(s);
         }

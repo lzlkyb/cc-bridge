@@ -1699,6 +1699,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::reveal_journal_dir,
             commands::browser_site_respond,
             commands::browser_site_pending,
+            commands::desktop_running_apps,
+            commands::desktop_java_bridge_enabled,
+            commands::desktop_enable_java_bridge,
             commands::list_backups,
             // SSH 终端（面板内交互终端，首版密码登录）。仅经 Tauri 暴露给本机面板，
             // 绝不注册为 MCP 工具——凭据只走本机 IPC，不对远程 Claude Code 暴露（S1）。

@@ -248,6 +248,15 @@ windows = { version = "0.56", features = [
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  # 电脑操作工具（src/mcp/desktop）：截图、缩放换算、UI Automation、加载 Java Access Bridge、检测锁屏
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Accessibility",
+  "Win32_System_Com",
+  "Win32_System_Variant",
+  "Win32_System_LibraryLoader",
+  "Win32_System_StationsAndDesktops",
 ] }
 # 监听 WebView2 的 ProcessFailed（见 src/webview_crash.rs）。版本跟 wry 保持一致，不多编一份。
 webview2-com = "0.39"

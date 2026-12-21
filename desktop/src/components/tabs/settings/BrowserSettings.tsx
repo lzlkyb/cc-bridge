@@ -98,11 +98,12 @@ export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; on
   );
 }
 
-/** 一份网站名单：每行一个域名，改完点「应用」保存。 */
-function SitesRow({ id, label, sub, value, setting, toPatch, last }: {
+/** 一份名单（网站或应用）：每行一项，改完点「应用」保存。 */
+export function SitesRow({ id, label, sub, placeholder = "每行一个域名，如\nexample.com", value, setting, toPatch, last }: {
   id: string;
   label: string;
   sub: string;
+  placeholder?: string;
   value?: string[];
   setting: ReturnType<typeof useSettingSave>;
   toPatch: (list: string[]) => Record<string, unknown>;
@@ -136,7 +137,7 @@ function SitesRow({ id, label, sub, value, setting, toPatch, last }: {
             className="min-h-20 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
             value={text}
             aria-label={label}
-            placeholder={"每行一个域名，如\nexample.com"}
+            placeholder={placeholder}
             disabled={isPending(id)}
             onChange={(e) => setText(e.target.value)}
           />

@@ -112,14 +112,32 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "find",
     "read_console_messages",
     "read_network_requests",
+    "list_apps",
+    "request_access",
+    "list_granted_applications",
+    "app_screenshot",
+    "app_snapshot",
+    "screenshot",
 ];
 
 /// 浏览器工具。「浏览器工具」开关关闭时不列进 tools/list，不占模型上下文；
 /// 各工具内部仍会再查一次开关（batch 能绕过工具清单直接调）。
 /// 某个工具是否列进 tools/list。`get_tool_definitions` 与「清单对齐注册表」的测试共用这一份条件。
-pub fn listed(name: &str, journal: bool, browser: bool) -> bool {
-    (journal || name != "change_sets") && (browser || !BROWSER_TOOLS.contains(&name))
+pub fn listed(name: &str, journal: bool, browser: bool, desktop: bool) -> bool {
+    (journal || name != "change_sets")
+        && (browser || !BROWSER_TOOLS.contains(&name))
+        && (desktop || !DESKTOP_TOOLS.contains(&name))
 }
+
+/// 电脑操作工具，「允许 AI 查看电脑上的应用」关闭时不列，做法同浏览器工具。
+pub const DESKTOP_TOOLS: &[&str] = &[
+    "list_apps",
+    "request_access",
+    "list_granted_applications",
+    "app_screenshot",
+    "app_snapshot",
+    "screenshot",
+];
 
 pub const BROWSER_TOOLS: &[&str] = &[
     "tabs_context",
@@ -416,6 +434,43 @@ fn build_tools() -> Vec<ToolSpec> {
             GifCreatorArgs,
             r#"Record a tab as an animated GIF: action "start" begins capturing frames as the page changes, then do the steps, then action "stop" with a path (inside the whitelist, ending in .gif, not existing) saves it. Use for multi-step flows the user may want to review."#,
             true
+        ),
+        // ── 电脑操作工具 · 只看（开关关闭时由 get_tool_definitions 过滤掉）──
+        register_tool!(
+            list_apps,
+            ListAppsArgs,
+            r#"List applications with open windows on the user's computer, one entry per top-level window: windowId, app (executable name), pid, title, rect (physical screen pixels), minimized. Apps the user blocked are not listed. Pass windowId (or the executable name, or part of the title) as `app` to app_screenshot / app_snapshot. These tools can only look: they cannot click or type. For web pages use the browser tools instead."#,
+            false
+        ),
+        register_tool!(
+            request_access,
+            RequestAccessArgs,
+            r#"Not needed: access to apps is governed by one switch in cc-bridge settings, which the user has turned on (otherwise these tools would not be listed). No prompt is shown; returns which of the named apps are blocked."#,
+            false
+        ),
+        register_tool!(
+            list_granted_applications,
+            ListGrantedApplicationsArgs,
+            r#"Show which apps you may view: every app except the returned blocked list."#,
+            false
+        ),
+        register_tool!(
+            app_screenshot,
+            AppScreenshotArgs,
+            r#"Screenshot one app's window without bringing it to the front (works when other windows cover it, not when it is minimized). Returns a JPEG plus origin/scale to map image pixels to physical screen pixels. Prefer this over screenshot."#,
+            false
+        ),
+        register_tool!(
+            app_snapshot,
+            AppSnapshotArgs,
+            r#"Like app_screenshot, but also reads the window's UI elements (UI Automation; Java apps such as NC via Java Access Bridge) and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. If an app exposes no elements you get the screenshot and the reason."#,
+            false
+        ),
+        register_tool!(
+            screenshot,
+            ScreenshotArgs,
+            r#"Screenshot all monitors, one monitor, or a region [x, y, w, h] in physical screen pixels (use a region to zoom in). Windows of blocked apps are blacked out. Fails with a reason when the screen is locked or a UAC prompt is showing. Prefer app_screenshot for a single app."#,
+            false
         ),
         #[cfg(feature = "notifications")]
         register_tool!(

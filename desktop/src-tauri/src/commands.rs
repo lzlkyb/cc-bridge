@@ -36,6 +36,7 @@ mod cc_steer_cmds;
 /// 会话用量账：对话侧真实 token / 成本，按 session id 读。
 mod cc_usage_cmds;
 mod config_cmds;
+mod desktop_cmds;
 /// 诊断：导出反馈用诊断包、界面心跳（白屏检测的地基）。
 mod diagnostics_cmds;
 mod firewall_cmds;
@@ -117,6 +118,7 @@ pub use cc_revert_cmds::*;
 pub use cc_steer_cmds::*;
 pub use cc_usage_cmds::*;
 pub use config_cmds::*;
+pub use desktop_cmds::*;
 pub use firewall_cmds::*;
 pub use forward_context_cmds::*;
 pub use mcp_bridge_cmds::*;

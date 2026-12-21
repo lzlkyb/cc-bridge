@@ -235,9 +235,14 @@ pub async fn sse_message_handler(
         }
         "notifications/initialized" => {}
         "tools/list" => {
-            let (shell_type, journal, browser) = {
+            let (shell_type, journal, browser, desktop) = {
                 let c = state.config.read().await;
-                (c.shell_type.clone(), c.journal_enabled, c.browser_enabled)
+                (
+                    c.shell_type.clone(),
+                    c.journal_enabled,
+                    c.browser_enabled,
+                    c.desktop_enabled,
+                )
             };
             // 与 HTTP transport 保持一致：`mcp_proxy` 的描述带上已挂载 server 的工具名。
             // 两边必须同步，否则换一种 transport 连进来就搜不到外挂工具了。
@@ -246,7 +251,7 @@ pub async fn sse_message_handler(
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
-                    "tools": crate::mcp::http::get_tool_definitions(&shell_type, proxy_hint.as_deref(), journal, browser),
+                    "tools": crate::mcp::http::get_tool_definitions(&shell_type, proxy_hint.as_deref(), journal, browser, desktop),
                     // list-caching 提示（MCP 2025-11-05+，向后兼容：旧客户端忽略未知字段）。
                     // 目录不再静态，取舍理由见 http.rs 同位置注释。
                     "ttlMs": 3_600_000,

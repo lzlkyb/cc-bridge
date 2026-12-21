@@ -269,6 +269,10 @@ pub struct BridgeConfig {
     pub browser_allow_all_sites: bool,
     /// 不允许操作的网站（域名，含其子域名）。两种模式下都生效，优先于允许。
     pub browser_blocked_sites: Vec<String>,
+    /// 「允许 AI 查看电脑上的应用」（电脑操作工具，见 mcp/tools/desktop.rs）。默认关：关闭时这些工具不列进 tools/list。
+    pub desktop_enabled: bool,
+    /// 不允许查看的应用（程序名，小写）。cc-bridge 自己不在这里但始终视为在名单内。
+    pub desktop_blocked_apps: Vec<String>,
     /// SSH 终端总开关（面板内交互终端）。默认关——遵循「默认关 + 多层闸」，
     /// 首次进「终端」Tab 需用户显式启用（见前端启用闸）。
     pub ssh_enabled: bool,
@@ -360,6 +364,13 @@ pub struct BridgeConfig {
     pub relay: crate::relay::RelaySettings,
 }
 
+/// 「不允许的应用」预置常见密码管理器，用户可删。
+pub fn default_blocked_apps() -> Vec<String> {
+    ["keepass.exe", "1password.exe", "bitwarden.exe"]
+        .map(String::from)
+        .to_vec()
+}
+
 impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
@@ -431,6 +442,8 @@ impl Default for BridgeConfig {
             browser_allowed_sites: vec![],
             browser_allow_all_sites: false,
             browser_blocked_sites: vec![],
+            desktop_enabled: false,
+            desktop_blocked_apps: default_blocked_apps(),
             ssh_enabled: false,
             ssh_connections: vec![],
             ssh_groups: vec![],
@@ -579,9 +592,19 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
             "notify_task_complete" => config.notify_task_complete = parse_or_warn(key, value, true),
             "browser_enabled" => config.browser_enabled = parse_or_warn(key, value, false),
             "browser_kind" => config.browser_kind = parse_or_warn(key, value, "edge".to_string()),
-            "browser_allowed_sites" => config.browser_allowed_sites = parse_or_warn(key, value, vec![]),
-            "browser_allow_all_sites" => config.browser_allow_all_sites = parse_or_warn(key, value, false),
-            "browser_blocked_sites" => config.browser_blocked_sites = parse_or_warn(key, value, vec![]),
+            "browser_allowed_sites" => {
+                config.browser_allowed_sites = parse_or_warn(key, value, vec![])
+            }
+            "browser_allow_all_sites" => {
+                config.browser_allow_all_sites = parse_or_warn(key, value, false)
+            }
+            "browser_blocked_sites" => {
+                config.browser_blocked_sites = parse_or_warn(key, value, vec![])
+            }
+            "desktop_enabled" => config.desktop_enabled = parse_or_warn(key, value, false),
+            "desktop_blocked_apps" => {
+                config.desktop_blocked_apps = parse_or_warn(key, value, default_blocked_apps())
+            }
             "ssh_enabled" => config.ssh_enabled = parse_or_warn(key, value, false),
             "ssh_connections" => config.ssh_connections = parse_or_warn(key, value, vec![]),
             "ssh_groups" => config.ssh_groups = parse_or_warn(key, value, vec![]),
@@ -1034,18 +1057,40 @@ pub fn save_full_config(conn: &Connection, config: &BridgeConfig) -> Result<(), 
         "notify_task_complete",
         &to_value(config.notify_task_complete).unwrap(),
     )?;
-    save_config_field(conn, "browser_enabled", &to_value(config.browser_enabled).unwrap())?;
-    save_config_field(conn, "browser_kind", &to_value(&config.browser_kind).unwrap())?;
+    save_config_field(
+        conn,
+        "browser_enabled",
+        &to_value(config.browser_enabled).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "browser_kind",
+        &to_value(&config.browser_kind).unwrap(),
+    )?;
     save_config_field(
         conn,
         "browser_allowed_sites",
         &to_value(&config.browser_allowed_sites).unwrap(),
     )?;
-    save_config_field(conn, "browser_allow_all_sites", &to_value(config.browser_allow_all_sites).unwrap())?;
+    save_config_field(
+        conn,
+        "browser_allow_all_sites",
+        &to_value(config.browser_allow_all_sites).unwrap(),
+    )?;
     save_config_field(
         conn,
         "browser_blocked_sites",
         &to_value(&config.browser_blocked_sites).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "desktop_enabled",
+        &to_value(config.desktop_enabled).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "desktop_blocked_apps",
+        &to_value(&config.desktop_blocked_apps).unwrap(),
     )?;
     save_config_field(conn, "transport", &to_value(&config.transport).unwrap())?;
     // SSH 终端配置。漏写的后果与 external_mcp_servers 同：内存领先于 DB，重启后丢失。

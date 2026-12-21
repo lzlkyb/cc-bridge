@@ -135,6 +135,10 @@ export interface StatusResponse {
   browserAllowAllSites: boolean;
   /** 不允许操作的网站（含子域名），两种模式下都生效。 */
   browserBlockedSites: string[];
+  /** 「允许 AI 查看电脑上的应用」（电脑操作工具）。默认关闭。 */
+  desktopEnabled: boolean;
+  /** 不允许查看的应用（程序名）。cc-bridge 自己始终在名单内，不在这里列出。 */
+  desktopBlockedApps: string[];
   /**
    * CC 对话一轮结束后弹系统通知。默认**关闭**。
    *
@@ -324,6 +328,8 @@ export interface ConfigPatch {
   browserAllowedSites?: string[];
   browserAllowAllSites?: boolean;
   browserBlockedSites?: string[];
+  desktopEnabled?: boolean;
+  desktopBlockedApps?: string[];
   /** CC 对话一轮结束通知开关。前端「完成提醒」卡写入。 */
   ccNotifyTurnEnd?: boolean;
   /** CC 审批自动放行规则（一行一条）。前端安全页「CC 审批自动放行」卡写入。 */

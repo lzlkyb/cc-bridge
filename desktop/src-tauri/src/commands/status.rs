@@ -182,6 +182,10 @@ pub struct StatusResponse {
     pub browser_allow_all_sites: bool,
     #[serde(rename = "browserBlockedSites")]
     pub browser_blocked_sites: Vec<String>,
+    #[serde(rename = "desktopEnabled")]
+    pub desktop_enabled: bool,
+    #[serde(rename = "desktopBlockedApps")]
+    pub desktop_blocked_apps: Vec<String>,
     /// 终端拖拽即选：在 xterm 内拖拽即自动进选择态。默认开启。
     #[serde(rename = "sshDragSelectEnabled")]
     pub ssh_drag_select_enabled: bool,
@@ -582,6 +586,8 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusRespons
         browser_allowed_sites: config.browser_allowed_sites.clone(),
         browser_allow_all_sites: config.browser_allow_all_sites,
         browser_blocked_sites: config.browser_blocked_sites.clone(),
+        desktop_enabled: config.desktop_enabled,
+        desktop_blocked_apps: config.desktop_blocked_apps.clone(),
         ssh_drag_select_enabled: config.ssh_drag_select_enabled,
         ssh_copy_on_select_enabled: config.ssh_copy_on_select_enabled,
         platform: std::env::consts::OS.to_string(),
