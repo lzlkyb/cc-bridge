@@ -14,19 +14,7 @@ use crate::mcp::tools::shell::{
 };
 use crate::mcp::tools::text_result;
 
-// 这两个是跨平台的 trait，两边都要。
-use process_wrap::std::{StdChildWrapper, StdCommandWrap};
-// 以下均为平台专属的“怎么管进程树”实现：
-// Windows 靠 JobObject（容器）+ CreationFlags（不弹控制台窗口）；
-// Unix 靠进程组（setpgid 后对整组发信号），也不存在“黑窗口”问题。
-#[cfg(unix)]
-use process_wrap::std::ProcessGroup;
-#[cfg(windows)]
-use process_wrap::std::{CreationFlags, JobObject};
-#[cfg(windows)]
-use windows::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS,
-};
+use process_wrap::std::{ChildWrapper, CommandWrap};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -487,9 +475,8 @@ fn spawn_shell(
     filter: OutputFilter,
     handoff_ms: u64,
 ) -> Result<(Value, Option<PathBuf>), String> {
-    // 用 process-wrap 的 StdCommandWrap 组合包装，口径与 `bridge::spawn::spawn_piped` 一致：
-    // 先 JobObject、后 CreationFlags，且 CREATE_SUSPENDED 由我们自己放进 CreationFlags。
-    // 理由与实测见 `bridge::spawn` 里那段注释（两处曾各踩一个坑，写在一处免得再分叉）。
+    // 进程树包装与 `bridge::spawn::spawn_piped` 共用 `contain_process_tree`，
+    // flags 的约定见那里的注释（两处曾各踩一个坑，合成一份免得再分叉）。
     // 壳层（cmd/bash）由 build_invocation 决定；进程管道封装（flags / JobObject / stdin null /
     // piped / current_dir）shell 无关，一行不动。
     let inv =
@@ -501,7 +488,7 @@ fn spawn_shell(
                     .to_string(),
             ),
         };
-    let mut cmd = StdCommandWrap::with_new(inv.program.as_str(), |c| {
+    let mut cmd = CommandWrap::with_new(inv.program.as_str(), |c| {
         // cmd 必须原样传参（见 `Invocation::raw_args`），否则命令里的双引号会被转成 cmd 不认的 `\"`。
         #[cfg(windows)]
         if inv.raw_args {
@@ -529,19 +516,7 @@ fn spawn_shell(
             c.env(k, v);
         }
     });
-    // 🔴 顺序与 flags 都不能动，理由见 `bridge::spawn::spawn_piped`。
-    #[cfg(windows)]
-    {
-        cmd.wrap(JobObject);
-        cmd.wrap(CreationFlags(PROCESS_CREATION_FLAGS(
-            CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_SUSPENDED.0,
-        )));
-    }
-    // Unix 对应物：把子进程设为进程组组长，于是 `start_kill()` 向整组发信号，
-    // 连子孙进程一起杀（对应 Windows 的 TerminateJobObject）。
-    // 不需要 CREATE_NO_WINDOW 类的处理：Unix 下不会弹控制台窗口。
-    #[cfg(unix)]
-    cmd.wrap(ProcessGroup::leader());
+    crate::mcp::bridge::spawn::contain_process_tree(&mut cmd);
 
     let child = cmd.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
 
@@ -652,9 +627,26 @@ struct FinishCtx<'a> {
     stderr_done: &'a Arc<AtomicBool>,
 }
 
+/// 命令本身（主进程）退出了没有，不管它留在后台的子孙进程。
+///
+/// process-wrap 11 的 JobObject `try_wait` 要等容器里所有进程都退出才返回 `Some`：
+/// `xxx &`、`start`、启动 postgres 这类留下常驻进程的命令会被一直当成「还在跑」，
+/// 前台等到转后台、后台永远不结束（2026-12-20 实测）。这里只看内层的原始子进程
+/// （CreationFlags 不会再包一层），保持 8.0.2 时「主进程退出即结束」的语义；
+/// 残留进程照旧不杀。Unix 的进程组没有这个变化，不动。
+fn main_process_exited(
+    child: &mut dyn ChildWrapper,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    if cfg!(windows) {
+        child.inner_mut().try_wait()
+    } else {
+        child.try_wait()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_foreground(
-    mut child: Box<dyn StdChildWrapper>,
+    mut child: Box<dyn ChildWrapper>,
     timeout_ms: u64,
     max_output_bytes: usize,
     track_cwd: bool,
@@ -690,8 +682,10 @@ fn run_foreground(
     // 阈值由调用方传入（正式路径恒为 HANDOFF_MS），只为测试能用短阈值验证这条路。
     let handoff_at =
         (timeout_ms > handoff_ms).then(|| started_at + Duration::from_millis(handoff_ms));
+    // 轮询间隔从 2ms 翻倍到 30ms：大多数命令几十毫秒就结束，固定 30ms 会让它们平均白等约 15ms。
+    let mut poll = Duration::from_millis(2);
     let status = loop {
-        match child.try_wait() {
+        match main_process_exited(&mut *child) {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if handoff_at.is_some_and(|t| Instant::now() >= t) {
@@ -711,7 +705,8 @@ fn run_foreground(
                 if Instant::now() >= deadline {
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(30));
             }
             Err(_) => break None,
         }
@@ -823,7 +818,7 @@ const HANDOFF_MS: u64 = crate::mcp::tools::CLIENT_SAFE_WAIT_SECS * 1000;
 /// 它的临时文件交给后台等待线程在命令结束后删除。
 #[allow(clippy::too_many_arguments)]
 fn hand_off_to_background(
-    child: Box<dyn StdChildWrapper>,
+    child: Box<dyn ChildWrapper>,
     ctx: &FinishCtx<'_>,
     filter: &OutputFilter,
     max_output_bytes: usize,
@@ -1045,7 +1040,7 @@ fn register_truncated_output(
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "notifications"), allow(unused_variables))]
 fn spawn_background(
-    mut child: Box<dyn StdChildWrapper>,
+    mut child: Box<dyn ChildWrapper>,
     command: String,
     cwd: String,
     description: Option<String>,
@@ -1096,7 +1091,7 @@ struct BgPipes {
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "notifications"), allow(unused_variables))]
 fn register_background(
-    child: Box<dyn StdChildWrapper>,
+    child: Box<dyn ChildWrapper>,
     pipes: BgPipes,
     started_at: Instant,
     command: String,
@@ -1144,7 +1139,7 @@ fn register_background(
         loop {
             let status = {
                 let mut c = child_for_wait.lock().unwrap();
-                match c.try_wait() {
+                match main_process_exited(&mut **c) {
                     Ok(Some(s)) => Some(s),
                     Ok(None) => None,
                     Err(_) => break,
@@ -3031,6 +3026,57 @@ mod tests {
         assert!(
             out.contains("before_handoff") && out.contains("after_handoff"),
             "后台条目应接管前台阶段的缓冲，输出不断档：{w}"
+        );
+    }
+
+    /// 命令留下后台进程时，主进程一退就算结束，不等后台进程（见 `main_process_exited`）。
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leftover_background_process_does_not_block_completion() {
+        let (state, dir) = make_state_with_config(|c| {
+            c.shell_enabled = true;
+            c.whitelist_enabled = true;
+        });
+        let shell = parse_shell_type(&state.config.read().await.shell_type);
+        let command = if matches!(shell, ShellType::Cmd) {
+            "start /b ping -n 20 127.0.0.1 >NUL & echo done"
+        } else {
+            "sleep 20 >/dev/null 2>&1 & echo done"
+        };
+        let st = state.clone();
+        let cwd = dir.clone();
+        let started = Instant::now();
+        let (v, _) = tokio::task::spawn_blocking(move || {
+            spawn_shell(
+                command,
+                &cwd,
+                cwd.to_string_lossy().into_owned(),
+                false,
+                60_000,
+                4096,
+                None,
+                &st,
+                shell,
+                false,
+                Vec::new(),
+                false,
+                OutputFilter::new(None, None, None).unwrap(),
+                10_000,
+            )
+        })
+        .await
+        .expect("join")
+        .expect("前台命令应成功返回");
+        let info: Value = serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["exitCode"], json!(0), "应正常结束而不是转后台：{info}");
+        assert!(
+            info["stdout"].as_str().unwrap_or_default().contains("done"),
+            "{info}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "不应等后台进程：{:?}",
+            started.elapsed()
         );
     }
 

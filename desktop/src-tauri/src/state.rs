@@ -143,7 +143,7 @@ pub struct RunningCommand {
     //
     // `None` = 前台命令结束后为「输出被截断」而登记的只读快照条目：进程早没了，
     // 只剩缓冲供 `get_command_output` 翻页取回（方案 §3.3 定稿 ⑤）。
-    pub child: Option<Arc<StdMutex<Box<dyn process_wrap::std::StdChildWrapper>>>>,
+    pub child: Option<Arc<StdMutex<Box<dyn process_wrap::std::ChildWrapper>>>>,
     /// 一路输出的保存缓冲：头 1/8 固定 + 尾 7/8 滚动（见 `mcp::tools::output_clip::Capture`）。
     /// 不再是裸 `Vec<u8>`：后者「攒满就丢后面」会把**结尾**丢掉，而错误恰恰在结尾；
     /// 截断与否看 `Capture::dropped_bytes()`，不必再单独维护 AtomicBool。

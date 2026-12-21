@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use process_wrap::std::StdChildWrapper;
+use process_wrap::std::ChildWrapper;
 
 use super::client::Client;
 use super::config::ExternalMcpServer;
@@ -37,7 +37,7 @@ pub enum ShutdownHow {
 }
 
 pub struct Session {
-    child: Box<dyn StdChildWrapper>,
+    child: Box<dyn ChildWrapper>,
     /// 用 `Option` 是为了关闭时能 `take()` 掉它——**drop client 就是关 stdin**，
     /// 而那正是优雅退出的触发条件。
     client: Option<Client>,
@@ -47,7 +47,7 @@ pub struct Session {
 /// server 写到 stderr 的最后几行。启动失败时真正的原因往往只在这里。
 pub type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
-/// 手写：`Box<dyn StdChildWrapper>` 没有 Debug，而 `Result<Session, _>::expect_err`
+/// 手写：`Box<dyn ChildWrapper>` 没有 Debug，而 `Result<Session, _>::expect_err`
 /// 要求 `T: Debug`，没它连测试都写不了。**不得打印报文与 env**。
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,7 +146,7 @@ pub fn connect(
 /// 接管三根管道并握手。拆出来只为一件事：让调用方能在**单一出口**上收尾进程。
 /// 内联写的话有四个 `?` 分支，每个都得记得杀一次——总会漏。
 fn handshake_on(
-    child: &mut Box<dyn StdChildWrapper>,
+    child: &mut Box<dyn ChildWrapper>,
     timeout: Duration,
 ) -> Result<(Client, StderrTail), String> {
     let stdin = child.stdin().take().ok_or("拿不到子进程 stdin")?;

@@ -22,13 +22,11 @@ use std::process::Stdio;
 
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
 #[cfg(windows)]
 use process_wrap::std::{CreationFlags, JobObject};
-use process_wrap::std::{StdChildWrapper, StdCommandWrap};
 #[cfg(windows)]
-use windows::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS,
-};
+use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
 /// Windows 下找不到 PATHEXT 时的兜底值（与系统默认一致，只保留跟“可执行”相关的那几个）。
 #[cfg(windows)]
@@ -268,7 +266,7 @@ pub fn spawn_stdio_server(
     args: &[String],
     env: &[(String, String)],
     cwd: Option<&Path>,
-) -> Result<Box<dyn StdChildWrapper>, String> {
+) -> Result<Box<dyn ChildWrapper>, String> {
     spawn_piped(program, args, env, cwd, "MCP server")
 }
 
@@ -283,8 +281,8 @@ pub fn spawn_piped(
     env: &[(String, String)],
     cwd: Option<&Path>,
     what: &str,
-) -> Result<Box<dyn StdChildWrapper>, String> {
-    let mut cmd = StdCommandWrap::with_new(program.as_os_str(), |c| {
+) -> Result<Box<dyn ChildWrapper>, String> {
+    let mut cmd = CommandWrap::with_new(program.as_os_str(), |c| {
         c.args(args);
         c.stdin(Stdio::piped());
         c.stdout(Stdio::piped());
@@ -297,30 +295,32 @@ pub fn spawn_piped(
         }
     });
 
-    // 🔴 顺序与 flags 都不能动（`run_command::spawn_shell` 用的是同一套，改要两处一起改）。
-    //
-    // process-wrap 8.0.2 的 `spawn()` 会先把全部 wrapper `mem::take` 出来再逐个调 pre_spawn，
-    // 所以 JobObject 里那句 `core.get_wrap::<CreationFlags>()` **永远拿到 None**：
-    // - pre_spawn 并不合并用户 flags，而是整个覆盖成 CREATE_SUSPENDED。所以 CreationFlags 必须
-    //   **后**注册、最后写入；反过来 CREATE_NO_WINDOW 被冲掉，每条命令弹一个黑窗口
-    //   （a96707b 就是这么回归的，2026-11-09 修复）。
-    // - wrap_child 判断「用户是否自带 SUSPENDED」同样拿不到，故总是 assign job 后 resume。
-    //   所以 CREATE_SUSPENDED 要**我们自己**放进 CreationFlags：不放的话子进程不等 assign 就起跑，
-    //   resume 时对已退出的线程 OpenThread → 并发下偶发「参数错误 (os error -2147024809)」。
-    // 实测（模拟无控制台的 GUI 父进程）：本写法不弹窗、不挂起，16 线程并发 192 次零失败。
+    contain_process_tree(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("启动 {what} 失败（{}）：{e}", program.display()))
+}
+
+/// 给子进程套上进程树治理：Windows 放进 JobObject、不弹控制台窗口；Unix 自成进程组，
+/// `start_kill()` 向整组发信号。`spawn_piped` 与 `run_command::spawn_shell` 共用这一份——
+/// 以前两处各写一份，分叉过（a96707b）。
+///
+/// 🔴 flags 不能随便动：
+/// - CREATE_NO_WINDOW 不能丢：丢了每条命令弹一个黑窗口（a96707b 回归过，2026-11-09 修复）。
+///   回归测试 `child_gets_no_console_window_under_gui_parent` 守着它。
+/// - 不要自己加 CREATE_SUSPENDED：JobObject 会自己挂起启动、放进容器后再恢复；调用方带了
+///   这个标志，它就当作调用方要保持挂起、不再恢复，子进程永远不跑。
+/// - 恢复用的是 process-wrap 11.1 的一次 NtResumeProcess。8.0.2 每次都对全系统线程做快照
+///   再逐个找（约 4800 线程的机器上每条命令多 70–90ms，越开程序越慢），这是升级的原因。
+pub(crate) fn contain_process_tree(cmd: &mut CommandWrap) {
     #[cfg(windows)]
     {
         cmd.wrap(JobObject);
-        cmd.wrap(CreationFlags(PROCESS_CREATION_FLAGS(
-            CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_SUSPENDED.0,
-        )));
+        cmd.wrap(CreationFlags(
+            CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0,
+        ));
     }
-    // Unix 对应物：子进程作为进程组组长，`start_kill()` 向整组发信号。
     #[cfg(unix)]
     cmd.wrap(ProcessGroup::leader());
-
-    cmd.spawn()
-        .map_err(|e| format!("启动 {what} 失败（{}）：{e}", program.display()))
 }
 
 /// 把 `env` 里的键名拼成一串，**只给键名、不给值**。
@@ -351,6 +351,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("create temp dir");
         d
+    }
+
+    /// 让测试二进制自己当子进程，只跑指定的那个用例。
+    #[cfg(windows)]
+    fn self_test_args(name: &str) -> Vec<String> {
+        // module_path! 带 crate 名，libtest 的用例名不带，去掉第一段。
+        let module = module_path!().split_once("::").expect("模块路径").1;
+        [
+            format!("{module}::{name}"),
+            "--exact".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ]
+        .into()
+    }
+
+    /// 由 `child_gets_no_console_window_under_gui_parent` 拉起，扮演没有控制台的桌面版：
+    /// 用正式的 `spawn_piped` 拉起探针，把探针的输出原样转出去。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "只由 child_gets_no_console_window_under_gui_parent 拉起"]
+    fn console_probe_parent() {
+        use std::io::Read;
+        let exe = std::env::current_exe().expect("当前测试程序路径");
+        let mut child = spawn_piped(
+            &exe,
+            &self_test_args("console_probe_child"),
+            &[],
+            None,
+            "探针",
+        )
+        .expect("拉起探针");
+        let mut out = String::new();
+        child
+            .stdout()
+            .take()
+            .expect("探针 stdout")
+            .read_to_string(&mut out)
+            .expect("读探针输出");
+        child.wait().expect("等探针退出");
+        print!("{out}");
+    }
+
+    /// 报告自己挂着的控制台窗口句柄，0 = 没有窗口。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "只由 console_probe_parent 拉起"]
+    fn console_probe_child() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> isize;
+        }
+        println!("CONSOLE_HWND={}", unsafe { GetConsoleWindow() });
+    }
+
+    /// 🔴 黑窗口回归（a96707b）：桌面版没有控制台，子进程漏了 CREATE_NO_WINDOW 就会各自弹一个
+    /// 控制台窗口。测试进程自己有控制台、子进程会直接继承，直接测测不出来，所以先用
+    /// DETACHED_PROCESS 拉起一个没有控制台的父级来扮演桌面版。
+    /// 去掉 CREATE_NO_WINDOW 时本用例会失败（2026-12-20 实测）。
+    #[cfg(windows)]
+    #[test]
+    fn child_gets_no_console_window_under_gui_parent() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::DETACHED_PROCESS;
+        let out = std::process::Command::new(std::env::current_exe().expect("当前测试程序路径"))
+            .args(self_test_args("console_probe_parent"))
+            .creation_flags(DETACHED_PROCESS.0)
+            .stdin(Stdio::null())
+            .output()
+            .expect("拉起父级");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let hwnd = text
+            .lines()
+            .find_map(|l| l.strip_prefix("CONSOLE_HWND="))
+            .unwrap_or_else(|| panic!("探针没有输出：{text}"));
+        assert_eq!(hwnd, "0", "子进程有控制台窗口，桌面版会弹黑框");
     }
 
     /// 造一个可执行文件（Unix 上置可执行位，Windows 上普通文件即可）。

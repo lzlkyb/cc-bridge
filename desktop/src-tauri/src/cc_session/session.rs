@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use process_wrap::std::StdChildWrapper;
+use process_wrap::std::ChildWrapper;
 use serde_json::{json, Value};
 
 use super::proto::{CcEvent, ProtoState};
@@ -281,7 +281,7 @@ pub fn user_message_line(text: &str) -> String {
 
 /// 一个活着的轮次。
 pub struct Run {
-    child: Box<dyn StdChildWrapper>,
+    child: Box<dyn ChildWrapper>,
     stdin: Arc<Mutex<Option<StdinBox>>>,
     stderr_tail: StderrTail,
     alive: Arc<AtomicBool>,
