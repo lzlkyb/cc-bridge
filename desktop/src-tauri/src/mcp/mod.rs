@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod browser;
 pub mod client_kind;
 pub mod http;
 pub mod skills;

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useCallback, useMemo, lazy, Suspense } fro
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "./lib/tauri";
 import { listen } from "@tauri-apps/api/event";
+import { BrowserSiteRequestDialog } from "./components/BrowserSiteRequestDialog";
 import type { StatusResponse, StaticStatus } from "./lib/types";
 import { selectStaticStatus } from "./lib/statusSnapshot";
 import { APP_INFO, CHANGELOG } from "./lib/about";
@@ -635,6 +636,9 @@ function AppContent() {
 
       {/* S3+S4: 链路状态跃迁监听（无 UI），弹 Toast + IP 自动恢复闭环 */}
       <LinkStateWatcher status={stableActive ? undefined : status} onReselectIp={handleSelectIp} />
+
+      {/* 浏览器工具的网站授权弹窗；勾了「以后都允许」后刷新设置里的名单 */}
+      <BrowserSiteRequestDialog onAlways={refetchStatus} />
     </div>
     </CurrentConnectionProvider>
     </ToastProvider>

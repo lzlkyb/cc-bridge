@@ -349,6 +349,9 @@ pub struct AppState {
     /// 会随工具返回值进对话与审计日志，不落盘 + 短时效 + 一次性是它的全部防线。
     pub transfer_tickets: crate::mcp::transfer::TicketStore,
 
+    /// 浏览器工具的浏览器连接与网站授权状态。第一次调用浏览器工具时才启动浏览器。
+    pub browser: crate::mcp::browser::BrowserManager,
+
     /// Tauri AppHandle，供 MCP 工具调用 Tauri 插件（notification 等）。
     /// new() 时为 None，main.rs 在 setup 中注入。StdMutex 短临界区，不跨 await。
     /// 用 feature 门控：AppHandle 会引入 tao/webview2-com 的 GUI DLL 链，
@@ -528,6 +531,7 @@ impl AppState {
             canonicalized_roots: StdMutex::new(canonicalized_roots),
             sse_registry: crate::mcp::sse::new_registry(),
             transfer_tickets: crate::mcp::transfer::TicketStore::new(),
+            browser: crate::mcp::browser::BrowserManager::default(),
             recent_requests: StdMutex::new(VecDeque::new()),
             latency_sum_ms: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),

@@ -110,6 +110,17 @@ pub struct ConfigPatch {
     /// 任务完成通知开关（push_notification 工具总开关）。前端「功能开关」卡写入。
     #[serde(rename = "notifyTaskComplete")]
     pub notify_task_complete: Option<bool>,
+    #[serde(rename = "browserEnabled")]
+    pub browser_enabled: Option<bool>,
+    /// `edge` / `chrome`，其它值拒绝。
+    #[serde(rename = "browserKind")]
+    pub browser_kind: Option<String>,
+    #[serde(rename = "browserAllowedSites")]
+    pub browser_allowed_sites: Option<Vec<String>>,
+    #[serde(rename = "browserAllowAllSites")]
+    pub browser_allow_all_sites: Option<bool>,
+    #[serde(rename = "browserBlockedSites")]
+    pub browser_blocked_sites: Option<Vec<String>>,
     /// SSH 终端总开关（仅布尔，无凭据，可走通用 patch）。
     #[serde(rename = "sshEnabled")]
     pub ssh_enabled: Option<bool>,
@@ -283,6 +294,22 @@ pub async fn save_config(
         "notify_task_complete",
         &patch.notify_task_complete
     );
+    apply_field!(browser_enabled, "browser_enabled", &patch.browser_enabled);
+    if let Some(kind) = &patch.browser_kind {
+        if kind != "edge" && kind != "chrome" {
+            return Err(format!("不支持的浏览器：{kind}"));
+        }
+    }
+    apply_field!(browser_kind, "browser_kind", &patch.browser_kind);
+    let allowed_patch = patch.browser_allowed_sites.as_deref().map(normalize_sites);
+    apply_field!(browser_allowed_sites, "browser_allowed_sites", &allowed_patch);
+    apply_field!(
+        browser_allow_all_sites,
+        "browser_allow_all_sites",
+        &patch.browser_allow_all_sites
+    );
+    let blocked_patch = patch.browser_blocked_sites.as_deref().map(normalize_sites);
+    apply_field!(browser_blocked_sites, "browser_blocked_sites", &blocked_patch);
     // SSH 终端总开关（仅布尔，无凭据，安全可走通用 patch）。
     let ssh_was_enabled = config.ssh_enabled;
     apply_field!(ssh_enabled, "ssh_enabled", &patch.ssh_enabled);
@@ -471,6 +498,17 @@ pub async fn save_config(
 //
 // 另一个要点：切换组 = 把该组 roots 写进 `allowed_roots`，然后跑与 `save_config`
 // 完全相同的收尾（持久化 → 刷新 canonicalize 缓存）。不新增任何安全关键路径。
+
+/// 浏览器网站名单统一成小写、去空行、去重：名单按域名不区分大小写匹配。
+fn normalize_sites(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in list.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
 
 /// 组名校验：去首尾空白 → 非空 → 长度上限 → 不重名。
 /// `allow_same` 传重命名时的原名（允许改成自己，否则“只改大小写”之类会被误判重名）。

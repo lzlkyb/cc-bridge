@@ -106,6 +106,36 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "get_command_output",
     "mcp_list_servers",
     "change_sets",
+    "tabs_context",
+    "read_page",
+    "get_page_text",
+    "find",
+    "read_console_messages",
+    "read_network_requests",
+];
+
+/// 浏览器工具。「浏览器工具」开关关闭时不列进 tools/list，不占模型上下文；
+/// 各工具内部仍会再查一次开关（batch 能绕过工具清单直接调）。
+/// 某个工具是否列进 tools/list。`get_tool_definitions` 与「清单对齐注册表」的测试共用这一份条件。
+pub fn listed(name: &str, journal: bool, browser: bool) -> bool {
+    (journal || name != "change_sets") && (browser || !BROWSER_TOOLS.contains(&name))
+}
+
+pub const BROWSER_TOOLS: &[&str] = &[
+    "tabs_context",
+    "tabs_create",
+    "tabs_close",
+    "preview_start",
+    "navigate",
+    "read_page",
+    "get_page_text",
+    "find",
+    "computer",
+    "form_input",
+    "javascript_tool",
+    "read_console_messages",
+    "read_network_requests",
+    "gif_creator",
 ];
 
 /// 重复执行结果不变的写工具（`annotations.idempotentHint`）。客户端连接中断时可自动重试一次。
@@ -305,6 +335,87 @@ fn build_tools() -> Vec<ToolSpec> {
             PrepareDownloadArgs,
             r#"Issue a one-time URL for downloading a file from this machine WITHOUT passing its bytes through the conversation. Returns the file's size and sha256 plus a ready-to-run `curl -o` command; run it from your own shell, then verify the hash locally. Prefer this over read_files for binary files (images, office documents, archives) or anything large. The ticket works exactly ONCE and expires — call this tool again if you need another copy."#,
             false
+        ),
+        // ── 浏览器工具（开关关闭时由 get_tool_definitions 过滤掉）──
+        // is_write 为 true 的会被只读模式拦下；computer 含截图，在工具内部按 action 判断。
+        register_tool!(
+            tabs_context,
+            TabsContextArgs,
+            r#"List the tabs of the bridge's own browser (a dedicated Edge/Chrome profile on the user's machine, separate from their daily browser). Call this first in a browser session to get tab ids. Never reuse tab ids from an earlier session; if a tool says a tab id is invalid, call this again. A site may first need the user's approval (a desktop prompt, which you wait on), and some sites may be blocked in settings; if a tool reports the user declined, the wait timed out, or the site is blocked, tell the user instead of working around it."#,
+            false
+        ),
+        register_tool!(
+            tabs_create,
+            TabsCreateArgs,
+            r#"Open a new tab (optionally at a URL) and make it the current tab. Prefer working in a new tab over reusing one unless the user asks. Close the tabs you created when done."#,
+            true
+        ),
+        register_tool!(tabs_close, TabsCloseArgs, r#"Close a tab by tabId."#, true),
+        register_tool!(
+            preview_start,
+            PreviewStartArgs,
+            r#"Open a URL in a new tab in one call and wait for it to load; returns tabId, final URL and title. Prefer this over tabs_create + navigate when the destination is known."#,
+            true
+        ),
+        register_tool!(
+            navigate,
+            NavigateArgs,
+            r#"Navigate a tab (default: current tab) to a URL and wait for the load; url "back"/"forward" moves through history. A bare domain gets https://. Only http/https pages can be operated on."#,
+            true
+        ),
+        register_tool!(
+            read_page,
+            ReadPageArgs,
+            r#"Read the page's accessibility tree as text: one element per line, `[number] role "name" value=... states`. The number is the element ref for computer / form_input. Prefer this and get_page_text over screenshots for reading. filter:"interactive" lists only actionable elements."#,
+            false
+        ),
+        register_tool!(
+            get_page_text,
+            GetPageTextArgs,
+            r#"Get the visible text of the page (document.body.innerText). Cheapest way to read content."#,
+            false
+        ),
+        register_tool!(
+            find,
+            FindArgs,
+            r#"Find elements whose role, name or current value contains a keyword (case-insensitive); returns matching lines with refs. Keyword match, not natural language."#,
+            false
+        ),
+        register_tool!(
+            computer,
+            ComputerArgs,
+            r#"Act inside a tab: screenshot | left_click | right_click | double_click | hover | type | key | scroll. Target an element by ref (from read_page/find, preferred) or by coordinate [x, y] in the pixels of the latest screenshot. type inserts text (clicks the target first if one is given); key takes e.g. "Enter", "ctrl+a". Avoid clicking things that open alert/confirm dialogs: they are auto-dismissed (cancelled) and noted in the console log."#,
+            false
+        ),
+        register_tool!(
+            form_input,
+            FormInputArgs,
+            r#"Set the value of an input/textarea/select/checkbox/contenteditable by ref, firing input and change events; returns the value read back from the element. For select pass the option text or value; for checkbox pass true/false."#,
+            true
+        ),
+        register_tool!(
+            javascript_tool,
+            JavascriptToolArgs,
+            r#"Evaluate a JavaScript expression in the page and return its (JSON-serializable) result; promises are awaited. Prefer console.log + read_console_messages over alert for debugging."#,
+            true
+        ),
+        register_tool!(
+            read_console_messages,
+            ReadConsoleMessagesArgs,
+            r#"Read the tab's console output, uncaught exceptions and browser log entries captured since the tab was opened (newest last, capped at 500). Pass pattern (regex) to keep only relevant lines."#,
+            false
+        ),
+        register_tool!(
+            read_network_requests,
+            ReadNetworkRequestsArgs,
+            r#"Read the tab's network requests captured since it was opened: "METHOD status type url" per line (status is pending / failed(reason) when not finished). Pass pattern (regex) to filter."#,
+            false
+        ),
+        register_tool!(
+            gif_creator,
+            GifCreatorArgs,
+            r#"Record a tab as an animated GIF: action "start" begins capturing frames as the page changes, then do the steps, then action "stop" with a path (inside the whitelist, ending in .gif, not existing) saves it. Use for multi-step flows the user may want to review."#,
+            true
         ),
         #[cfg(feature = "notifications")]
         register_tool!(

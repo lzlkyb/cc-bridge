@@ -259,6 +259,16 @@ pub struct BridgeConfig {
     /// 任务完成通知（push_notification MCP 工具总开关）。默认开启——远程 AI 可主动调用
     /// push_notification 推桌面通知。关闭后 push_notification 静默忽略（不推通知，不报错）。
     pub notify_task_complete: bool,
+    /// 浏览器工具（14 个，见 mcp/tools/browser.rs）总开关。默认关：关闭时这些工具不列进 tools/list。
+    pub browser_enabled: bool,
+    /// 用哪个浏览器：`edge`（默认，Windows 自带）或 `chrome`。
+    pub browser_kind: String,
+    /// 不用弹窗确认就能操作的网站（域名，含其子域名）。弹窗里勾「以后都允许」会加进来。
+    pub browser_allowed_sites: Vec<String>,
+    /// 允许所有网站、不再弹窗确认（只拦 `browser_blocked_sites`）。默认关：默认新网站先问一次。
+    pub browser_allow_all_sites: bool,
+    /// 不允许操作的网站（域名，含其子域名）。两种模式下都生效，优先于允许。
+    pub browser_blocked_sites: Vec<String>,
     /// SSH 终端总开关（面板内交互终端）。默认关——遵循「默认关 + 多层闸」，
     /// 首次进「终端」Tab 需用户显式启用（见前端启用闸）。
     pub ssh_enabled: bool,
@@ -416,6 +426,11 @@ impl Default for BridgeConfig {
             command_allowlist: vec![],
             notify_command_complete: true,
             notify_task_complete: true,
+            browser_enabled: false,
+            browser_kind: "edge".into(),
+            browser_allowed_sites: vec![],
+            browser_allow_all_sites: false,
+            browser_blocked_sites: vec![],
             ssh_enabled: false,
             ssh_connections: vec![],
             ssh_groups: vec![],
@@ -562,6 +577,11 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
                 config.notify_command_complete = parse_or_warn(key, value, true)
             }
             "notify_task_complete" => config.notify_task_complete = parse_or_warn(key, value, true),
+            "browser_enabled" => config.browser_enabled = parse_or_warn(key, value, false),
+            "browser_kind" => config.browser_kind = parse_or_warn(key, value, "edge".to_string()),
+            "browser_allowed_sites" => config.browser_allowed_sites = parse_or_warn(key, value, vec![]),
+            "browser_allow_all_sites" => config.browser_allow_all_sites = parse_or_warn(key, value, false),
+            "browser_blocked_sites" => config.browser_blocked_sites = parse_or_warn(key, value, vec![]),
             "ssh_enabled" => config.ssh_enabled = parse_or_warn(key, value, false),
             "ssh_connections" => config.ssh_connections = parse_or_warn(key, value, vec![]),
             "ssh_groups" => config.ssh_groups = parse_or_warn(key, value, vec![]),
@@ -1013,6 +1033,19 @@ pub fn save_full_config(conn: &Connection, config: &BridgeConfig) -> Result<(), 
         conn,
         "notify_task_complete",
         &to_value(config.notify_task_complete).unwrap(),
+    )?;
+    save_config_field(conn, "browser_enabled", &to_value(config.browser_enabled).unwrap())?;
+    save_config_field(conn, "browser_kind", &to_value(&config.browser_kind).unwrap())?;
+    save_config_field(
+        conn,
+        "browser_allowed_sites",
+        &to_value(&config.browser_allowed_sites).unwrap(),
+    )?;
+    save_config_field(conn, "browser_allow_all_sites", &to_value(config.browser_allow_all_sites).unwrap())?;
+    save_config_field(
+        conn,
+        "browser_blocked_sites",
+        &to_value(&config.browser_blocked_sites).unwrap(),
     )?;
     save_config_field(conn, "transport", &to_value(&config.transport).unwrap())?;
     // SSH 终端配置。漏写的后果与 external_mcp_servers 同：内存领先于 DB，重启后丢失。

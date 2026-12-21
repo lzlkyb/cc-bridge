@@ -25,6 +25,7 @@
 
 mod audit_cmds;
 mod backup_cmds;
+mod browser_cmds;
 /// CC 对话（Claude Code 图形客户端的数据源；名字带 `_cmds` 同 `ssh_cmds`）。
 mod cc_cmds;
 /// 历史对话：扫 CLI 自己的转录、列表、打开。
@@ -109,6 +110,7 @@ mod update_windows;
 
 pub use audit_cmds::*;
 pub use backup_cmds::*;
+pub use browser_cmds::*;
 pub use cc_cmds::*;
 pub use cc_history_cmds::*;
 pub use cc_revert_cmds::*;

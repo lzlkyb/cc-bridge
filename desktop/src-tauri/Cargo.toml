@@ -73,7 +73,13 @@ uuid = { version = "1", features = ["v4"] }
 # ⚠️ 不是全新依赖：`futures-util 0.3.32` 已由 axum / hyper-util / tower / tower-http
 # 链在运行时树里，且 `std` feature 已启用（`cargo tree -e normal -i futures-util -f "{p} {f}"`
 # 可复核）→ 这里只是让本项目能按下这个名字引用，体积增量 0 字节、不新增编译单元。
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# 浏览器网站授权按主域名记（批准 www.example.com.cn 即放行 example.com.cn），要公共后缀表；
+# 表编译进程序，只多一个 psl-types 依赖。
+psl = "2.1"
+# 浏览器工具连调试协议的 WebSocket 客户端。不是全新依赖：axum 的 ws 已经链了同版本；
+# 只连本机回环的 ws://，不开 TLS。
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 
 # Security
 subtle = "2"

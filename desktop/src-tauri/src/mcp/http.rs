@@ -664,9 +664,9 @@ async fn mcp_handler(
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             // 按当前 shell_type 动态生成工具描述，确保（重新）连接时模型拿到准确的壳层信息。
-            let (shell_type, journal) = {
+            let (shell_type, journal, browser) = {
                 let c = state.config.read().await;
-                (c.shell_type.clone(), c.journal_enabled)
+                (c.shell_type.clone(), c.journal_enabled, c.browser_enabled)
             };
             let proxy_hint = crate::mcp::tools::mcp_proxy::keyword_hint(&state).await;
             Json(json!({
@@ -676,7 +676,7 @@ async fn mcp_handler(
                     // 规范第 8 条：所有 result 必带 resultType；缺失时客户端按 complete 处理，
                     // 所以无条件加、不需要按 era 分支。
                     "resultType": "complete",
-                    "tools": get_tool_definitions(&shell_type, proxy_hint.as_deref(), journal),
+                    "tools": get_tool_definitions(&shell_type, proxy_hint.as_deref(), journal, browser),
                     // list-caching 提示（MCP 2025-11-05+，向后兼容：旧客户端忽略未知字段）。
                     // 缓存 1 小时，减少远程隧道重复拉取。
                     //
@@ -1280,10 +1280,13 @@ fn build_instructions(strong_notify: bool, journal: bool) -> String {
 ///
 /// `journal`：变更日志是否开启。关闭时不列 `change_sets`、不注入 `changeSet` / `reason`，
 /// 目录与加变更日志之前一致。
+///
+/// `browser`：浏览器工具是否开启。关闭时不列那 14 个浏览器工具。
 pub fn get_tool_definitions(
     shell_type: &str,
     proxy_hint: Option<&str>,
     journal: bool,
+    browser: bool,
 ) -> serde_json::Value {
     // 数据驱动：遍历注册表生成 tools/list 的 inputSchema（schema 由 XxxArgs 的
     // ToolSchema derive 自动生成，单一来源，消除手写 json! 与字段漂移）。
@@ -1291,7 +1294,7 @@ pub fn get_tool_definitions(
     let run_cmd_desc = run_command_description(shell_type);
     let mut tools: Vec<serde_json::Value> = crate::mcp::tools::registry::all_tools()
         .iter()
-        .filter(|t| journal || t.name != "change_sets")
+        .filter(|t| crate::mcp::tools::registry::listed(t.name, journal, browser))
         .map(|t| {
             let desc: std::borrow::Cow<'_, str> = if t.name == "run_command" {
                 std::borrow::Cow::Borrowed(run_cmd_desc.as_str())
@@ -2005,11 +2008,11 @@ mod over_wire_tests {
             "变更日志必须默认关闭"
         );
 
-        let off = super::get_tool_definitions("bash", None, false).to_string();
+        let off = super::get_tool_definitions("bash", None, false, false).to_string();
         for key in ["change_sets", "\"changeSet\"", "\"reason\""] {
             assert!(!off.contains(key), "关闭时 tools/list 不应出现 {key}");
         }
-        let on = super::get_tool_definitions("bash", None, true).to_string();
+        let on = super::get_tool_definitions("bash", None, true, false).to_string();
         assert!(on.contains("change_sets") && on.contains("\"changeSet\""));
         for kind in [ClientKind::ClaudeCode, ClientKind::WorkBuddy] {
             assert!(!server_instructions(kind, false).contains("changeSet"));
@@ -2042,6 +2045,7 @@ mod over_wire_tests {
         // `get_tool_definitions` 的第三个参数就是它：journal 关闭时 `change_sets`
         // 被摘掉。下面「与注册表对齐」必须套同一个过滤条件，否则永远少一个。
         let journal_on = cfg.journal_enabled;
+        let browser_on = cfg.browser_enabled;
         let srv = spawn_server(cfg, root.clone()).await;
         let r = rpc(&srv.base, &srv.token, "tools/list", json!({})).await;
         let tools = r["result"]["tools"].as_array().expect("tools 应是数组");
@@ -2055,7 +2059,7 @@ mod over_wire_tests {
         // ⇒ 23 vs 24 常红，又因整块带 `#[ignore]` 无人发现。两边同源同过滤后才真保险。
         let registry_len = crate::mcp::tools::registry::all_tools()
             .iter()
-            .filter(|t| journal_on || t.name != "change_sets")
+            .filter(|t| crate::mcp::tools::registry::listed(t.name, journal_on, browser_on))
             .count();
         assert_eq!(
             tools.len(),
@@ -2101,8 +2105,8 @@ mod over_wire_tests {
     #[test]
     fn proxy_hint_is_appended_only_to_mcp_proxy() {
         let sentinel = "\n\nHINT-SENTINEL codegraph_callers";
-        let base = super::get_tool_definitions("bash", None, false);
-        let with = super::get_tool_definitions("bash", Some(sentinel), false);
+        let base = super::get_tool_definitions("bash", None, false, false);
+        let with = super::get_tool_definitions("bash", Some(sentinel), false, false);
 
         let desc = |v: &serde_json::Value, name: &str| -> String {
             v.as_array()

@@ -172,6 +172,16 @@ pub struct StatusResponse {
     /// 任务完成通知开关（push_notification MCP 工具总开关）。默认开启。
     #[serde(rename = "notifyTaskComplete")]
     pub notify_task_complete: bool,
+    #[serde(rename = "browserEnabled")]
+    pub browser_enabled: bool,
+    #[serde(rename = "browserKind")]
+    pub browser_kind: String,
+    #[serde(rename = "browserAllowedSites")]
+    pub browser_allowed_sites: Vec<String>,
+    #[serde(rename = "browserAllowAllSites")]
+    pub browser_allow_all_sites: bool,
+    #[serde(rename = "browserBlockedSites")]
+    pub browser_blocked_sites: Vec<String>,
     /// 终端拖拽即选：在 xterm 内拖拽即自动进选择态。默认开启。
     #[serde(rename = "sshDragSelectEnabled")]
     pub ssh_drag_select_enabled: bool,
@@ -567,6 +577,11 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusRespons
         command_allowlist: config.command_allowlist.clone(),
         notify_command_complete: config.notify_command_complete,
         notify_task_complete: config.notify_task_complete,
+        browser_enabled: config.browser_enabled,
+        browser_kind: config.browser_kind.clone(),
+        browser_allowed_sites: config.browser_allowed_sites.clone(),
+        browser_allow_all_sites: config.browser_allow_all_sites,
+        browser_blocked_sites: config.browser_blocked_sites.clone(),
         ssh_drag_select_enabled: config.ssh_drag_select_enabled,
         ssh_copy_on_select_enabled: config.ssh_copy_on_select_enabled,
         platform: std::env::consts::OS.to_string(),

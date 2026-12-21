@@ -2,6 +2,12 @@ use serde_json::{json, Value};
 
 pub mod analyze_file;
 pub mod batch;
+pub mod browser;
+// 浏览器工具写在一个文件里，重新导出成与工具同名的模块，满足 register_tool! 「模块名 = 工具名」。
+pub use browser::{
+    computer, find, form_input, get_page_text, gif_creator, javascript_tool, navigate, preview_start,
+    read_console_messages, read_network_requests, read_page, tabs_close, tabs_context, tabs_create,
+};
 pub mod change_sets;
 pub mod command_policy;
 pub mod copy_files;

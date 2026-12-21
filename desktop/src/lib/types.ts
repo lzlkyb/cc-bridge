@@ -125,6 +125,16 @@ export interface StatusResponse {
   notifyCommandComplete: boolean;
   /** 任务完成通知开关（push_notification MCP 工具总开关）。默认开启。 */
   notifyTaskComplete: boolean;
+  /** 浏览器工具总开关。默认关闭。 */
+  browserEnabled: boolean;
+  /** 浏览器工具用哪个浏览器：edge / chrome。 */
+  browserKind: string;
+  /** 免弹窗确认的网站（含子域名）。 */
+  browserAllowedSites: string[];
+  /** 允许所有网站、不再弹窗确认。默认关闭。 */
+  browserAllowAllSites: boolean;
+  /** 不允许操作的网站（含子域名），两种模式下都生效。 */
+  browserBlockedSites: string[];
   /**
    * CC 对话一轮结束后弹系统通知。默认**关闭**。
    *
@@ -309,6 +319,11 @@ export interface ConfigPatch {
   notifyCommandComplete?: boolean;
   /** 任务完成通知开关。前端「功能开关」卡写入。 */
   notifyTaskComplete?: boolean;
+  browserEnabled?: boolean;
+  browserKind?: string;
+  browserAllowedSites?: string[];
+  browserAllowAllSites?: boolean;
+  browserBlockedSites?: string[];
   /** CC 对话一轮结束通知开关。前端「完成提醒」卡写入。 */
   ccNotifyTurnEnd?: boolean;
   /** CC 审批自动放行规则（一行一条）。前端安全页「CC 审批自动放行」卡写入。 */

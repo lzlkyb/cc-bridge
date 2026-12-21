@@ -13,6 +13,7 @@ import { SubSetting } from "./SubSetting";
 import { ShellTypeRow } from "./ShellTypeRow";
 import { ResetModal } from "./modals";
 import { RemoteTlsPanel } from "./RemoteTlsPanel";
+import { BrowserSettings } from "./BrowserSettings";
 
 /**
  * 「安全」卡（瘦身版）：远程访问相关（HTTPS / 封禁 / 壳层 / 重置）。
@@ -106,6 +107,7 @@ export function SecurityGroup({
           rateLimitEnabled: true,
           encodingDetectEnabled: false,
           shellEnabled: false,
+          browserEnabled: false,
         },
       });
       setConfirmReset(false);
@@ -194,6 +196,7 @@ export function SecurityGroup({
           />
         </SubSetting></div>}
         {section !== "network" && errorFor("shelltype") && <p role="alert" className="text-xs text-destructive-ink">{errorFor("shelltype")}</p>}
+        {section !== "network" && <BrowserSettings status={status} onSaved={onSaved} />}
       </CardContent>
 
       {confirmReset && (
