@@ -30,11 +30,20 @@ pub async fn ws_url(kind: &str, profile: &Path) -> Result<String, String> {
     let exe = candidates(kind)
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("没找到 {}，请确认已安装，或在设置里换一个浏览器", label(kind)))?;
+        .ok_or_else(|| {
+            format!(
+                "没找到 {}，请确认已安装，或在设置里换一个浏览器",
+                label(kind)
+            )
+        })?;
     std::process::Command::new(&exe)
         .arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", profile.display()))
-        .args(["--no-first-run", "--no-default-browser-check", "about:blank"])
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "about:blank",
+        ])
         .spawn()
         .map_err(|e| format!("启动 {} 失败：{e}", label(kind)))?;
     for _ in 0..100 {
@@ -43,7 +52,10 @@ pub async fn ws_url(kind: &str, profile: &Path) -> Result<String, String> {
             return Ok(url);
         }
     }
-    Err(format!("{} 启动后 20 秒内没有打开调试端口（可能被公司组策略禁用）", label(kind)))
+    Err(format!(
+        "{} 启动后 20 秒内没有打开调试端口（可能被公司组策略禁用）",
+        label(kind)
+    ))
 }
 
 async fn probe(port_file: &Path) -> Option<String> {
@@ -52,7 +64,9 @@ async fn probe(port_file: &Path) -> Option<String> {
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let path = lines.next()?.trim().to_string();
     // 文件可能是上次运行残留的：端口真能连上才算数。
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
     Some(format!("ws://127.0.0.1:{port}{path}"))
 }
 

@@ -9,14 +9,36 @@ use serde_json::Value;
 
 /// 能直接操作的角色，`interactive` 过滤只留这些。
 const INTERACTIVE: &[&str] = &[
-    "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio", "menuitem",
-    "menuitemcheckbox", "menuitemradio", "tab", "option", "switch", "slider", "spinbutton",
-    "listbox", "treeitem",
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "option",
+    "switch",
+    "slider",
+    "spinbutton",
+    "listbox",
+    "treeitem",
 ];
 /// 只是包一层、本身没有信息的角色：不输出，子节点上提一级。
-const TRANSPARENT: &[&str] = &["generic", "none", "presentation", "InlineTextBox", "LineBreak"];
+const TRANSPARENT: &[&str] = &[
+    "generic",
+    "none",
+    "presentation",
+    "InlineTextBox",
+    "LineBreak",
+];
 /// 值为真时要写进行尾的状态。
-const STATES: &[&str] = &["checked", "selected", "expanded", "disabled", "focused", "required"];
+const STATES: &[&str] = &[
+    "checked", "selected", "expanded", "disabled", "focused", "required",
+];
 
 pub enum Filter<'a> {
     All,
@@ -31,15 +53,25 @@ pub struct Rendered {
 }
 
 pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
-    let by_id: HashMap<&str, &Value> =
-        nodes.iter().filter_map(|n| Some((n["nodeId"].as_str()?, n))).collect();
+    let by_id: HashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
+        .collect();
     let query = match filter {
         Filter::Query(q) => q.to_lowercase(),
         _ => String::new(),
     };
-    let mut out = Rendered { text: String::new(), lines: 0, truncated: false };
+    let mut out = Rendered {
+        text: String::new(),
+        lines: 0,
+        truncated: false,
+    };
     let mut chars = 0;
-    let mut stack: Vec<(&Value, usize, String)> = nodes.first().map(|r| (r, 0, String::new())).into_iter().collect();
+    let mut stack: Vec<(&Value, usize, String)> = nodes
+        .first()
+        .map(|r| (r, 0, String::new()))
+        .into_iter()
+        .collect();
     while let Some((node, depth, parent_name)) = stack.pop() {
         let role = node["role"]["value"].as_str().unwrap_or("");
         let name = node["name"]["value"].as_str().unwrap_or("").trim();
@@ -55,7 +87,11 @@ pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
             };
         let mut child_depth = depth;
         if show {
-            let indent = if matches!(filter, Filter::All) { depth } else { 0 };
+            let indent = if matches!(filter, Filter::All) {
+                depth
+            } else {
+                0
+            };
             let l = line(node, role, name, indent);
             chars += l.chars().count();
             if chars > max_chars {
@@ -142,7 +178,10 @@ mod tests {
     #[test]
     fn interactive_is_flat() {
         let r = render(&tree(), &Filter::Interactive, 10_000);
-        assert_eq!(r.text, "[30] link \"帮助\"\n[50] textbox \"用户名\" value=\"admin\" focused\n");
+        assert_eq!(
+            r.text,
+            "[30] link \"帮助\"\n[50] textbox \"用户名\" value=\"admin\" focused\n"
+        );
     }
 
     #[test]

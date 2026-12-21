@@ -51,7 +51,12 @@ impl SiteGate {
 
     /// 前端窗口晚于请求打开（或刷新过）时，用它补上还在等的请求。
     pub fn pending(&self) -> Vec<SiteRequest> {
-        self.pending.lock().unwrap().values().map(|(r, _)| r.clone()).collect()
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(r, _)| r.clone())
+            .collect()
     }
 }
 
@@ -94,7 +99,9 @@ pub async fn authorize(state: &Arc<AppState>, page_url: &str) -> Result<(), Stri
     {
         let c = state.config.read().await;
         if host_listed(&c.browser_blocked_sites, &host) {
-            return Err(format!("用户已在 cc-bridge 设置里禁止操作 {host}。请告诉用户，不要绕过。"));
+            return Err(format!(
+                "用户已在 cc-bridge 设置里禁止操作 {host}。请告诉用户，不要绕过。"
+            ));
         }
         if c.browser_allow_all_sites
             || host_listed(&c.browser_allowed_sites, &host)
@@ -105,7 +112,11 @@ pub async fn authorize(state: &Arc<AppState>, page_url: &str) -> Result<(), Stri
     }
 
     let id = gate.next.fetch_add(1, Ordering::SeqCst);
-    let req = SiteRequest { id, site: site.clone(), url: page_url.to_string() };
+    let req = SiteRequest {
+        id,
+        site: site.clone(),
+        url: page_url.to_string(),
+    };
     let (tx, rx) = oneshot::channel();
     gate.pending.lock().unwrap().insert(id, (req.clone(), tx));
     if !ask_user(state, &req) {
@@ -124,8 +135,12 @@ pub async fn authorize(state: &Arc<AppState>, page_url: &str) -> Result<(), Stri
             }
             Ok(())
         }
-        Ok(Ok(_)) => Err(format!("用户拒绝了对 {site} 的操作。请告诉用户并换别的办法，不要绕过。")),
-        _ => Err(format!("等待用户确认操作 {site} 超过 2 分钟，已按拒绝处理。请告诉用户。")),
+        Ok(Ok(_)) => Err(format!(
+            "用户拒绝了对 {site} 的操作。请告诉用户并换别的办法，不要绕过。"
+        )),
+        _ => Err(format!(
+            "等待用户确认操作 {site} 超过 2 分钟，已按拒绝处理。请告诉用户。"
+        )),
     }
 }
 
@@ -138,7 +153,11 @@ async fn remember(state: &Arc<AppState>, site: &str) -> Result<(), String> {
     }
     let mut sites = config.browser_allowed_sites.clone();
     sites.push(site.to_string());
-    crate::config::save_config_field(&db, "browser_allowed_sites", &serde_json::to_value(&sites).unwrap())?;
+    crate::config::save_config_field(
+        &db,
+        "browser_allowed_sites",
+        &serde_json::to_value(&sites).unwrap(),
+    )?;
     config.browser_allowed_sites = sites;
     Ok(())
 }
@@ -159,7 +178,10 @@ fn ask_user(state: &AppState, req: &SiteRequest) -> bool {
         .notification()
         .builder()
         .title("AI 请求操作网站")
-        .body(format!("{}：请到 cc-bridge 窗口里确认，2 分钟内不处理按拒绝", req.site))
+        .body(format!(
+            "{}：请到 cc-bridge 窗口里确认，2 分钟内不处理按拒绝",
+            req.site
+        ))
         .show();
     true
 }

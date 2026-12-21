@@ -53,7 +53,9 @@ async fn open_url(state: &Arc<AppState>, url: Option<&str>) -> Result<Value, Str
         None => true,
     };
     let (url, title) = h.info().await?;
-    Ok(text_result(&json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded })))
+    Ok(text_result(
+        &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
+    ))
 }
 
 async fn ax_nodes(h: &TabHandle) -> Result<Vec<Value>, String> {
@@ -63,7 +65,9 @@ async fn ax_nodes(h: &TabHandle) -> Result<Vec<Value>, String> {
 
 async fn readonly_guard(state: &Arc<AppState>, what: &str) -> Result<(), String> {
     if state.config.read().await.readonly_mode {
-        return Err(format!("只读模式已开启，已拒绝浏览器操作 `{what}`。截图和读页面不受影响。"));
+        return Err(format!(
+            "只读模式已开启，已拒绝浏览器操作 `{what}`。截图和读页面不受影响。"
+        ));
     }
     Ok(())
 }
@@ -73,9 +77,16 @@ fn filtered(lines: Vec<String>, pattern: Option<&str>, limit: usize) -> Result<S
         .map(regex::Regex::new)
         .transpose()
         .map_err(|e| format!("pattern 不是合法的正则：{e}"))?;
-    let hits: Vec<&String> = lines.iter().filter(|l| re.as_ref().is_none_or(|r| r.is_match(l))).collect();
+    let hits: Vec<&String> = lines
+        .iter()
+        .filter(|l| re.as_ref().is_none_or(|r| r.is_match(l)))
+        .collect();
     let skipped = hits.len().saturating_sub(limit);
-    let mut out = hits[skipped..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
+    let mut out = hits[skipped..]
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     if skipped > 0 {
         out = format!("（另有更早的 {skipped} 条未显示）\n{out}");
     }
@@ -167,7 +178,9 @@ pub mod navigate {
         let h = state.browser.tab(state, args.tab_id).await?;
         let loaded = h.navigate(&url).await?;
         let (url, title) = h.info().await?;
-        Ok(text_result(&json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded })))
+        Ok(text_result(
+            &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
+        ))
     }
 }
 
@@ -178,7 +191,10 @@ pub mod read_page {
     pub struct ReadPageArgs {
         #[serde(rename = "tabId")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "all（默认，带层级的完整结构）或 interactive（只列可操作元素）", values = "all|interactive")]
+        #[schema(
+            desc = "all（默认，带层级的完整结构）或 interactive（只列可操作元素）",
+            values = "all|interactive"
+        )]
         pub filter: Option<String>,
         #[serde(rename = "maxChars")]
         pub max_chars: Option<usize>,
@@ -186,10 +202,22 @@ pub mod read_page {
 
     pub async fn handle(args: ReadPageArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
-        let filter = if args.filter.as_deref() == Some("interactive") { ax::Filter::Interactive } else { ax::Filter::All };
-        let r = ax::render(&ax_nodes(&h).await?, &filter, args.max_chars.unwrap_or(DEFAULT_MAX_CHARS));
+        let filter = if args.filter.as_deref() == Some("interactive") {
+            ax::Filter::Interactive
+        } else {
+            ax::Filter::All
+        };
+        let r = ax::render(
+            &ax_nodes(&h).await?,
+            &filter,
+            args.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
+        );
         let (url, title) = h.info().await?;
-        let tail = if r.truncated { "\n……已截断。可用 filter:\"interactive\" 或 find 缩小范围。" } else { "" };
+        let tail = if r.truncated {
+            "\n……已截断。可用 filter:\"interactive\" 或 find 缩小范围。"
+        } else {
+            ""
+        };
         Ok(plain(format!(
             "标签页 {}：{title}\n{url}\n行首 [数字] 是元素编号，可传给 computer / form_input 的 ref。\n\n{}{tail}",
             h.id, r.text
@@ -210,11 +238,19 @@ pub mod get_page_text {
 
     pub async fn handle(args: GetPageTextArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
-        let text = h.eval("document.body ? document.body.innerText : ''").await?;
-        let (text, cut) = clip(text.as_str().unwrap_or(""), args.max_chars.unwrap_or(DEFAULT_MAX_CHARS));
+        let text = h
+            .eval("document.body ? document.body.innerText : ''")
+            .await?;
+        let (text, cut) = clip(
+            text.as_str().unwrap_or(""),
+            args.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
+        );
         let (url, title) = h.info().await?;
         let tail = if cut { "\n……已截断。" } else { "" };
-        Ok(plain(format!("标签页 {}：{title}\n{url}\n\n{text}{tail}", h.id)))
+        Ok(plain(format!(
+            "标签页 {}：{title}\n{url}\n\n{text}{tail}",
+            h.id
+        )))
     }
 }
 
@@ -225,7 +261,9 @@ pub mod find {
     pub struct FindArgs {
         #[serde(rename = "tabId")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "关键字，匹配元素的角色、名称、当前值（不区分大小写），如 提交 / textbox / 密码")]
+        #[schema(
+            desc = "关键字，匹配元素的角色、名称、当前值（不区分大小写），如 提交 / textbox / 密码"
+        )]
         pub query: String,
     }
 
@@ -233,9 +271,15 @@ pub mod find {
         let h = page(state, args.tab_id).await?;
         let r = ax::render(&ax_nodes(&h).await?, &ax::Filter::Query(&args.query), 8_000);
         if r.lines == 0 {
-            return Ok(plain(format!("没找到匹配「{}」的元素。可用 read_page 看整页结构。", args.query)));
+            return Ok(plain(format!(
+                "没找到匹配「{}」的元素。可用 read_page 看整页结构。",
+                args.query
+            )));
         }
-        Ok(plain(format!("找到 {} 个（[数字] 是 ref）：\n{}", r.lines, r.text)))
+        Ok(plain(format!(
+            "找到 {} 个（[数字] 是 ref）：\n{}",
+            r.lines, r.text
+        )))
     }
 }
 
@@ -266,18 +310,29 @@ pub mod computer {
         let h = page(state, args.tab_id).await?;
         if args.action == "screenshot" {
             let (data, w, hgt, scale) = h.screenshot().await?;
-            let note = format!("标签页 {}，截图 {w}×{hgt}（页面像素 × {scale:.3}）。点击坐标按这张图的像素给。", h.id);
+            let note = format!(
+                "标签页 {}，截图 {w}×{hgt}（页面像素 × {scale:.3}）。点击坐标按这张图的像素给。",
+                h.id
+            );
             return Ok(json!({ "content": [
                 { "type": "image", "data": data, "mimeType": "image/jpeg" },
                 { "type": "text", "text": note },
             ] }));
         }
         readonly_guard(state, &args.action).await?;
-        let need_text = || args.text.clone().ok_or_else(|| format!("{} 需要 text 参数", args.action));
+        let need_text = || {
+            args.text
+                .clone()
+                .ok_or_else(|| format!("{} 需要 text 参数", args.action))
+        };
         match args.action.as_str() {
             "left_click" | "right_click" | "double_click" | "hover" => {
                 let (x, y) = point(&h, &args).await?;
-                h.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
+                h.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": x, "y": y }),
+                )
+                .await?;
                 let (button, clicks) = match args.action.as_str() {
                     "right_click" => ("right", 1),
                     "double_click" => ("left", 2),
@@ -300,7 +355,9 @@ pub mod computer {
                     }
                 }
                 h.call("Input.insertText", json!({ "text": text })).await?;
-                Ok(text_result(&json!({ "done": "type", "chars": text.chars().count() })))
+                Ok(text_result(
+                    &json!({ "done": "type", "chars": text.chars().count() }),
+                ))
             }
             "key" => {
                 let spec = need_text()?;
@@ -318,7 +375,10 @@ pub mod computer {
                     point(&h, &args).await?
                 } else {
                     let c = h.eval("[innerWidth / 2, innerHeight / 2]").await?;
-                    (c[0].as_f64().unwrap_or(400.0), c[1].as_f64().unwrap_or(300.0))
+                    (
+                        c[0].as_f64().unwrap_or(400.0),
+                        c[1].as_f64().unwrap_or(300.0),
+                    )
                 };
                 let step = f64::from(args.scroll_amount.unwrap_or(3)) * 100.0;
                 let (dx, dy) = match args.scroll_direction.as_deref().unwrap_or("down") {
@@ -327,8 +387,14 @@ pub mod computer {
                     "right" => (step, 0.0),
                     _ => (0.0, step),
                 };
-                h.call("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy })).await?;
-                Ok(text_result(&json!({ "done": "scroll", "deltaX": dx, "deltaY": dy })))
+                h.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
+                )
+                .await?;
+                Ok(text_result(
+                    &json!({ "done": "scroll", "deltaX": dx, "deltaY": dy }),
+                ))
             }
             other => Err(format!("不支持的 action：{other}")),
         }
@@ -379,7 +445,10 @@ pub mod computer {
             "end" => named("End", 35),
             "pageup" => named("PageUp", 33),
             "pagedown" => named("PageDown", 34),
-            f if f.len() > 1 && f.starts_with('f') && f[1..].parse::<i64>().is_ok_and(|n| (1..=12).contains(&n)) => {
+            f if f.len() > 1
+                && f.starts_with('f')
+                && f[1..].parse::<i64>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            {
                 let n: i64 = f[1..].parse().unwrap();
                 named(&format!("F{n}"), 111 + n)
             }
@@ -451,23 +520,36 @@ pub mod form_input {
         let node = h
             .call("DOM.resolveNode", json!({ "backendNodeId": args.ref_id }))
             .await
-            .map_err(|e| format!("找不到编号 {} 的元素（页面可能已刷新，请重新 read_page）：{e}", args.ref_id))?;
+            .map_err(|e| {
+                format!(
+                    "找不到编号 {} 的元素（页面可能已刷新，请重新 read_page）：{e}",
+                    args.ref_id
+                )
+            })?;
         let r = h
-            .call("Runtime.callFunctionOn", json!({
-                "objectId": node["object"]["objectId"],
-                "functionDeclaration": SET_VALUE,
-                "arguments": [{ "value": args.value }],
-                "returnByValue": true,
-            }))
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": node["object"]["objectId"],
+                    "functionDeclaration": SET_VALUE,
+                    "arguments": [{ "value": args.value }],
+                    "returnByValue": true,
+                }),
+            )
             .await?;
         if let Some(d) = r.get("exceptionDetails") {
-            return Err(format!("填值失败：{}", d["exception"]["description"].as_str().unwrap_or("脚本出错")));
+            return Err(format!(
+                "填值失败：{}",
+                d["exception"]["description"].as_str().unwrap_or("脚本出错")
+            ));
         }
         let result = &r["result"]["value"];
         if result["ok"] != true {
             return Err(format!("填值失败：{result}"));
         }
-        Ok(text_result(&json!({ "ref": args.ref_id, "value": result["value"] })))
+        Ok(text_result(
+            &json!({ "ref": args.ref_id, "value": result["value"] }),
+        ))
     }
 }
 
@@ -491,7 +573,11 @@ pub mod javascript_tool {
             v => v.to_string(),
         };
         let (text, cut) = clip(&text, DEFAULT_MAX_CHARS);
-        Ok(plain(if cut { format!("{text}\n……已截断。") } else { text }))
+        Ok(plain(if cut {
+            format!("{text}\n……已截断。")
+        } else {
+            text
+        }))
     }
 }
 
@@ -510,7 +596,10 @@ pub mod read_console_messages {
         pub clear: Option<bool>,
     }
 
-    pub async fn handle(args: ReadConsoleMessagesArgs, state: &Arc<AppState>) -> Result<Value, String> {
+    pub async fn handle(
+        args: ReadConsoleMessagesArgs,
+        state: &Arc<AppState>,
+    ) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
         let lines = h.cdp.with_log(&h.session, |l| {
             let lines = l.console.iter().cloned().collect();
@@ -519,7 +608,11 @@ pub mod read_console_messages {
             }
             lines
         });
-        Ok(plain(filtered(lines, args.pattern.as_deref(), args.limit.unwrap_or(100))?))
+        Ok(plain(filtered(
+            lines,
+            args.pattern.as_deref(),
+            args.limit.unwrap_or(100),
+        )?))
     }
 }
 
@@ -536,7 +629,10 @@ pub mod read_network_requests {
         pub clear: Option<bool>,
     }
 
-    pub async fn handle(args: ReadNetworkRequestsArgs, state: &Arc<AppState>) -> Result<Value, String> {
+    pub async fn handle(
+        args: ReadNetworkRequestsArgs,
+        state: &Arc<AppState>,
+    ) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
         let lines = h.cdp.with_log(&h.session, |l| {
             let lines = l
@@ -556,7 +652,11 @@ pub mod read_network_requests {
             }
             lines
         });
-        Ok(plain(filtered(lines, args.pattern.as_deref(), args.limit.unwrap_or(100))?))
+        Ok(plain(filtered(
+            lines,
+            args.pattern.as_deref(),
+            args.limit.unwrap_or(100),
+        )?))
     }
 }
 
@@ -577,22 +677,37 @@ pub mod gif_creator {
         let h = page(state, args.tab_id).await?;
         if args.action == "start" {
             h.cdp.with_log(&h.session, |l| l.frames = Some(Vec::new()));
-            h.call("Page.startScreencast", json!({ "format": "jpeg", "quality": 60, "maxWidth": 800, "maxHeight": 800 })).await?;
+            h.call(
+                "Page.startScreencast",
+                json!({ "format": "jpeg", "quality": 60, "maxWidth": 800, "maxHeight": 800 }),
+            )
+            .await?;
             return Ok(text_result(&json!({ "recording": true, "tabId": h.id })));
         }
         let path = args.path.ok_or("stop 需要 path（保存 GIF 的路径）")?;
         let target = {
             let c = state.config.read().await;
-            crate::security::path::resolve_safe_path_cached(&path, &state.cached_roots(), &c.exclude_patterns, c.whitelist_enabled)?
+            crate::security::path::resolve_safe_path_cached(
+                &path,
+                &state.cached_roots(),
+                &c.exclude_patterns,
+                c.whitelist_enabled,
+            )?
         };
-        if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+        if !target
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+        {
             return Err("path 必须以 .gif 结尾".into());
         }
         if target.exists() {
             return Err(format!("{} 已存在，换一个文件名", target.display()));
         }
         let _ = h.call("Page.stopScreencast", json!({})).await;
-        let frames = h.cdp.with_log(&h.session, |l| l.frames.take()).ok_or("没有进行中的录制，先用 action:start")?;
+        let frames = h
+            .cdp
+            .with_log(&h.session, |l| l.frames.take())
+            .ok_or("没有进行中的录制，先用 action:start")?;
         if frames.is_empty() {
             return Err("录制期间页面没有变化，没有录到帧".into());
         }
@@ -601,15 +716,19 @@ pub mod gif_creator {
         let bytes = tokio::task::spawn_blocking(move || encode_gif(&frames, &out))
             .await
             .map_err(|e| format!("GIF 编码任务失败：{e}"))??;
-        Ok(text_result(&json!({ "path": target.display().to_string(), "frames": count, "bytes": bytes })))
+        Ok(text_result(
+            &json!({ "path": target.display().to_string(), "frames": count, "bytes": bytes }),
+        ))
     }
 
     fn encode_gif(frames: &[(Vec<u8>, f64)], path: &std::path::Path) -> Result<u64, String> {
         use image::codecs::gif::{GifEncoder, Repeat};
         use image::{Delay, Frame};
-        let file = std::fs::File::create(path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
         let mut enc = GifEncoder::new_with_speed(file, 10);
-        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        enc.set_repeat(Repeat::Infinite)
+            .map_err(|e| e.to_string())?;
         for (i, (jpeg, ts)) in frames.iter().enumerate() {
             // 每帧停留到下一帧出现为止；页面不动时浏览器不发帧，间隔可能很长，封顶 2 秒。
             let next = frames.get(i + 1).map_or(ts + 1.0, |f| f.1);
@@ -617,11 +736,18 @@ pub mod gif_creator {
             let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
                 .map_err(|e| format!("解码第 {} 帧失败：{e}", i + 1))?
                 .to_rgba8();
-            enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(ms, 1)))
-                .map_err(|e| format!("写入第 {} 帧失败：{e}", i + 1))?;
+            enc.encode_frame(Frame::from_parts(
+                img,
+                0,
+                0,
+                Delay::from_numer_denom_ms(ms, 1),
+            ))
+            .map_err(|e| format!("写入第 {} 帧失败：{e}", i + 1))?;
         }
         drop(enc);
-        std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())
+        std::fs::metadata(path)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -663,9 +789,19 @@ mod tests {
 
     #[test]
     fn filtered_keeps_newest_matches() {
-        let lines = vec!["[log] a".to_string(), "[error] b".into(), "[error] c".into()];
-        assert_eq!(filtered(lines.clone(), Some("error"), 1).unwrap(), "（另有更早的 1 条未显示）\n[error] c");
-        assert_eq!(filtered(lines, None, 10).unwrap(), "[log] a\n[error] b\n[error] c");
+        let lines = vec![
+            "[log] a".to_string(),
+            "[error] b".into(),
+            "[error] c".into(),
+        ];
+        assert_eq!(
+            filtered(lines.clone(), Some("error"), 1).unwrap(),
+            "（另有更早的 1 条未显示）\n[error] c"
+        );
+        assert_eq!(
+            filtered(lines, None, 10).unwrap(),
+            "[log] a\n[error] b\n[error] c"
+        );
         assert!(filtered(vec![], Some("("), 10).is_err());
     }
 }

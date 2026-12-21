@@ -63,7 +63,12 @@ impl BrowserManager {
             .map(|t| {
                 let info = infos.iter().find(|i| i["targetId"] == t.target.as_str());
                 let field = |k: &str| info.and_then(|i| i[k].as_str()).unwrap_or("").to_string();
-                TabInfo { id: t.id, title: field("title"), url: field("url"), active: live.active == Some(t.id) }
+                TabInfo {
+                    id: t.id,
+                    title: field("title"),
+                    url: field("url"),
+                    active: live.active == Some(t.id),
+                }
             })
             .collect())
     }
@@ -75,15 +80,28 @@ impl BrowserManager {
         sync(live).await?;
         let id = match id {
             Some(id) if live.tabs.iter().any(|t| t.id == id) => id,
-            Some(id) => return Err(format!("没有编号为 {id} 的标签页，先用 tabs_context 看当前有哪些")),
-            None => match live.active.filter(|a| live.tabs.iter().any(|t| t.id == *a)).or(live.tabs.first().map(|t| t.id)) {
+            Some(id) => {
+                return Err(format!(
+                    "没有编号为 {id} 的标签页，先用 tabs_context 看当前有哪些"
+                ))
+            }
+            None => match live
+                .active
+                .filter(|a| live.tabs.iter().any(|t| t.id == *a))
+                .or(live.tabs.first().map(|t| t.id))
+            {
                 Some(id) => id,
                 None => return open(live, "about:blank").await,
             },
         };
         live.active = Some(id);
         let t = live.tabs.iter().find(|t| t.id == id).unwrap();
-        Ok(TabHandle { cdp: live.cdp.clone(), session: t.session.clone(), target: t.target.clone(), id })
+        Ok(TabHandle {
+            cdp: live.cdp.clone(),
+            session: t.session.clone(),
+            target: t.target.clone(),
+            id,
+        })
     }
 
     /// 开一个空白标签页并设为当前。导航由调用方自己做（要先过网站授权）。
@@ -96,8 +114,18 @@ impl BrowserManager {
         let mut guard = self.live(state).await?;
         let live = guard.as_mut().expect("live() 保证已连接");
         sync(live).await?;
-        let pos = live.tabs.iter().position(|t| t.id == id).ok_or_else(|| format!("没有编号为 {id} 的标签页"))?;
-        live.cdp.call(None, "Target.closeTarget", json!({ "targetId": live.tabs[pos].target })).await?;
+        let pos = live
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| format!("没有编号为 {id} 的标签页"))?;
+        live.cdp
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": live.tabs[pos].target }),
+            )
+            .await?;
         let tab = live.tabs.remove(pos);
         live.cdp.logs.lock().unwrap().remove(&tab.session);
         if live.active == Some(id) {
@@ -107,22 +135,36 @@ impl BrowserManager {
     }
 
     /// 拿到已连上的浏览器。没连、连接断了（用户关掉了浏览器）、或设置里换了浏览器，就重新启动并连接。
-    async fn live(&self, state: &Arc<AppState>) -> Result<tokio::sync::MutexGuard<'_, Option<Live>>, String> {
+    async fn live(
+        &self,
+        state: &Arc<AppState>,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Live>>, String> {
         let kind = {
             let c = state.config.read().await;
             if !c.browser_enabled {
-                return Err("浏览器工具未开启。请在 cc-bridge 设置里打开「浏览器工具」开关。".into());
+                return Err(
+                    "浏览器工具未开启。请在 cc-bridge 设置里打开「浏览器工具」开关。".into(),
+                );
             }
             c.browser_kind.clone()
         };
         let mut guard = self.live.lock().await;
-        if guard.as_ref().is_some_and(|l| l.cdp.is_alive() && l.kind == kind) {
+        if guard
+            .as_ref()
+            .is_some_and(|l| l.cdp.is_alive() && l.kind == kind)
+        {
             return Ok(guard);
         }
         let profile = state.data_dir.join("browser").join(&kind);
         let url = launch::ws_url(&kind, &profile).await?;
         let cdp = Cdp::connect(&url).await?;
-        *guard = Some(Live { cdp, kind, tabs: Vec::new(), active: None, next: 1 });
+        *guard = Some(Live {
+            cdp,
+            kind,
+            tabs: Vec::new(),
+            active: None,
+            next: 1,
+        });
         Ok(guard)
     }
 }
@@ -137,7 +179,8 @@ async fn sync(live: &mut Live) -> Result<Vec<Value>, String> {
         .filter(|t| t["type"] == "page")
         .cloned()
         .collect();
-    live.tabs.retain(|t| pages.iter().any(|p| p["targetId"] == t.target.as_str()));
+    live.tabs
+        .retain(|t| pages.iter().any(|p| p["targetId"] == t.target.as_str()));
     for p in &pages {
         let target = p["targetId"].as_str().unwrap_or("");
         if !live.tabs.iter().any(|t| t.target == target) {
@@ -148,21 +191,49 @@ async fn sync(live: &mut Live) -> Result<Vec<Value>, String> {
 }
 
 async fn attach(live: &mut Live, target: &str) -> Result<TabHandle, String> {
-    let r = live.cdp.call(None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true })).await?;
-    let session = r["sessionId"].as_str().ok_or("浏览器没有返回会话编号")?.to_string();
+    let r = live
+        .cdp
+        .call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+        )
+        .await?;
+    let session = r["sessionId"]
+        .as_str()
+        .ok_or("浏览器没有返回会话编号")?
+        .to_string();
     // 开了这些域浏览器才会推控制台、网络、弹窗事件；单个失败不影响其它操作。
     for domain in ["Page", "Runtime", "Network", "Log", "DOM"] {
-        let _ = live.cdp.call(Some(&session), &format!("{domain}.enable"), json!({})).await;
+        let _ = live
+            .cdp
+            .call(Some(&session), &format!("{domain}.enable"), json!({}))
+            .await;
     }
     let id = live.next;
     live.next += 1;
-    live.tabs.push(Tab { id, target: target.to_string(), session: session.clone() });
-    Ok(TabHandle { cdp: live.cdp.clone(), session, target: target.to_string(), id })
+    live.tabs.push(Tab {
+        id,
+        target: target.to_string(),
+        session: session.clone(),
+    });
+    Ok(TabHandle {
+        cdp: live.cdp.clone(),
+        session,
+        target: target.to_string(),
+        id,
+    })
 }
 
 async fn open(live: &mut Live, url: &str) -> Result<TabHandle, String> {
-    let r = live.cdp.call(None, "Target.createTarget", json!({ "url": url })).await?;
-    let target = r["targetId"].as_str().ok_or("浏览器没有返回标签页编号")?.to_string();
+    let r = live
+        .cdp
+        .call(None, "Target.createTarget", json!({ "url": url }))
+        .await?;
+    let target = r["targetId"]
+        .as_str()
+        .ok_or("浏览器没有返回标签页编号")?
+        .to_string();
     let tab = attach(live, &target).await?;
     live.active = Some(tab.id);
     Ok(tab)
@@ -179,7 +250,10 @@ impl TabHandle {
             .call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true }))
             .await?;
         if let Some(d) = r.get("exceptionDetails") {
-            let msg = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("脚本出错");
+            let msg = d["exception"]["description"]
+                .as_str()
+                .or(d["text"].as_str())
+                .unwrap_or("脚本出错");
             return Err(format!("页面脚本报错：{msg}"));
         }
         Ok(r["result"]["value"].clone())
@@ -187,7 +261,14 @@ impl TabHandle {
 
     /// （网址，标题）
     pub async fn info(&self) -> Result<(String, String), String> {
-        let r = self.cdp.call(None, "Target.getTargetInfo", json!({ "targetId": self.target })).await?;
+        let r = self
+            .cdp
+            .call(
+                None,
+                "Target.getTargetInfo",
+                json!({ "targetId": self.target }),
+            )
+            .await?;
         let field = |k: &str| r["targetInfo"][k].as_str().unwrap_or("").to_string();
         Ok((field("url"), field("title")))
     }
@@ -214,7 +295,10 @@ impl TabHandle {
         }
         for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(Value::Bool(true)) = self.eval("!window.__ccbOld && document.readyState === 'complete'").await {
+            if let Ok(Value::Bool(true)) = self
+                .eval("!window.__ccbOld && document.readyState === 'complete'")
+                .await
+            {
                 return Ok(true);
             }
         }
@@ -223,14 +307,32 @@ impl TabHandle {
 
     /// 元素（backendDOMNodeId）滚动到可见后的中心点，视口 CSS 像素。
     pub async fn center(&self, node: i64) -> Result<(f64, f64), String> {
-        let stale = |e: String| format!("找不到编号 {node} 的元素（页面可能已刷新，请重新 read_page）：{e}");
-        self.call("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": node })).await.map_err(stale)?;
-        let r = self.call("DOM.getContentQuads", json!({ "backendNodeId": node })).await.map_err(stale)?;
-        let q: Vec<f64> = r["quads"][0].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        let stale = |e: String| {
+            format!("找不到编号 {node} 的元素（页面可能已刷新，请重新 read_page）：{e}")
+        };
+        self.call(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": node }),
+        )
+        .await
+        .map_err(stale)?;
+        let r = self
+            .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
+            .await
+            .map_err(stale)?;
+        let q: Vec<f64> = r["quads"][0]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .collect();
         if q.len() != 8 {
             return Err(format!("编号 {node} 的元素当前不可见，点不到"));
         }
-        Ok(((q[0] + q[2] + q[4] + q[6]) / 4.0, (q[1] + q[3] + q[5] + q[7]) / 4.0))
+        Ok((
+            (q[0] + q[2] + q[4] + q[6]) / 4.0,
+            (q[1] + q[3] + q[5] + q[7]) / 4.0,
+        ))
     }
 
     /// 截取当前可见区域。返回（JPEG base64，宽，高，缩放比），宽高是图片像素。
@@ -239,12 +341,27 @@ impl TabHandle {
         const MAX_WIDTH: f64 = 1280.0;
         let m = self.call("Page.getLayoutMetrics", json!({})).await?;
         let vp = &m["cssVisualViewport"];
-        let (w, h) = (vp["clientWidth"].as_f64().unwrap_or(1280.0), vp["clientHeight"].as_f64().unwrap_or(800.0));
+        let (w, h) = (
+            vp["clientWidth"].as_f64().unwrap_or(1280.0),
+            vp["clientHeight"].as_f64().unwrap_or(800.0),
+        );
         let scale = (MAX_WIDTH / w).min(1.0);
-        let clip = json!({ "x": vp["pageX"], "y": vp["pageY"], "width": w, "height": h, "scale": scale });
-        let r = self.call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 80, "clip": clip })).await?;
-        self.cdp.with_log(&self.session, |l| l.shot_scale = Some(scale));
+        let clip =
+            json!({ "x": vp["pageX"], "y": vp["pageY"], "width": w, "height": h, "scale": scale });
+        let r = self
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": 80, "clip": clip }),
+            )
+            .await?;
+        self.cdp
+            .with_log(&self.session, |l| l.shot_scale = Some(scale));
         let data = r["data"].as_str().ok_or("浏览器没有返回截图")?.to_string();
-        Ok((data, (w * scale).round() as u32, (h * scale).round() as u32, scale))
+        Ok((
+            data,
+            (w * scale).round() as u32,
+            (h * scale).round() as u32,
+            scale,
+        ))
     }
 }

@@ -20,6 +20,8 @@ pub async fn browser_site_respond(
 
 /// 窗口晚于请求打开或刷新过时，用它补上还在等的请求。
 #[tauri::command]
-pub async fn browser_site_pending(state: State<'_, Arc<AppState>>) -> Result<Vec<SiteRequest>, String> {
+pub async fn browser_site_pending(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SiteRequest>, String> {
     Ok(state.browser.sites.pending())
 }
