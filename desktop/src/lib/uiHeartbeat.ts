@@ -6,8 +6,11 @@ import { invoke } from "@tauri-apps/api/core";
  * ## 为什么方向是反的
  *
  * 白屏时前端已经不能执行代码，它没法上报「我死了」。所以只能由活着的这一侧持续
- * 报「我还在」，后端发现该报却没报，就记一条。tauri 2.12 / wry 0.57 都没有暴露
- * 渲染进程崩溃回调（已核对依赖源码），这是唯一可行的办法。
+ * 报「我还在」，后端发现该报却没报，就记一条。渲染进程崩溃后端另有回调，
+ * 这里兜住前端卡死等没有回调的情况。
+ *
+ * 顺带报「界面根节点是不是空的」：前端活着但什么都没渲染出来也是白屏，
+ * 而那时心跳照常，光看有没有心跳发现不了。
  *
  * ## 三条约束
  *
@@ -15,7 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
  *    会反过来污染 `ui.log`。
  * 2. **窗口隐藏时不发**：WebView2 对后台窗口降频定时器，后端已按「可见且未最小化」
  *    门控，但前端也不该在隐藏时无谓地唤醒主线程。
- * 3. **只发信号，不携带任何数据**：后端只做计数，不需要知道任何界面状态。
+ * 3. **只带一个布尔值**：后端只做计数和白屏判定，不需要知道别的界面状态。
  */
 
 /** 心跳间隔。与后端 `SILENT_LIMIT`（60s）配合：连丢 4 次才判定白屏。 */
@@ -30,10 +33,15 @@ function shouldBeat(): boolean {
   return document.visibilityState === "visible";
 }
 
+/** 界面根节点是不是空的。后端要连续两次才算，启动时渲染前的那一拍不会误报。 */
+function isBlank(): boolean {
+  return (document.getElementById("root")?.childElementCount ?? 0) === 0;
+}
+
 async function beat(): Promise<void> {
   if (!shouldBeat()) return;
   try {
-    await invoke("ui_heartbeat");
+    await invoke("ui_heartbeat", { blank: isBlank() });
   } catch {
     // 心跳失败不代表界面坏了（可能只是 IPC 忙），下一次会补上。
   }

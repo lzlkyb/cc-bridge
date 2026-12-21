@@ -1,5 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { noteTick, type JankWindow } from "./uiPerfDiag";
+import { describeFrame, noteTick, type JankWindow } from "./uiPerfDiag";
+
+describe("describeFrame", () => {
+  it("归因到耗时最长的脚本：触发者、函数、文件名与位置", () => {
+    const text = describeFrame({
+      duration: 420,
+      scripts: [
+        { duration: 30, invoker: "TimerHandler:setTimeout", sourceURL: "tauri://localhost/assets/a.js" },
+        {
+          duration: 350,
+          invoker: "DIV.onclick",
+          sourceURL: "tauri://localhost/assets/index-abc.js?v=1",
+          sourceFunctionName: "Kt",
+          sourceCharPosition: 1234,
+          forcedStyleAndLayoutDuration: 120.4,
+        },
+      ],
+    });
+    expect(text).toBe("DIV.onclick → Kt@index-abc.js:1234（脚本 350ms，其中强制布局 120ms）");
+  });
+
+  it("没有脚本时说明耗时在渲染本身", () => {
+    expect(describeFrame({ duration: 300, scripts: [] })).toBe("没有脚本，耗时在样式、布局或绘制");
+  });
+
+  it("字段缺失时不报错", () => {
+    expect(describeFrame({ duration: 300, scripts: [{ duration: 250 }] })).toBe("? → 匿名函数@?:?（脚本 250ms）");
+  });
+});
 
 describe("noteTick", () => {
   it("短于阈值的延迟不算卡顿，也不上报", () => {

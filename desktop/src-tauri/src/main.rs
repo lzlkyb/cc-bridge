@@ -13,7 +13,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use cc_bridge_desktop::*;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod webview_crash;
 
 /// 统一 toast 通知辅助：notifications feature 关闭时为 no-op。
@@ -927,6 +927,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mac_window::configure(&mut context);
         context
     };
+    proc_stats::mark_started();
     let log_hint = logging::default_app_data_dir(context.config().identifier.as_str());
     logging::init(&log_hint);
 
@@ -973,6 +974,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "notifications")]
     let builder = builder.plugin(tauri_plugin_notification::init());
+    // mac 的网页内容进程被系统杀掉时留痕并重新加载（Windows 在 `show_new_main_window` 里挂）。
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.on_web_content_process_terminate(webview_crash::on_web_content_terminated);
 
     builder
         .plugin(tauri_plugin_opener::init())
@@ -994,8 +999,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| std::io::Error::other(format!("无法创建应用数据目录：{e}")))?;
 
             // 白屏看门狗：前端活着就每 15 秒报一声，这里发现「窗口可见却很久没报」
-            // 就记一条。tauri / wry 都没有渲染进程崩溃回调（已核对依赖源码），
-            // 所以这是唯一能覆盖「渲染进程静默消失」的办法。
+            // 就记一条。渲染进程崩溃另有回调（`webview_crash`），这里兜住前端卡死等没有回调的情况。
             commands::spawn_watchdog(handle.clone());
 
             let db_conn = db::init_database(&data_dir)

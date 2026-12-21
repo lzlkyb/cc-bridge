@@ -8,6 +8,9 @@ import { invoke } from "@tauri-apps/api/core";
  *
  * 卡顿用「定时器晚到多少」来量主线程被堵了多久：`longtask` 观察器只有 Chromium 有，
  * macOS 的 WebKit 没有，这种量法两边都能用。窗口不可见时定时器会被系统节流，这时不计。
+ *
+ * 「卡在哪段代码」靠 Long Animation Frames（Chromium 123 起，WebView2 有，WebKit 没有）：
+ * 它给出一帧里各段脚本的触发者、文件和函数名，卡顿记录里带上最长那一帧的归因。
  */
 const MEMORY_EVERY_MS = 5 * 60_000;
 const TICK_MS = 1000;
@@ -42,6 +45,48 @@ export function noteTick(window: JankWindow, lag: number, now: number): JankWind
   const report = { ...window };
   Object.assign(window, { count: 0, worst: 0, since: now });
   return report;
+}
+
+type ScriptTiming = {
+  duration: number;
+  invoker?: string;
+  sourceURL?: string;
+  sourceFunctionName?: string;
+  sourceCharPosition?: number;
+  forcedStyleAndLayoutDuration?: number;
+};
+export type FrameTiming = { duration: number; scripts?: ScriptTiming[] };
+
+/**
+ * 一帧长卡顿的归因：耗时最长的那段脚本是谁触发的、在哪个文件的哪个函数。
+ * 发布版的函数名是压缩过的，但文件名加位置能对回源码；没有脚本就是样式、布局或绘制本身重。
+ */
+export function describeFrame(frame: FrameTiming): string {
+  const top = [...(frame.scripts ?? [])].sort((a, b) => b.duration - a.duration)[0];
+  if (!top) return "没有脚本，耗时在样式、布局或绘制";
+  const file = (top.sourceURL ?? "").split(/[?#]/)[0].split("/").pop() || "?";
+  const forced = Math.round(top.forcedStyleAndLayoutDuration ?? 0);
+  return (
+    `${top.invoker || "?"} → ${top.sourceFunctionName || "匿名函数"}@${file}:${top.sourceCharPosition ?? "?"}` +
+    `（脚本 ${Math.round(top.duration)}ms${forced > 0 ? `，其中强制布局 ${forced}ms` : ""}）`
+  );
+}
+
+type WorstFrame = { ms: number; text: string; at: number };
+
+function watchLongFrames(onFrame: (frame: WorstFrame) => void): void {
+  if (typeof PerformanceObserver === "undefined") return;
+  if (!PerformanceObserver.supportedEntryTypes?.includes("long-animation-frame")) return;
+  new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      if (entry.duration < JANK_MS) continue;
+      onFrame({
+        ms: entry.duration,
+        text: describeFrame(entry as unknown as FrameTiming),
+        at: performance.now(),
+      });
+    }
+  }).observe({ type: "long-animation-frame" });
 }
 
 function report(tag: string, message: string): void {
@@ -83,6 +128,11 @@ export function startPerfDiag(): void {
   let slowReportedAt = 0;
   watchSlowInvokes(slow);
 
+  let worstFrame: WorstFrame | null = null;
+  watchLongFrames((frame) => {
+    if (!worstFrame || frame.ms > worstFrame.ms) worstFrame = frame;
+  });
+
   const jank: JankWindow = { count: 0, worst: 0, since: performance.now() };
   let last = performance.now();
   let wasVisible = document.visibilityState === "visible";
@@ -103,6 +153,13 @@ export function startPerfDiag(): void {
     const due = noteTick(jank, lag, now);
     if (!due) return;
     const page = document.querySelector(".app-main-content")?.getAttribute("data-page") ?? "?";
-    report("jank", `page=${page} 卡顿 ${due.count} 次，最长 ${Math.round(due.worst)}ms`);
+    // 只用这个上报窗口里的帧：更早的帧归因不到这几次卡顿上。
+    const frame: WorstFrame | null = worstFrame;
+    worstFrame = null;
+    const source =
+      frame && now - frame.at <= REPORT_EVERY_MS + TICK_MS
+        ? `，最长一帧 ${Math.round(frame.ms)}ms：${frame.text}`
+        : "";
+    report("jank", `page=${page} 卡顿 ${due.count} 次，最长 ${Math.round(due.worst)}ms${source}`);
   }, TICK_MS);
 }

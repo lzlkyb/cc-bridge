@@ -23,12 +23,25 @@ afterEach(() => {
 it("启动时立刻报一次，之后按间隔继续报", async () => {
   startHeartbeat();
   // 启动那一拍：不能等满一个周期，否则刚启动就白屏时后端要多等一轮。
-  expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat");
+  expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat", { blank: true });
 
   mocks.invoke.mockClear();
   await vi.advanceTimersByTimeAsync(15_000);
   expect(mocks.invoke).toHaveBeenCalledTimes(1);
-  expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat");
+  expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat", { blank: true });
+});
+
+it("界面根节点有内容时报「不是空白」", () => {
+  const root = document.createElement("div");
+  root.id = "root";
+  root.appendChild(document.createElement("main"));
+  document.body.appendChild(root);
+  try {
+    startHeartbeat();
+    expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat", { blank: false });
+  } finally {
+    root.remove();
+  }
 });
 
 it("窗口隐藏时不发心跳", async () => {

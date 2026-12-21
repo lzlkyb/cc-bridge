@@ -82,43 +82,19 @@ fn machine_hijack_var() -> String {
     "不适用（仅 Windows）".to_string()
 }
 
-/// cc-bridge 自己名下的 `msedgewebview2` 子进程数量。
-///
-/// 白屏时这个数字会掉到 0（渲染进程全部消失），而主进程仍在监听端口 —— 两者的组合
-/// 是「后端活着、界面死了」最直接的证据。Windows 上用 WMIC 之外的轻量办法：
-/// `tasklist` 带命令行不够，直接用 PowerShell 又太重。这里走 CIM 查询成本高，
-/// 于是退一步只数进程名 —— 同机上别家的 WebView2 也会被数进去，所以**同时记下总数**
-/// 并在输出里标明口径，宁可给一个需要人解读的数字，也不要为了精确把诊断变慢。
-#[cfg(windows)]
-fn webview_processes() -> String {
-    use std::process::Command;
-    // `tasklist` 是系统自带、启动快，`/FO CSV /NH` 便于数行。
-    let output = match Command::new("tasklist")
-        .args([
-            "/FI",
-            "IMAGENAME eq msedgewebview2.exe",
-            "/FO",
-            "CSV",
-            "/NH",
-        ])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：别给用户弹黑框
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) => return format!("查询失败（{e}）"),
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    // 没有匹配时 tasklist 输出的是「信息: 没有运行的任务…」，不是 CSV 行。
-    let count = text.lines().filter(|line| line.starts_with('"')).count();
-    format!("{count}（整机口径，含其它应用的 WebView2）")
-}
-
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-#[cfg(not(windows))]
-fn webview_processes() -> String {
-    "不适用（仅 Windows）".to_string()
+/// 出事那一刻的现场：运行多久、内存多少、之前有没有卡。白屏告警和界面崩溃时各记一份，
+/// 用来分清「内存撑爆了」「之前一直在卡」还是「毫无征兆」。WebView2 进程数掉到 0
+/// 而后端还活着，就是渲染进程全没了。
+pub fn scene() -> String {
+    format!(
+        "现场：已运行 {}；内存：{}；{}",
+        crate::proc_stats::uptime_text(),
+        crate::proc_stats::memory_summary(),
+        crate::commands::recent_perf()
+    )
 }
 
 /// 本进程实际使用的 WebView2 数据目录。
@@ -158,7 +134,20 @@ fn build_env_section(extra: &[(&str, String)]) -> String {
     out.push('\n');
     out.push_str(&env_line("操作系统", std::env::consts::OS));
     out.push('\n');
+    out.push_str(&env_line("系统版本", crate::proc_stats::os_version()));
+    out.push('\n');
     out.push_str(&env_line("架构", std::env::consts::ARCH));
+    out.push('\n');
+    // mac 上的 WebKit 跟着系统升级，Windows 的 WebView2 自动更新；同一个应用版本，
+    // 不同用户跑在不同内核上，白屏往往只在某一版内核上出现。
+    let webview = tauri::webview_version().unwrap_or_else(|e| format!("查询失败（{e}）"));
+    out.push_str(&env_line("WebView 版本", webview));
+    out.push('\n');
+    out.push_str(&env_line("已运行", crate::proc_stats::uptime_text()));
+    out.push('\n');
+    out.push_str(&env_line("机器内存", crate::proc_stats::machine_memory()));
+    out.push('\n');
+    out.push_str(&env_line("当前内存", crate::proc_stats::memory_summary()));
     out.push('\n');
     out.push_str(&env_line("WebView2 劫持变量（本进程）", hijack_var_state()));
     out.push('\n');
@@ -168,8 +157,6 @@ fn build_env_section(extra: &[(&str, String)]) -> String {
     ));
     out.push('\n');
     out.push_str(&env_line("WebView2 数据目录", webview_used_dir()));
-    out.push('\n');
-    out.push_str(&env_line("WebView2 进程数", webview_processes()));
     out.push('\n');
     out.push_str(&env_line("数据目录", crate::logging::active_dir_display()));
     out.push('\n');

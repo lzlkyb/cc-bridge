@@ -22,10 +22,12 @@
 //! 拼错就等于「日志写了但用户找不到」，所以 `setup` 里拿到真实的 `app_data_dir()` 之后
 //! 必须调一次 [`confirm_dir`]：不一致会翻成 `warn`，至少能在日志里留下痕迹。
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 单个日志文件的上限。一条 `env_logger` 记录约 150~250 字节，2MB 能存近万条，
 /// 足够覆盖一次「白屏 → 重启」的现场；再大只会让用户目录无谓膨胀。
@@ -146,6 +148,7 @@ pub fn init(app_data_dir: &Path) {
         builder.target(env_logger::Target::Pipe(Box::new(Tee {
             file,
             stderr: cfg!(debug_assertions),
+            repeats: Repeats::default(),
         })));
     }
     builder.init();
@@ -255,20 +258,89 @@ pub fn confirm_dir(app_data_dir: &Path) {
     }
 }
 
-/// 双写：文件为主，调试构建额外写 stderr。
+/// 同一条日志在一个窗口内最多写几次，多出的只计数。
+///
+/// 实测（本机 12-11）：界面进程死掉后，后端每次往界面推送都报同一条 `0x8007139F`，
+/// 一天 3383 条；诊断包只带 `app.log` 最后 256KB，其中九成是这一条，
+/// 白屏前的卡顿和内存记录全被冲掉了。
+const REPEAT_LIMIT: u32 = 3;
+const REPEAT_WINDOW: Duration = Duration::from_secs(600);
+/// 只跟踪这么多种不同的内容。带变量（路径、编号）的日志每条都不一样，不设上限会一直涨；
+/// 超过上限的新内容照写不计数。
+const REPEAT_KEYS: usize = 256;
+
+struct Repeat {
+    since: Instant,
+    count: u32,
+}
+
+/// 重复日志的计数。纯逻辑，便于测试。
+#[derive(Default)]
+struct Repeats {
+    seen: HashMap<String, Repeat>,
+}
+
+impl Repeats {
+    /// 这条要不要写；同时返回已到期、要补记「省略了多少条」的内容与条数。
+    ///
+    /// 补记只在下一条日志写入时发生：不为它单独开定时器，日志停了也就不必补。
+    fn admit(&mut self, key: &str, now: Instant) -> (bool, Vec<(String, u32)>) {
+        let mut expired = Vec::new();
+        self.seen.retain(|k, r| {
+            let alive = now.duration_since(r.since) < REPEAT_WINDOW;
+            if !alive && r.count > REPEAT_LIMIT {
+                expired.push((k.clone(), r.count - REPEAT_LIMIT));
+            }
+            alive
+        });
+        if let Some(r) = self.seen.get_mut(key) {
+            r.count += 1;
+            return (r.count <= REPEAT_LIMIT, expired);
+        }
+        if self.seen.len() < REPEAT_KEYS {
+            self.seen.insert(
+                key.to_string(),
+                Repeat {
+                    since: now,
+                    count: 1,
+                },
+            );
+        }
+        (true, expired)
+    }
+}
+
+/// 双写：文件为主，调试构建额外写 stderr。重复限流只管文件，终端里调试时仍然全看得到。
 struct Tee {
     file: RollingFile,
     stderr: bool,
+    repeats: Repeats,
 }
 
 impl Write for Tee {
+    /// env_logger 每条记录只调一次 `write_all`（env_logger 0.11 writer/buffer.rs:98），
+    /// 所以这里一次 `write` 就是一条完整记录。
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.file.write(buf)?;
         if self.stderr {
             // stderr 写失败（管道已关闭等）不能影响文件那条路。
             let _ = io::stderr().write_all(buf);
         }
-        Ok(written)
+        let text = String::from_utf8_lossy(buf);
+        // 去掉开头的时间戳再比较：`[2026-12-11T08:46:22Z ERROR …] …`。
+        let key = text.split_once(' ').map_or(&*text, |(_, rest)| rest);
+        let (admit, expired) = self.repeats.admit(key, Instant::now());
+        for (key, omitted) in expired {
+            let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+            let head: String = key.trim_end().chars().take(150).collect();
+            let line = format!(
+                "[{stamp} WARN  cc_bridge_desktop::logging] 以下日志 10 分钟内另有 {omitted} 次重复，已省略：{head}\n"
+            );
+            self.file.write_all(line.as_bytes())?;
+        }
+        if admit {
+            self.file.write_all(buf)?;
+        }
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -373,6 +445,37 @@ mod tests {
 
     fn read(path: &Path) -> String {
         fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// 同一条刷屏：窗口内只写前几条，到期后补一句「省略了多少」，然后重新计数。
+    #[test]
+    fn repeated_lines_are_capped_then_summarized() {
+        let start = Instant::now();
+        let mut repeats = Repeats::default();
+        let flood = "ERROR tauri_runtime_wry] WebView2 error 0x8007139F\n";
+        let admitted = (0..10).filter(|_| repeats.admit(flood, start).0).count();
+        assert_eq!(admitted, REPEAT_LIMIT as usize);
+        assert!(
+            repeats.admit("INFO  other] 别的日志\n", start).0,
+            "内容不同不受影响"
+        );
+
+        let later = start + REPEAT_WINDOW;
+        let (admit, expired) = repeats.admit("INFO  other] 窗口过后\n", later);
+        assert!(admit);
+        assert_eq!(expired, vec![(flood.to_string(), 10 - REPEAT_LIMIT)]);
+        assert!(repeats.admit(flood, later).0, "窗口过后重新计数");
+    }
+
+    /// 跟踪的内容种类有上限：每条都不一样的日志照写，内存不会一直涨。
+    #[test]
+    fn distinct_lines_beyond_the_key_cap_are_written_untracked() {
+        let now = Instant::now();
+        let mut repeats = Repeats::default();
+        for i in 0..REPEAT_KEYS + 10 {
+            assert!(repeats.admit(&format!("line {i}"), now).0);
+        }
+        assert_eq!(repeats.seen.len(), REPEAT_KEYS);
     }
 
     #[test]

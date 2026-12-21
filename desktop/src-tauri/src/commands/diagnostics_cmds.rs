@@ -3,9 +3,11 @@
 //! ## 心跳为什么必须由后端判断
 //!
 //! 白屏时**前端已经死了**，它没法上报自己死了。所以只能反过来：前端活着就按周期报一声，
-//! 后端发现「窗口明明可见，却很久没报」就记一条。这是唯一能覆盖「渲染进程静默消失」的
-//! 办法 —— tauri 2.12 / wry 0.57 都**没有**暴露 `ProcessFailed` 之类的渲染进程回调
-//!（已核对依赖源码），拿不到系统通知。
+//! 后端发现「窗口明明可见，却很久没报」就记一条。渲染进程崩溃有各平台的回调
+//!（见 `webview_crash`），但前端卡死、或者崩了没有回调的情况，只有心跳的缺席能看出来。
+//!
+//! 心跳还顺带报「界面根节点是不是空的」：前端活着但什么都没渲染出来，也是白屏，
+//! 而这种白屏心跳照常，光看有没有心跳永远发现不了。
 //!
 //! ## 为什么门控「窗口可见且未最小化」
 //!
@@ -13,7 +15,7 @@
 //! 不门控就会把「用户把应用收进托盘」误判成白屏，从而在日志里制造大量假警 ——
 //! 那比没有日志更糟，因为它会淹没真现场。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
@@ -23,6 +25,9 @@ use tauri::Manager;
 /// 前端每 15 秒报一次，取 60 秒（连丢 4 次）才认。太灵敏会在机器卡顿、系统待机恢复时
 /// 误报；太钝又会错过用户「刚白屏就来找我」的时间窗。
 const SILENT_LIMIT: Duration = Duration::from_secs(60);
+
+/// 进程内存的记录间隔，与前端 `[ui-diag:mem]` 同频，两条曲线能对着看。
+const MEMORY_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// 检查间隔。比阈值小一个量级，保证发现延迟不超过一刻钟…换成秒是 10 秒。
 const CHECK_EVERY: Duration = Duration::from_secs(10);
@@ -75,10 +80,25 @@ impl Watch {
 /// 永远不该成为瓶颈的路径。读走即清零，等价于「上次检查之后有没有人报过」。
 static BEATS: AtomicU64 = AtomicU64::new(0);
 
-/// 前端定时调用。刻意做成同步、不落盘、不返回错误 —— 它只是个计数器。
+/// 连续报「界面是空的」的次数。
+///
+/// 要连续两次才算：心跳在渲染之前就开始了，启动的第一拍根节点本来就是空的。
+static BLANK_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// 前端定时调用。刻意做成同步、不返回错误 —— 平时它只是个计数器。
+///
+/// `blank` 是前端看到的「界面根节点是空的」。`Option` 是为了兼容不带这个参数的旧前端。
 #[tauri::command]
-pub fn ui_heartbeat() {
+pub fn ui_heartbeat(blank: Option<bool>) {
     BEATS.fetch_add(1, Ordering::Relaxed);
+    if blank != Some(true) {
+        BLANK_STREAK.store(0, Ordering::Relaxed);
+    } else if BLANK_STREAK.fetch_add(1, Ordering::Relaxed) + 1 == 2 {
+        let line = "前端在运行，但界面根节点是空的，白屏";
+        log::error!("[心跳] {line}");
+        crate::logging::note_ui("BLANK", line);
+        crate::logging::note_ui("SCENE", &crate::diagnostics::scene());
+    }
 }
 
 /// 导出诊断包到桌面，返回文件路径。
@@ -110,8 +130,15 @@ pub async fn export_diagnostics(app: tauri::AppHandle) -> Result<String, String>
 pub fn spawn_watchdog(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut watch = Watch::new(Instant::now());
+        let mut last_memory = Instant::now();
         loop {
             std::thread::sleep(CHECK_EVERY);
+            // 内存走势顺带在这条线程里记：「越用越卡」是不是泄漏，要看几小时的曲线。
+            // 前端只拿得到 JS 堆（mac 连这个都没有），进程内存只能在这里量。
+            if last_memory.elapsed() >= MEMORY_EVERY {
+                last_memory = Instant::now();
+                log::info!("[诊断] 内存：{}", crate::proc_stats::memory_summary());
+            }
             let beats = BEATS.swap(0, Ordering::Relaxed);
             let now = Instant::now();
             if beats > 0 {
@@ -144,6 +171,7 @@ pub fn spawn_watchdog(app: tauri::AppHandle) {
                 );
                 log::error!("[心跳] {line}");
                 crate::logging::note_ui("BLANK", &line);
+                crate::logging::note_ui("SCENE", &crate::diagnostics::scene());
             }
         }
     });

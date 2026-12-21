@@ -141,6 +141,37 @@ pub async fn report_ui_diag(tag: String, message: String) {
         return;
     }
     log::info!("[ui-diag:{tag}] {message}");
+    if PERF_TAGS.iter().any(|(t, _)| *t == tag) {
+        let mut recent = RECENT_PERF.lock().unwrap_or_else(|p| p.into_inner());
+        recent.retain(|(t, _, _)| *t != tag);
+        recent.push((tag, Instant::now(), message));
+    }
+}
+
+/// 白屏现场要带上的几类性能上报，及其在现场里的叫法。
+const PERF_TAGS: [(&str, &str); 2] = [("jank", "卡顿"), ("slow-ipc", "慢调用")];
+
+/// 每类只留最近一条。日志里有全部历史，但刷屏后未必还在诊断包的尾部里。
+static RECENT_PERF: Mutex<Vec<(String, Instant, String)>> = Mutex::new(Vec::new());
+
+/// 最近一次卡顿与慢调用，写进白屏现场：区分「之前一直在卡」和「毫无征兆」。
+pub fn recent_perf() -> String {
+    let recent = RECENT_PERF.lock().unwrap_or_else(|p| p.into_inner());
+    let parts: Vec<String> = PERF_TAGS
+        .iter()
+        .filter_map(|(tag, label)| {
+            let (_, at, message) = recent.iter().find(|(t, _, _)| t == tag)?;
+            Some(format!(
+                "最近{label}（{} 秒前）：{message}",
+                at.elapsed().as_secs()
+            ))
+        })
+        .collect();
+    if parts.is_empty() {
+        "此前没有卡顿或慢调用记录".to_string()
+    } else {
+        parts.join("；")
+    }
 }
 
 #[cfg(test)]

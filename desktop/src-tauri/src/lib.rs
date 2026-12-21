@@ -32,6 +32,8 @@ pub mod mobile;
 pub mod network;
 /// macOS GUI 启动时的 `PATH` 补全（launchd 给的 PATH 里没有 Homebrew / nvm 目录）。
 pub mod path_env;
+/// 进程与机器的资源快照（内存、系统版本、已运行时长），给诊断用。
+pub mod proc_stats;
 /// 模型中转：上游 Anthropic 请求透传（P0 阶段只有探测骨架）。
 pub mod relay;
 /// 统一搜索核心：Phase 0 先提供与 `search_files` 行为一致的扫描门面，
