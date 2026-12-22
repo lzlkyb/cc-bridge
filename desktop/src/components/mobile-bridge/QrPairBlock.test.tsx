@@ -182,6 +182,30 @@ it("出码失败时说明原因并可重试；重试成功后恢复倒计时", a
   expect(text()).toContain("秒后更新");
 });
 
+it("外网入口被限流：盖住旧码、说清原因和多久后重试；点重试是重新申请地址，不是再要一次码", async () => {
+  await render({ ...ready, tunnel: tunnelOn("abc-123.trycloudflare.com") });
+  await flush();
+  failNext = true;
+  const retrying: MobileTunnelStatus = {
+    state: "retry", host: null, readyAtMs: null, retryAtMs: Date.now() + 300_000, attempt: 5, lastError: "Cloudflare 限制了申请外网地址的频率",
+  };
+  await render({ ...ready, tunnel: retrying });
+  await flush();
+  expect(text()).toContain("Cloudflare 限制了申请外网地址的频率，约 5 分钟后自动重试");
+  expect(host.querySelector(".mb-qr.is-expired")).not.toBeNull();
+
+  h.invoke.mockClear();
+  h.invoke.mockResolvedValue(undefined);
+  await act(async () => {
+    Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "重试")!.click();
+  });
+  expect(h.invoke.mock.calls.map((call) => call[0])).toEqual(["mobile_retry_tunnel"]);
+
+  await render({ ...ready, tunnel: { ...retrying, state: "connecting", retryAtMs: null } });
+  expect(text()).toContain("正在申请外网地址…");
+  expect(text()).not.toContain("重试");
+});
+
 const visibility = async (hidden: boolean) => act(async () => {
   vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
   document.dispatchEvent(new Event("visibilitychange"));

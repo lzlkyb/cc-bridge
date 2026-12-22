@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
+import { toast } from "../ui/toast";
 import {
   errorMessage,
   mobileApi,
   qrSecondsLeft,
   qrTarget,
+  retryHint,
   type MobileQrInfo,
   type MobileStatus,
 } from "../../lib/mobileBridge";
@@ -108,17 +110,33 @@ export function QrPairBlock({ status, compact = false, active = true }: { status
   }, [qr, expired, renew, active, visible, error]);
 
   const waiting = expired && !error;
+  // 出不了码是因为外网入口没起来：原因与剩余时间取实时状态，不用出码那一刻的报错。
+  // 此时手里没过期的旧码也指向失效的地址，一并盖住。
+  const retrying = error && status.tunnel?.state === "retry" ? status.tunnel : null;
+  const connecting = Boolean(error) && status.tunnel?.state === "connecting";
+  const covered = expired || retrying !== null || connecting;
+  const retry = () => {
+    if (!retrying) return void renew(true);
+    // 申请成功后入口地址会变，上面的 effect 会自动换码。
+    mobileApi.retryTunnel().catch((e: unknown) => toast(errorMessage(e), "warning"));
+  };
   return (
     <div className={compact ? "mb-qr-column mb-quick-qr" : "mb-qr-column"}>
-      <div className={`mb-qr ${expired ? "is-expired" : ""}`}>
+      <div className={`mb-qr ${covered ? "is-expired" : ""}`}>
         {qr && <QrCode value={qr.url} />}
-        {expired && (
+        {covered && (
           <div className="mb-qr-expired">
-            <Icon name={error ? "alertTriangle" : "clock"} size={24} />
-            <b>{error ? "二维码没有更新" : "正在更新二维码…"}</b>
-            {error && <p className="mb-qr-error">{error}</p>}
-            {error && (
-              <Button size="sm" onClick={() => void renew(true)}>
+            <Icon name={error && !connecting ? "alertTriangle" : "clock"} size={24} />
+            <b>
+              {connecting ? "正在申请外网地址…" : retrying ? "外网入口暂时连不上" : error ? "二维码没有更新" : "正在更新二维码…"}
+            </b>
+            {error && !connecting && (
+              <p className="mb-qr-error">
+                {retrying ? `${retrying.lastError ?? "联系不上 Cloudflare"}，${retryHint(retrying, Date.now())}` : error}
+              </p>
+            )}
+            {error && !connecting && (
+              <Button size="sm" onClick={retry}>
                 重试
               </Button>
             )}
@@ -127,7 +145,7 @@ export function QrPairBlock({ status, compact = false, active = true }: { status
       </div>
       <div className="mb-qr-meta">
         <span aria-live="off">
-          {error ? "更新失败" : waiting ? "正在更新…" : `${seconds} 秒后更新`}
+          {connecting ? "正在申请…" : error ? "更新失败" : waiting ? "正在更新…" : `${seconds} 秒后更新`}
         </span>
         <Button
           size="sm"

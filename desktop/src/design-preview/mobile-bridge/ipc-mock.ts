@@ -127,6 +127,10 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
       return undefined as T;
     case "mobile_pair_code":
       return issueCode(args?.force === true, args?.lanUrl as string | undefined) as T;
+    case "mobile_retry_tunnel":
+      state.tunnel = tunnelUp();
+      changed();
+      return undefined as T;
     case "mobile_set_lan_enabled":
       // 改这个开关只重起监听，隧道照跑、外网地址不变（Rust 侧也是这样）。
       state.lanEnabled = args?.enabled === true;

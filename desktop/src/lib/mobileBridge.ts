@@ -87,6 +87,8 @@ export const mobileApi = {
   disable: () => invoke<void>("mobile_disable"),
   /** 出一张二维码。多网卡时可以用 `lanUrl` 指定编码哪个地址（必须是快照里列出来的）。 */
   pairCode: (force: boolean, lanUrl?: string) => invoke<MobileQrInfo>("mobile_pair_code", { force, lanUrl }),
+  /** 外网入口在等重试时立刻重新申请；点得太密会报错说明还要等几秒。 */
+  retryTunnel: () => invoke<void>("mobile_retry_tunnel"),
   setLanEnabled: (enabled: boolean) => invoke<MobileStatus>("mobile_set_lan_enabled", { enabled }),
   setDefaultPermission: (permission: MobilePermission) =>
     invoke<void>("mobile_set_default_permission", { permission }),
@@ -154,11 +156,17 @@ export interface MobileEntranceBlock {
   tone: MobileTone;
 }
 
+/** 「约 45 秒后自动重试」「约 5 分钟后自动重试」。快照五秒才刷一次，不做逐秒倒计时。 */
+export function retryHint(tunnel: MobileTunnelStatus, now: number): string {
+  const seconds = Math.ceil(Math.max(0, (tunnel.retryAtMs ?? 0) - now) / 1000);
+  return `约 ${seconds < 90 ? `${seconds} 秒` : `${Math.round(seconds / 60)} 分钟`}后自动重试`;
+}
+
 /**
  * 出不了二维码时卡在哪：入口按钮、浮层标题、抽屉里的说明块共用这一份判断，
  * 三处说的必须是同一件事。
  */
-export function entranceBlock(status: MobileStatus): MobileEntranceBlock {
+export function entranceBlock(status: MobileStatus, now = Date.now()): MobileEntranceBlock {
   if (!status.enabled) return { title: "未开启", text: "", tone: "" };
   if (!status.running) return { title: "入口没有启动", text: status.lastError ?? "可能是端口被占用。", tone: "bad" };
   if (status.lanEnabled && !status.lan) {
@@ -181,7 +189,7 @@ export function entranceBlock(status: MobileStatus): MobileEntranceBlock {
     case "retry":
       return {
         title: "外网入口稍后再试",
-        text: `${status.tunnel.lastError ?? "联系不上 Cloudflare"}。稍后会自动重试；${fallback}`,
+        text: `${status.tunnel.lastError ?? "联系不上 Cloudflare"}，${retryHint(status.tunnel, now)}；${fallback}`,
         tone: "bad",
       };
     default:
@@ -227,7 +235,7 @@ export function entranceNote(status: MobileStatus): string {
   if (!status.lan) return "没有可用的入口：请开启「允许同一网络直连」。";
   if (status.tunnel?.state === "connecting") return "外网入口正在建立；现在扫码仅同一网络可用。";
   if (status.tunnel?.state === "verifying") return "外网地址还在生效；现在扫码仅同一网络可用。";
-  if (status.tunnel?.state === "retry") return "外网入口暂时连不上，会自动重试；现在扫码仅同一网络可用。";
+  if (status.tunnel?.state === "retry") return "外网入口暂时连不上，会自动重试；已配对的手机可以先切到同一网络直连。";
   return "当前仅同一网络可用：手机需与电脑连同一个 Wi‑Fi。";
 }
 
@@ -248,10 +256,8 @@ export function tunnelLabel(tunnel: MobileTunnelStatus | null, now: number): str
         ? `地址还没生效 · ${tunnel.host ?? ""} · 约 ${seconds} 秒后再次确认`
         : `正在确认外网地址能否访问…`;
     }
-    case "retry": {
-      const seconds = Math.ceil(Math.max(0, (tunnel.retryAtMs ?? 0) - now) / 1000);
-      return `稍后再试 · 约 ${seconds} 秒后自动重试`;
-    }
+    case "retry":
+      return `稍后再试 · ${retryHint(tunnel, now)}`;
     default:
       return "未开启";
   }

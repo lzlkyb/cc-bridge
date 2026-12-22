@@ -1610,6 +1610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mobile_enable,
             commands::mobile_disable,
             commands::mobile_pair_code,
+            commands::mobile_retry_tunnel,
             commands::mobile_set_lan_enabled,
             commands::mobile_set_default_permission,
             commands::mobile_device_revoke,

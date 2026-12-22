@@ -577,6 +577,11 @@ impl MobileRuntime {
         Err(self.no_entrance_message())
     }
 
+    /// 用户点「重试」：立刻重新申请外网地址，不等退避。
+    pub fn retry_tunnel(&self) -> Result<(), String> {
+        self.tunnel.retry_now()
+    }
+
     /// 外网入口此刻为什么顶不上出二维码。
     fn no_entrance_message(&self) -> String {
         match self.tunnel.get().map(|status| status.state) {

@@ -67,25 +67,18 @@ impl Tunnel for LibraryTunnel {
 /// 把库的错误翻成诊断页上的一句话。库的原文是英文技术描述，原始错误由调用方另行写进日志。
 fn describe(err: TunnelError) -> String {
     match &err {
-        TunnelError::ApiNonJson {
-            status: 429,
-            retry_after_secs,
-            ..
-        } => match retry_after_secs {
-            Some(secs) if *secs > 0 => {
-                format!("Cloudflare 限制了我们申请外网地址的频率，约 {secs} 秒后会自动重试")
-            }
-            _ => "Cloudflare 限制了我们申请外网地址的频率，稍后会自动重试".into(),
-        },
+        TunnelError::ApiNonJson { status: 429, .. } => {
+            "Cloudflare 限制了申请外网地址的频率（同一网络的电脑共用额度）".into()
+        }
         TunnelError::ApiNonJson { .. } | TunnelError::ApiBusiness(_) => {
-            "Cloudflare 没有答应建立外网入口，稍后会自动重试".into()
+            "Cloudflare 没有答应建立外网入口".into()
         }
         TunnelError::Discovery(_) => "找不到 Cloudflare 的接入点，请检查网络是否能访问外网".into(),
         TunnelError::QuicDial { .. } => {
             "连不上 Cloudflare 的接入点（需要放行 UDP 7844），请检查网络".into()
         }
         TunnelError::Api(_) => "联系不上 Cloudflare 的接口，请检查网络或代理设置".into(),
-        _ => "外网入口没有建立，稍后会自动重试".into(),
+        _ => "外网入口没有建立".into(),
     }
 }
 
@@ -180,19 +173,13 @@ mod tests {
             body_snippet: String::new(),
             retry_after_secs: None,
         })
-        .contains("限制了我们申请"));
-        assert!(text(TunnelError::ApiNonJson {
-            status: 429,
-            body_snippet: String::new(),
-            retry_after_secs: Some(30),
-        })
-        .contains("约 30 秒后"));
+        .contains("限制了申请外网地址的频率"));
         assert!(text(TunnelError::QuicDial {
             attempts: 3,
             last: "handshake timed out".into(),
         })
         .contains("UDP 7844"));
         assert!(text(TunnelError::Discovery("no edges".into())).contains("找不到 Cloudflare"));
-        assert!(text(TunnelError::Shutdown).contains("稍后会自动重试"));
+        assert!(text(TunnelError::Shutdown).contains("没有建立"));
     }
 }

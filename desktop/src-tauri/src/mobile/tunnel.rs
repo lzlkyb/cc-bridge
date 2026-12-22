@@ -12,8 +12,9 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use rand::Rng;
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use super::engine::{Engine, Tunnel};
 use super::http::audit;
@@ -26,6 +27,8 @@ pub const BACKOFF_MS: [u64; 5] = [5_000, 15_000, 45_000, 120_000, 300_000];
 /// 一条隧道活满这么久才算「站稳」。站稳之后断掉，重试从第一档重新数——
 /// 否则隔夜的隧道死一次，就要先等 5 分钟才肯试。
 pub const STABLE_MS: u64 = 60_000;
+/// 手动重试的最短间隔：Cloudflare 按出口 IP 限流，连着点只会让限流更久。
+const MANUAL_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// 每隔这么久看一眼手里的隧道还活着吗。
 const TICK: Duration = Duration::from_secs(1);
 
@@ -63,6 +66,10 @@ pub struct TunnelStatus {
 #[derive(Debug, Default)]
 pub struct TunnelCell {
     slot: StdMutex<Option<TunnelStatus>>,
+    /// 用户点了「重试」：叫醒正在等下一轮的监督任务。
+    retry: Notify,
+    /// 上一次手动重试的时刻。
+    retried_at: StdMutex<Option<Instant>>,
     /// 测试专用：按时间顺序记下每一份**变过的**状态。
     ///
     /// 为什么需要它：监督任务的重试中间态窗口很短（单测把退避压到 10ms / 20ms 一档），
@@ -77,6 +84,29 @@ pub struct TunnelCell {
 impl TunnelCell {
     pub fn get(&self) -> Option<TunnelStatus> {
         self.lock().clone()
+    }
+
+    /// 不等退避，立刻重新申请外网地址。只在等待重试时有事可做；点得太密时报还要等几秒。
+    pub(super) fn retry_now(&self) -> Result<(), String> {
+        if self.get().map(|status| status.state) != Some(TunnelState::Retry) {
+            return Ok(());
+        }
+        let mut retried_at = self
+            .retried_at
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(at) = *retried_at {
+            let left = MANUAL_RETRY_INTERVAL.saturating_sub(at.elapsed());
+            if !left.is_zero() {
+                return Err(format!(
+                    "刚刚重新申请过，请过 {} 秒再试",
+                    left.as_secs() + 1
+                ));
+            }
+        }
+        *retried_at = Some(Instant::now());
+        self.retry.notify_waiters();
+        Ok(())
     }
 
     /// 换一份；返回是否真的变了（没变就别惊动桌面端）。
@@ -394,6 +424,7 @@ async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> 
             tokio::select! {
                 biased;
                 _ = stop.changed() => return Step::Stop,
+                _ = ctx.cell.retry.notified() => log::info!("[mobile] 手动重试外网入口"),
                 _ = tokio::time::sleep_until(until.into()) => {}
             }
             let last_error = ctx.cell.get().and_then(|status| status.last_error);
@@ -542,6 +573,8 @@ async fn finish_verify(
 
 /// 记一次失败并排出下一轮重试，返回要等到哪个时刻。
 fn schedule(ctx: &mut Ctx, now_ms: u64, delay_ms: u64, message: String) -> Instant {
+    // 同一出口 IP 下的多台电脑共用 Cloudflare 的申请额度，随机多等一点，免得同时去申请。
+    let delay_ms = delay_ms + rand::thread_rng().gen_range(0..=delay_ms / 4);
     log::warn!(
         "[mobile] {} 毫秒后第 {} 次重试建立外网入口",
         delay_ms,
@@ -992,6 +1025,49 @@ mod tests {
             .expect("监督任务要及时退出")
             .expect("join");
         assert_eq!(cell.get(), None, "停止之后不再对外报告任何外网地址");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_retry_skips_the_wait_but_not_twice_in_a_row() {
+        let cell = Arc::new(TunnelCell::default());
+        assert_eq!(cell.retry_now(), Ok(()), "没在等重试时点了也不报错");
+        let engine = Scripted::new(vec![Scripted::down("被限流"), Scripted::down("被限流")]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("manual-retry"),
+            engine.clone(),
+            reachable(),
+            7824,
+            cell.clone(),
+            rx,
+            Cadence {
+                backoff: PRODUCTION,
+                ..cadence()
+            },
+        ));
+
+        let mut cursor = Cursor::new();
+        wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Retry).await;
+        // 状态先发布、任务随后才开始等：给它一点时间挂上去。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let clicked = Instant::now();
+        cell.retry_now().expect("第一次点要生效");
+        wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Retry && s.attempt == 2
+        })
+        .await;
+        assert!(
+            clicked.elapsed() < Duration::from_secs(4),
+            "不等第一档的 5 秒"
+        );
+        assert_eq!(engine.starts(), 2);
+
+        let err = cell.retry_now().unwrap_err();
+        assert!(err.contains("秒再试"), "{err}");
+        assert_eq!(engine.starts(), 2, "连着点不再去申请");
+
+        stop.send(true).expect("signal");
+        task.await.expect("join");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

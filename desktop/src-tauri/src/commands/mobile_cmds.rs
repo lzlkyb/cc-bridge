@@ -11,6 +11,7 @@
 //! | `mobile_approval_result` / `mobile_input_result` / `mobile_key_result` | 桌面端回话：按键 / 那句话 / 那个键写进终端了没有 |
 //! | `mobile_enable` / `mobile_disable` | 总开关：**同时**改配置与监听 |
 //! | `mobile_pair_code` | 出二维码（不动监听；关浮层再开地址不变） |
+//! | `mobile_retry_tunnel` | 外网入口在等重试时立刻重新申请一次（30 秒内只生效一次） |
 //! | `mobile_set_lan_enabled` | 局域网直连开关：改配置并按新值重起入口 |
 //! | `mobile_set_default_permission` | 只改配置，影响之后配对的设备 |
 //! | `mobile_device_revoke` / `mobile_device_set_permission` | 动设备记录，写审计 |
@@ -373,6 +374,11 @@ pub async fn mobile_pair_code(
         .mobile
         .issue_code(&state, force.unwrap_or(false), lan_url.as_deref())
         .await
+}
+
+#[tauri::command]
+pub async fn mobile_retry_tunnel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.mobile.retry_tunnel()
 }
 
 #[tauri::command]
