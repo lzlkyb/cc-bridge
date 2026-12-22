@@ -373,99 +373,104 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             tabs_context,
             TabsContextArgs,
-            r#"List the tabs of the bridge's own browser (a dedicated Edge/Chrome profile on the user's machine, separate from their daily browser). Call this first in a browser session to get tab ids. Never reuse tab ids from an earlier session; if a tool says a tab id is invalid, call this again. A site may first need the user's approval (a desktop prompt, which you wait on), and some sites may be blocked in settings; if a tool reports the user declined, the wait timed out, or the site is blocked, tell the user instead of working around it."#,
+            r#"List the tabs of the bridge's own browser (a dedicated Edge/Chrome profile on the user's machine, separate from their daily browser). Call this first in a browser session to get tab ids; never reuse ids from an earlier session. A site may first need the user's approval (a desktop prompt, which you wait on) or be blocked in settings: if a tool reports declined, timed out or blocked, tell the user instead of working around it."#,
             false
         ),
         register_tool!(
             tabs_create,
             TabsCreateArgs,
-            r#"Open a new tab (optionally at a URL) and make it the current tab. Prefer working in a new tab over reusing one unless the user asks. Close the tabs you created when done."#,
+            r#"Open a new tab (optionally at a URL) and make it the current tab. Prefer a new tab over reusing one unless the user asks. Close the tabs you created when done."#,
             true
         ),
-        register_tool!(tabs_close, TabsCloseArgs, r#"Close a tab by tabId."#, true),
+        register_tool!(
+            tabs_close,
+            TabsCloseArgs,
+            r#"Close a tab by `tabId`."#,
+            true
+        ),
         register_tool!(
             preview_start,
             PreviewStartArgs,
-            r#"Open a URL in a new tab in one call and wait for it to load; returns tabId, final URL and title. Prefer this over tabs_create + navigate when the destination is known."#,
+            r#"Open a URL in a new tab and wait for it to load, in one call; returns tabId, final URL and title. Prefer this over tabs_create + navigate when the destination is known."#,
             true
         ),
         register_tool!(
             navigate,
             NavigateArgs,
-            r#"Navigate a tab (default: current tab) to a URL and wait for the load; url "back"/"forward" moves through history. A bare domain gets https://. Only http/https pages can be operated on."#,
+            r#"Navigate a tab to a URL and wait for the load; `url` "back"/"forward" moves through history. A bare domain gets https://. Only http/https pages can be operated on. If a redirect lands on a site that is blocked or that the user declines, the tab is sent to about:blank and an error is returned."#,
             true
         ),
         register_tool!(
             read_page,
             ReadPageArgs,
-            r#"Read the page's accessibility tree as text: one element per line, `[number] role "name" value=... states`. The number is the element ref for computer / form_input. Prefer this and get_page_text over screenshots for reading. filter:"interactive" lists only actionable elements."#,
+            r#"Read the page's accessibility tree as text: one element per line, `[number] role "name" value=... states`. The number is the element `ref` for computer / form_input. Prefer this and get_page_text over screenshots for reading."#,
             false
         ),
         register_tool!(
             get_page_text,
             GetPageTextArgs,
-            r#"Get the visible text of the page (document.body.innerText). Cheapest way to read content."#,
+            r#"Get the visible text of the page. Cheapest way to read content."#,
             false
         ),
         register_tool!(
             find,
             FindArgs,
-            r#"Find elements whose role, name or current value contains a keyword (case-insensitive); returns matching lines with refs. Keyword match, not natural language."#,
+            r#"Find elements whose role, name or current value contains a keyword; returns matching lines with refs. Keyword match, not natural language."#,
             false
         ),
         register_tool!(
             computer,
             ComputerArgs,
-            r#"Act inside a tab: screenshot | left_click | right_click | double_click | hover | type | key | scroll. Target an element by ref (from read_page/find, preferred) or by coordinate [x, y] in the pixels of the latest screenshot. type inserts text (clicks the target first if one is given); key takes e.g. "Enter", "ctrl+a". Avoid clicking things that open alert/confirm dialogs: they are auto-dismissed (cancelled) and noted in the console log."#,
+            r#"Act inside a tab: take a screenshot, click, hover, type, press keys or scroll. Target an element by `ref` (from read_page/find, preferred) or by `coordinate`. Avoid clicking things that open alert/confirm dialogs: they are auto-dismissed (cancelled) and noted in the console log."#,
             false
         ),
         register_tool!(
             form_input,
             FormInputArgs,
-            r#"Set the value of an input/textarea/select/checkbox/contenteditable by ref, firing input and change events; returns the value read back from the element. For select pass the option text or value; for checkbox pass true/false."#,
+            r#"Set the value of an input/textarea/select/checkbox/contenteditable by `ref`, firing input and change events; returns the value read back from the element."#,
             true
         ),
         register_tool!(
             javascript_tool,
             JavascriptToolArgs,
-            r#"Evaluate a JavaScript expression in the page and return its (JSON-serializable) result; promises are awaited. Prefer console.log + read_console_messages over alert for debugging."#,
+            r#"Evaluate a JavaScript expression in the page and return its result. Prefer console.log + read_console_messages over alert for debugging."#,
             true
         ),
         register_tool!(
             read_console_messages,
             ReadConsoleMessagesArgs,
-            r#"Read the tab's console output, uncaught exceptions and browser log entries captured since the tab was opened (newest last, capped at 500). Pass pattern (regex) to keep only relevant lines."#,
+            r#"Read the tab's console output, uncaught exceptions and browser log entries captured since the tab was opened (newest last, capped at 500)."#,
             false
         ),
         register_tool!(
             read_network_requests,
             ReadNetworkRequestsArgs,
-            r#"Read the tab's network requests captured since it was opened: "METHOD status type url" per line (status is pending / failed(reason) when not finished). Pass pattern (regex) to filter."#,
+            r#"Read the tab's network requests captured since it was opened: `METHOD status type url` per line (status is pending / failed(reason) when not finished)."#,
             false
         ),
         register_tool!(
             gif_creator,
             GifCreatorArgs,
-            r#"Record a tab as an animated GIF: action "start" begins capturing frames as the page changes, then do the steps, then action "stop" with a path (inside the whitelist, ending in .gif, not existing) saves it. Use for multi-step flows the user may want to review."#,
+            r#"Record a tab as an animated GIF: `action` "start" captures frames as the page changes; do the steps, then "stop" with a `path` saves it. Use for multi-step flows the user may want to review."#,
             true
         ),
         // ── 电脑操作工具 · 只看（开关关闭时由 get_tool_definitions 过滤掉）──
         register_tool!(
             list_apps,
             ListAppsArgs,
-            r#"List applications with open windows on the user's computer, one entry per top-level window: windowId, app (executable name), pid, title, rect (physical screen pixels), minimized. Apps the user blocked are not listed. Pass windowId (or the executable name, or part of the title) as `app` to app_screenshot / app_snapshot. These tools can only look: they cannot click or type. For web pages use the browser tools instead."#,
+            r#"List applications with open windows on the user's computer, one entry per top-level window: windowId, app (executable name), pid, title, rect (physical screen pixels), minimized, elevated. Apps the user blocked are not listed. For web pages use the browser tools instead."#,
             false
         ),
         register_tool!(
             request_access,
             RequestAccessArgs,
-            r#"Not needed: access to apps is governed by one switch in cc-bridge settings, which the user has turned on (otherwise these tools would not be listed). No prompt is shown; returns which of the named apps are blocked."#,
+            r#"Not needed: access to apps is governed by one switch in cc-bridge settings, which is already on. No prompt is shown; returns which of the named apps are blocked."#,
             false
         ),
         register_tool!(
             list_granted_applications,
             ListGrantedApplicationsArgs,
-            r#"Show which apps you may view: every app except the returned blocked list."#,
+            r#"Show which apps you may use: every app except the returned blocked list."#,
             false
         ),
         register_tool!(
@@ -477,62 +482,62 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             app_snapshot,
             AppSnapshotArgs,
-            r#"Like app_screenshot, but also reads the window's UI elements (UI Automation; Java apps such as NC via Java Access Bridge) and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. Tables in Java apps (NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
+            r#"Like app_screenshot, but also reads the window's UI elements and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. Tables in Java apps (e.g. NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
             false
         ),
         // ── 电脑操作工具 · 动手（只在「可以操作」档列出）──
         register_tool!(
             app_click,
             AppClickArgs,
-            r#"Click in an app: by element number from the window's latest app_snapshot (re-verified before clicking; if the UI changed you are told to snapshot again) or by screen coordinate in physical pixels. Java apps and classic Win32 buttons are clicked in the background when given by element number; otherwise the app is briefly brought to the front and the user's previous window and cursor are restored afterwards (if the user touches mouse or keyboard meanwhile, the action stops). Apps marked elevated in list_apps run as administrator and cannot be operated. Browsers are view-only (use the browser tools); terminals and IDEs allow left click only."#,
+            r#"Click in an app by `element` (preferred; re-verified first, and if the UI changed you are told to snapshot again) or by `coordinate`. Some controls are clicked in the background; otherwise the app is briefly brought to the front, then the user's window and cursor are restored. Stops if the user touches mouse or keyboard. Apps marked elevated in list_apps cannot be operated. Browsers are refused (use the browser tools); terminals, IDEs and Windows Explorer / Start / Run accept left clicks only."#,
             true
         ),
         register_tool!(
             app_type,
             AppTypeArgs,
-            r#"Type text into an app. With element: click that field, select all, replace with text, then read the value back and report a mismatch. Without element: type at the current focus. Typed as Unicode, so Chinese works regardless of the input method. Refuses password fields. Never type into payment, transfer or confirmation forms without the user's explicit go-ahead."#,
+            r#"Type text into an app; Chinese works regardless of the input method. With `element`: replaces that field's content, reads it back and reports a mismatch. Without: types at the current focus. Refused in password fields, browsers, terminals, IDEs and Windows Explorer / Start / Run (use run_command for commands). Never type into payment, transfer or confirmation forms without the user's explicit go-ahead."#,
             true
         ),
         register_tool!(
             app_key,
             AppKeyArgs,
-            r#"Press a key or key combination in an app, e.g. enter, ctrl+s, shift+tab, page_down, f5, optionally repeated. Same front-and-restore behaviour and stop-on-user-input as app_click."#,
+            r#"Press a key or combination in an app. Brings the app to the front, restores and stops on user input like app_click; refused in the same apps as app_type. The Win key is not supported."#,
             true
         ),
         register_tool!(
             open_application,
             OpenApplicationArgs,
-            r#"Launch an application (program name such as excel or notepad, a full path, or a document path) without bringing it to the front. Its window takes a moment to appear; find it with list_apps."#,
+            r#"Launch an application or open a document without bringing it to the front. Scripts (.bat, .ps1, .py, ...) are refused: use run_command. The window takes a moment to appear; wait for it with wait_until or find it with list_apps."#,
             true
         ),
         register_tool!(
             wait_until,
             WaitUntilArgs,
-            r#"Wait locally until something happens in an app, instead of taking repeated screenshots: an element whose name or value contains `text` appears or disappears, the window title contains `text`, or the picture stops changing (stable). Also waits for the app itself to appear, e.g. after open_application. Returns as soon as the condition holds, or an error describing the current state on timeout."#,
+            r#"Wait locally until something happens in an app, instead of taking repeated screenshots. Also waits for the app itself to appear, e.g. after open_application. Returns as soon as the condition holds, or an error describing the current state on timeout."#,
             false
         ),
         register_tool!(
             computer_batch,
             ComputerBatchArgs,
-            r#"Run a sequence of mouse and keyboard actions in ONE app in a single call, e.g. click a field, type, press enter, wait until a result appears. Use it whenever you already know the next few steps. The app is brought to the front once and the user's window and cursor are restored at the end. Actions: left_click, right_click, middle_click, double_click, triple_click, mouse_move, left_click_drag, scroll, type, key, hold_key, wait, wait_until. Coordinates are physical screen pixels. Stops at the first failure, when a dialog pops up, or when the user touches mouse or keyboard; you then get what was done, why it stopped and a screenshot. At most 30 steps and 45 seconds. Same restrictions as app_click / app_type: browsers are refused, terminals, IDEs and Windows Explorer only accept left clicks, scrolling and waiting; never type passwords."#,
+            r#"Run a sequence of mouse and keyboard actions in ONE app in a single call, e.g. click a field, type, press enter, wait until a result appears. Use it whenever you already know the next few steps. The app is brought to the front once; the user's window and cursor are restored at the end. Stops at the first failure, when a dialog pops up, or when the user touches mouse or keyboard; you then get what was done, why it stopped and a screenshot. At most 30 steps and 45 seconds. Same restrictions as app_click / app_type; terminals, IDEs and Windows Explorer / Start / Run also allow scrolling and waiting."#,
             true
         ),
         register_tool!(
             clipboard_read,
             ClipboardReadArgs,
-            r#"Read the clipboard: text, or an image returned like a screenshot. The user gets a system notification every time, because clipboards often hold passwords; read it only when the task needs it."#,
+            r#"Read the clipboard: text, or an image returned like a screenshot. The user is notified every time, because clipboards often hold passwords; read it only when the task needs it."#,
             true
         ),
         register_tool!(
             clipboard_write,
             ClipboardWriteArgs,
-            r#"Put text on the clipboard."#,
+            r#"Put text on the clipboard, replacing what is there."#,
             true
         ),
         register_tool!(
             screenshot,
             ScreenshotArgs,
-            r#"Screenshot all monitors, one monitor, or a region [x, y, w, h] in physical screen pixels (use a region to zoom in). Windows of blocked apps are blacked out. Fails with a reason when the screen is locked or a UAC prompt is showing. Prefer app_screenshot for a single app."#,
+            r#"Screenshot all monitors, one monitor, or a region (use a region to zoom in). Windows of blocked apps are blacked out. Fails with a reason when the screen is locked or a UAC prompt is showing. Prefer app_screenshot for a single app."#,
             false
         ),
         #[cfg(feature = "notifications")]

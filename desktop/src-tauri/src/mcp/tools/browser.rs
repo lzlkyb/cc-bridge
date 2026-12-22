@@ -155,7 +155,7 @@ pub mod tabs_create {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct TabsCreateArgs {
-        #[schema(desc = "可选，新标签页要打开的地址；不传则为空白页")]
+        #[schema(desc = "Default: a blank page.")]
         pub url: Option<String>,
     }
 
@@ -170,6 +170,7 @@ pub mod tabs_close {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct TabsCloseArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "From tabs_context.")]
         pub tab_id: u32,
     }
 
@@ -184,6 +185,7 @@ pub mod preview_start {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct PreviewStartArgs {
+        #[schema(desc = "A bare domain gets https://.")]
         pub url: String,
     }
 
@@ -198,8 +200,9 @@ pub mod navigate {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct NavigateArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "要打开的地址；传 back / forward 在历史记录里后退 / 前进")]
+        #[schema(desc = "A URL, or back / forward.")]
         pub url: String,
     }
 
@@ -226,13 +229,15 @@ pub mod read_page {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ReadPageArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
         #[schema(
-            desc = "all（默认，带层级的完整结构）或 interactive（只列可操作元素）",
+            desc = "all (default) = full structure with nesting; interactive = only actionable elements.",
             values = "all|interactive"
         )]
         pub filter: Option<String>,
         #[serde(rename = "maxChars")]
+        #[schema(desc = "Default 20000.")]
         pub max_chars: Option<usize>,
     }
 
@@ -267,8 +272,10 @@ pub mod get_page_text {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct GetPageTextArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
         #[serde(rename = "maxChars")]
+        #[schema(desc = "Default 20000.")]
         pub max_chars: Option<usize>,
     }
 
@@ -296,10 +303,9 @@ pub mod find {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct FindArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
-        #[schema(
-            desc = "关键字，匹配元素的角色、名称、当前值（不区分大小写），如 提交 / textbox / 密码"
-        )]
+        #[schema(desc = "Case-insensitive keyword, e.g. submit, textbox.")]
         pub query: String,
     }
 
@@ -325,20 +331,26 @@ pub mod computer {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ComputerArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
         #[schema(values = "screenshot|left_click|right_click|double_click|hover|type|key|scroll")]
         pub action: String,
         #[serde(rename = "ref")]
-        #[schema(desc = "元素编号（read_page / find 里的 [数字]）。优先于 coordinate")]
+        #[schema(
+            desc = "Element number: the [number] in read_page / find. Takes precedence over coordinate."
+        )]
         pub ref_id: Option<i64>,
-        #[schema(desc = "[x, y]，按最近一次 screenshot 的图片像素")]
+        #[schema(desc = "[x, y] in pixels of the latest screenshot.")]
         pub coordinate: Option<Vec<f64>>,
-        #[schema(desc = "type 要输入的文字；key 的按键，如 Enter、ctrl+a")]
+        #[schema(
+            desc = "type: the text to insert (clicks the target first if one is given); key: e.g. Enter, ctrl+a."
+        )]
         pub text: Option<String>,
         #[serde(rename = "scrollDirection")]
-        #[schema(values = "up|down|left|right")]
+        #[schema(desc = "Default down.", values = "up|down|left|right")]
         pub scroll_direction: Option<String>,
         #[serde(rename = "scrollAmount")]
+        #[schema(desc = "Wheel notches, default 3.")]
         pub scroll_amount: Option<u32>,
     }
 
@@ -567,11 +579,12 @@ pub mod form_input {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct FormInputArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
         #[serde(rename = "ref")]
-        #[schema(desc = "元素编号（read_page / find 里的 [数字]）")]
+        #[schema(desc = "Element number: the [number] in read_page / find.")]
         pub ref_id: i64,
-        #[schema(desc = "要填的值；下拉框传选项文字或 value，勾选框传 true / false")]
+        #[schema(desc = "For select: the option text or value; for checkbox: true / false.")]
         pub value: String,
     }
 
@@ -619,8 +632,9 @@ pub mod javascript_tool {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct JavascriptToolArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "在页面里执行的表达式；结果要是可序列化的值，Promise 会等它完成")]
+        #[schema(desc = "The result must be JSON-serializable; promises are awaited.")]
         pub code: String,
     }
 
@@ -647,12 +661,13 @@ pub mod read_console_messages {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ReadConsoleMessagesArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "正则，只保留匹配的行，如 error|\\[MyApp\\]")]
+        #[schema(desc = "Regex; keep only matching lines.")]
         pub pattern: Option<String>,
-        #[schema(desc = "最多返回最新的多少条，默认 100")]
+        #[schema(desc = "Newest N entries, default 100.")]
         pub limit: Option<usize>,
-        #[schema(desc = "读完后清空，下次只看新的")]
+        #[schema(desc = "Clear after reading, so the next call shows only new entries.")]
         pub clear: Option<bool>,
     }
 
@@ -682,10 +697,13 @@ pub mod read_network_requests {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ReadNetworkRequestsArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
-        #[schema(desc = "正则，匹配「方法 状态 类型 地址」这一行，如 /api/|failed")]
+        #[schema(desc = "Regex matched against the whole line, e.g. /api/|failed.")]
         pub pattern: Option<String>,
+        #[schema(desc = "Newest N entries, default 100.")]
         pub limit: Option<usize>,
+        #[schema(desc = "Clear after reading, so the next call shows only new entries.")]
         pub clear: Option<bool>,
     }
 
@@ -726,10 +744,13 @@ pub mod gif_creator {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct GifCreatorArgs {
         #[serde(rename = "tabId")]
+        #[schema(desc = "Default: the current tab.")]
         pub tab_id: Option<u32>,
         #[schema(values = "start|stop")]
         pub action: String,
-        #[schema(desc = "stop 时必填：GIF 保存路径（在白名单内、以 .gif 结尾、不能已存在）")]
+        #[schema(
+            desc = "Required for stop: inside the whitelist, ending in .gif, not existing yet."
+        )]
         pub path: Option<String>,
     }
 

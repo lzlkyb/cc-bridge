@@ -280,9 +280,9 @@ pub mod request_access {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct RequestAccessArgs {
-        #[schema(desc = "可选，要查看的应用（程序名，如 excel.exe）")]
+        #[schema(desc = "Executable names to check, e.g. excel.exe.")]
         pub apps: Option<Vec<String>>,
-        #[schema(desc = "可选，申请理由")]
+        #[schema(desc = "Ignored.")]
         pub reason: Option<String>,
     }
 
@@ -336,7 +336,7 @@ pub mod app_screenshot {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct AppScreenshotArgs {
         #[schema(
-            desc = "应用：list_apps 返回的 windowId、程序名（如 excel.exe）或窗口标题的一部分"
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
         )]
         pub app: String,
     }
@@ -362,7 +362,7 @@ pub mod app_snapshot {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct AppSnapshotArgs {
         #[schema(
-            desc = "应用：list_apps 返回的 windowId、程序名（如 excel.exe）或窗口标题的一部分"
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
         )]
         pub app: String,
     }
@@ -446,9 +446,11 @@ pub mod screenshot {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ScreenshotArgs {
-        #[schema(desc = "可选，显示器序号（0 是主显示器，见返回的 monitors）；不传则截全部显示器")]
+        #[schema(
+            desc = "Monitor index, 0 = primary (see the returned monitors). Default: all monitors."
+        )]
         pub monitor: Option<usize>,
-        #[schema(desc = "可选，[x, y, w, h] 屏幕物理像素区域，优先于 monitor，用来放大看细节")]
+        #[schema(desc = "[x, y, w, h] in physical screen pixels; takes precedence over monitor.")]
         pub region: Option<Vec<i32>>,
     }
 
@@ -951,15 +953,17 @@ pub mod app_click {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct AppClickArgs {
-        #[schema(desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分")]
+        #[schema(
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
+        )]
         pub app: String,
-        #[schema(desc = "要点的元素编号（该窗口最近一次 app_snapshot 的结果）")]
+        #[schema(desc = "Element number from the latest app_snapshot of this window.")]
         pub element: Option<usize>,
-        #[schema(desc = "不给 element 时用：屏幕物理像素坐标 [x, y]")]
+        #[schema(desc = "[x, y] in physical screen pixels, when element is not given.")]
         pub coordinate: Option<[i32; 2]>,
-        #[schema(desc = "left（默认）、right 或 middle")]
+        #[schema(desc = "left (default), right or middle.")]
         pub button: Option<String>,
-        #[schema(desc = "点几下，默认 1，双击传 2")]
+        #[schema(desc = "Default 1; 2 = double-click.")]
         pub clicks: Option<u32>,
     }
 
@@ -1023,13 +1027,13 @@ pub mod app_type {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct AppTypeArgs {
-        #[schema(desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分")]
-        pub app: String,
-        #[schema(desc = "要输入的文字，换行会按回车")]
-        pub text: String,
         #[schema(
-            desc = "可选，输入框编号（app_snapshot 的结果）：先点它、全选，再用 text 替换原内容，填完读回核对。不给就输到当前焦点"
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
         )]
+        pub app: String,
+        #[schema(desc = "A line break presses Enter.")]
+        pub text: String,
+        #[schema(desc = "Field number from the latest app_snapshot of this window.")]
         pub element: Option<usize>,
     }
 
@@ -1107,11 +1111,13 @@ pub mod app_key {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct AppKeyArgs {
-        #[schema(desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分")]
+        #[schema(
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
+        )]
         pub app: String,
-        #[schema(desc = "按键或组合键，如 enter、ctrl+s、alt+f4、shift+tab、page_down、f5")]
+        #[schema(desc = "e.g. enter, ctrl+s, alt+f4, shift+tab, page_down, f5.")]
         pub key: String,
-        #[schema(desc = "重复几次，默认 1，最多 50")]
+        #[schema(desc = "Default 1, max 50.")]
         pub repeat: Option<u32>,
     }
 
@@ -1164,7 +1170,7 @@ pub mod open_application {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct OpenApplicationArgs {
-        #[schema(desc = "程序名（如 excel、notepad）、程序完整路径或要打开的文档路径")]
+        #[schema(desc = "Program name (e.g. excel, notepad), full path, or document path.")]
         pub app: String,
     }
 
@@ -1325,16 +1331,20 @@ pub mod wait_until {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct WaitUntilArgs {
-        #[schema(desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分")]
+        #[schema(
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
+        )]
         pub app: String,
         #[schema(
-            desc = "等什么",
+            desc = "What to wait for; stable = the picture stops changing.",
             values = "element_appears|element_disappears|title_contains|stable"
         )]
         pub until: String,
-        #[schema(desc = "元素名称（或值）、窗口标题里要包含的文字；stable 不用给")]
+        #[schema(
+            desc = "Text the element name / value or the window title must contain; not needed for stable."
+        )]
         pub text: Option<String>,
-        #[schema(desc = "最多等几秒，默认 10，最长 45")]
+        #[schema(desc = "Seconds, default 10, max 45.")]
         pub timeout: Option<f64>,
     }
 
@@ -1632,48 +1642,51 @@ pub mod computer_batch {
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ComputerBatchArgs {
         #[schema(
-            desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分。所有动作只在这个应用里做"
+            desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
         )]
         pub app: String,
-        #[schema(desc = "按顺序执行的动作，最多 30 步")]
+        #[schema(desc = "Actions in order, max 30.")]
         pub steps: Vec<BatchStep>,
-        #[schema(desc = "做完附一张窗口截图，默认 false；中途停下时总会附")]
+        #[schema(
+            desc = "Attach a window screenshot when finished (default false; always attached when it stops early)."
+        )]
         pub screenshot: Option<bool>,
     }
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct BatchStep {
         #[schema(
-            desc = "动作",
             values = "left_click|right_click|middle_click|double_click|triple_click|mouse_move|left_click_drag|scroll|type|key|hold_key|wait|wait_until"
         )]
         pub action: String,
-        #[schema(desc = "点击、移动、滚动的位置，或拖动的终点：屏幕物理像素 [x, y]")]
+        #[schema(
+            desc = "[x, y] in physical screen pixels: where to click, move or scroll, or the end of a drag."
+        )]
         pub coordinate: Option<[i32; 2]>,
         #[schema(
-            desc = "代替 coordinate：app_snapshot 的编号。两个都不给时，点上一个 wait_until 等到的元素"
+            desc = "Instead of coordinate: number from app_snapshot. With neither, clicks the element the previous wait_until found."
         )]
         pub element: Option<usize>,
-        #[schema(desc = "left_click_drag 的起点 [x, y]")]
+        #[schema(desc = "left_click_drag: start point [x, y].")]
         pub start_coordinate: Option<[i32; 2]>,
         #[schema(
-            desc = "type：要输入的文字；key / hold_key：按键（如 ctrl+s）；点击和滚动：同时按住的修饰键（如 ctrl）；wait_until：要等的文字"
+            desc = "type: the text; key / hold_key: the keys (e.g. ctrl+s); clicks and scroll: modifiers to hold (ctrl / shift / alt only); wait_until: the text to wait for."
         )]
         pub text: Option<String>,
-        #[schema(desc = "key 重复几次，默认 1，最多 100")]
+        #[schema(desc = "key: default 1, max 100.")]
         pub repeat: Option<u32>,
-        #[schema(desc = "wait / hold_key 的秒数")]
+        #[schema(desc = "wait / hold_key: seconds.")]
         pub duration: Option<f64>,
-        #[schema(desc = "scroll 的方向", values = "up|down|left|right")]
+        #[schema(values = "up|down|left|right")]
         pub scroll_direction: Option<String>,
-        #[schema(desc = "scroll 的滚轮格数，默认 3")]
+        #[schema(desc = "Wheel notches, default 3.")]
         pub scroll_amount: Option<u32>,
         #[schema(
-            desc = "wait_until 等什么",
+            desc = "wait_until: the condition; stable = the picture stops changing.",
             values = "element_appears|element_disappears|title_contains|stable"
         )]
         pub until: Option<String>,
-        #[schema(desc = "wait_until 最多等几秒，默认 10")]
+        #[schema(desc = "wait_until: seconds, default 10.")]
         pub timeout: Option<f64>,
     }
 
@@ -1781,7 +1794,6 @@ pub mod clipboard_write {
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct ClipboardWriteArgs {
-        #[schema(desc = "要放进剪贴板的文字")]
         pub text: String,
     }
 
