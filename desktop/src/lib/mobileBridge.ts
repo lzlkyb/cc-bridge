@@ -51,7 +51,7 @@ export interface MobileTunnelStatus {
   host: string | null;
   /** 这条隧道确认可用的时刻；只有 `ready` 时有。 */
   readyAtMs: number | null;
-  /** 下一轮重试或再次确认的时刻；`retry` 时总有，`verifying` 等下一轮确认时有。 */
+  /** 下一轮重试或再次确认的时刻；`retry` 时为 `null` = 已停止自动重试，`verifying` 等下一轮确认时有。 */
   retryAtMs: number | null;
   /** 已经连续失败（或校验失败）几次。 */
   attempt: number;
@@ -158,7 +158,8 @@ export interface MobileEntranceBlock {
 
 /** 「约 45 秒后自动重试」「约 5 分钟后自动重试」。快照五秒才刷一次，不做逐秒倒计时。 */
 export function retryHint(tunnel: MobileTunnelStatus, now: number): string {
-  const seconds = Math.ceil(Math.max(0, (tunnel.retryAtMs ?? 0) - now) / 1000);
+  if (tunnel.retryAtMs === null) return "已停止自动重试";
+  const seconds = Math.ceil(Math.max(0, tunnel.retryAtMs - now) / 1000);
   return `约 ${seconds < 90 ? `${seconds} 秒` : `${Math.round(seconds / 60)} 分钟`}后自动重试`;
 }
 
@@ -188,7 +189,7 @@ export function entranceBlock(status: MobileStatus, now = Date.now()): MobileEnt
       };
     case "retry":
       return {
-        title: "外网入口稍后再试",
+        title: status.tunnel.retryAtMs === null ? "外网入口连不上" : "外网入口稍后再试",
         text: `${status.tunnel.lastError ?? "联系不上 Cloudflare"}，${retryHint(status.tunnel, now)}；${fallback}`,
         tone: "bad",
       };
@@ -235,6 +236,8 @@ export function entranceNote(status: MobileStatus): string {
   if (!status.lan) return "没有可用的入口：请开启「允许同一网络直连」。";
   if (status.tunnel?.state === "connecting") return "外网入口正在建立；现在扫码仅同一网络可用。";
   if (status.tunnel?.state === "verifying") return "外网地址还在生效；现在扫码仅同一网络可用。";
+  if (status.tunnel?.state === "retry" && status.tunnel.retryAtMs === null)
+    return "外网入口连不上，已停止自动重试，可到「连接诊断」里重试；现在扫码仅同一网络可用。";
   if (status.tunnel?.state === "retry") return "外网入口暂时连不上，会自动重试；已配对的手机可以先切到同一网络直连。";
   return "当前仅同一网络可用：手机需与电脑连同一个 Wi‑Fi。";
 }
@@ -257,7 +260,7 @@ export function tunnelLabel(tunnel: MobileTunnelStatus | null, now: number): str
         : `正在确认外网地址能否访问…`;
     }
     case "retry":
-      return `稍后再试 · ${retryHint(tunnel, now)}`;
+      return `${tunnel.retryAtMs === null ? "连不上" : "稍后再试"} · ${retryHint(tunnel, now)}`;
     default:
       return "未开启";
   }

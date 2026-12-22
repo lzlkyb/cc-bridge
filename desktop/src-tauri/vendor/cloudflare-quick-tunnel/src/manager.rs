@@ -174,12 +174,18 @@ impl QuickTunnelManager {
     pub async fn start(self) -> Result<QuickTunnelHandle, TunnelError> {
         // Only the first connect cycle is bounded by `discovery_timeout`.
         // Subsequent reconnects from the reactor have their own backoff.
-        tokio::time::timeout(self.discovery_timeout, self.start_inner())
-            .await
-            .map_err(|_| TunnelError::Internal("start() exceeded discovery_timeout".into()))?
+        // CC Bridge patch 6: when the budget runs out, report the step it was stuck in
+        // instead of a catch-all `Internal`.
+        let mut on_timeout = TunnelError::ApiTimeout;
+        let budget = self.discovery_timeout;
+        let result = tokio::time::timeout(budget, self.start_inner(&mut on_timeout)).await;
+        result.unwrap_or(Err(on_timeout))
     }
 
-    async fn start_inner(self) -> Result<QuickTunnelHandle, TunnelError> {
+    async fn start_inner(
+        self,
+        on_timeout: &mut TunnelError,
+    ) -> Result<QuickTunnelHandle, TunnelError> {
         // 1. POST /tunnel — single call, the same credentials are
         //    reused on every connection + reconnect (the edge
         //    keys routing off `account_tag + tunnel_id`).
@@ -205,8 +211,14 @@ impl QuickTunnelManager {
         // 3. First connect cycle on `conn_index=0` —
         //    `replace_existing=false`. Synchronous so we have a
         //    URL + location to return immediately.
+        *on_timeout = TunnelError::Discovery("timed out".into());
+        let edges = discover(IpVersionFilter::Auto).await?;
+        *on_timeout = TunnelError::QuicDial {
+            attempts: edges.len().min(MAX_DIAL_EDGES),
+            last: "start budget exhausted".into(),
+        };
         let (conn0, control0, location0) =
-            connect_cycle(&endpoint, &auth, tunnel_id, CLIENT_VERSION, 0, false).await?;
+            connect_edges(&endpoint, &auth, tunnel_id, CLIENT_VERSION, 0, false, &edges).await?;
         info!(%location0, conn_index = 0, "first registration succeeded");
 
         let metrics = SupervisorMetrics::default();
@@ -295,7 +307,33 @@ async fn connect_cycle(
     replace_existing: bool,
 ) -> Result<(quinn::Connection, ControlSession, String), TunnelError> {
     let edges = discover(IpVersionFilter::Auto).await?;
-    let cap = edges.len().min(5);
+    connect_edges(
+        endpoint,
+        auth,
+        tunnel_id,
+        client_version,
+        conn_index,
+        replace_existing,
+        &edges,
+    )
+    .await
+}
+
+/// How many discovered edges one connect cycle tries.
+const MAX_DIAL_EDGES: usize = 5;
+
+/// CC Bridge patch 6: the dial + register half of [`connect_cycle`], so `start()` can tell
+/// a discovery timeout from a dial timeout.
+async fn connect_edges(
+    endpoint: &Endpoint,
+    auth: &TunnelAuth,
+    tunnel_id: Uuid,
+    client_version: &str,
+    conn_index: u8,
+    replace_existing: bool,
+    edges: &[crate::edge::EdgeAddr],
+) -> Result<(quinn::Connection, ControlSession, String), TunnelError> {
+    let cap = edges.len().min(MAX_DIAL_EDGES);
     let conn = dial_any(endpoint, &edges[..cap]).await?;
 
     let mut options = ConnectionOptions::default_for_quick_tunnel(client_version);

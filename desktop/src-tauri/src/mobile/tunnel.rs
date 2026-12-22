@@ -4,7 +4,8 @@
 //! 库的重连预算用完、整条隧道死掉——那时要另起一条，外网地址随之改变；
 //! 拿到域名之后先确认它真的能访问到手机入口（可达性校验，见 `reach.rs`），
 //! 确认之前不置 `Ready`、不出二维码；
-//! 以及起不来的时候按 5 秒 / 15 秒 / 45 秒 / 2 分钟 / 5 分钟（封顶）退避，而不是空转着敲接口。
+//! 以及起不来的时候按 5 秒 / 15 秒 / 45 秒 / 2 分钟 / 5 分钟（封顶）退避，而不是空转着敲接口；
+//! 从没连上过的，档位用完就停下，等用户点「重试」。
 //!
 //! 决策（[`TunnelPlan`]）不含定时器与网络，时钟由调用方传入，可以完整单测；
 //! 任务循环（[`supervise`]）只把定时器接到它上面，让出点全是 `select!`，停止信号永远排在前面。
@@ -54,7 +55,8 @@ pub struct TunnelStatus {
     pub host: Option<String>,
     /// 这条隧道是什么时候确认可用的（毫秒）；只有 `Ready` 时有。设备列表据此判断谁要重扫。
     pub ready_at_ms: Option<i64>,
-    /// 下一轮重试或再次确认的时刻（毫秒）；`Retry` 时总有，`Verifying` 等下一轮确认时有。
+    /// 下一轮重试或再次确认的时刻（毫秒）；`Retry` 时没有 = 已停止自动重试，
+    /// `Verifying` 等下一轮确认时有。
     pub retry_at_ms: Option<u64>,
     /// 已经连续失败几次。
     pub attempt: u32,
@@ -174,6 +176,8 @@ pub struct TunnelPlan {
     failures: u32,
     /// 手里这条隧道是什么时候起来的；`None` = 手里没有隧道。
     ready_at_ms: Option<u64>,
+    /// 这次开启以来连上过没有。
+    connected_once: bool,
 }
 
 impl TunnelPlan {
@@ -186,6 +190,7 @@ impl TunnelPlan {
             backoff,
             failures: 0,
             ready_at_ms: None,
+            connected_once: false,
         }
     }
 
@@ -196,17 +201,22 @@ impl TunnelPlan {
     /// 起来了。失败次数先不清零：清不清，要看它这次活没活稳（见 [`Self::on_lost`]）。
     pub fn on_ready(&mut self, now_ms: u64) {
         self.ready_at_ms = Some(now_ms);
+        self.connected_once = true;
     }
 
-    /// 起不来。返回要等多久（毫秒）。
-    pub fn on_failed(&mut self) -> u64 {
+    /// 起不来。返回要等多久（毫秒）；`None` = 不再自动重试。
+    ///
+    /// 从没连上过多半是网络本身不通，试下去也没用；连上过再断的要一直试，
+    /// 人在外面时没法回电脑前点「重试」。
+    pub fn on_failed(&mut self) -> Option<u64> {
         self.ready_at_ms = None;
         self.failures = self.failures.saturating_add(1);
-        self.delay_ms()
+        let used_up = self.failures as usize > self.backoff.steps_ms.len();
+        (self.connected_once || !used_up).then(|| self.delay_ms())
     }
 
     /// 手里那条隧道死了。站稳过的从头数，没站稳的接着往上数。
-    pub fn on_lost(&mut self, now_ms: u64) -> u64 {
+    pub fn on_lost(&mut self, now_ms: u64) -> Option<u64> {
         let stood_stable = self
             .ready_at_ms
             .is_some_and(|t| now_ms.saturating_sub(t) >= self.backoff.stable_ms);
@@ -253,8 +263,8 @@ enum Phase {
         last_error: String,
     },
     Running(Arc<dyn Tunnel>),
-    /// 等到这个时刻再试。
-    Waiting(Instant),
+    /// 等到这个时刻再试；`None` = 只等用户点「重试」。
+    Waiting(Option<Instant>),
 }
 
 /// 在跑的监督任务。放开它**不会**停隧道——要停就调 [`TunnelTask::stop`]。
@@ -425,7 +435,12 @@ async fn step(ctx: &mut Ctx, stop: &mut watch::Receiver<bool>, phase: Phase) -> 
                 biased;
                 _ = stop.changed() => return Step::Stop,
                 _ = ctx.cell.retry.notified() => log::info!("[mobile] 手动重试外网入口"),
-                _ = tokio::time::sleep_until(until.into()) => {}
+                _ = async {
+                    match until {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
             let last_error = ctx.cell.get().and_then(|status| status.last_error);
             publish(&ctx.cell, Some(connecting(ctx.plan.failures(), last_error)));
@@ -449,7 +464,7 @@ async fn lost_tunnel(ctx: &mut Ctx, tunnel: Arc<dyn Tunnel>) -> Phase {
     .await;
     drop(tunnel);
     let delay = ctx.plan.on_lost(now);
-    Phase::Waiting(schedule(ctx, now, delay, "外网入口已断开，正在重连".into()))
+    Phase::Waiting(schedule(ctx, now, delay, "外网入口已断开".into()))
 }
 
 fn start_attempt(
@@ -571,25 +586,25 @@ async fn finish_verify(
     }
 }
 
-/// 记一次失败并排出下一轮重试，返回要等到哪个时刻。
-fn schedule(ctx: &mut Ctx, now_ms: u64, delay_ms: u64, message: String) -> Instant {
+/// 记一次失败并排出下一轮重试，返回要等到哪个时刻；`delay_ms` 为 `None` 就停下。
+fn schedule(ctx: &mut Ctx, now_ms: u64, delay_ms: Option<u64>, message: String) -> Option<Instant> {
     // 同一出口 IP 下的多台电脑共用 Cloudflare 的申请额度，随机多等一点，免得同时去申请。
-    let delay_ms = delay_ms + rand::thread_rng().gen_range(0..=delay_ms / 4);
-    log::warn!(
-        "[mobile] {} 毫秒后第 {} 次重试建立外网入口",
-        delay_ms,
-        ctx.plan.failures()
-    );
+    let delay_ms = delay_ms.map(|ms| ms + rand::thread_rng().gen_range(0..=ms / 4));
+    let failures = ctx.plan.failures();
+    match delay_ms {
+        Some(ms) => log::warn!("[mobile] {ms} 毫秒后第 {failures} 次重试建立外网入口"),
+        None => log::warn!("[mobile] 连续 {failures} 次没连上，停止自动重试"),
+    }
     let status = TunnelStatus {
         state: TunnelState::Retry,
         host: None,
         ready_at_ms: None,
-        retry_at_ms: Some(now_ms + delay_ms),
-        attempt: ctx.plan.failures(),
+        retry_at_ms: delay_ms.map(|ms| now_ms + ms),
+        attempt: failures,
         last_error: Some(message),
     };
     publish(&ctx.cell, Some(status));
-    Instant::now() + Duration::from_millis(delay_ms)
+    delay_ms.map(|ms| Instant::now() + Duration::from_millis(ms))
 }
 
 fn connecting(attempt: u32, last_error: Option<String>) -> TunnelStatus {
@@ -792,33 +807,30 @@ mod tests {
         assert_eq!(BACKOFF_MS, [5_000, 15_000, 45_000, 120_000, 300_000]);
         let mut plan = TunnelPlan::new(PRODUCTION);
         assert_eq!(
-            [
-                plan.on_failed(),
-                plan.on_failed(),
-                plan.on_failed(),
-                plan.on_failed(),
-                plan.on_failed()
-            ],
-            BACKOFF_MS
+            std::array::from_fn(|_| plan.on_failed()),
+            BACKOFF_MS.map(Some)
         );
-        assert_eq!(plan.on_failed(), 300_000, "封顶 5 分钟，不再往上");
-        assert_eq!(plan.on_failed(), 300_000);
+        assert_eq!(plan.on_failed(), None, "从没连上过：档位用完就停");
+        assert_eq!(plan.on_failed(), None, "手动重试一次仍不通，还是停着");
+        assert_eq!(plan.failures(), 7, "次数照实累计");
+
+        plan.on_ready(0);
         assert_eq!(
-            plan.failures(),
-            7,
-            "次数照实累计，界面据此显示「第 N 次重试」"
+            plan.on_failed(),
+            Some(300_000),
+            "连上过的一直重试：人可能在外面，等着它恢复"
         );
     }
 
     #[test]
     fn a_tunnel_that_stood_stable_resets_the_curve() {
         let mut plan = TunnelPlan::new(PRODUCTION);
-        assert_eq!(plan.on_failed(), 5_000);
-        assert_eq!(plan.on_failed(), 15_000);
+        assert_eq!(plan.on_failed(), Some(5_000));
+        assert_eq!(plan.on_failed(), Some(15_000));
         plan.on_ready(1_000_000);
         assert_eq!(
             plan.on_lost(1_000_000 + STABLE_MS),
-            5_000,
+            Some(5_000),
             "站稳过的隧道死了，从第一档重来"
         );
     }
@@ -826,18 +838,22 @@ mod tests {
     #[test]
     fn a_tunnel_that_keeps_dying_early_keeps_climbing() {
         let mut plan = TunnelPlan::new(small());
-        assert_eq!(plan.on_failed(), 10, "第一次失败等 10 毫秒");
+        assert_eq!(plan.on_failed(), Some(10), "第一次失败等 10 毫秒");
         plan.on_ready(100_000);
         assert_eq!(
             plan.on_lost(100_000 + 999),
-            20,
+            Some(20),
             "没站稳（差 1 毫秒）就死：接着上一档数"
         );
         plan.on_ready(200_000);
-        assert_eq!(plan.on_lost(200_000 + 1_000), 10, "这次站稳了：从头数");
+        assert_eq!(
+            plan.on_lost(200_000 + 1_000),
+            Some(10),
+            "这次站稳了：从头数"
+        );
         // 起来了又「起不来」也算没站稳。
         plan.on_ready(300_000);
-        assert_eq!(plan.on_failed(), 20);
+        assert_eq!(plan.on_failed(), Some(20));
     }
 
     #[test]
@@ -1025,6 +1041,44 @@ mod tests {
             .expect("监督任务要及时退出")
             .expect("join");
         assert_eq!(cell.get(), None, "停止之后不再对外报告任何外网地址");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn never_connected_stops_after_the_curve_until_the_user_retries() {
+        let cell = Arc::new(TunnelCell::default());
+        let engine = Scripted::new(vec![
+            Scripted::down("不通"),
+            Scripted::down("不通"),
+            Scripted::down("不通"),
+            Scripted::down("不通"),
+            Scripted::up("abc-123.trycloudflare.com"),
+        ]);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            state("stop-retrying"),
+            engine.clone(),
+            reachable(),
+            7824,
+            cell.clone(),
+            rx,
+            cadence(),
+        ));
+
+        let mut cursor = Cursor::new();
+        let stopped = wait_for(&cell, &mut cursor, |s| {
+            s.state == TunnelState::Retry && s.retry_at_ms.is_none()
+        })
+        .await;
+        assert_eq!(stopped.attempt, 4, "首次加三档重试");
+        assert_eq!(stopped.last_error.as_deref(), Some("不通"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(engine.starts(), 4, "停下之后不再自己去试");
+
+        cell.retry_now().expect("停下之后仍能手动重试");
+        wait_for(&cell, &mut cursor, |s| s.state == TunnelState::Ready).await;
+
+        stop.send(true).expect("signal");
+        task.await.expect("join");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

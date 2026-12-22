@@ -590,8 +590,7 @@ impl MobileRuntime {
                 "外网入口地址还在生效，正在确认能不能访问，请稍候再试".to_string()
             }
             Some(TunnelState::Retry) => {
-                "HTTPS 外网入口暂时连不上，稍后会自动重试；已配对的手机可以先切到局域网直连"
-                    .to_string()
+                "HTTPS 外网入口暂时连不上；已配对的手机可以先切到局域网直连".to_string()
             }
             _ => "没有可用的 HTTPS 外网入口；已配对的手机可以先切到局域网直连".to_string(),
         }

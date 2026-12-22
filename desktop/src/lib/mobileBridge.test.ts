@@ -724,6 +724,7 @@ describe("手机连接的状态文案", () => {
     expect(tunnelLabel(tunnelUp({ state: "retry", ...noHost, retryAtMs: now - 1 }), now)).toBe(
       "稍后再试 · 约 0 秒后自动重试"
     );
+    expect(tunnelLabel(tunnelUp({ state: "retry", ...noHost, retryAtMs: null }), now)).toBe("连不上 · 已停止自动重试");
     expect(tunnelLabel(tunnelUp({ state: "retry", ...noHost, retryAtMs: now + 300_000 }), now)).toBe(
       "稍后再试 · 约 5 分钟后自动重试"
     );

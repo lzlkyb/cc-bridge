@@ -66,6 +66,11 @@ export function DiagnosticsTab() {
       "外网入口",
       <>
         <span className={tunnel?.state === "retry" ? "mb-text-warn" : ""}>{tunnelLabel(tunnel, Date.now())}</span>
+        {tunnel?.state === "retry" && (
+          <Button size="sm" onClick={() => void runMobileAction(() => mobileApi.retryTunnel(), "重试失败")}>
+            重试
+          </Button>
+        )}
         {/* 起不来、或地址还在生效时把原因摆在这儿：用户要看的就是这句话。 */}
         {tunnel?.lastError && tunnel.state !== "ready" && (
           <span className="mb-caption mb-diagnostic-note">{tunnel.lastError}</span>

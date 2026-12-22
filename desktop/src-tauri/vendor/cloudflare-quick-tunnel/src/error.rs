@@ -18,6 +18,10 @@ pub enum TunnelError {
     #[error("quick-tunnel API request failed: {0}")]
     Api(#[from] reqwest::Error),
 
+    /// CC Bridge patch 6: the overall start budget ran out while waiting for the API.
+    #[error("quick-tunnel API did not answer in time")]
+    ApiTimeout,
+
     #[error("quick-tunnel API returned business errors: {0:?}")]
     ApiBusiness(Vec<QuickTunnelApiError>),
 

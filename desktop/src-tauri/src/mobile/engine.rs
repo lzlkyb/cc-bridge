@@ -40,7 +40,10 @@ impl Engine for QuickTunnelEngine {
         Box::pin(async move {
             let manager =
                 QuickTunnelManager::new(local_port).with_ha_connections(DEFAULT_HA_CONNECTIONS);
-            let handle = manager.start().await.map_err(describe)?;
+            let handle = manager.start().await.map_err(|e| {
+                log::warn!("[mobile] 外网入口底层错误：{e}");
+                describe(e)
+            })?;
             Ok(Arc::new(LibraryTunnel {
                 host: handle.url.trim_start_matches("https://").to_string(),
                 handle,
@@ -77,7 +80,9 @@ fn describe(err: TunnelError) -> String {
         TunnelError::QuicDial { .. } => {
             "连不上 Cloudflare 的接入点（需要放行 UDP 7844），请检查网络".into()
         }
-        TunnelError::Api(_) => "联系不上 Cloudflare 的接口，请检查网络或代理设置".into(),
+        TunnelError::Api(_) | TunnelError::ApiTimeout => {
+            "联系不上 Cloudflare 的接口，请检查网络或代理设置".into()
+        }
         _ => "外网入口没有建立".into(),
     }
 }
@@ -179,6 +184,7 @@ mod tests {
             last: "handshake timed out".into(),
         })
         .contains("UDP 7844"));
+        assert!(text(TunnelError::ApiTimeout).contains("联系不上 Cloudflare"));
         assert!(text(TunnelError::Discovery("no edges".into())).contains("找不到 Cloudflare"));
         assert!(text(TunnelError::Shutdown).contains("没有建立"));
     }
