@@ -3,8 +3,8 @@
 //! ## 为什么不做成 zip
 //!
 //! 用户要的是「点一下、发给我」。打包成 zip 需要多引一个直接依赖、还要处理临时目录与
-//! 文件占用（日志正被本进程写着，Windows 上压缩时可能撞共享冲突）。而反馈真正需要的是
-//! **一段能直接粘进 IM 的文本** —— 日志本来就没几份，全部拼进一个 `.txt` 反而更好发。
+//! 文件占用（日志正被本进程写着，Windows 上压缩时可能撞共享冲突）。日志本来就没几份，
+//! 全部拼进一个 `.txt` 直接发文件即可。
 //!
 //! ## 收哪些东西
 //!
@@ -15,14 +15,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 单份日志最多带多少字节（**尾部**）。
-///
-/// `app.log` 上限 2MB，三份共 6MB；全带上会让文本大到粘不进聊天框。尾部才是现场 ——
-/// 出事前那几十行永远在文件末尾。
+/// 运行日志弹窗里单份日志最多显示多少字节（**尾部**）。
 pub(crate) const MAX_LOG_TAIL: u64 = 256 * 1024;
 
-/// 整个诊断文本的上限，防止极端情况（日志被外部写成巨无霸）撑爆 IPC。
-const MAX_TOTAL: usize = 1024 * 1024;
+/// 诊断包带最近几天的日志。总量由日志自己的滚动上限兜住，这里不再截断。
+const REPORT_DAYS: i64 = 7;
 
 /// 环境快照的一行。字段名固定，方便以后按行 grep。
 fn env_line(key: &str, value: impl std::fmt::Display) -> String {
@@ -265,19 +262,16 @@ pub(crate) fn read_log_tail(path: &Path) -> LogTail {
     }
 }
 
-/// 诊断包里的日志段：文件缺失/失败时保留一句说明而不是空段 ——「文件没有」本身是信息。
-fn log_tail(path: &Path) -> String {
-    let tail = read_log_tail(path);
-    if let Some(error) = tail.error {
-        return format!("（{error}）");
-    }
-    if tail.truncated {
-        // 只带最后 MAX_LOG_TAIL 会让「出事前那几行」有被切掉的风险吗？
-        // 不会：截断点永远在文件末尾往前 MAX_LOG_TAIL，而现场就在末尾。
-        // 留痕是为了让人知道「前面还有内容」。
-        format!("（仅保留最后 {MAX_LOG_TAIL} 字节）\n{}", tail.text)
-    } else {
-        tail.text
+/// 诊断包里的日志段：只带最近 [`REPORT_DAYS`] 天。读不到时保留一句说明而不是空段 ——
+/// 「文件没有」本身是信息。
+fn recent_log(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(data) => {
+            let cutoff = crate::logging::days_ago(REPORT_DAYS);
+            crate::logging::since(&String::from_utf8_lossy(&data), &cutoff).to_string()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "（文件不存在）".to_string(),
+        Err(e) => format!("（读取失败：{e}）"),
     }
 }
 
@@ -285,28 +279,29 @@ fn log_tail(path: &Path) -> String {
 pub fn build_report(log_dir: &Path) -> String {
     let mut out = build_env_section(&[]);
 
-    for (title, name) in [
-        ("界面异常（ui.log）", crate::logging::UI_FILE_NAME),
-        ("主日志（app.log）", crate::logging::FILE_NAME),
-        ("主日志上一份（app.1.log）", "app.1.log"),
+    for (title, log) in [
+        ("界面异常", crate::logging::UI_FILE_NAME),
+        ("主日志", crate::logging::FILE_NAME),
     ] {
-        out.push_str(&format!("\n== {title} ==\n"));
-        out.push_str(&log_tail(&log_dir.join(name)));
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if out.len() >= MAX_TOTAL {
-            out.push_str("\n（已达体积上限，后续内容省略）\n");
-            break;
+        for name in crate::logging::file_names(log) {
+            let path = log_dir.join(&name);
+            // 滚动出来的旧份平时就没有，不必提。
+            if name != log && !path.exists() {
+                continue;
+            }
+            out.push_str(&format!("\n== {title}（{name}） ==\n"));
+            out.push_str(&recent_log(&path));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
         }
     }
 
     out.push_str("\n== 说明 ==\n");
-    out.push_str("本文件由 CC Bridge 生成，含版本、系统信息与日志尾部。\n");
-    out.push_str("环境段只读系统状态，不含配置内容；但**日志里可能有**主机名、");
+    out.push_str("本文件由 CC Bridge 生成，含版本、系统信息与最近 7 天的日志。\n");
+    out.push_str("环境段只读系统状态，不含配置内容；但**日志里可能有**主机名、程序名、");
     out.push_str("本地路径和你操作过的文件名 —— 发送前请自行确认。\n");
     out.push_str("不含密码、令牌与配对码（各写入点已约定不记录）。\n");
-    out.truncate(MAX_TOTAL);
     out
 }
 
@@ -373,23 +368,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 超长日志只带尾部：出事前那几十行永远在文件末尾。
+    /// 只带最近几天，滚动出来的旧份也要带上。
     #[test]
-    fn long_log_keeps_only_the_tail() {
-        let dir = temp_dir("tail");
+    fn report_carries_recent_days_from_rolled_files_too() {
+        let dir = temp_dir("days");
         fs::create_dir_all(&dir).expect("mkdir");
-        let mut body = String::from("OLD-START\n");
-        body.push_str(&"x".repeat(MAX_LOG_TAIL as usize + 1000));
-        body.push_str("\nNEW-END\n");
-        fs::write(dir.join(crate::logging::FILE_NAME), &body).expect("write");
+        let line = |days: i64, text: &str| {
+            format!("[{} 08:00:00Z] {text}\n", crate::logging::days_ago(days))
+        };
+        let rolled = line(REPORT_DAYS + 1, "TOO-OLD") + &line(REPORT_DAYS, "FROM-ROLLED");
+        fs::write(dir.join("app.1.log"), rolled).expect("write");
+        fs::write(dir.join(crate::logging::FILE_NAME), line(0, "TODAY")).expect("write");
 
         let text = build_report(&dir);
-        assert!(text.contains("NEW-END"), "尾部内容必须保留：{}", text.len());
-        assert!(
-            !text.contains("OLD-START"),
-            "超出上限的头部不应带出（诊断包会大到发不出去）"
-        );
-        assert!(text.contains("仅保留最后"), "截断必须留痕");
+        assert!(!text.contains("TOO-OLD"), "{text}");
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("缺 {s}"));
+        assert!(at("FROM-ROLLED") < at("TODAY"), "按时间先后排");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -32,10 +32,14 @@ fn format_uptime(elapsed: Duration) -> String {
 pub fn memory_summary() -> String {
     let app =
         imp::app_memory_bytes().map_or("未知".to_string(), |bytes| format!("{} MB", bytes / MB));
-    format!("应用 {app}，{}", imp::webview_memory())
+    format!(
+        "应用 {app}，{}，整机{}",
+        imp::webview_memory(),
+        machine_memory()
+    )
 }
 
-pub use imp::{machine_memory, os_version};
+pub use imp::{low_memory, machine_memory, os_version};
 
 /// `root` 的后代里标记为目标的那些进程。PID 会被复用，父子关系可能成环，所以记已访问。
 #[cfg(any(windows, test))]
@@ -81,6 +85,13 @@ fn parse_windows_version(reg_output: &str) -> String {
     format!("Windows {major}{display}（build {build}{ubr}）")
 }
 
+/// `memory_pressure -Q` 最后一行：`System-wide memory free percentage: 45%`。
+#[cfg(any(target_os = "macos", test))]
+fn parse_free_percent(output: &str) -> Option<u32> {
+    let (_, value) = output.rsplit_once("free percentage:")?;
+    value.trim().trim_end_matches('%').parse().ok()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::process::CommandExt;
@@ -113,6 +124,13 @@ mod imp {
         ok.as_bool().then_some(counters.PrivateUsage as u64)
     }
 
+    fn process_bytes(pid: u32) -> Option<u64> {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let bytes = private_bytes(process);
+        let _ = unsafe { CloseHandle(process) };
+        bytes
+    }
+
     pub fn app_memory_bytes() -> Option<u64> {
         private_bytes(unsafe { GetCurrentProcess() })
     }
@@ -123,20 +141,12 @@ mod imp {
         let Some(pids) = webview_descendants() else {
             return "WebView2 进程查询失败".to_string();
         };
-        let bytes: u64 = pids
-            .iter()
-            .filter_map(|&pid| {
-                let process =
-                    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-                let bytes = private_bytes(process);
-                let _ = unsafe { CloseHandle(process) };
-                bytes
-            })
-            .sum();
+        let bytes: u64 = pids.iter().filter_map(|&pid| process_bytes(pid)).sum();
         format!("WebView2 {} 个进程 {} MB", pids.len(), bytes / MB)
     }
 
-    fn webview_descendants() -> Option<Vec<u32>> {
+    /// 全部进程的（PID，父 PID，程序名）。
+    fn processes() -> Option<Vec<(u32, u32, String)>> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -150,31 +160,69 @@ mod imp {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             processes.push((
                 entry.th32ProcessID,
                 entry.th32ParentProcessID,
-                name.eq_ignore_ascii_case("msedgewebview2.exe"),
+                String::from_utf16_lossy(&entry.szExeFile[..len]),
             ));
             more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
         }
         let _ = unsafe { CloseHandle(snapshot) };
+        Some(processes)
+    }
+
+    fn webview_descendants() -> Option<Vec<u32>> {
+        let processes: Vec<_> = processes()?
+            .into_iter()
+            .map(|(pid, ppid, name)| {
+                let webview = name.eq_ignore_ascii_case("msedgewebview2.exe");
+                (pid, ppid, webview)
+            })
+            .collect();
         Some(super::descendants(std::process::id(), &processes))
     }
 
-    pub fn machine_memory() -> String {
+    fn memory_status() -> windows::core::Result<MEMORYSTATUSEX> {
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
-        match unsafe { GlobalMemoryStatusEx(&mut status) } {
-            Ok(()) => format!(
-                "共 {} MB，可用 {} MB",
-                status.ullTotalPhys / MB,
-                status.ullAvailPhys / MB
+        unsafe { GlobalMemoryStatusEx(&mut status) }.map(|()| status)
+    }
+
+    /// 「还能分配」算上了页面文件。它见底时程序申请不到内存就会崩，物理内存还剩多少都没用。
+    pub fn machine_memory() -> String {
+        match memory_status() {
+            Ok(s) => format!(
+                "共 {} MB，可用 {} MB，还能分配 {} MB",
+                s.ullTotalPhys / MB,
+                s.ullAvailPhys / MB,
+                s.ullAvailPageFile / MB
             ),
             Err(e) => format!("查询失败（{e}）"),
         }
+    }
+
+    /// 还能分配的不到 1 GB 时，报出占用最多的三个程序。
+    pub fn low_memory() -> Option<String> {
+        if memory_status().ok()?.ullAvailPageFile >= 1024 * MB {
+            return None;
+        }
+        let mut top: Vec<(u64, String)> = processes()?
+            .into_iter()
+            .filter_map(|(pid, _, name)| Some((process_bytes(pid)?, name)))
+            .collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        let top: Vec<String> = top
+            .iter()
+            .take(3)
+            .map(|(bytes, name)| format!("{name} {} MB", bytes / MB))
+            .collect();
+        Some(format!(
+            "{}；占用最多：{}",
+            machine_memory(),
+            top.join("、")
+        ))
     }
 
     /// 用系统自带的 `reg query` 读版本，与 `diagnostics` 读劫持变量同一做法，不引 winreg。
@@ -223,9 +271,24 @@ mod imp {
         if let Some(bytes) =
             run("/usr/sbin/sysctl", &["-n", "hw.memsize"]).and_then(|text| text.parse::<u64>().ok())
         {
-            return format!("共 {} MB", bytes / super::MB);
+            let free = free_percent().map_or(String::new(), |p| format!("，可用 {p}%"));
+            return format!("共 {} MB{free}", bytes / super::MB);
         }
         "未知".to_string()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn free_percent() -> Option<u32> {
+        super::parse_free_percent(&run("/usr/bin/memory_pressure", &["-Q"])?)
+    }
+
+    /// 可用内存不到一成。
+    pub fn low_memory() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if free_percent().is_some_and(|p| p < 10) {
+            return Some(machine_memory());
+        }
+        None
     }
 
     pub fn os_version() -> String {
@@ -285,6 +348,13 @@ mod tests {
             parse_windows_version("    CurrentBuild    REG_SZ    19045\r\n"),
             "Windows 10（build 19045）"
         );
+    }
+
+    #[test]
+    fn mac_free_percentage_is_parsed() {
+        let output = "The system has 17179869184 (1048576 pages with a page size of 16384).\nSystem-wide memory free percentage: 45%";
+        assert_eq!(parse_free_percent(output), Some(45));
+        assert_eq!(parse_free_percent(""), None);
     }
 
     /// 真机读数：系统接口都调得通，不是「查询失败」。CI 只在 Windows 上跑测试。

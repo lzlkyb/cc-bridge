@@ -641,6 +641,23 @@ impl EventSink for TauriSink {
         if let CcEvent::TurnEnd { is_error, text, .. } = &event {
             self.notify_turn_end(*is_error, text.as_deref());
         }
+        // 只记报错的开头：够判断是限流、认证还是网络，不把对话内容带进日志。
+        match &event {
+            CcEvent::TurnEnd {
+                is_error: true,
+                text,
+                ..
+            } => {
+                let head: String = text.iter().flat_map(|t| t.chars()).take(200).collect();
+                log::warn!("[对话] 本轮出错：{}", head.replace('\n', " "));
+            }
+            CcEvent::Stderr { lines } => {
+                let tail = &lines[lines.len().saturating_sub(5)..];
+                let head: String = tail.join(" ⏎ ").chars().take(500).collect();
+                log::warn!("[对话] claude 退出前的报错：{head}");
+            }
+            _ => {}
+        }
         if settled {
             persist_later(&self.app, &self.shared);
         }

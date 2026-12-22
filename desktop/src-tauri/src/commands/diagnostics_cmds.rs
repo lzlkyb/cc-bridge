@@ -32,6 +32,16 @@ const MEMORY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// 检查间隔。比阈值小一个量级，保证发现延迟不超过一刻钟…换成秒是 10 秒。
 const CHECK_EVERY: Duration = Duration::from_secs(10);
 
+/// 每次运行最多取几次主线程调用栈（mac）：一份约 4KB，反复卡时不能把日志占满。
+#[cfg(target_os = "macos")]
+const MAX_STACKS: u32 = 10;
+
+/// 写进主日志与界面异常日志各一份。
+fn note(level: &str, line: &str) {
+    log::error!("[诊断] {line}");
+    crate::logging::note_ui(level, line);
+}
+
 /// 判定逻辑与运行状态分离，便于测试。
 #[derive(Debug)]
 struct Watch {
@@ -122,6 +132,13 @@ pub async fn export_diagnostics(app: tauri::AppHandle) -> Result<String, String>
     Ok(path.display().to_string())
 }
 
+fn note_recovered(hang: &mut Option<Instant>) {
+    if let Some(since) = hang.take() {
+        let secs = since.elapsed().as_secs();
+        note("HANG", &format!("主线程恢复响应，卡了约 {secs} 秒"));
+    }
+}
+
 /// 启动心跳看门狗。在 `setup` 里调用一次。
 ///
 /// 用独立线程而不是 tokio 任务：它要在整个进程生命周期内一直跑，且只做「读计数 +
@@ -131,17 +148,33 @@ pub fn spawn_watchdog(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut watch = Watch::new(Instant::now());
         let mut last_memory = Instant::now();
+        let mut memory_low = false;
+        // 主线程从什么时候开始没有响应。
+        let mut hang: Option<Instant> = None;
+        #[cfg(target_os = "macos")]
+        let mut stacks = 0;
         loop {
             std::thread::sleep(CHECK_EVERY);
             // 内存走势顺带在这条线程里记：「越用越卡」是不是泄漏，要看几小时的曲线。
             // 前端只拿得到 JS 堆（mac 连这个都没有），进程内存只能在这里量。
-            if last_memory.elapsed() >= MEMORY_EVERY {
+            let memory_due = last_memory.elapsed() >= MEMORY_EVERY;
+            // mac 上查一次要起一个进程，跟着五分钟那一拍走；Windows 只是一次系统调用。
+            if cfg!(windows) || memory_due {
+                let low = crate::proc_stats::low_memory();
+                if let Some(text) = low.as_ref().filter(|_| !memory_low) {
+                    note("LOWMEM", &format!("整机内存不足：{text}"));
+                }
+                memory_low = low.is_some();
+            }
+            if memory_due {
                 last_memory = Instant::now();
+                crate::health::alive();
                 log::info!("[诊断] 内存：{}", crate::proc_stats::memory_summary());
             }
             let beats = BEATS.swap(0, Ordering::Relaxed);
             let now = Instant::now();
             if beats > 0 {
+                note_recovered(&mut hang);
                 watch.beat(now);
                 continue;
             }
@@ -164,9 +197,22 @@ pub fn spawn_watchdog(app: tauri::AppHandle) {
             });
             // 主线程若卡住，这次就不判 —— 宁可漏报，也不要在主线程阻塞时乱写日志。
             let Ok(visible) = rx.recv_timeout(Duration::from_secs(5)) else {
-                log::warn!("[心跳] 主线程无响应，跳过一次白屏判定");
+                if hang.is_none() {
+                    hang = Some(now);
+                    let doing = crate::health::main_thread_text();
+                    note("HANG", &format!("主线程没有响应：{doing}"));
+                    crate::logging::note_ui("SCENE", &crate::diagnostics::scene());
+                    #[cfg(target_os = "macos")]
+                    if stacks < MAX_STACKS {
+                        stacks += 1;
+                        if let Some(stack) = crate::health::main_thread_stack() {
+                            crate::logging::note_ui("STACK", &stack);
+                        }
+                    }
+                }
                 continue;
             };
+            note_recovered(&mut hang);
             if watch.should_report(now, visible) {
                 let line = format!(
                     "界面已 {} 秒没有心跳，窗口可见但前端未响应，疑似白屏",

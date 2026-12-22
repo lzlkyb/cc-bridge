@@ -14,12 +14,15 @@ pub(super) fn finish_session(app: &AppHandle, state: &AppState, id: &str, eof: I
     };
     session.output.detach(None);
     let exited = session.exited.unwrap_or(eof);
+    let short = &session_id[..8.min(session_id.len())];
+    let secs = exited.saturating_duration_since(session.started).as_secs();
     if exited.saturating_duration_since(session.started) < SSH_CONNECT_FAIL_GRACE
         || !session.startup_ready.load(Ordering::Acquire)
     {
         let reason = session.startup_error.get().copied().unwrap_or(
             "SSH 进程过早退出，连接未能建立。请检查主机地址、端口、用户名与凭据是否正确，以及网络是否可达。",
         );
+        log::warn!("[SSH] 会话 {short} 没连上（{secs} 秒）：{reason}");
         let _ = app.emit(
             "ssh_connect_failed",
             SshConnectFailed {
@@ -28,6 +31,7 @@ pub(super) fn finish_session(app: &AppHandle, state: &AppState, id: &str, eof: I
             },
         );
     } else {
+        log::warn!("[SSH] 会话 {short} 已断开，连接了 {secs} 秒");
         let _ = app.emit("ssh_closed", SshClosed { session_id });
     }
 }

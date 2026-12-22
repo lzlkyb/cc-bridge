@@ -19,6 +19,8 @@ pub mod encoding;
 pub mod firewall;
 pub mod firewall_diag;
 pub mod forward_ownership;
+/// 主线程卡住时在做什么、上次是否正常退出，给诊断用。
+pub mod health;
 pub mod ip_watch;
 /// 变更日志（开放能力）：写类工具每改一个文件追加一条 JSONL 记录。
 pub mod journal;

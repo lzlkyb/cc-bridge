@@ -995,6 +995,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| std::io::Error::other(format!("无法解析应用数据目录：{e}")))?;
             // 与 `main` 开头自己推导的目录对一下：不一致就是日志写到了用户找不到的地方。
             logging::confirm_dir(&data_dir);
+            logging::prune(&logging::logs_dir(&data_dir));
+            health::start(&logging::logs_dir(&data_dir));
             std::fs::create_dir_all(&data_dir)
                 .map_err(|e| std::io::Error::other(format!("无法创建应用数据目录：{e}")))?;
 
@@ -1574,7 +1576,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(health::traced(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             mac_window::mac_center_traffic_lights,
             #[cfg(target_os = "macos")]
@@ -1827,7 +1829,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::relay_regenerate_token,
             commands::relay_test_upstream,
             commands::relay_list_models,
-        ])
+        ]))
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed if window.label() == "main" => {
                 #[cfg(target_os = "macos")]
@@ -1935,6 +1937,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 用 `Exit` 而非 `ExitRequested`：后者会被下面那条拦住（关窗不算退出）。
             // 写在前面：`ExitRequested` 的模式会把 `api` 从 `event` 里 move 走。
             if matches!(event, tauri::RunEvent::Exit) {
+                health::exited();
                 let st = app_handle.state::<std::sync::Arc<state::AppState>>();
                 st.mcp_bridge.shutdown_all();
                 // 🔴 SSH 也必须在这里收尾：`SshSession` 没有 `Drop`，`ssh` 子进程

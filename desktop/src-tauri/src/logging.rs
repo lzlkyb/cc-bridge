@@ -36,6 +36,9 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 保留的旧文件份数：`app.log` + `app.1.log` + `app.2.log`，合计最多 6MB。
 const KEEP_FILES: usize = 2;
 
+/// 日志最多留这么多天，启动时清掉更早的。
+const KEEP_DAYS: i64 = 14;
+
 /// 日志文件名。固定不随日期变——按天分会同时留一堆文件，而用户只会复制一个文件发过来。
 pub const FILE_NAME: &str = "app.log";
 
@@ -48,8 +51,8 @@ pub const UI_FILE_NAME: &str = "ui.log";
 
 /// `env_logger` 的默认过滤规则。
 ///
-/// 基线是 `error`：隧道重连、会话轮询这类后台路径一旦开 `info`，2MB 的 `app.log`
-/// 几小时就被冲掉，真出事时反倒没有现场。需要证据的模块单独按 target 提级：
+/// 依赖库只记 `error`，本软件记 `warn`（SSH 断线、对话出错都在这一级）。后台路径一旦
+/// 全开 `info`，2MB 的 `app.log` 几小时就被冲掉，需要证据的模块才单独按 target 提级：
 ///
 /// - `mcp::probe=info`：MCP 探测过程；
 /// - `cc_bridge_desktop::logging=info`：启动时的日志路径提示；
@@ -59,7 +62,7 @@ pub const UI_FILE_NAME: &str = "ui.log";
 /// ⚠️ target 是 **crate 名（连字符转下划线）+ 模块路径**，拼错不会报错、只会静默
 /// 不输出 —— `filter_covers_the_update_restart_target` 那个测试就是为这件事守着的。
 const DEFAULT_FILTER: &str = concat!(
-    "error,mcp::probe=info,cc_bridge_desktop::logging=info,",
+    "error,cc_bridge_desktop=warn,mcp::probe=info,cc_bridge_desktop::logging=info,",
     "cc_bridge_desktop::commands::update_safety=info,",
     "cc_bridge_desktop::path_env=info,",
     // 手机连接：设备配对、读不到会话记录的原因、入口起停。日志里有会话标签名与
@@ -239,6 +242,61 @@ pub fn active_dir_display() -> String {
     match ACTIVE_DIR.get() {
         Some(dir) => dir.display().to_string(),
         None => "（未初始化）".to_string(),
+    }
+}
+
+/// `days` 天前的日期，与日志行首的日期同格式。
+pub(crate) fn days_ago(days: i64) -> String {
+    (chrono::Local::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// 只留 `cutoff`（`2026-12-15`）当天及以后的日志。日期只比到天，`app.log` 的 UTC 与
+/// `ui.log` 的本地时间不用换算。没有日期的行跟着它前面那条走。
+pub(crate) fn since<'a>(text: &'a str, cutoff: &str) -> &'a str {
+    let mut start = 0;
+    let mut dropping = false;
+    for line in text.split_inclusive('\n') {
+        let date = line
+            .strip_prefix('[')
+            .and_then(|l| l.get(..10))
+            .filter(|d| d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-');
+        match date {
+            Some(d) if d >= cutoff => return &text[start..],
+            Some(_) => dropping = true,
+            None => {}
+        }
+        if dropping {
+            start += line.len();
+        }
+    }
+    &text[start..]
+}
+
+/// 一份日志从旧到新的所有文件名：`app.2.log`、`app.1.log`、`app.log`。
+pub(crate) fn file_names(name: &str) -> Vec<String> {
+    let stem = name.strip_suffix(".log").unwrap_or(name);
+    (1..=KEEP_FILES)
+        .rev()
+        .map(|i| format!("{stem}.{i}.log"))
+        .chain([name.to_string()])
+        .collect()
+}
+
+/// 清掉 [`KEEP_DAYS`] 天前的日志。在 `setup` 里调：重复打开的第二个进程走不到那里，
+/// 不会去改正在运行的那个进程的日志。
+pub fn prune(dir: &Path) {
+    let cutoff = days_ago(KEEP_DAYS);
+    for name in [UI_FILE_NAME, FILE_NAME].into_iter().flat_map(file_names) {
+        let path = dir.join(name);
+        let Ok(data) = fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(&data);
+        let kept = since(&text, &cutoff);
+        if kept.len() < text.len() {
+            // 原地改写而不是换文件：当前这份正被自己以追加方式打开着。
+            let _ = fs::write(&path, kept);
+        }
     }
 }
 
@@ -445,6 +503,30 @@ mod tests {
 
     fn read(path: &Path) -> String {
         fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn since_drops_older_days_and_keeps_undated_lines_with_their_owner() {
+        let text = "[2026-12-01T01:00:00Z ERROR x] 旧\n旧的续行\n[2026-12-15 08:00:00.000] BLANK 新\n新的续行\n";
+        assert_eq!(
+            since(text, "2026-12-15"),
+            "[2026-12-15 08:00:00.000] BLANK 新\n新的续行\n"
+        );
+        assert_eq!(since(text, "2026-12-01"), text);
+        assert_eq!(since(text, "2027-01-01"), "");
+        assert_eq!(since("没有日期\n", "2026-12-15"), "没有日期\n");
+    }
+
+    #[test]
+    fn prune_removes_only_entries_past_the_retention() {
+        let dir = temp_dir("prune");
+        fs::create_dir_all(&dir).unwrap();
+        let new = format!("[{} 08:00:00.000] BLANK 新\n", days_ago(KEEP_DAYS));
+        let path = dir.join(UI_FILE_NAME);
+        fs::write(&path, format!("[2020-01-01 08:00:00.000] BLANK 旧\n{new}")).unwrap();
+        prune(&dir);
+        assert_eq!(read(&path), new);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 同一条刷屏：窗口内只写前几条，到期后补一句「省略了多少」，然后重新计数。
@@ -655,6 +737,13 @@ mod tests {
                 log::Level::Info
             )),
             "重启判定那条 info 必须真的能写进 app.log"
+        );
+        assert!(
+            logger.matches(&record(
+                "cc_bridge_desktop::commands::ssh_session_watch",
+                log::Level::Warn
+            )) && !logger.matches(&record("russh::client", log::Level::Warn)),
+            "本软件的警告要记，依赖库的不记"
         );
         // PATH 补全只在启动时记一条（成功/无需补偿/失败），但它是 mac 上
         // 「装了 claude 却说找不到」唯一的现场证据，必须放行。
