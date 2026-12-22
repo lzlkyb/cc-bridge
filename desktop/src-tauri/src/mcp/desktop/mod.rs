@@ -13,11 +13,13 @@ mod input;
 mod jab;
 pub mod label;
 #[cfg(windows)]
+mod native;
+#[cfg(windows)]
 mod uia;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{capture_screen, capture_window, elements, java_act, monitors, open, windows};
+pub use win::{back_act, capture_screen, capture_window, elements, monitors, open, windows};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Rect {
@@ -58,6 +60,8 @@ pub struct App {
     pub title: String,
     pub rect: Rect,
     pub minimized: bool,
+    /// 权限比 cc-bridge 高（以管理员身份运行）：能截图，但系统不让操作。
+    pub elevated: bool,
 }
 
 /// 界面元素。`kind` 用各自接口的英文角色名（UIA 的 control type、Java 的 role）。
@@ -96,17 +100,41 @@ pub enum Act {
         combo: String,
         repeat: u32,
     },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        from: (i32, i32),
+        to: (i32, i32),
+    },
+    /// 在 (x, y) 处滚动，单位是滚轮格数；`dy` 正数向上，`dx` 正数向右。
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Hold {
+        combo: String,
+        ms: u64,
+    },
+    /// 按住 `mods` 做 `act`（如 ctrl + 单击）。
+    With {
+        mods: String,
+        act: Box<Act>,
+    },
 }
 
-/// Java 程序的后台动作（Java Access Bridge）。
+/// 后台动作：Java 程序走 Java Access Bridge，老式 Win32 控件发消息。
 #[derive(Clone, Debug)]
-pub enum JavaAct {
+pub enum BackAct {
     Click,
     SetText(String),
 }
 
 #[cfg(not(windows))]
-pub fn java_act(_: &App, _: &Elem, _: JavaAct) -> Result<Option<String>, String> {
+pub fn back_act(_: &App, _: &Elem, _: BackAct) -> Result<Option<String>, String> {
     Err(UNSUPPORTED.into())
 }
 /// 没有动作的元素（如 NC 自绘的图标），工具层看到这个错误会改用前台点击。
@@ -120,6 +148,31 @@ pub fn act(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
 #[cfg(not(windows))]
 pub fn act(_: isize, _: &[Act]) -> (usize, Result<(), String>) {
     (0, Err(UNSUPPORTED.into()))
+}
+
+#[cfg(windows)]
+pub use input::{parse_combo, session, Session};
+#[cfg(not(windows))]
+pub fn parse_combo(_: &str) -> Result<Vec<u16>, String> {
+    Err(UNSUPPORTED.into())
+}
+#[cfg(not(windows))]
+pub struct Session;
+#[cfg(not(windows))]
+impl Session {
+    pub fn step(&self, _: &Act) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn pause(&self, _: u64) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn front(&self) -> isize {
+        0
+    }
+}
+#[cfg(not(windows))]
+pub fn session<R>(_: isize, _: impl FnOnce(&Session) -> Result<R, String>) -> Result<R, String> {
+    Err(UNSUPPORTED.into())
 }
 
 /// 退出应用时调用。Java 程序开着弹窗时，桥的 DLL 会让正常退出一直卡到弹窗关掉（实测），这时直接结束本进程。
@@ -273,6 +326,7 @@ mod tests {
             title: title.into(),
             rect: Rect::default(),
             minimized: false,
+            elevated: false,
         }
     }
 

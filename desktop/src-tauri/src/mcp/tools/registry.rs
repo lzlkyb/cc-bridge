@@ -138,7 +138,6 @@ pub const DESKTOP_ACT_TOOLS: &[&str] = &[
     "app_key",
     "open_application",
     "computer_batch",
-    "wait_until",
     "clipboard_read",
     "clipboard_write",
 ];
@@ -151,6 +150,7 @@ pub const DESKTOP_TOOLS: &[&str] = &[
     "app_screenshot",
     "app_snapshot",
     "screenshot",
+    "wait_until",
 ];
 
 pub const BROWSER_TOOLS: &[&str] = &[
@@ -484,7 +484,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             app_click,
             AppClickArgs,
-            r#"Click in an app: by element number from the window's latest app_snapshot (re-verified before clicking; if the UI changed you are told to snapshot again) or by screen coordinate in physical pixels. The app is briefly brought to the front and the user's previous window and cursor are restored afterwards; if the user touches mouse or keyboard meanwhile, the action stops. Browsers are view-only (use the browser tools); terminals and IDEs allow left click only."#,
+            r#"Click in an app: by element number from the window's latest app_snapshot (re-verified before clicking; if the UI changed you are told to snapshot again) or by screen coordinate in physical pixels. Java apps and classic Win32 buttons are clicked in the background when given by element number; otherwise the app is briefly brought to the front and the user's previous window and cursor are restored afterwards (if the user touches mouse or keyboard meanwhile, the action stops). Apps marked elevated in list_apps run as administrator and cannot be operated. Browsers are view-only (use the browser tools); terminals and IDEs allow left click only."#,
             true
         ),
         register_tool!(
@@ -503,6 +503,18 @@ fn build_tools() -> Vec<ToolSpec> {
             open_application,
             OpenApplicationArgs,
             r#"Launch an application (program name such as excel or notepad, a full path, or a document path) without bringing it to the front. Its window takes a moment to appear; find it with list_apps."#,
+            true
+        ),
+        register_tool!(
+            wait_until,
+            WaitUntilArgs,
+            r#"Wait locally until something happens in an app, instead of taking repeated screenshots: an element whose name or value contains `text` appears or disappears, the window title contains `text`, or the picture stops changing (stable). Also waits for the app itself to appear, e.g. after open_application. Returns as soon as the condition holds, or an error describing the current state on timeout."#,
+            false
+        ),
+        register_tool!(
+            computer_batch,
+            ComputerBatchArgs,
+            r#"Run a sequence of mouse and keyboard actions in ONE app in a single call, e.g. click a field, type, press enter, wait until a result appears. Use it whenever you already know the next few steps. The app is brought to the front once and the user's window and cursor are restored at the end. Actions: left_click, right_click, middle_click, double_click, triple_click, mouse_move, left_click_drag, scroll, type, key, hold_key, wait, wait_until. Coordinates are physical screen pixels. Stops at the first failure, when a dialog pops up, or when the user touches mouse or keyboard; you then get what was done, why it stopped and a screenshot. At most 30 steps and 45 seconds. Same restrictions as app_click / app_type: browsers are refused, terminals and IDEs only accept left clicks, scrolling and waiting; never type passwords."#,
             true
         ),
         register_tool!(

@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{win, Elem, JavaAct, Rect, INPUT_ROLES, NO_ACTION};
+use super::{win, BackAct, Elem, Rect, INPUT_ROLES, NO_ACTION};
 
 const NOT_ENABLED: &str = "读不到这个 Java 程序的界面元素：可能是它开着弹窗或在等服务器，\
 先截图看看；都不是的话多半是 Java Access Bridge 没启用，请用户到 cc-bridge 设置里启用，然后重启该程序";
@@ -242,7 +242,7 @@ struct Job {
     frame: isize,
     scale: f64,
     /// 动手：目标的类型、屏幕位置和动作。None = 只读元素。
-    act: Option<(String, Rect, JavaAct)>,
+    act: Option<(String, Rect, BackAct)>,
     /// 谁先置位谁说了算：工作线程动手前置位；请求方等超时后置位，没动手的任务就此作废，不会事后突然点下去。
     claimed: Arc<AtomicBool>,
     reply: Sender<Result<(Vec<Elem>, String), String>>,
@@ -295,7 +295,7 @@ pub fn act(
     scale: f64,
     kind: &str,
     rect: Rect,
-    action: JavaAct,
+    action: BackAct,
 ) -> Result<String, String> {
     submit(frame, dll, scale, Some((kind.to_string(), rect, action))).map(|r| r.1)
 }
@@ -304,7 +304,7 @@ fn submit(
     frame: isize,
     dll: PathBuf,
     scale: f64,
-    act: Option<(String, Rect, JavaAct)>,
+    act: Option<(String, Rect, BackAct)>,
 ) -> Result<(Vec<Elem>, String), String> {
     if busy() {
         return Err("Java 程序正忙，上一次操作还没返回。可能开着弹窗等人处理：用 list_apps 找到弹窗，app_screenshot 看内容，再用 app_click 按坐标点；也可能在等服务器，稍后再试".into());
@@ -429,9 +429,9 @@ fn handle(api: &mut Option<Api>, job: &Job) -> Result<(Vec<Elem>, String), Strin
 }
 
 impl Api {
-    unsafe fn perform(&self, f: &Found, kind: &str, action: &JavaAct) -> Result<String, String> {
+    unsafe fn perform(&self, f: &Found, kind: &str, action: &BackAct) -> Result<String, String> {
         match action {
-            JavaAct::Click => {
+            BackAct::Click => {
                 let mut acts: Box<Actions> = Box::new(std::mem::zeroed());
                 if (self.actions)(f.vm, f.hit, &mut *acts) == 0 || acts.count <= 0 {
                     return Err(NO_ACTION.into());
@@ -445,7 +445,7 @@ impl Api {
                 }
                 Ok("已在后台点击（Java Access Bridge，没动鼠标）。如果弹出了窗口（如 NC 的参照），它会到前台，用 list_apps / app_snapshot 看".into())
             }
-            JavaAct::SetText(text) => {
+            BackAct::SetText(text) => {
                 // 写入接口会无视字段是否可编辑（探针：单据号也写得进去），必须自己拦
                 if !f.editable {
                     return Err("这个字段现在不可编辑，没有写入".into());

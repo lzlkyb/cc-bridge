@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -177,43 +177,67 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
         .collect()
 }
 
-/// 一次前台操作：挂钩子 → 把目标提到前台并确认 → 依次执行 → 还原。
-/// 返回成功执行的动作数和（停下时的）原因。
-pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+/// 一次前台会话：窗口已经在前台、钩子挂着，会话里可以连续做多步。
+pub struct Session {
+    target: HWND,
+}
+
+impl Session {
+    pub fn step(&self, act: &Act) -> Result<(), String> {
+        step(self.target, act)?;
+        // 给程序一点时间处理，也让下一步前的「是否弹窗」检查有意义
+        std::thread::sleep(Duration::from_millis(80));
+        Ok(())
+    }
+
+    /// 等一会儿；期间用户动了、或前台换成别的窗口就立即停。
+    pub fn pause(&self, ms: u64) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            check(self.target)?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(30)));
+        }
+    }
+
+    /// 现在该看哪个窗口：前台是这个程序自己弹出来的窗口就看它，否则看目标窗口。
+    pub fn front(&self) -> isize {
+        let fg = unsafe { GetForegroundWindow() };
+        if super::win::same_program(self.target, fg) {
+            fg.0
+        } else {
+            self.target.0
+        }
+    }
+}
+
+/// 挂钩子 → 把目标提到前台并确认 → 执行 `f` → 还原用户原来的前台窗口和光标。
+pub fn session<R>(
+    window: isize,
+    f: impl FnOnce(&Session) -> Result<R, String>,
+) -> Result<R, String> {
     // 同时只做一个：并发调用会互相抢前台，还会清掉对方的「用户动了」标记
     static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let guard = match Guard::start() {
-        Ok(g) => g,
-        Err(e) => return (0, Err(e)),
+    let end = Instant::now() + Duration::from_secs(5);
+    let _one = loop {
+        match ONE.try_lock() {
+            Ok(g) => break g,
+            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(TryLockError::WouldBlock) if Instant::now() > end => {
+                return Err("另一个前台操作还没做完，稍后再试".into())
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
     };
+    let guard = Guard::start()?;
     let target = unsafe { GetAncestor(HWND(window), GA_ROOT) };
     let prev = unsafe { GetForegroundWindow() };
     let mut cursor = POINT::default();
     let _ = unsafe { GetCursorPos(&mut cursor) };
-    let mut done = 0;
-    let result = (|| {
-        unsafe {
-            if IsIconic(target).as_bool() {
-                let _ = ShowWindow(target, SW_RESTORE);
-            }
-        }
-        set_foreground(target);
-        let end = Instant::now() + Duration::from_millis(1500);
-        while unsafe { GetForegroundWindow() } != target {
-            if Instant::now() > end {
-                return Err("没能把窗口切到前台，未操作".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        for act in acts {
-            step(target, act)?;
-            done += 1;
-            // 给程序一点时间处理，也让下一步前的「是否弹窗」检查有意义
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        Ok(())
-    })();
+    let result = bring_to_front(target).and_then(|_| f(&Session { target }));
     let interrupted = INTERRUPTED.load(Ordering::Acquire);
     drop(guard);
     if !interrupted {
@@ -224,6 +248,36 @@ pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
             let _ = SetCursorPos(cursor.x, cursor.y);
         }
     }
+    result
+}
+
+fn bring_to_front(target: HWND) -> Result<(), String> {
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+    }
+    set_foreground(target);
+    let end = Instant::now() + Duration::from_millis(1500);
+    while unsafe { GetForegroundWindow() } != target {
+        if Instant::now() > end {
+            return Err("没能把窗口切到前台，未操作".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+/// 依次执行一串动作，返回成功执行的动作数和（停下时的）原因。
+pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+    let mut done = 0;
+    let result = session(window, |s| {
+        for act in acts {
+            s.step(act)?;
+            done += 1;
+        }
+        Ok(())
+    });
     (done, result)
 }
 
@@ -242,36 +296,117 @@ fn check(target: HWND) -> Result<(), String> {
     Ok(())
 }
 
+/// 把光标移到屏幕物理像素 (x, y) 的输入事件。
+fn move_to(x: i32, y: i32) -> INPUT {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    // 绝对坐标归一到 0..65535，覆盖整个虚拟桌面（多显示器）
+    let nx = ((x - vx) as i64 * 65535 / (vw - 1).max(1) as i64) as i32;
+    let ny = ((y - vy) as i64 * 65535 / (vh - 1).max(1) as i64) as i32;
+    mouse_input(
+        nx,
+        ny,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )
+}
+
+/// 落点必须是目标程序自己的窗口（含它的下拉菜单）：可能有置顶的别的程序盖在上面。
+fn check_point(target: HWND, x: i32, y: i32) -> Result<(), String> {
+    let h = unsafe { WindowFromPoint(POINT { x, y }) };
+    if super::win::same_program(target, h) {
+        return Ok(());
+    }
+    let title = super::win::title(unsafe { GetAncestor(h, GA_ROOT) });
+    Err(format!("坐标 ({x}, {y}) 处是别的窗口「{title}」，没有操作"))
+}
+
+/// 按下（或松开）一组键。
+fn keys_input(keys: &[u16], up: bool) -> Vec<INPUT> {
+    let one = |&vk: &u16| {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if EXTENDED.contains(&vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        key_input(vk, 0, flags)
+    };
+    if up {
+        keys.iter().rev().map(one).collect()
+    } else {
+        keys.iter().map(one).collect()
+    }
+}
+
 fn step(target: HWND, act: &Act) -> Result<(), String> {
     check(target)?;
     match act {
+        Act::With { mods, act } => {
+            let keys = parse_combo(mods)?;
+            send(&keys_input(&keys, false))?;
+            let r = step(target, act);
+            // 无论成败都要松开，不能把修饰键留在按下状态
+            send(&keys_input(&keys, true)).and(r)
+        }
+        Act::Move { x, y } => {
+            check_point(target, *x, *y)?;
+            send(&[move_to(*x, *y)])
+        }
+        Act::Drag { from, to } => {
+            check_point(target, from.0, from.1)?;
+            check_point(target, to.0, to.1)?;
+            send(&[
+                move_to(from.0, from.1),
+                mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN),
+            ])?;
+            // 分几段移过去：一步到位的话，不少程序认不出是拖动
+            let r = (1..=10).try_for_each(|i| {
+                std::thread::sleep(Duration::from_millis(20));
+                check(target)?;
+                let at = |a: i32, b: i32| a + (b - a) * i / 10;
+                send(&[move_to(at(from.0, to.0), at(from.1, to.1))])
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            send(&[mouse_input(0, 0, MOUSEEVENTF_LEFTUP)]).and(r)
+        }
+        Act::Scroll { x, y, dx, dy } => {
+            check_point(target, *x, *y)?;
+            let mut inputs = vec![move_to(*x, *y)];
+            for (n, flag) in [(*dy, MOUSEEVENTF_WHEEL), (*dx, MOUSEEVENTF_HWHEEL)] {
+                for _ in 0..n.abs() {
+                    let mut i = mouse_input(0, 0, flag);
+                    i.Anonymous.mi.mouseData = (n.signum() * WHEEL_DELTA as i32) as u32;
+                    inputs.push(i);
+                }
+            }
+            send(&inputs)
+        }
+        Act::Hold { combo, ms } => {
+            let keys = parse_combo(combo)?;
+            send(&keys_input(&keys, false))?;
+            let r = Session { target }.pause(*ms);
+            send(&keys_input(&keys, true)).and(r)
+        }
         Act::Click {
             x,
             y,
             button,
             count,
         } => {
-            let (vx, vy, vw, vh) = unsafe {
-                (
-                    GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    GetSystemMetrics(SM_YVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                )
-            };
-            // 绝对坐标归一到 0..65535，覆盖整个虚拟桌面（多显示器）
-            let nx = ((x - vx) as i64 * 65535 / (vw - 1).max(1) as i64) as i32;
-            let ny = ((y - vy) as i64 * 65535 / (vh - 1).max(1) as i64) as i32;
+            check_point(target, *x, *y)?;
             let (down, up) = match button {
                 Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                 Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             };
-            let mut inputs = vec![mouse_input(
-                nx,
-                ny,
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            )];
+            let mut inputs = vec![move_to(*x, *y)];
             for _ in 0..*count {
                 inputs.push(mouse_input(0, 0, down));
                 inputs.push(mouse_input(0, 0, up));
@@ -307,22 +442,10 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
         }
         Act::Key { combo, repeat } => {
             let keys = parse_combo(combo)?;
-            let flag = |vk: u16| {
-                if EXTENDED.contains(&vk) {
-                    KEYEVENTF_EXTENDEDKEY
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                }
-            };
             for _ in 0..*repeat {
                 check(target)?;
-                let mut inputs: Vec<INPUT> =
-                    keys.iter().map(|&vk| key_input(vk, 0, flag(vk))).collect();
-                inputs.extend(
-                    keys.iter()
-                        .rev()
-                        .map(|&vk| key_input(vk, 0, flag(vk) | KEYEVENTF_KEYUP)),
-                );
+                let mut inputs = keys_input(&keys, false);
+                inputs.extend(keys_input(&keys, true));
                 send(&inputs)?;
                 std::thread::sleep(Duration::from_millis(30));
             }

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::DesktopLevel;
-use crate::mcp::desktop::{self, label, Act, App, Button, Elem, JavaAct, Rect, Shot};
+use crate::mcp::desktop::{self, label, Act, App, BackAct, Button, Elem, Rect, Shot};
 use crate::mcp::tools::text_result;
 use crate::state::AppState;
 
@@ -73,8 +73,15 @@ const TERMINALS: &[&str] = &[
     "goland64.exe",
 ];
 
-/// 自动档位：浏览器只看（有浏览器工具），终端和 IDE 只允许左键点（命令走 run_command）。
+/// 管理员窗口直接报原因。自动档位：浏览器只看（有浏览器工具），终端和 IDE 只允许左键点（命令走 run_command）。
 fn tier(app: &App, left_click: bool) -> Result<(), String> {
+    if app.elevated {
+        return Err(format!(
+            "{} 是以管理员身份运行的，Windows 不允许 cc-bridge 操作它（可以截图）。\
+             请用户改用普通方式打开它，或自己来操作",
+            app.app
+        ));
+    }
     let name = app.app.to_lowercase();
     if BROWSERS.contains(&name.as_str()) {
         return Err(format!(
@@ -542,11 +549,137 @@ mod tests {
             .filter(|e| e.kind == kind && e.name == name)
             .collect();
         assert_eq!(hits.len(), 1, "要正好匹配一个元素：{hits:?}");
-        let action = var("CCB_JAVA_VALUE").map_or(JavaAct::Click, JavaAct::SetText);
+        let action = var("CCB_JAVA_VALUE").map_or(BackAct::Click, BackAct::SetText);
         let t = std::time::Instant::now();
-        let r = try_java(&app, hits[0], action);
+        let r = try_back(&app, hits[0], action);
         println!("{:?} → {r:?} {}ms", hits[0], t.elapsed().as_millis());
         desktop::exit_if_java_stuck();
+    }
+
+    fn steps(v: Value) -> Result<Vec<Op>, String> {
+        plan(&serde_json::from_value::<Vec<computer_batch::BatchStep>>(v).unwrap())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn batch_plan_rejects_bad_steps_before_running_anything() {
+        let ok = steps(json!([
+            { "action": "left_click", "coordinate": [10, 20], "text": "ctrl" },
+            { "action": "type", "text": "中文" },
+            { "action": "wait_until", "until": "element_appears", "text": "确定" },
+            { "action": "left_click" },
+            { "action": "scroll", "scroll_direction": "down", "scroll_amount": 3 },
+        ]))
+        .unwrap();
+        assert_eq!(ok.len(), 5);
+        for (bad, why) in [
+            (json!([{ "action": "fly" }]), "不认识"),
+            (json!([{ "action": "left_click" }]), "coordinate"),
+            (json!([{ "action": "key", "text": "ctrl+中" }]), "按键"),
+            (json!([{ "action": "type" }]), "text"),
+            (json!([{ "action": "wait", "duration": -1.0 }]), "duration"),
+            (
+                json!([{ "action": "wait_until", "until": "title_contains" }]),
+                "text",
+            ),
+        ] {
+            let e = steps(bad.clone()).unwrap_err();
+            assert!(e.starts_with("第 1 步") && e.contains(why), "{bad} → {e}");
+        }
+        assert!(steps(json!([])).is_err());
+    }
+
+    #[test]
+    fn terminals_only_get_harmless_steps() {
+        let only = |v| steps(v).unwrap().iter().all(Op::ok_in_terminal);
+        assert!(only(json!([
+            { "action": "left_click", "coordinate": [1, 1] },
+            { "action": "wait", "duration": 1 },
+        ])));
+        assert!(!only(json!([{ "action": "type", "text": "dir" }])));
+        assert!(!only(
+            json!([{ "action": "right_click", "coordinate": [1, 1] }])
+        ));
+    }
+
+    #[test]
+    fn scripts_are_not_launched() {
+        for s in ["D:\\a\\x.BAT", "x.ps1", "D:\\x.cmd. ", "run.vbs"] {
+            assert!(is_script(s), "{s}");
+        }
+        for s in ["excel", "D:\\a\\报表.xlsx", "notepad.exe"] {
+            assert!(!is_script(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn stable_ignores_a_blinking_caret_but_not_real_changes() {
+        let a = image::RgbImage::new(400, 300);
+        let mut caret = a.clone();
+        for y in 0..16 {
+            caret.put_pixel(5, y, image::Rgb([255; 3]));
+        }
+        assert!(same_picture(&a, &caret));
+        let mut changed = a.clone();
+        for (x, y) in (0..40).flat_map(|x| (0..40).map(move |y| (x, y))) {
+            changed.put_pixel(x, y, image::Rgb([255; 3]));
+        }
+        assert!(!same_picture(&a, &changed));
+        assert!(!same_picture(&a, &image::RgbImage::new(400, 301)));
+    }
+
+    /// 真机：`CCB_SPIKE_TARGET=...\cc-bridge-spike\target.ps1 cargo test --lib batch_live -- --ignored --nocapture`。
+    /// 靶窗口：点按钮、填输入框、等标题；会短暂切前台，跑的时候别动鼠标键盘。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机：会切前台，需要靶窗口脚本"]
+    fn batch_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let script = std::env::var("CCB_SPIKE_TARGET").expect("设 CCB_SPIKE_TARGET");
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script])
+            .spawn()
+            .unwrap();
+        let title = "CCB-Spike-Target";
+        let appeared = wait_app(title, &[], &Until::Stable, 15.0);
+        let app = pick(title, &[]).unwrap();
+        let elems = desktop::elements(&app).unwrap();
+        for e in &elems {
+            println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
+        }
+        let at = |kind: &str| {
+            let c = center(elems.iter().find(|e| e.kind == kind).unwrap().rect);
+            json!([c.0, c.1])
+        };
+        let ops = steps(json!([
+            { "action": "left_click", "coordinate": at("button") },
+            { "action": "wait_until", "until": "element_appears", "text": "ClickMe" },
+            { "action": "left_click" },
+            { "action": "triple_click", "coordinate": at("edit") },
+            { "action": "type", "text": "批量ab" },
+            { "action": "left_click_drag", "start_coordinate": at("edit"), "coordinate": at("button") },
+            { "action": "scroll", "scroll_direction": "down", "scroll_amount": 1 },
+            { "action": "left_click", "coordinate": [0, 0] },
+            { "action": "type", "text": "不该执行" },
+        ]))
+        .unwrap();
+        let r = run_batch(&app, &ops, &[], true);
+        let after = desktop::elements(&app).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("等窗口：{appeared:?}");
+        let (report, shot) = r.unwrap();
+        println!("{}", report.lines.join("\n"));
+        for e in &after {
+            println!("{} 「{}」 = {:?}", e.kind, e.name, e.value);
+        }
+        assert_eq!(report.done, 7);
+        assert!(shot.is_some());
+        assert!(after.iter().any(|e| e.value == "批量ab"));
     }
 
     #[test]
@@ -559,9 +692,9 @@ mod tests {
     }
 }
 
-/// Java 程序先在后台用 Java Access Bridge 做；不是 Java 程序、或元素没有动作时返回 None，改走前台。
-fn try_java(app: &App, e: &Elem, action: JavaAct) -> Result<Option<String>, String> {
-    match desktop::java_act(app, e, action) {
+/// 先试后台（Java 程序、老式 Win32 控件）；后台做不了时返回 None，改走前台。
+fn try_back(app: &App, e: &Elem, action: BackAct) -> Result<Option<String>, String> {
+    match desktop::back_act(app, e, action) {
         Err(err) if err == desktop::NO_ACTION => Ok(None),
         r => r,
     }
@@ -615,7 +748,7 @@ pub mod app_click {
                 Some(n) => {
                     let e = locate(&app, n)?;
                     if button == Button::Left && count == 1 {
-                        if let Some(m) = try_java(&app, &e, JavaAct::Click)? {
+                        if let Some(m) = try_back(&app, &e, BackAct::Click)? {
                             return Ok(m);
                         }
                     }
@@ -667,7 +800,7 @@ pub mod app_type {
                     if e.kind.contains("password") {
                         return Err("不往密码框里填，请让用户自己输入".into());
                     }
-                    if let Some(m) = try_java(&app, &e, JavaAct::SetText(args.text.clone()))? {
+                    if let Some(m) = try_back(&app, &e, BackAct::SetText(args.text.clone()))? {
                         return Ok(m);
                     }
                     let (x, y) = center(e.rect);
@@ -743,6 +876,23 @@ pub mod app_key {
     }
 }
 
+/// 双击就会执行的脚本，当作命令看待。
+const SCRIPTS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "reg", "py", "pyw", "jar",
+];
+
+fn is_script(target: &str) -> bool {
+    // Windows 会忽略文件名结尾的点和空格
+    let path = std::path::Path::new(target.trim_end_matches(['.', ' ']));
+    match path.extension() {
+        Some(e) => SCRIPTS.contains(&e.to_string_lossy().to_lowercase().as_str()),
+        // 不带扩展名时，系统会自己去找同名的 .bat / .cmd
+        None => ["bat", "cmd"]
+            .iter()
+            .any(|e| path.with_extension(e).exists()),
+    }
+}
+
 pub mod open_application {
     use super::*;
 
@@ -761,10 +911,515 @@ pub mod open_application {
         if desktop::blocked(&list, &exe) || desktop::blocked(&list, &format!("{exe}.exe")) {
             return Err(format!("{} 已被用户设置为不允许查看和操作", args.app));
         }
+        if is_script(&args.app) {
+            return Err(
+                "不启动脚本文件，请改用 run_command（受用户设置的命令开关和白名单管理）".into(),
+            );
+        }
         blocking(move || desktop::open(&args.app)).await?;
         Ok(text_result(&json!({
             "result": "已启动（不抢前台）。窗口出现要一点时间，稍后用 list_apps 找它。"
         })))
+    }
+}
+
+/// 等待和批量操作的总时长上限：客户端单次请求约 60 秒就断。
+const MAX_SECS: f64 = 45.0;
+const MAX_STEPS: usize = 30;
+
+#[derive(Clone, Debug)]
+enum Until {
+    Appears(String),
+    Disappears(String),
+    Title(String),
+    Stable,
+}
+
+impl Until {
+    fn parse(until: Option<&str>, text: Option<&str>) -> Result<Until, String> {
+        let text = || match text {
+            Some(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+            _ => Err("这个条件要给 text".to_string()),
+        };
+        match until {
+            Some("element_appears") => Ok(Until::Appears(text()?)),
+            Some("element_disappears") => Ok(Until::Disappears(text()?)),
+            Some("title_contains") => Ok(Until::Title(text()?)),
+            Some("stable") => Ok(Until::Stable),
+            _ => Err(
+                "until 只能是 element_appears、element_disappears、title_contains、stable".into(),
+            ),
+        }
+    }
+}
+
+/// 两张图几乎一样：容许千分之一的像素不同，光标闪烁不算变化。
+fn same_picture(a: &image::RgbImage, b: &image::RgbImage) -> bool {
+    if a.dimensions() != b.dimensions() {
+        return false;
+    }
+    let diff = a.pixels().zip(b.pixels()).filter(|(x, y)| x != y).count();
+    diff * 1000 <= (a.width() * a.height()) as usize
+}
+
+/// 等条件满足，返回等到的元素（等标题、等画面时没有）。`tick` 负责等一小会儿，出错就中止。
+fn wait_for(
+    app: &App,
+    until: &Until,
+    secs: f64,
+    tick: &dyn Fn(u64) -> Result<(), String>,
+) -> Result<Option<Elem>, String> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+    let (mut last, mut same) = (None, 0);
+    loop {
+        // 读不到界面（如 Java 程序正忙）先当条件没满足，超时了再把原因说出来
+        let state = match until {
+            Until::Appears(t) | Until::Disappears(t) => match desktop::elements(app) {
+                Ok(v) => {
+                    let hit = v
+                        .into_iter()
+                        .find(|e| e.name.contains(t.as_str()) || e.value.contains(t.as_str()));
+                    match (until, hit) {
+                        (Until::Appears(_), Some(e)) => return Ok(Some(e)),
+                        (Until::Disappears(_), None) => return Ok(None),
+                        (Until::Appears(_), None) => format!("没有出现含「{t}」的元素"),
+                        _ => format!("含「{t}」的元素还在"),
+                    }
+                }
+                Err(e) => e,
+            },
+            Until::Title(t) => {
+                let now = desktop::windows()?
+                    .into_iter()
+                    .find(|a| a.window_id == app.window_id)
+                    .ok_or("窗口已经关闭")?
+                    .title;
+                if now.contains(t.as_str()) {
+                    return Ok(None);
+                }
+                format!("窗口标题现在是「{now}」")
+            }
+            Until::Stable => {
+                let img = desktop::capture_window(app)?.image;
+                same = match &last {
+                    Some(l) if same_picture(l, &img) => same + 1,
+                    _ => 0,
+                };
+                last = Some(img);
+                // 每 0.3 秒看一次，连续约 1 秒没变才算稳定
+                if same >= 3 {
+                    return Ok(None);
+                }
+                "画面一直在变".into()
+            }
+        };
+        if std::time::Instant::now() >= end {
+            return Err(format!("等了 {secs:.0} 秒没等到：{state}"));
+        }
+        tick(300)?;
+    }
+}
+
+/// 先等应用窗口出现（可能刚启动），再等条件。
+fn wait_app(
+    query: &str,
+    list: &[String],
+    until: &Until,
+    secs: f64,
+) -> Result<Option<Elem>, String> {
+    let start = std::time::Instant::now();
+    let pause = std::time::Duration::from_millis(300);
+    while desktop::find_app(&desktop::windows()?, query).is_none()
+        && start.elapsed().as_secs_f64() < secs
+    {
+        std::thread::sleep(pause);
+    }
+    let app = pick(query, list)?;
+    let left = (secs - start.elapsed().as_secs_f64()).max(0.0);
+    wait_for(&app, until, left, &|ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        Ok(())
+    })
+}
+
+fn describe(e: &Elem) -> String {
+    let (x, y) = center(e.rect);
+    format!("{} 「{}」，中心 ({x}, {y})", e.kind, clip(&e.name, 40))
+}
+
+pub mod wait_until {
+    use super::*;
+
+    #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
+    pub struct WaitUntilArgs {
+        #[schema(desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分")]
+        pub app: String,
+        #[schema(
+            desc = "等什么",
+            values = "element_appears|element_disappears|title_contains|stable"
+        )]
+        pub until: String,
+        #[schema(desc = "元素名称（或值）、窗口标题里要包含的文字；stable 不用给")]
+        pub text: Option<String>,
+        #[schema(desc = "最多等几秒，默认 10，最长 45")]
+        pub timeout: Option<f64>,
+    }
+
+    pub async fn handle(args: WaitUntilArgs, state: &Arc<AppState>) -> Result<Value, String> {
+        let list = blocked_list(state).await?;
+        let until = Until::parse(Some(&args.until), args.text.as_deref())?;
+        let secs = args.timeout.unwrap_or(10.0).clamp(0.0, MAX_SECS);
+        let start = std::time::Instant::now();
+        let hit = blocking(move || wait_app(&args.app, &list, &until, secs)).await?;
+        let mut msg = format!("等到了，用时 {:.1} 秒", start.elapsed().as_secs_f64());
+        if let Some(e) = hit {
+            msg += &format!("：{}", describe(&e));
+        }
+        Ok(text_result(&json!({ "result": msg })))
+    }
+}
+
+/// 点哪里。
+#[derive(Clone, Copy, Debug)]
+enum Pos {
+    At(i32, i32),
+    /// app_snapshot 的编号
+    Elem(usize),
+    /// 上一个 wait_until 等到的元素
+    Found,
+}
+
+/// 校验过的一步。
+#[derive(Debug)]
+enum Op {
+    Click {
+        pos: Pos,
+        button: Button,
+        count: u32,
+        mods: Option<String>,
+    },
+    Scroll {
+        pos: Option<Pos>,
+        dx: i32,
+        dy: i32,
+        mods: Option<String>,
+    },
+    Move(Pos),
+    Act(Act),
+    Wait(f64),
+    Until(Until, f64),
+}
+
+impl Op {
+    /// 终端和 IDE 里只许左键点、滚动和等待（与 `tier` 同一口径）。
+    fn ok_in_terminal(&self) -> bool {
+        match self {
+            Op::Click { button, .. } => *button == Button::Left,
+            Op::Act(_) => false,
+            _ => true,
+        }
+    }
+}
+
+/// 先把每一步都校验完再动手，免得做到一半才发现后面写错了。
+fn plan(steps: &[computer_batch::BatchStep]) -> Result<Vec<Op>, String> {
+    if steps.is_empty() || steps.len() > MAX_STEPS {
+        return Err(format!("steps 要有 1 到 {MAX_STEPS} 步"));
+    }
+    let mut found = false;
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let op =
+                plan_one(s, found).map_err(|e| format!("第 {} 步 {}：{e}", i + 1, s.action))?;
+            found |= matches!(op, Op::Until(Until::Appears(_), _));
+            Ok(op)
+        })
+        .collect()
+}
+
+fn plan_one(s: &computer_batch::BatchStep, found: bool) -> Result<Op, String> {
+    let given = match (s.coordinate, s.element) {
+        (Some([x, y]), _) => Some(Pos::At(x, y)),
+        (None, Some(n)) => Some(Pos::Elem(n)),
+        _ if found => Some(Pos::Found),
+        _ => None,
+    };
+    let pos = || {
+        given.ok_or_else(|| {
+            "要给 coordinate 或 element（前面有 wait_until 等到元素时可以不给）".to_string()
+        })
+    };
+    let text = || s.text.clone().ok_or_else(|| "要给 text".to_string());
+    let combo = |t: String| desktop::parse_combo(&t).map(|_| t);
+    let mods = || s.text.clone().map(combo).transpose();
+    let duration = || match s.duration {
+        Some(d) if (0.0..=MAX_SECS).contains(&d) => Ok(d),
+        _ => Err(format!("duration 要在 0 到 {MAX_SECS} 秒之间")),
+    };
+    let click = |button, count| {
+        Ok(Op::Click {
+            pos: pos()?,
+            button,
+            count,
+            mods: mods()?,
+        })
+    };
+    match s.action.as_str() {
+        "left_click" => click(Button::Left, 1),
+        "right_click" => click(Button::Right, 1),
+        "middle_click" => click(Button::Middle, 1),
+        "double_click" => click(Button::Left, 2),
+        "triple_click" => click(Button::Left, 3),
+        "mouse_move" => Ok(Op::Move(pos()?)),
+        "left_click_drag" => match (s.start_coordinate, s.coordinate) {
+            (Some([a, b]), Some([c, d])) => Ok(Op::Act(Act::Drag {
+                from: (a, b),
+                to: (c, d),
+            })),
+            _ => Err("要给 start_coordinate 和 coordinate".into()),
+        },
+        "scroll" => {
+            let n = s.scroll_amount.unwrap_or(3).min(50) as i32;
+            let (dx, dy) = match s.scroll_direction.as_deref() {
+                Some("up") => (0, n),
+                Some("down") => (0, -n),
+                Some("left") => (-n, 0),
+                Some("right") => (n, 0),
+                _ => return Err("scroll_direction 只能是 up、down、left、right".into()),
+            };
+            Ok(Op::Scroll {
+                pos: given,
+                dx,
+                dy,
+                mods: mods()?,
+            })
+        }
+        "type" => Ok(Op::Act(Act::Type(text()?))),
+        "key" => Ok(Op::Act(Act::Key {
+            combo: combo(text()?)?,
+            repeat: s.repeat.unwrap_or(1).clamp(1, 100),
+        })),
+        "hold_key" => Ok(Op::Act(Act::Hold {
+            combo: combo(text()?)?,
+            ms: (duration()? * 1000.0) as u64,
+        })),
+        "wait" => Ok(Op::Wait(duration()?)),
+        "wait_until" => Ok(Op::Until(
+            Until::parse(s.until.as_deref(), s.text.as_deref())?,
+            s.timeout.unwrap_or(10.0).clamp(0.0, MAX_SECS),
+        )),
+        _ => Err("不认识这个动作".into()),
+    }
+}
+
+struct BatchReport {
+    done: usize,
+    lines: Vec<String>,
+    stopped: Option<String>,
+}
+
+/// 在一次前台会话里依次执行。停下时（或 `want_shot`）附一张还原前台之前的截图。
+fn run_batch(
+    app: &App,
+    ops: &[Op],
+    list: &[String],
+    want_shot: bool,
+) -> Result<(BatchReport, Option<Shot>), String> {
+    let start = std::time::Instant::now();
+    let left = || MAX_SECS - start.elapsed().as_secs_f64();
+    desktop::session(app.window_id, |s| {
+        let mut report = BatchReport {
+            done: 0,
+            lines: vec![],
+            stopped: None,
+        };
+        let mut found = None;
+        let mut one = |op: &Op| -> Result<String, String> {
+            if left() <= 0.0 {
+                return Err(format!("总时长超过 {MAX_SECS} 秒"));
+            }
+            let at = |pos: Pos, found: &Option<Elem>| match (pos, found) {
+                (Pos::At(x, y), _) => Ok((x, y)),
+                (Pos::Elem(n), _) => locate(app, n).map(|e| center(e.rect)),
+                (Pos::Found, Some(e)) => Ok(center(e.rect)),
+                (Pos::Found, None) => Err("没有等到过元素".to_string()),
+            };
+            let with = |mods: &Option<String>, act: Act| match mods {
+                Some(m) => Act::With {
+                    mods: m.clone(),
+                    act: Box::new(act),
+                },
+                None => act,
+            };
+            match op {
+                Op::Click {
+                    pos,
+                    button,
+                    count,
+                    mods,
+                } => {
+                    let (x, y) = at(*pos, &found)?;
+                    let act = Act::Click {
+                        x,
+                        y,
+                        button: *button,
+                        count: *count,
+                    };
+                    s.step(&with(mods, act))?;
+                    Ok(format!("({x}, {y})"))
+                }
+                Op::Move(pos) => {
+                    let (x, y) = at(*pos, &found)?;
+                    s.step(&Act::Move { x, y })?;
+                    Ok(format!("({x}, {y})"))
+                }
+                Op::Scroll { pos, dx, dy, mods } => {
+                    let (x, y) = pos.map_or(Ok(center(app.rect)), |p| at(p, &found))?;
+                    let act = Act::Scroll {
+                        x,
+                        y,
+                        dx: *dx,
+                        dy: *dy,
+                    };
+                    s.step(&with(mods, act))?;
+                    Ok(format!("({x}, {y})"))
+                }
+                Op::Act(Act::Hold { combo, ms }) => {
+                    let ms = (*ms).min((left() * 1000.0) as u64);
+                    s.step(&Act::Hold {
+                        combo: combo.clone(),
+                        ms,
+                    })?;
+                    Ok(String::new())
+                }
+                Op::Act(act) => s.step(act).map(|_| String::new()),
+                Op::Wait(secs) => s
+                    .pause((secs.min(left()) * 1000.0) as u64)
+                    .map(|_| String::new()),
+                Op::Until(until, secs) => {
+                    let hit = wait_for(app, until, secs.min(left()), &|ms| s.pause(ms))?;
+                    let msg = hit.as_ref().map(describe).unwrap_or_default();
+                    if hit.is_some() {
+                        found = hit;
+                    }
+                    Ok(msg)
+                }
+            }
+        };
+        for op in ops {
+            match one(op) {
+                Ok(m) => {
+                    report.done += 1;
+                    report.lines.push(format!("完成 {m}").trim_end().into());
+                }
+                Err(e) => {
+                    report.lines.push(format!("失败：{e}"));
+                    report.stopped = Some(e);
+                    break;
+                }
+            }
+        }
+        report.lines.resize(ops.len(), "未执行".into());
+        if report.stopped.is_none() {
+            // 最后一步可能弹出了窗口，也要告诉模型
+            report.stopped = s.pause(200).err().map(|e| format!("全部做完，之后{e}"));
+        }
+        let shot = (want_shot || report.stopped.is_some())
+            .then(|| {
+                let front = s.front();
+                let shown = desktop::windows()
+                    .ok()?
+                    .into_iter()
+                    .find(|a| a.window_id == front && !desktop::blocked(list, &a.app));
+                desktop::capture_window(shown.as_ref().unwrap_or(app)).ok()
+            })
+            .flatten();
+        Ok((report, shot))
+    })
+}
+
+pub mod computer_batch {
+    use super::*;
+
+    #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
+    pub struct ComputerBatchArgs {
+        #[schema(
+            desc = "应用：list_apps 返回的 windowId、程序名或窗口标题的一部分。所有动作只在这个应用里做"
+        )]
+        pub app: String,
+        #[schema(desc = "按顺序执行的动作，最多 30 步")]
+        pub steps: Vec<BatchStep>,
+        #[schema(desc = "做完附一张窗口截图，默认 false；中途停下时总会附")]
+        pub screenshot: Option<bool>,
+    }
+
+    #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
+    pub struct BatchStep {
+        #[schema(
+            desc = "动作",
+            values = "left_click|right_click|middle_click|double_click|triple_click|mouse_move|left_click_drag|scroll|type|key|hold_key|wait|wait_until"
+        )]
+        pub action: String,
+        #[schema(desc = "点击、移动、滚动的位置，或拖动的终点：屏幕物理像素 [x, y]")]
+        pub coordinate: Option<[i32; 2]>,
+        #[schema(
+            desc = "代替 coordinate：app_snapshot 的编号。两个都不给时，点上一个 wait_until 等到的元素"
+        )]
+        pub element: Option<usize>,
+        #[schema(desc = "left_click_drag 的起点 [x, y]")]
+        pub start_coordinate: Option<[i32; 2]>,
+        #[schema(
+            desc = "type：要输入的文字；key / hold_key：按键（如 ctrl+s）；点击和滚动：同时按住的修饰键（如 ctrl）；wait_until：要等的文字"
+        )]
+        pub text: Option<String>,
+        #[schema(desc = "key 重复几次，默认 1，最多 100")]
+        pub repeat: Option<u32>,
+        #[schema(desc = "wait / hold_key 的秒数")]
+        pub duration: Option<f64>,
+        #[schema(desc = "scroll 的方向", values = "up|down|left|right")]
+        pub scroll_direction: Option<String>,
+        #[schema(desc = "scroll 的滚轮格数，默认 3")]
+        pub scroll_amount: Option<u32>,
+        #[schema(
+            desc = "wait_until 等什么",
+            values = "element_appears|element_disappears|title_contains|stable"
+        )]
+        pub until: Option<String>,
+        #[schema(desc = "wait_until 最多等几秒，默认 10")]
+        pub timeout: Option<f64>,
+    }
+
+    pub async fn handle(args: ComputerBatchArgs, state: &Arc<AppState>) -> Result<Value, String> {
+        let list = control_list(state).await?;
+        let ops = plan(&args.steps)?;
+        let (report, shot) = blocking(move || {
+            let app = pick(&args.app, &list)?;
+            tier(&app, ops.iter().all(Op::ok_in_terminal))?;
+            run_batch(&app, &ops, &list, args.screenshot.unwrap_or(false))
+        })
+        .await?;
+        let lines: Vec<String> = report
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{}. {l}", i + 1))
+            .collect();
+        let mut info = json!({
+            "done": report.done, "total": lines.len(), "steps": lines.join("\n"),
+        });
+        if let Some(why) = report.stopped {
+            info["stopped"] = json!(why);
+        }
+        let Some(shot) = shot else {
+            return Ok(text_result(&info));
+        };
+        info["origin"] = json!(shot.origin);
+        let (image, scale) = encode(shot, &[])?;
+        info["scale"] = json!(scale);
+        info["coordinates"] = json!(COORDS);
+        Ok(image_result(image, info))
     }
 }
 

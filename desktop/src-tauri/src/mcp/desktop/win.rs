@@ -11,18 +11,23 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
     DESKTOP_READOBJECTS, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{jab, label, uia, App, Elem, Rect, Shot};
+use super::{jab, label, native, uia, App, Elem, Rect, Shot};
 
 /// 让 DWM 把硬件加速的内容（WebView2、Chromium）也画进来；被挡住的窗口也能截（第零期已验证）。
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -39,7 +44,7 @@ fn top_level() -> Vec<HWND> {
     v
 }
 
-fn descendants(h: HWND) -> Vec<HWND> {
+pub(super) fn descendants(h: HWND) -> Vec<HWND> {
     let mut v = Vec::new();
     let _ = unsafe { EnumChildWindows(h, Some(push), LPARAM(&mut v as *mut _ as isize)) };
     v
@@ -123,7 +128,34 @@ fn is_app_window(h: HWND) -> bool {
     }
 }
 
+/// 进程的完整性级别（普通 0x2000，管理员 0x3000），数值越大权限越高。
+fn integrity(pid: u32) -> Option<u32> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(p, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(p);
+        opened.ok()?;
+        // 结构里带指针，缓冲区按 8 字节对齐
+        let mut buf = [0u64; 16];
+        let mut n = 0;
+        let r = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            &mut n,
+        );
+        let _ = CloseHandle(token);
+        r.ok()?;
+        let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last as u32))
+    }
+}
+
 pub fn windows() -> Result<Vec<App>, String> {
+    let own = integrity(std::process::id());
     Ok(top_level()
         .into_iter()
         .filter(|&h| is_app_window(h))
@@ -131,6 +163,11 @@ pub fn windows() -> Result<Vec<App>, String> {
             let pid = pid_of(h);
             let app = exe_path(pid)?.file_name()?.to_string_lossy().into_owned();
             let minimized = unsafe { IsIconic(h).as_bool() };
+            let elevated = match (own, integrity(pid)) {
+                (Some(own), Some(level)) => level > own,
+                // 权限更高的进程，连它的令牌都不让看
+                (_, level) => level.is_none(),
+            };
             Some(App {
                 window_id: h.0,
                 app,
@@ -138,6 +175,7 @@ pub fn windows() -> Result<Vec<App>, String> {
                 title: title(h),
                 rect: frame(h),
                 minimized,
+                elevated,
             })
         })
         .collect())
@@ -313,12 +351,30 @@ pub fn elements(app: &App) -> Result<Vec<Elem>, String> {
     Ok(v)
 }
 
-/// Java 程序走 Java Access Bridge 在后台动手；不是 Java 程序返回 None，由调用方改用前台。
-pub fn java_act(app: &App, e: &Elem, action: super::JavaAct) -> Result<Option<String>, String> {
+/// 在后台动手：Java 程序走 Java Access Bridge，老式控件发消息；都不是返回 None，由调用方改用前台。
+pub fn back_act(app: &App, e: &Elem, action: super::BackAct) -> Result<Option<String>, String> {
     let Some((frame, dll, scale)) = java_target(app)? else {
-        return Ok(None);
+        return native::act(app, e.rect, &action);
     };
     jab::act(frame.0, dll, scale, &e.kind, e.rect, action).map(Some)
+}
+
+/// `h` 是不是目标程序的窗口：目标窗口自己、同进程的弹窗和菜单，
+/// 或者嵌在目标窗口里的子进程的（NC 的界面是嵌在 UClient 里的 javaw）。
+pub(super) fn same_program(target: HWND, h: HWND) -> bool {
+    let pid = pid_of(h);
+    (unsafe { GetAncestor(h, GA_ROOT) }) == target
+        || pid_of(target) == pid
+        || descendants(target).into_iter().any(|c| pid_of(c) == pid)
+}
+
+/// 与 `h` 同一个进程的、用户看得到的窗口。
+pub(super) fn own_windows(h: HWND) -> Vec<HWND> {
+    let pid = pid_of(h);
+    top_level()
+        .into_iter()
+        .filter(|&w| pid_of(w) == pid && is_app_window(w))
+        .collect()
 }
 
 /// 与 `frame` 同一个 Java 进程的、显示着的弹窗。
