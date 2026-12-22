@@ -272,10 +272,13 @@ pub async fn storage_maintenance_tick(app: &AppHandle, state: &AppState) -> Resu
 
 #[cfg(feature = "notifications")]
 const STORAGE_ACTIONS: &str = "storage-maintenance";
-#[cfg(feature = "notifications")]
+#[cfg(all(feature = "notifications", not(target_os = "macos")))]
 const OPEN_STORAGE: &str = "storage-maintenance-open";
 
-#[cfg(feature = "notifications")]
+/// mac 上不能注册：一旦有点击监听，插件会让**每一条**通知都等用户处理，等待期间每 0.5 秒
+/// 在主线程同步查询一次通知中心（mac-notification-sys 0.6.15 `notify.m`）。没清掉的通知越积越多，
+/// 主线程就会被拖住。代价是 mac 上点存储提醒不会直接打开存储页。
+#[cfg(all(feature = "notifications", not(target_os = "macos")))]
 pub fn register_storage_notification(
     app: &AppHandle,
     open: impl Fn() + Send + Sync + 'static,

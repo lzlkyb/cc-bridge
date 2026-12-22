@@ -154,6 +154,9 @@ pub fn spawn_watchdog(app: tauri::AppHandle) {
                     .map(|w| {
                         let shown = w.is_visible().unwrap_or(false);
                         let minimized = w.is_minimized().unwrap_or(false);
+                        // mac 的窗口被完全挡住时仍算「可见」，但网页已转为隐藏、不再报心跳。
+                        #[cfg(target_os = "macos")]
+                        let shown = shown && crate::mac_window::is_on_screen(&w);
                         shown && !minimized
                     })
                     .unwrap_or(false);

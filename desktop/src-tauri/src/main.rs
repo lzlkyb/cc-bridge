@@ -1026,7 +1026,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let app_state = Arc::new(state::AppState::new(db_conn, bridge_config, data_dir));
             app.manage(app_state.clone());
 
-            #[cfg(feature = "notifications")]
+            // mac 不注册，原因见该函数的注释。
+            #[cfg(all(feature = "notifications", not(target_os = "macos")))]
             {
                 let notification_handle = handle.clone();
                 let notification_state = app_state.clone();

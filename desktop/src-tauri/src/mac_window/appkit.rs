@@ -11,8 +11,8 @@ use objc2_app_kit::{
     NSWindowDidChangeBackingPropertiesNotification, NSWindowDidDeminiaturizeNotification,
     NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
     NSWindowDidMiniaturizeNotification, NSWindowDidResignKeyNotification,
-    NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
-    NSWindowWillExitFullScreenNotification,
+    NSWindowDidResizeNotification, NSWindowOcclusionState, NSWindowStyleMask,
+    NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSString, NSUserDefaults,
@@ -89,6 +89,17 @@ pub fn configure(context: &mut tauri::Context<Wry>) {
 fn native_window(window: &WebviewWindow, _main: MainThreadMarker) -> Option<Retained<NSWindow>> {
     // SAFETY: Tauri returns this live window's NSWindow. The caller is on the AppKit thread.
     unsafe { Retained::retain(window.ns_window().ok()?.cast::<NSWindow>()) }
+}
+
+/// 窗口有没有露在屏幕上。被别的窗口完全挡住、锁屏、切到别的桌面时都是 false。
+pub fn is_on_screen(window: &WebviewWindow) -> bool {
+    MainThreadMarker::new()
+        .and_then(|main| native_window(window, main))
+        .is_some_and(|native| {
+            native
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        })
 }
 
 fn stable_mode(window: &NSWindow) -> Mode {
