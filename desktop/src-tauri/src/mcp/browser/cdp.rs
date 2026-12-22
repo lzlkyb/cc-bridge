@@ -12,10 +12,12 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const LOG_CAP: usize = 500;
+/// 单条日志的字符上限：页面可能打印整份数据，data: 地址也能有几 MB。
+const LINE_CAP: usize = 2000;
 /// 录屏最多留这么多帧：GIF 编码要逐帧做调色板量化，帧数再多会编很久。
 const FRAME_CAP: usize = 150;
 
@@ -51,8 +53,14 @@ pub struct Cdp {
 
 impl Cdp {
     pub async fn connect(url: &str) -> Result<Arc<Self>, String> {
-        let (ws, _) = tokio_tungstenite::connect_async(url)
+        // 不限消息大小：长页面的截图、无障碍树会超过默认的 16 MB，超了连接就断
+        let config = WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let connect = tokio_tungstenite::connect_async_with_config(url, Some(config), false);
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect)
             .await
+            .map_err(|_| "连接浏览器调试端口超时".to_string())?
             .map_err(|e| format!("连接浏览器调试端口失败：{e}"))?;
         let (mut sink, mut stream) = ws.split();
         let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -175,7 +183,7 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
                 p["type"].as_str().unwrap_or("log"),
                 args.unwrap_or_default().join(" ")
             );
-            push(&mut log.console, line);
+            push(&mut log.console, short(&line));
         }
         "Runtime.exceptionThrown" => {
             let d = &p["exceptionDetails"];
@@ -183,7 +191,7 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
                 .as_str()
                 .or(d["text"].as_str())
                 .unwrap_or("");
-            push(&mut log.console, format!("[exception] {text}"));
+            push(&mut log.console, short(&format!("[exception] {text}")));
         }
         "Log.entryAdded" => {
             let e = &p["entry"];
@@ -193,14 +201,14 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
                 e["text"].as_str().unwrap_or(""),
                 e["url"].as_str().unwrap_or("")
             );
-            push(&mut log.console, line.trim_end().to_string());
+            push(&mut log.console, short(line.trim_end()));
         }
         "Network.requestWillBeSent" => push(
             &mut log.network,
             NetRecord {
                 id: p["requestId"].as_str().unwrap_or("").to_string(),
                 method: p["request"]["method"].as_str().unwrap_or("").to_string(),
-                url: p["request"]["url"].as_str().unwrap_or("").to_string(),
+                url: short(p["request"]["url"].as_str().unwrap_or("")),
                 kind: p["type"].as_str().unwrap_or("").to_string(),
                 status: None,
                 error: None,
@@ -219,18 +227,21 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
         "Page.javascriptDialogOpening" => {
             // alert/confirm 弹窗会阻塞页面后续所有命令，工具再也拿不到响应；
             // 直接取消（等于点「取消」，对「确认删除」一类是安全的一侧），记进控制台。
+            // beforeunload 例外：它的「取消」是留在原页，会让导航一直失败。
+            let leave = p["type"] == "beforeunload";
             fire(
                 out,
                 session,
                 "Page.handleJavaScriptDialog",
-                json!({ "accept": false }),
+                json!({ "accept": leave }),
             );
             push(
                 &mut log.console,
                 format!(
-                    "[cc-bridge] 页面弹出 {} 对话框，已自动取消：{}",
+                    "[cc-bridge] 页面弹出 {} 对话框，已自动{}：{}",
                     p["type"].as_str().unwrap_or(""),
-                    p["message"].as_str().unwrap_or("")
+                    if leave { "确认离开" } else { "取消" },
+                    short(p["message"].as_str().unwrap_or(""))
                 ),
             );
         }
@@ -254,6 +265,13 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
 fn request<'a>(q: &'a mut VecDeque<NetRecord>, p: &Value) -> Option<&'a mut NetRecord> {
     let id = p["requestId"].as_str()?;
     q.iter_mut().rev().find(|r| r.id == id)
+}
+
+fn short(s: &str) -> String {
+    match s.char_indices().nth(LINE_CAP) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
 }
 
 fn push<T>(q: &mut VecDeque<T>, item: T) {

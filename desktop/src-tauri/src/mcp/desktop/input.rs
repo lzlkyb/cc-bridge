@@ -2,13 +2,13 @@
 //!
 //! - 每次发输入前都核对目标窗口确实在前台：SetForegroundWindow 返回成功不代表已经切过去
 //!   （激活是异步的，探针曾因此把按键打进了别的窗口）。
-//! - 动手期间挂低级钩子，用户一动鼠标或键盘（非程序注入的输入）就停，这就是紧急停止。
+//! - 动手期间挂低级钩子，用户一动鼠标或键盘（不带我们记号的输入）就停，这就是紧急停止。
 //! - 打字一律走 Unicode：普通虚拟键会被中文输入法截走（探针实测）。
 //! - 做完把用户原来的前台窗口和光标位置还回去；用户中途动过就不还，免得和用户抢。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -23,17 +23,18 @@ use super::{Act, Button};
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 const STOPPED: &str = "用户动了鼠标或键盘，操作已停下";
 
+/// 我们发出的输入都带这个记号（"CCBR"）。不能看系统的「注入」标志：用户用远程控制软件操作时也是注入的。
+const MARK: usize = 0x4343_4252;
+
 unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && (*(l.0 as *const MSLLHOOKSTRUCT)).flags & LLMHF_INJECTED == 0 {
+    if code == HC_ACTION as i32 && (*(l.0 as *const MSLLHOOKSTRUCT)).dwExtraInfo != MARK {
         INTERRUPTED.store(true, Ordering::Release);
     }
     CallNextHookEx(None, code, w, l)
 }
 
 unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32
-        && (*(l.0 as *const KBDLLHOOKSTRUCT)).flags.0 & LLKHF_INJECTED.0 == 0
-    {
+    if code == HC_ACTION as i32 && (*(l.0 as *const KBDLLHOOKSTRUCT)).dwExtraInfo != MARK {
         INTERRUPTED.store(true, Ordering::Release);
     }
     CallNextHookEx(None, code, w, l)
@@ -113,6 +114,7 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wVk: VIRTUAL_KEY(vk),
                 wScan: scan,
                 dwFlags: flags,
+                dwExtraInfo: MARK,
                 ..Default::default()
             },
         },
@@ -127,6 +129,7 @@ fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
                 dx,
                 dy,
                 dwFlags: flags,
+                dwExtraInfo: MARK,
                 ..Default::default()
             },
         },
@@ -134,9 +137,7 @@ fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
 }
 
 /// 导航键要带扩展标记，否则有的程序会当成小键盘上的同名键。
-const EXTENDED: &[u16] = &[
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B,
-];
+const EXTENDED: &[u16] = &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E];
 
 /// 把 `ctrl+shift+s`、`Page_Down` 这类写法解析成虚拟键码，修饰键在前。
 pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
@@ -148,7 +149,10 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
                 "ctrl" | "control" => 0x11,
                 "alt" => 0x12,
                 "shift" => 0x10,
-                "win" | "meta" | "super" | "cmd" => 0x5B,
+                // win+r 一类会离开目标程序，还能打开「运行」框执行命令
+                "win" | "meta" | "super" | "cmd" => {
+                    return Err("不支持 Win 键，启动程序请用 open_application".into())
+                }
                 "enter" | "return" => 0x0D,
                 "esc" | "escape" => 0x1B,
                 "tab" => 0x09,
@@ -214,24 +218,28 @@ impl Session {
     }
 }
 
-/// 挂钩子 → 把目标提到前台并确认 → 执行 `f` → 还原用户原来的前台窗口和光标。
-pub fn session<R>(
-    window: isize,
-    f: impl FnOnce(&Session) -> Result<R, String>,
-) -> Result<R, String> {
-    // 同时只做一个：并发调用会互相抢前台，还会清掉对方的「用户动了」标记
+/// 会抢前台的操作同时只做一个：并发调用会互相抢前台，还会清掉对方的「用户动了」标记。
+pub(super) fn exclusive() -> Result<MutexGuard<'static, ()>, String> {
     static ONE: Mutex<()> = Mutex::new(());
     let end = Instant::now() + Duration::from_secs(5);
-    let _one = loop {
+    loop {
         match ONE.try_lock() {
-            Ok(g) => break g,
-            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Ok(g) => return Ok(g),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(TryLockError::WouldBlock) if Instant::now() > end => {
                 return Err("另一个前台操作还没做完，稍后再试".into())
             }
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
-    };
+    }
+}
+
+/// 挂钩子 → 把目标提到前台并确认 → 执行 `f` → 还原用户原来的前台窗口和光标。
+pub fn session<R>(
+    window: isize,
+    f: impl FnOnce(&Session) -> Result<R, String>,
+) -> Result<R, String> {
+    let _one = exclusive()?;
     let guard = Guard::start()?;
     let target = unsafe { GetAncestor(HWND(window), GA_ROOT) };
     let prev = unsafe { GetForegroundWindow() };
@@ -256,8 +264,16 @@ pub fn session<R>(
 
 fn bring_to_front(target: HWND) -> Result<(), String> {
     unsafe {
+        if IsHungAppWindow(target).as_bool() {
+            return Err(super::win::HUNG.into());
+        }
         if IsIconic(target).as_bool() {
-            let _ = ShowWindow(target, SW_RESTORE);
+            // 同步还原要等对方处理，对方卡住时会一直占着前台操作的锁
+            let _ = ShowWindowAsync(target, SW_RESTORE);
+            let end = Instant::now() + Duration::from_secs(1);
+            while IsIconic(target).as_bool() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(30));
+            }
         }
     }
     set_foreground(target);
@@ -351,6 +367,16 @@ fn keys_input(keys: &[u16], up: bool) -> Vec<INPUT> {
     }
 }
 
+/// 模拟的是物理按键：用户在系统里对调了左右键时，要反过来按。
+fn button_flags(button: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    match button {
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ if (button == Button::Left) != swapped => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        _ => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    }
+}
+
 fn step(target: HWND, act: &Act) -> Result<(), String> {
     check(target)?;
     match act {
@@ -368,10 +394,8 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
         Act::Drag { from, to } => {
             check_point(target, from.0, from.1)?;
             check_point(target, to.0, to.1)?;
-            send(&[
-                move_to(from.0, from.1),
-                mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN),
-            ])?;
+            let (down, up) = button_flags(Button::Left);
+            send(&[move_to(from.0, from.1), mouse_input(0, 0, down)])?;
             // 分几段移过去：一步到位的话，不少程序认不出是拖动
             let r = (1..=10).try_for_each(|i| {
                 std::thread::sleep(Duration::from_millis(20));
@@ -380,7 +404,15 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
                 send(&[move_to(at(from.0, to.0), at(from.1, to.1))])
             });
             std::thread::sleep(Duration::from_millis(50));
-            send(&[mouse_input(0, 0, MOUSEEVENTF_LEFTUP)]).and(r)
+            // 中途停下时先按 Esc 取消拖动，否则松手就把东西放在半路上了
+            if r.is_err() && unsafe { GetForegroundWindow() } == target {
+                let _ = send(&[
+                    key_input(0x1B, 0, KEYBD_EVENT_FLAGS(0)),
+                    key_input(0x1B, 0, KEYEVENTF_KEYUP),
+                ]);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            send(&[mouse_input(0, 0, up)]).and(r)
         }
         Act::Scroll { x, y, dx, dy } => {
             check_point(target, *x, *y)?;
@@ -408,11 +440,7 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
         } => {
             check_point(target, *x, *y)?;
             super::overlay::ring(*x, *y);
-            let (down, up) = match button {
-                Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            };
+            let (down, up) = button_flags(*button);
             let mut inputs = vec![move_to(*x, *y)];
             for _ in 0..*count {
                 inputs.push(mouse_input(0, 0, down));
@@ -421,9 +449,13 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
             send(&inputs)
         }
         Act::Type(text) => {
-            // 分批发，批与批之间再核对一次，长文本也能及时停
+            if super::uia::password_focused() {
+                return Err("当前焦点是密码框，不往里填，请让用户自己输入".into());
+            }
+            // 分批发，批与批之间再核对一次，长文本也能及时停。换行后必须断开：回车可能弹出对话框
             let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
-            for chunk in chars.chunks(32) {
+            let lines = chars.split_inclusive(|&c| c == '\n');
+            for chunk in lines.flat_map(|l| l.chunks(32)) {
                 check(target)?;
                 let mut inputs = Vec::new();
                 for &c in chunk {
@@ -443,7 +475,8 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
                     }
                 }
                 send(&inputs)?;
-                std::thread::sleep(Duration::from_millis(20));
+                let wait = if chunk.ends_with(&['\n']) { 100 } else { 20 };
+                std::thread::sleep(Duration::from_millis(wait));
             }
             Ok(())
         }
@@ -577,6 +610,7 @@ mod tests {
         assert_eq!(parse_combo("F5").unwrap(), vec![0x74]);
         assert_eq!(parse_combo("alt+F24").unwrap(), vec![0x12, 0x87]);
         assert!(parse_combo("ctrl+F25").is_err());
+        assert!(parse_combo("win+r").is_err());
         assert!(parse_combo("ctrl+中").is_err());
     }
 }

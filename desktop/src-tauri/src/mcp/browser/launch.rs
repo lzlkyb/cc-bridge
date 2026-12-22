@@ -16,6 +16,11 @@ pub fn label(kind: &str) -> &'static str {
     }
 }
 
+/// 端口文件是残留的（端口已被别的程序占用）时删掉它，下次 [`ws_url`] 会重新启动浏览器。
+pub fn forget(profile: &Path) {
+    let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+}
+
 /// 返回 `ws://127.0.0.1:<端口>/devtools/browser/<id>`。
 ///
 /// 先看配置目录里的浏览器是不是还开着（上次启动的、或 cc-bridge 重启前留下的），开着就直接连；

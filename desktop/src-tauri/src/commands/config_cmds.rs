@@ -307,7 +307,11 @@ pub async fn save_config(
         }
     }
     apply_field!(browser_kind, "browser_kind", &patch.browser_kind);
-    let allowed_patch = patch.browser_allowed_sites.as_deref().map(normalize_list);
+    let allowed_patch = patch
+        .browser_allowed_sites
+        .as_deref()
+        .map(normalize_sites)
+        .transpose()?;
     apply_field!(
         browser_allowed_sites,
         "browser_allowed_sites",
@@ -318,7 +322,11 @@ pub async fn save_config(
         "browser_allow_all_sites",
         &patch.browser_allow_all_sites
     );
-    let blocked_patch = patch.browser_blocked_sites.as_deref().map(normalize_list);
+    let blocked_patch = patch
+        .browser_blocked_sites
+        .as_deref()
+        .map(normalize_sites)
+        .transpose()?;
     apply_field!(
         browser_blocked_sites,
         "browser_blocked_sites",
@@ -326,7 +334,7 @@ pub async fn save_config(
     );
     apply_field!(desktop_enabled, "desktop_enabled", &patch.desktop_enabled);
     apply_field!(desktop_control, "desktop_control", &patch.desktop_control);
-    let apps_patch = patch.desktop_blocked_apps.as_deref().map(normalize_list);
+    let apps_patch = patch.desktop_blocked_apps.as_deref().map(normalize_apps);
     apply_field!(desktop_blocked_apps, "desktop_blocked_apps", &apps_patch);
     // SSH 终端总开关（仅布尔，无凭据，安全可走通用 patch）。
     let ssh_was_enabled = config.ssh_enabled;
@@ -516,6 +524,30 @@ pub async fn save_config(
 //
 // 另一个要点：切换组 = 把该组 roots 写进 `allowed_roots`，然后跑与 `save_config`
 // 完全相同的收尾（持久化 → 刷新 canonicalize 缓存）。不新增任何安全关键路径。
+
+/// 网站名单统一成主机名。认不出的要报错：默默存下会让用户以为已经禁了。
+fn normalize_sites(list: &[String]) -> Result<Vec<String>, String> {
+    let hosts = normalize_list(list)
+        .iter()
+        .map(|s| crate::mcp::browser::site::host_of(s).ok_or(format!("「{s}」不是网址或域名")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(normalize_list(&hosts))
+}
+
+/// 应用名单按程序文件名匹配，用户常漏写 .exe。
+fn normalize_apps(list: &[String]) -> Vec<String> {
+    let names: Vec<String> = normalize_list(list)
+        .into_iter()
+        .map(|s| {
+            if cfg!(windows) && !s.ends_with(".exe") {
+                s + ".exe"
+            } else {
+                s
+            }
+        })
+        .collect();
+    normalize_list(&names)
+}
 
 /// 网站名单、应用名单统一成小写、去空行、去重：名单都不区分大小写匹配。
 fn normalize_list(list: &[String]) -> Vec<String> {

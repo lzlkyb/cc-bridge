@@ -28,8 +28,31 @@ fn clip(s: &str, max: usize) -> (String, bool) {
 /// 取标签页并检查当前页面所在网站是否已授权。
 async fn page(state: &Arc<AppState>, tab: Option<u32>) -> Result<TabHandle, String> {
     let h = state.browser.tab(state, tab).await?;
-    site::authorize(state, &h.info().await?.0).await?;
-    Ok(h)
+    let mut url = h.info().await?.0;
+    for _ in 0..5 {
+        site::authorize(state, &url).await?;
+        // 等用户确认期间页面可能自己跳走了，批准的必须就是现在这个地址
+        let now = h.info().await?.0;
+        if now == url {
+            return Ok(h);
+        }
+        url = now;
+    }
+    Err("页面一直在跳转，稍后再试".into())
+}
+
+/// 导航之后再核对一次：重定向、前进后退会落到别的网站。没授权就离开，返回（网址，标题）。
+async fn landed(state: &Arc<AppState>, h: &TabHandle) -> Result<(String, String), String> {
+    let info = h.info().await?;
+    // 网址为空是网页还没开始加载（很慢的网站），等它打开后由 page() 核对
+    if info.0.is_empty() {
+        return Ok(info);
+    }
+    if let Err(e) = site::authorize(state, &info.0).await {
+        let _ = h.navigate("about:blank").await;
+        return Err(e);
+    }
+    Ok(info)
 }
 
 /// 没写协议的地址补 https://，模型常只写域名。
@@ -52,7 +75,7 @@ async fn open_url(state: &Arc<AppState>, url: Option<&str>) -> Result<Value, Str
         Some(u) => h.navigate(u).await?,
         None => true,
     };
-    let (url, title) = h.info().await?;
+    let (url, title) = landed(state, &h).await?;
     Ok(text_result(
         &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
     ))
@@ -81,7 +104,20 @@ fn filtered(lines: Vec<String>, pattern: Option<&str>, limit: usize) -> Result<S
         .iter()
         .filter(|l| re.as_ref().is_none_or(|r| r.is_match(l)))
         .collect();
-    let skipped = hits.len().saturating_sub(limit);
+    // 从最新的往前取，条数和总字数都有上限
+    let mut room = DEFAULT_MAX_CHARS;
+    let fit = hits
+        .iter()
+        .rev()
+        .take(limit)
+        .take_while(|l| {
+            let n = l.chars().count() + 1;
+            let ok = n <= room;
+            room = room.saturating_sub(n);
+            ok
+        })
+        .count();
+    let skipped = hits.len() - fit;
     let mut out = hits[skipped..]
         .iter()
         .map(|s| s.as_str())
@@ -177,7 +213,7 @@ pub mod navigate {
         }
         let h = state.browser.tab(state, args.tab_id).await?;
         let loaded = h.navigate(&url).await?;
-        let (url, title) = h.info().await?;
+        let (url, title) = landed(state, &h).await?;
         Ok(text_result(
             &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
         ))
@@ -414,6 +450,25 @@ pub mod computer {
         }
     }
 
+    /// 标点所在键的虚拟键码（美式键盘）。不能直接用 ASCII：46 是 Delete，39 是右方向键。
+    fn punctuation_vk(c: char) -> i64 {
+        match c {
+            ';' | ':' => 186,
+            '=' | '+' => 187,
+            ',' | '<' => 188,
+            '-' | '_' => 189,
+            '.' | '>' => 190,
+            '/' | '?' => 191,
+            '`' | '~' => 192,
+            '[' | '{' => 219,
+            '\\' | '|' => 220,
+            ']' | '}' => 221,
+            '\'' | '"' => 222,
+            // shift + 数字
+            _ => ")!@#$%^&*(".find(c).map_or(0, |i| 48 + i as i64),
+        }
+    }
+
     /// 把 ctrl+a、Enter 这类写法翻成调试协议的按键事件（返回修饰键位掩码和 keyDown 参数）。
     pub(super) fn key_event(spec: &str) -> Result<(i64, Value), String> {
         let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
@@ -464,7 +519,12 @@ pub mod computer {
                 };
                 // 带 ctrl/alt/meta 时是快捷键，不能顺带输入字符。
                 let text = (m & 7 == 0).then(|| key.to_string());
-                (key.to_string(), code, up as i64, text)
+                let vk = if c.is_ascii_alphanumeric() {
+                    up as i64
+                } else {
+                    punctuation_vk(c)
+                };
+                (key.to_string(), code, vk, text)
             }
             _ => return Err(format!("不认识的按键：{key}")),
         };
@@ -778,6 +838,10 @@ mod tests {
         assert!(key_event("hyper+a").is_err());
         assert!(key_event("foobar").is_err());
         assert_eq!(key_event("F5").unwrap().1["windowsVirtualKeyCode"], 116);
+        // 46、39 是 Delete 和右方向键
+        assert_eq!(key_event(".").unwrap().1["windowsVirtualKeyCode"], 190);
+        assert_eq!(key_event("'").unwrap().1["windowsVirtualKeyCode"], 222);
+        assert_eq!(key_event("@").unwrap().1["windowsVirtualKeyCode"], 50);
     }
 
     #[test]
@@ -803,5 +867,78 @@ mod tests {
             "[log] a\n[error] b\n[error] c"
         );
         assert!(filtered(vec![], Some("("), 10).is_err());
+    }
+
+    /// 真机：开一个独立配置的 Edge，`cargo test --lib browser_live -- --ignored --nocapture`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "真机：会打开 Edge 窗口"]
+    async fn browser_live() {
+        use axum::{response::Html, response::Redirect, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let to_blocked = format!("http://localhost:{port}/plain");
+        let form =
+            "<input id=i autofocus><script>onbeforeunload = e => e.preventDefault()</script>";
+        let hang = "<title>hang</title><script>setTimeout(() => { for (;;) {} }, 500)</script>";
+        let app = Router::new()
+            .route("/plain", get(|| async { Html("<title>plain</title>") }))
+            .route("/form", get(move || async move { Html(form) }))
+            .route("/hang", get(move || async move { Html(hang) }))
+            .route(
+                "/jump",
+                get(move || async move { Redirect::temporary(&to_blocked) }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = crate::mobile::testing::state("browser-live");
+        {
+            let mut c = state.config.write().await;
+            c.browser_enabled = true;
+            c.browser_allow_all_sites = true;
+            c.browser_blocked_sites = vec!["localhost".into()];
+        }
+        let url = |path: &str| format!("http://127.0.0.1:{port}/{path}");
+        let go = |path: &str| {
+            let args = navigate::NavigateArgs {
+                tab_id: None,
+                url: url(path),
+            };
+            navigate::handle(args, &state)
+        };
+        let act = |action: &str, text: &str| {
+            let args = json!({ "action": action, "text": text });
+            computer::handle(serde_json::from_value(args).unwrap(), &state)
+        };
+
+        let err = go("jump").await.unwrap_err();
+        let h = state.browser.tab(&state, None).await.unwrap();
+        println!(
+            "跳到禁止网站：{err}；现在停在 {}",
+            h.info().await.unwrap().0
+        );
+        assert_eq!(h.info().await.unwrap().0, "about:blank");
+
+        go("form").await.unwrap();
+        act("type", "ab").await.unwrap();
+        act("key", "ArrowLeft").await.unwrap();
+        act("key", ".").await.unwrap();
+        let typed = h.eval("document.getElementById('i').value").await.unwrap();
+        println!("在 a、b 之间按句号：{typed}");
+        go("plain").await.unwrap();
+        println!("填过表的页面能离开：{}", h.info().await.unwrap().0);
+        assert_eq!(h.info().await.unwrap().0, url("plain"));
+
+        go("hang").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let t = std::time::Instant::now();
+        let left = go("plain").await;
+        println!(
+            "离开卡死的页面：{left:?}，{:.1} 秒",
+            t.elapsed().as_secs_f64()
+        );
+
+        let _ = h.cdp.call(None, "Browser.close", json!({})).await;
+        assert_eq!(typed, "a.b");
+        assert!(left.is_ok());
     }
 }

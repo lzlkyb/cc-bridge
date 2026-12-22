@@ -280,7 +280,16 @@ impl Api {
         let mut heads: Vec<Column> = vec![];
         // 已经列出的表格：在 out 里的下标、表格顶部 y、内容
         let mut grids: Vec<(usize, i32, Grid)> = vec![];
+        // 副屏缩放与主屏不同时，Java 报的坐标不能从主屏原点整体放大，要以窗口左上角为准
+        let (mut dx, mut dy) = (0.0, 0.0);
+        if let Some((left, top)) = win::off_primary(HWND(frame)) {
+            if (self.info)(vm, root, &mut info) != 0 {
+                dx = left as f64 - info.x as f64 * scale;
+                dy = top as f64 - info.y as f64 * scale;
+            }
+        }
         let px = |v: i32| (v as f64 * scale).round() as i32;
+        let at = |v: f64, d: f64| (v * scale + d).round() as i32;
         while let Some((ac, depth, view)) = stack.pop() {
             visited += 1;
             let mut keep = false;
@@ -290,8 +299,8 @@ impl Api {
                 let kind = wstr(&info.role_en);
                 let name = wstr(&info.name).trim().to_string();
                 let mut rect = Rect {
-                    x: px(info.x),
-                    y: px(info.y),
+                    x: at(info.x as f64, dx),
+                    y: at(info.y as f64, dy),
                     w: px(info.w),
                     h: px(info.h),
                 };
@@ -315,7 +324,7 @@ impl Api {
                 let table = if tables && showing && kind == "table" {
                     let view = view.unwrap_or(rect);
                     let (top, narrow) = (rect.y, (rect.w as f64) < 80.0 * scale);
-                    let grid = self.table(vm, ac, rect, view, scale, &mut heads);
+                    let grid = self.table(vm, ac, rect, view, |v| at(v, dx), &mut heads);
                     // 空表高度是 0，留 1 像素才不会被当成不在屏幕上
                     rect.h = rect.h.max(1);
                     rect = rect.intersect(&view).unwrap_or(rect);
@@ -373,7 +382,7 @@ impl Api {
         ac: i64,
         rect: Rect,
         view: Rect,
-        scale: f64,
+        to_x: impl Fn(f64) -> i32,
         last_heads: &mut Vec<Column>,
     ) -> Option<Grid> {
         let release = |t: &TableInfo| {
@@ -401,7 +410,7 @@ impl Api {
                     continue;
                 }
                 if (self.info)(vm, cell.ctx, &mut info) != 0 {
-                    let x = ((info.x as f64 + info.w as f64 / 2.0) * scale).round() as i32;
+                    let x = to_x(info.x as f64 + info.w as f64 / 2.0);
                     let shown = info.w > 0 && (view.x..view.right()).contains(&x);
                     own.push((clean(&wstr(&info.name)), shown.then_some(x)));
                 }
@@ -704,8 +713,10 @@ fn handle(api: &mut Option<Api>, job: &Job) -> Result<(Vec<Elem>, String), Strin
         Some(_) if found.hit == 0 => {
             Err("在 Java 界面里没找到这个元素，请重新 app_snapshot".to_string())
         }
+        // 找元素要花时间，这期间用户可能在手机上按了停止
+        Some(_) if super::trail::stopped() => Err(super::trail::STOPPED.into()),
         Some(_) if job.claimed.swap(true, Ordering::AcqRel) => Err("请求已超时作废".into()),
-        Some((kind, _, action)) => unsafe { a.perform(&found, kind, action) },
+        Some((kind, _, action)) => unsafe { a.perform(job.frame, &found, kind, action) },
     };
     for h in [found.hit, found.other] {
         if h != 0 {
@@ -716,7 +727,13 @@ fn handle(api: &mut Option<Api>, job: &Job) -> Result<(Vec<Elem>, String), Strin
 }
 
 impl Api {
-    unsafe fn perform(&self, f: &Found, kind: &str, action: &BackAct) -> Result<String, String> {
+    unsafe fn perform(
+        &self,
+        frame: isize,
+        f: &Found,
+        kind: &str,
+        action: &BackAct,
+    ) -> Result<String, String> {
         match action {
             BackAct::Click => {
                 let mut acts: Box<Actions> = Box::new(std::mem::zeroed());
@@ -747,7 +764,10 @@ impl Api {
                     (self.focus)(f.vm, f.other);
                 }
                 pump_for(300);
-                if GetForegroundWindow() != prev {
+                // 只有还停在 Java 程序上才还原；用户自己切走了就不要拉回来
+                let now = GetForegroundWindow();
+                let root = GetAncestor(HWND(frame), GA_ROOT);
+                if now != prev && win::same_program(root, now) {
                     super::input::set_foreground(prev);
                 }
                 if ok == 0 {

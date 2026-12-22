@@ -2987,8 +2987,8 @@ mod wire_tests {
             .execute(table, [])
             .expect("建表");
         trail::allow();
-        trail::start("excel.exe", "点击「保存」");
-        trail::finish("画面变了".into(), true, vec![1, 2, 3]);
+        let id = trail::start("excel.exe", "点击「保存」");
+        trail::finish(id, "画面变了".into(), true, vec![1, 2, 3]);
         let get = |path: String| {
             let req = client
                 .get(format!("{}{path}", server.base))

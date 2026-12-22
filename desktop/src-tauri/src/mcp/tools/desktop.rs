@@ -35,6 +35,10 @@ async fn blocked_list(state: &Arc<AppState>) -> Result<Vec<String>, String> {
     Ok(c.desktop_blocked_apps.clone())
 }
 
+async fn can_control(state: &Arc<AppState>) -> bool {
+    state.config.read().await.desktop_level() == DesktopLevel::Control
+}
+
 /// 动手工具用：档位不是「可以操作」就报错；返回「不允许的应用」名单。
 async fn control_list(state: &Arc<AppState>) -> Result<Vec<String>, String> {
     let c = state.config.read().await;
@@ -53,8 +57,41 @@ const BROWSERS: &[&str] = &[
     "brave.exe",
     "opera.exe",
     "vivaldi.exe",
+    "iexplore.exe",
+    "chromium.exe",
+    "arc.exe",
+    "360se.exe",
+    "360chrome.exe",
+    "360chromex.exe",
+    "qqbrowser.exe",
+    "sogouexplorer.exe",
+    "2345explorer.exe",
 ];
+/// 终端、开发工具，以及能直接运行命令的系统界面（「运行」框、资源管理器地址栏、开始菜单搜索）。
 const TERMINALS: &[&str] = &[
+    "explorer.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "startmenuexperiencehost.exe",
+    "powershell_ise.exe",
+    "putty.exe",
+    "xshell.exe",
+    "securecrt.exe",
+    "mobaxterm.exe",
+    "conemu.exe",
+    "conemu64.exe",
+    "tabby.exe",
+    "hyper.exe",
+    "warp.exe",
+    "eclipse.exe",
+    "windsurf.exe",
+    "trae.exe",
+    "zed.exe",
+    "studio64.exe",
+    "phpstorm64.exe",
+    "rubymine64.exe",
+    "rustrover64.exe",
+    "datagrip64.exe",
     "windowsterminal.exe",
     "cmd.exe",
     "powershell.exe",
@@ -75,7 +112,7 @@ const TERMINALS: &[&str] = &[
     "goland64.exe",
 ];
 
-/// 管理员窗口直接报原因。自动档位：浏览器只看（有浏览器工具），终端和 IDE 只允许左键点（命令走 run_command）。
+/// 管理员窗口直接报原因。自动档位：浏览器只看（有浏览器工具），终端、IDE 和系统外壳只允许左键点（命令走 run_command）。
 fn tier(app: &App, left_click: bool) -> Result<(), String> {
     if app.elevated {
         return Err(format!(
@@ -93,7 +130,7 @@ fn tier(app: &App, left_click: bool) -> Result<(), String> {
     }
     if !left_click && TERMINALS.contains(&name.as_str()) {
         return Err(format!(
-            "{} 是终端或开发工具，只能左键点击；执行命令请用 run_command，改文件用 edit_files",
+            "{} 是终端、开发工具或系统界面，只能左键点击；执行命令请用 run_command，改文件用 edit_files",
             app.app
         ));
     }
@@ -123,9 +160,20 @@ fn locate(app: &App, n: usize) -> Result<Elem, String> {
 }
 
 fn find_again(app: &App, old: &Elem) -> Result<Option<Elem>, String> {
-    Ok(desktop::elements(app, false)?.into_iter().find(|e| {
-        e.kind == old.kind && e.name == old.name && e.rect.intersect(&old.rect).is_some()
-    }))
+    Ok(best_match(desktop::elements(app, false)?, old))
+}
+
+/// 同类型同名里与原位置重叠最多的那个。重叠不到六成就算界面变了：
+/// 列表滚了半行时，原位置上可能是相邻行的同名按钮。
+fn best_match(elems: Vec<Elem>, old: &Elem) -> Option<Elem> {
+    let area = |r: Rect| r.w as i64 * r.h as i64;
+    elems
+        .into_iter()
+        .filter(|e| e.kind == old.kind && e.name == old.name)
+        .filter_map(|e| Some((area(e.rect.intersect(&old.rect)?), e)))
+        .max_by_key(|(n, _)| *n)
+        .filter(|(n, _)| n * 10 >= area(old.rect) * 6)
+        .map(|(_, e)| e)
 }
 
 /// 前台执行一串动作；停下时把做到第几步写进错误。
@@ -246,8 +294,13 @@ pub mod request_access {
             .flatten()
             .filter(|a| desktop::blocked(&list, a) || desktop::blocked(&list, &format!("{a}.exe")))
             .collect();
+        let granted = if can_control(state).await {
+            "无需申请：用户已在设置里允许查看和操作电脑上的应用，「不允许的应用」名单除外。浏览器只能看，终端、开发工具和资源管理器只能左键点击。"
+        } else {
+            "无需申请：用户已在设置里允许查看电脑上的应用，「不允许的应用」名单除外。只能看，不能点击和输入。"
+        };
         Ok(text_result(&json!({
-            "granted": "无需申请：用户已在设置里允许查看电脑上的应用，「不允许的应用」名单除外。只能看，不能点击和输入。",
+            "granted": granted,
             "denied": denied,
         })))
     }
@@ -265,9 +318,15 @@ pub mod list_granted_applications {
     ) -> Result<Value, String> {
         let mut blocked = blocked_list(state).await?;
         blocked.push(desktop::self_exe());
-        Ok(text_result(
-            &json!({ "granted": "除下面名单外的所有应用（只看）", "blocked": blocked }),
-        ))
+        let level = if can_control(state).await {
+            "可以操作"
+        } else {
+            "只看"
+        };
+        Ok(text_result(&json!({
+            "granted": format!("除下面名单外的所有应用（{level}）"),
+            "blocked": blocked,
+        })))
     }
 }
 
@@ -408,10 +467,10 @@ pub mod screenshot {
                 (None, None) => None,
             };
             // 名单内应用的窗口涂黑。被别的窗口挡住时会把挡在上面的部分一起涂黑，宁可多涂
-            let hide: Vec<Rect> = desktop::windows()?
+            let hide: Vec<Rect> = desktop::shown()
                 .into_iter()
-                .filter(|a| !a.minimized && desktop::blocked(&list, &a.app))
-                .map(|a| a.rect)
+                .filter(|(app, _)| desktop::blocked(&list, app))
+                .map(|(_, rect)| rect)
                 .collect();
             Ok((desktop::capture_screen(region, &hide)?, monitors))
         })
@@ -590,6 +649,10 @@ mod tests {
         assert_eq!(ok.len(), 5);
         for (bad, why) in [
             (json!([{ "action": "fly" }]), "不认识"),
+            (
+                json!([{ "action": "left_click", "coordinate": [1, 1], "text": "ctrl+v" }]),
+                "只能按住",
+            ),
             (json!([{ "action": "left_click" }]), "coordinate"),
             (json!([{ "action": "key", "text": "ctrl+中" }]), "按键"),
             (json!([{ "action": "type" }]), "text"),
@@ -616,6 +679,24 @@ mod tests {
         assert!(!only(
             json!([{ "action": "right_click", "coordinate": [1, 1] }])
         ));
+    }
+
+    #[test]
+    fn a_half_scrolled_row_is_not_mistaken_for_the_old_one() {
+        let row = |y| Elem {
+            kind: "button".into(),
+            name: "删除".into(),
+            value: String::new(),
+            rect: Rect {
+                x: 0,
+                y,
+                w: 50,
+                h: 20,
+            },
+        };
+        let hit = |ys: [i32; 2]| best_match(ys.map(row).into(), &row(100)).map(|e| e.rect.y);
+        assert_eq!(hit([83, 103]), Some(103), "取重叠最多的，不是第一个");
+        assert_eq!(hit([90, 110]), None, "滚了半行，分不清是哪一行");
     }
 
     #[test]
@@ -824,7 +905,7 @@ fn acting<T>(
     stopped: impl FnOnce(&T) -> Option<String>,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<(T, String), String> {
-    trail::start(&app.app, title);
+    let id = trail::start(&app.app, title);
     let before = desktop::capture_window(app);
     let out = f();
     let seen = before.and_then(|b| compare(app, &b));
@@ -847,7 +928,7 @@ fn acting<T>(
     };
     let ok = ok && failed.is_none();
     let image = seen.as_ref().map(|s| thumbnail(&s.1)).unwrap_or_default();
-    trail::finish(failed.unwrap_or(note.into()), ok, image);
+    trail::finish(id, failed.unwrap_or(note.into()), ok, image);
     Ok((out?, change))
 }
 
@@ -1102,10 +1183,10 @@ pub mod open_application {
             );
         }
         blocking(move || {
-            trail::start(&exe, "启动程序");
+            let id = trail::start(&exe, "启动程序");
             let r = desktop::open(&args.app);
             let note = r.as_ref().err().cloned().unwrap_or("已启动".into());
-            trail::finish(note, r.is_ok(), vec![]);
+            trail::finish(id, note, r.is_ok(), vec![]);
             r
         })
         .await?;
@@ -1303,10 +1384,10 @@ enum Op {
 }
 
 impl Op {
-    /// 终端和 IDE 里只许左键点、滚动和等待（与 `tier` 同一口径）。
+    /// 终端和 IDE 里只许左键点（不带按键）、滚动和等待（与 `tier` 同一口径）。
     fn ok_in_terminal(&self) -> bool {
         match self {
-            Op::Click { button, .. } => *button == Button::Left,
+            Op::Click { button, mods, .. } => *button == Button::Left && mods.is_none(),
             Op::Act(_) => false,
             _ => true,
         }
@@ -1331,6 +1412,9 @@ fn plan(steps: &[computer_batch::BatchStep]) -> Result<Vec<Op>, String> {
         .collect()
 }
 
+/// shift、ctrl、alt 的虚拟键码。
+const MODIFIERS: [u16; 3] = [0x10, 0x11, 0x12];
+
 fn plan_one(s: &computer_batch::BatchStep, found: bool) -> Result<Op, String> {
     let given = match (s.coordinate, s.element) {
         (Some([x, y]), _) => Some(Pos::At(x, y)),
@@ -1345,7 +1429,17 @@ fn plan_one(s: &computer_batch::BatchStep, found: bool) -> Result<Op, String> {
     };
     let text = || s.text.clone().ok_or_else(|| "要给 text".to_string());
     let combo = |t: String| desktop::parse_combo(&t).map(|_| t);
-    let mods = || s.text.clone().map(combo).transpose();
+    // 只认修饱键：放行别的键，就能借「点击」在终端里粘贴、回车
+    let mods = || match s.text.clone() {
+        Some(t)
+            if desktop::parse_combo(&t)?
+                .iter()
+                .any(|k| !MODIFIERS.contains(k)) =>
+        {
+            Err("点击和滚动时只能按住 ctrl、shift、alt".to_string())
+        }
+        t => Ok(t),
+    };
     let duration = || match s.duration {
         Some(d) if (0.0..=MAX_SECS).contains(&d) => Ok(d),
         _ => Err(format!("duration 要在 0 到 {MAX_SECS} 秒之间")),

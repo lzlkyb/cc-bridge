@@ -32,15 +32,15 @@ struct Step {
 
 struct Trail {
     last_id: u64,
-    /// 正在做的那一步：程序、做什么
-    running: Option<(String, String)>,
+    /// 正在做的：编号、程序、做什么。后台操作可以同时有多个
+    running: Vec<(u64, String, String)>,
     /// 新的在前
     steps: VecDeque<Step>,
 }
 
 static TRAIL: Mutex<Trail> = Mutex::new(Trail {
     last_id: 0,
-    running: None,
+    running: Vec::new(),
     steps: VecDeque::new(),
 });
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -63,18 +63,23 @@ pub fn stopped() -> bool {
     STOP.load(Ordering::Acquire)
 }
 
-pub fn start(app: &str, title: &str) {
-    trail().running = Some((app.into(), title.into()));
+/// 返回这一步的编号，做完时交给 [`finish`]。
+pub fn start(app: &str, title: &str) -> u64 {
+    let mut t = trail();
+    t.last_id += 1;
+    let id = t.last_id;
+    t.running.push((id, app.into(), title.into()));
+    id
 }
 
-pub fn finish(note: String, ok: bool, jpeg: Vec<u8>) {
+pub fn finish(id: u64, note: String, ok: bool, jpeg: Vec<u8>) {
     let mut t = trail();
-    let Some((app, title)) = t.running.take() else {
+    let Some(i) = t.running.iter().position(|r| r.0 == id) else {
         return;
     };
-    t.last_id += 1;
+    let (_, app, title) = t.running.remove(i);
     let step = Step {
-        id: t.last_id,
+        id,
         time_ms: Utc::now().timestamp_millis(),
         app,
         title,
@@ -90,7 +95,7 @@ pub fn finish(note: String, ok: bool, jpeg: Vec<u8>) {
 /// 会话列表上那一条提示；最近没有操作时是 null。
 pub fn brief() -> Value {
     let t = trail();
-    if let Some((app, title)) = &t.running {
+    if let Some((_, app, title)) = t.running.last() {
         return json!({ "app": app, "title": title, "active": true, "running": true });
     }
     let Some(s) = t.steps.front() else {
@@ -125,11 +130,15 @@ mod tests {
     #[test]
     fn keeps_the_latest_steps_and_serves_their_images() {
         let _one = TESTS.blocking_lock();
-        start("excel.exe", "点击「保存」");
+        let (a, b) = (start("a.exe", "甲"), start("b.exe", "乙"));
         assert_eq!(brief()["running"], true);
+        finish(a, String::new(), true, vec![1]);
+        assert_eq!(steps()[0]["title"], "甲", "同时做时各记各的");
+        finish(b, String::new(), true, vec![2]);
+        assert_eq!(steps()[0]["title"], "乙");
         for i in 0..25 {
-            start("excel.exe", &format!("第 {i} 步"));
-            finish("画面变了".into(), true, vec![i]);
+            let id = start("excel.exe", &format!("第 {i} 步"));
+            finish(id, "画面变了".into(), true, vec![i]);
         }
         let list = steps();
         assert_eq!(list.as_array().unwrap().len(), KEEP);

@@ -157,7 +157,13 @@ impl BrowserManager {
         }
         let profile = state.data_dir.join("browser").join(&kind);
         let url = launch::ws_url(&kind, &profile).await?;
-        let cdp = Cdp::connect(&url).await?;
+        let cdp = match Cdp::connect(&url).await {
+            Ok(c) => c,
+            Err(_) => {
+                launch::forget(&profile);
+                Cdp::connect(&launch::ws_url(&kind, &profile).await?).await?
+            }
+        };
         *guard = Some(Live {
             cdp,
             kind,
@@ -204,12 +210,16 @@ async fn attach(live: &mut Live, target: &str) -> Result<TabHandle, String> {
         .ok_or("浏览器没有返回会话编号")?
         .to_string();
     // 开了这些域浏览器才会推控制台、网络、弹窗事件；单个失败不影响其它操作。
-    for domain in ["Page", "Runtime", "Network", "Log", "DOM"] {
-        let _ = live
-            .cdp
-            .call(Some(&session), &format!("{domain}.enable"), json!({}))
-            .await;
-    }
+    // 这里持着全局锁，页面卡死时不能让别的标签页跟着等。
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for domain in ["Page", "Runtime", "Network", "Log", "DOM"] {
+            let _ = live
+                .cdp
+                .call(Some(&session), &format!("{domain}.enable"), json!({}))
+                .await;
+        }
+    })
+    .await;
     let id = live.next;
     live.next += 1;
     live.tabs.push(Tab {
@@ -277,7 +287,13 @@ impl TabHandle {
     /// 返回 false 表示 30 秒内没加载完（页面可能仍可用，交给模型自己看）。
     pub async fn navigate(&self, url: &str) -> Result<bool, String> {
         // 旧页面在新页面接管前也会报 readyState=complete，用标记区分新旧文档。
-        self.eval("window.__ccbOld = true").await?;
+        let short = Duration::from_secs(3);
+        let marked = tokio::time::timeout(short, self.eval("window.__ccbOld = true")).await;
+        if marked.is_err() {
+            // 旧页面的脚本卡死了：同一网站的新页面与它同进程，不先终止脚本就打不开（真机实测）。
+            let stop = self.call("Runtime.terminateExecution", json!({}));
+            let _ = tokio::time::timeout(short, stop).await;
+        }
         match url {
             "back" | "forward" => {
                 self.eval(&format!("history.{url}()")).await?;
@@ -293,16 +309,20 @@ impl TabHandle {
                 }
             }
         }
-        for _ in 0..150 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(Value::Bool(true)) = self
-                .eval("!window.__ccbOld && document.readyState === 'complete'")
-                .await
-            {
-                return Ok(true);
+        let loaded = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Ok(Value::Bool(true)) = self
+                    .eval("!window.__ccbOld && document.readyState === 'complete'")
+                    .await
+                {
+                    return;
+                }
             }
-        }
-        Ok(false)
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(30), loaded)
+            .await
+            .is_ok())
     }
 
     /// 元素（backendDOMNodeId）滚动到可见后的中心点，视口 CSS 像素。

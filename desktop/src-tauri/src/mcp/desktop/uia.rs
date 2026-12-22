@@ -11,6 +11,9 @@ use windows::Win32::UI::Accessibility::*;
 
 use super::{Elem, Rect};
 
+/// 密码框单独标出来：上层按类型名里的 password 拒绝填写。
+const PASSWORD: &str = "password edit";
+
 /// 下标 = ControlType − 50000。
 const KINDS: [&str; 41] = [
     "button",
@@ -61,6 +64,7 @@ const ACTIONABLE: &[&str] = &[
     "check box",
     "combo box",
     "edit",
+    PASSWORD,
     "hyperlink",
     "list item",
     "menu item",
@@ -73,6 +77,17 @@ const ACTIONABLE: &[&str] = &[
     "split button",
     "header item",
 ];
+
+/// 当前焦点是不是密码框。查不到（程序不提供）当作不是。
+pub fn password_focused() -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .and_then(|a| a.GetFocusedElement())
+            .and_then(|e| e.CurrentIsPassword())
+            .is_ok_and(|b| b.as_bool())
+    }
+}
 
 pub fn read(h: HWND) -> Result<Vec<Elem>, String> {
     let err = |e: windows::core::Error| format!("UI Automation 读取失败：{e}");
@@ -88,6 +103,7 @@ pub fn read(h: HWND) -> Result<Vec<Elem>, String> {
             UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_ValueValuePropertyId,
+            UIA_IsPasswordPropertyId,
         ] {
             cache.AddProperty(p).map_err(err)?;
         }
@@ -110,6 +126,8 @@ pub fn read(h: HWND) -> Result<Vec<Elem>, String> {
                 .and_then(|i| KINDS.get(i))
                 .copied()
                 .unwrap_or("other");
+            let secret = x.CachedIsPassword().is_ok_and(|b| b.as_bool());
+            let kind = if secret { PASSWORD } else { kind };
             let name = x.CachedName().map(|s| s.to_string()).unwrap_or_default();
             let r = x.CachedBoundingRectangle().unwrap_or_default();
             let offscreen = x.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true);

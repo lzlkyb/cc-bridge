@@ -116,6 +116,22 @@ pub(super) fn monitor_dpi(h: HWND) -> u32 {
     x
 }
 
+/// 窗口不在主显示器上时，返回它左上角的物理坐标。
+pub(super) fn off_primary(h: HWND) -> Option<(i32, i32)> {
+    let mut m = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
+        GetWindowRect(h, &mut r).ok()?;
+    }
+    ((m.rcMonitor.left, m.rcMonitor.top) != (0, 0)).then_some((r.left, r.top))
+}
+
+pub(super) const HUNG: &str = "这个程序没有响应（可能卡住了），稍后再试";
+
 /// 用户看得到的应用窗口：可见、没被系统隐藏（cloaked，如其它虚拟桌面上的）、不是工具窗口、有标题。
 fn is_app_window(h: HWND) -> bool {
     let mut cloaked = 0u32;
@@ -126,6 +142,29 @@ fn is_app_window(h: HWND) -> bool {
             && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
             && !title(h).is_empty()
     }
+}
+
+/// 屏幕上看得见的所有顶层窗口（程序名，范围），含菜单和弹出层，给全屏截图遮挡用。
+/// 鼠标能点穿的透明层不算：整屏大小的浮层会把全部画面涂黑。
+pub fn shown() -> Vec<(String, Rect)> {
+    top_level()
+        .into_iter()
+        .filter(|&h| unsafe {
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+            IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && cloaked == 0
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 == 0
+        })
+        .filter_map(|h| {
+            let app = exe_path(pid_of(h))?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            Some((app, frame(h)))
+        })
+        .collect()
 }
 
 /// 进程的完整性级别（普通 0x2000，管理员 0x3000），数值越大权限越高。
@@ -300,19 +339,28 @@ fn capture_once(app: &App) -> Result<Shot, String> {
                 app.app
             ));
         }
+        // 截图要目标程序自己画，卡死的程序会让这里一直等
+        if IsHungAppWindow(h).as_bool() {
+            return Err(HUNG.into());
+        }
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr).map_err(|e| e.to_string())?;
         let (w, hh) = (wr.right - wr.left, wr.bottom - wr.top);
-        let mut img = gdi_capture(w, hh, |mem, _| {
+        // 不感知缩放的窗口（如 NC）画出来是未放大的原始画面，只占左上一块（第零期约 80%）；
+        // 按主屏缩放的程序放到缩放更小的副屏上则相反，画出来比窗口大。
+        // 裁出实际画面再缩放回窗口大小，图上像素才与屏幕物理像素对得上。
+        let (wd, md) = (GetDpiForWindow(h) as i32, monitor_dpi(h) as i32);
+        let (cw, ch) = if wd == 0 {
+            (w, hh)
+        } else {
+            (w * wd / md, hh * wd / md)
+        };
+        let mut img = gdi_capture(w.max(cw), hh.max(ch), |mem, _| {
             PrintWindow(h, mem, PW_RENDERFULLCONTENT).as_bool()
         })?;
-        // 不感知缩放的窗口（如 NC）画出来是未放大的原始画面，只占左上一块（第零期约 80%）：
-        // 裁出来再放大回窗口大小，图上像素才与屏幕物理像素对得上。
-        let (wd, md) = (GetDpiForWindow(h), monitor_dpi(h));
-        if wd != 0 && wd < md {
-            let (cw, ch) = (w as u32 * wd / md, hh as u32 * wd / md);
+        if (cw, ch) != (w, hh) {
             img = imageops::resize(
-                &imageops::crop_imm(&img, 0, 0, cw, ch).to_image(),
+                &imageops::crop_imm(&img, 0, 0, cw as u32, ch as u32).to_image(),
                 w as u32,
                 hh as u32,
                 FilterType::Triangle,
@@ -404,6 +452,11 @@ pub fn back_act(app: &App, e: &Elem, action: super::BackAct) -> Result<Option<St
     }
     let done = match java_target(app)? {
         Some((frame, dll, scale)) => {
+            // 填字段会短暂抢前台，不能和前台操作同时做
+            let _one = match action {
+                super::BackAct::SetText(_) => Some(super::input::exclusive()?),
+                super::BackAct::Click => None,
+            };
             jab::act(frame.0, dll, scale, &e.kind, e.rect, action).map(Some)?
         }
         None => native::act(app, e.rect, &action)?,

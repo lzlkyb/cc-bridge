@@ -46,7 +46,9 @@ export function BrowserSiteRequestDialog({ onAlways }: { onAlways: () => void })
   };
 
   return (
+    // 换下一个请求时要重新挂载：弹窗关闭后不会自己再打开
     <ConfirmDialog
+      key={req.id}
       title="允许 AI 操作这个网站？"
       confirmLabel="允许"
       cancelLabel="拒绝"
