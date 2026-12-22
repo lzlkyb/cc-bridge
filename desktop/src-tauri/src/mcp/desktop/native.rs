@@ -187,7 +187,7 @@ mod tests {
             .into_iter()
             .find(|a| a.title == "CCB-Spike-Target")
             .unwrap();
-        let elems = win::elements(&app).unwrap();
+        let elems = win::elements(&app, false).unwrap();
         let at = |name: &str| elems.iter().find(|e| e.name == name).unwrap().rect;
         let fg = || unsafe { GetForegroundWindow() };
         let before = fg();

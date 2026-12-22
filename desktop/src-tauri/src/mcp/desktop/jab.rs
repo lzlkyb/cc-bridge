@@ -23,6 +23,9 @@ const NOT_ENABLED: &str = "读不到这个 Java 程序的界面元素：可能�
 /// 单个节点只看前 300 个子节点（表格单元格可能上万），整棵树最多走 5000 个。
 const MAX_CHILDREN: i32 = 300;
 const MAX_NODES: usize = 5000;
+/// 一个表格最多读多少行、多少格（NC 实测读一格约 1.6 毫秒）。
+const MAX_ROWS: i32 = 50;
+const MAX_CELLS: i32 = 1500;
 
 /// AccessibleContextInfo（AccessBridgePackages.h），字符串都是定长宽字符数组。
 /// 没用到的字段也得留着占位，布局要与 C 结构一致。
@@ -76,6 +79,106 @@ struct ToDo {
     actions: [ActionInfo; 32],
 }
 
+/// AccessibleTableInfo / AccessibleTableCellInfo。
+#[repr(C)]
+#[derive(Default)]
+struct TableInfo {
+    caption: i64,
+    summary: i64,
+    rows: i32,
+    cols: i32,
+    ctx: i64,
+    table: i64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct CellInfo {
+    ctx: i64,
+    index: i32,
+    row: i32,
+    col: i32,
+    row_extent: i32,
+    col_extent: i32,
+    selected: u8,
+}
+
+/// 一列：列名，和列中心的屏幕 x（滚到看不见时没有）。
+type Column = (String, Option<i32>);
+
+struct Row {
+    /// 从 1 起
+    number: i32,
+    /// 行中心的屏幕 y（滚到看不见时没有）
+    y: Option<i32>,
+    selected: bool,
+    cells: Vec<String>,
+}
+
+/// 读出来的一个表格。
+struct Grid {
+    total: i32,
+    heads: Vec<Column>,
+    rows: Vec<Row>,
+    /// 自己没有表头（NC 的合计行），`heads` 沿用的上一个表格的
+    headless: bool,
+}
+
+impl Grid {
+    /// 空的合计行返回 None，不值得列。
+    fn text(&self) -> Option<String> {
+        let text = render_table(self.total, &self.heads, &self.rows);
+        if !self.headless {
+            return Some(text);
+        }
+        let blank = self
+            .rows
+            .iter()
+            .all(|r| r.cells.iter().all(|c| c.is_empty()));
+        (!blank).then(|| format!("没有表头，列按上一个表格（多半是合计行）：{text}"))
+    }
+}
+
+/// 把表格排成按行的文字。整列都空的列只在最后列名字，省 token。
+fn render_table(total: i32, heads: &[Column], rows: &[Row]) -> String {
+    let at = |p: Option<i32>| p.map(|v| format!("@{v}")).unwrap_or_default();
+    let head = |c: usize| format!("{}{}", heads[c].0, at(heads[c].1));
+    let (used, empty): (Vec<usize>, Vec<usize>) = (0..heads.len())
+        .partition(|&c| rows.is_empty() || rows.iter().any(|r| !r.cells[c].is_empty()));
+    let join = |v: &[usize], f: &dyn Fn(usize) -> String| {
+        v.iter().map(|&c| f(c)).collect::<Vec<_>>().join(" | ")
+    };
+    let range = match (rows.first(), rows.last()) {
+        (Some(a), Some(b)) => format!("，列出第 {}–{} 行", a.number, b.number),
+        _ => String::new(),
+    };
+    let mut out = format!(
+        "共 {total} 行 {} 列{range}
+行 | {}",
+        heads.len(),
+        join(&used, &head)
+    );
+    for r in rows {
+        out += &format!(
+            "
+{}{}{} | {}",
+            r.number,
+            at(r.y),
+            if r.selected { " *" } else { "" },
+            join(&used, &|c| r.cells[c].clone())
+        );
+    }
+    if !empty.is_empty() {
+        out += &format!(
+            "
+这几行里为空的列：{}",
+            join(&empty, &head)
+        );
+    }
+    out
+}
+
 /// 遍历时顺带找到的动手目标。句柄留着不释放，动完再释放。
 #[derive(Default)]
 struct Found {
@@ -84,6 +187,15 @@ struct Found {
     editable: bool,
     /// 另一个可编辑字段：NC 要失焦才把值提交进单据（探针实测），填完把焦点移过去。
     other: i64,
+}
+
+/// 单元格文字：去掉换行和分隔符，过长截断。
+fn clean(s: &str) -> String {
+    s.trim()
+        .replace(['\r', '\n', '|'], " ")
+        .chars()
+        .take(60)
+        .collect()
 }
 
 fn wstr(s: &[u16]) -> String {
@@ -105,6 +217,9 @@ struct Api {
     do_actions: unsafe extern "C" fn(i32, i64, *mut ToDo, *mut i32) -> i32,
     set_text: unsafe extern "C" fn(i32, i64, *const u16) -> i32,
     focus: unsafe extern "C" fn(i32, i64) -> i32,
+    table_info: unsafe extern "C" fn(i32, i64, *mut TableInfo) -> i32,
+    cell_info: unsafe extern "C" fn(i32, i64, i32, i32, *mut CellInfo) -> i32,
+    column_header: unsafe extern "C" fn(i32, i64, *mut TableInfo) -> i32,
 }
 
 impl Api {
@@ -137,16 +252,21 @@ impl Api {
             do_actions: f!("doAccessibleActions"),
             set_text: f!("setTextContents"),
             focus: f!("requestFocus"),
+            table_info: f!("getAccessibleTableInfo"),
+            cell_info: f!("getAccessibleTableCellInfo"),
+            column_header: f!("getAccessibleTableColumnHeader"),
         })
     }
 
     /// 深度优先走显示着的分支（隐藏页签里的控件对「现在屏幕上有什么」没意义），用完的句柄都释放。
     /// `target`：要动手的元素（类型 + 屏幕位置），找到就把句柄留在 `found` 里。
+    /// `tables`：表格要不要连内容一起读（比较慢，只在要给模型看时读）。
     unsafe fn walk(
         &self,
         frame: isize,
         scale: f64,
         target: Option<(&str, Rect)>,
+        tables: bool,
         found: &mut Found,
     ) -> Result<Vec<Elem>, String> {
         let (mut vm, mut root) = (0, 0);
@@ -155,30 +275,36 @@ impl Api {
         }
         found.vm = vm;
         let mut info: Info = std::mem::zeroed();
-        let (mut out, mut stack, mut visited) = (Vec::new(), vec![(root, 0)], 0);
+        let (mut out, mut stack, mut visited) = (Vec::new(), vec![(root, 0, None)], 0);
+        // 合计行是紧跟在主表后面的另一个表格，没有表头，沿用主表的列
+        let mut heads: Vec<Column> = vec![];
+        // 已经列出的表格：在 out 里的下标、表格顶部 y、内容
+        let mut grids: Vec<(usize, i32, Grid)> = vec![];
         let px = |v: i32| (v as f64 * scale).round() as i32;
-        while let Some((ac, depth)) = stack.pop() {
+        while let Some((ac, depth, view)) = stack.pop() {
             visited += 1;
             let mut keep = false;
             if visited <= MAX_NODES && (self.info)(vm, ac, &mut info) != 0 {
                 let states = wstr(&info.states_en);
                 let showing = states.contains("showing");
-                if showing || depth < 2 {
-                    for i in (0..info.children.min(MAX_CHILDREN)).rev() {
-                        let c = (self.child)(vm, ac, i);
-                        if c != 0 {
-                            stack.push((c, depth + 1));
-                        }
-                    }
-                }
                 let kind = wstr(&info.role_en);
                 let name = wstr(&info.name).trim().to_string();
-                let rect = Rect {
+                let mut rect = Rect {
                     x: px(info.x),
                     y: px(info.y),
                     w: px(info.w),
                     h: px(info.h),
                 };
+                // 表格的子节点是单元格，没有坐标也没有 showing 状态，要走表格接口
+                if kind != "table" && (showing || depth < 2) {
+                    let view = if kind == "viewport" { Some(rect) } else { view };
+                    for i in (0..info.children.min(MAX_CHILDREN)).rev() {
+                        let c = (self.child)(vm, ac, i);
+                        if c != 0 {
+                            stack.push((c, depth + 1, view));
+                        }
+                    }
+                }
                 if let (Some((tk, tr)), true) = (target, showing) {
                     if found.hit == 0 && kind == tk && rect == tr {
                         (found.hit, found.editable, keep) = (ac, states.contains("editable"), true);
@@ -186,8 +312,45 @@ impl Api {
                         (found.other, keep) = (ac, true);
                     }
                 }
-                if showing && (!name.is_empty() || INPUT_ROLES.contains(&kind.as_str())) {
-                    let value = self.value(vm, ac, &info, &kind);
+                let table = if tables && showing && kind == "table" {
+                    let view = view.unwrap_or(rect);
+                    let (top, narrow) = (rect.y, (rect.w as f64) < 80.0 * scale);
+                    let grid = self.table(vm, ac, rect, view, scale, &mut heads);
+                    // 空表高度是 0，留 1 像素才不会被当成不在屏幕上
+                    rect.h = rect.h.max(1);
+                    rect = rect.intersect(&view).unwrap_or(rect);
+                    match grid {
+                        // 主表左侧单独的行号列：不列出，但 NC 的选中状态记在它上面，要标回主表
+                        Some(n) if narrow && n.heads.len() == 1 => {
+                            let main = grids
+                                .iter_mut()
+                                .find(|(_, y, g)| *y == top && g.total == n.total);
+                            if let Some((i, _, g)) = main {
+                                for r in &mut g.rows {
+                                    r.selected |=
+                                        n.rows.iter().any(|s| s.selected && s.number == r.number);
+                                }
+                                let e: &mut Elem = &mut out[*i];
+                                e.value = g.text().unwrap_or_default();
+                            }
+                            None
+                        }
+                        Some(g) => {
+                            let text = g.text();
+                            if text.is_some() {
+                                grids.push((out.len(), top, g));
+                            }
+                            text
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if showing
+                    && (!name.is_empty() || table.is_some() || INPUT_ROLES.contains(&kind.as_str()))
+                {
+                    let value = table.unwrap_or_else(|| self.value(vm, ac, &info, &kind));
                     out.push(Elem {
                         kind,
                         name,
@@ -201,6 +364,120 @@ impl Api {
             }
         }
         Ok(out)
+    }
+
+    /// 读一个表格。`rect` 是整个表格（可能远大于屏幕），`view` 是看得见的那块。
+    unsafe fn table(
+        &self,
+        vm: i32,
+        ac: i64,
+        rect: Rect,
+        view: Rect,
+        scale: f64,
+        last_heads: &mut Vec<Column>,
+    ) -> Option<Grid> {
+        let release = |t: &TableInfo| {
+            for h in [t.caption, t.summary, t.ctx, t.table] {
+                if h != 0 {
+                    (self.release)(vm, h);
+                }
+            }
+        };
+        let mut t = TableInfo::default();
+        if (self.table_info)(vm, ac, &mut t) == 0 {
+            return None;
+        }
+        if t.cols <= 0 {
+            release(&t);
+            return None;
+        }
+        let mut info: Info = std::mem::zeroed();
+        let mut header = TableInfo::default();
+        let mut own = vec![];
+        if (self.column_header)(vm, ac, &mut header) != 0 {
+            for c in 0..header.cols.min(t.cols) {
+                let mut cell = CellInfo::default();
+                if (self.cell_info)(vm, header.table, 0, c, &mut cell) == 0 || cell.ctx == 0 {
+                    continue;
+                }
+                if (self.info)(vm, cell.ctx, &mut info) != 0 {
+                    let x = ((info.x as f64 + info.w as f64 / 2.0) * scale).round() as i32;
+                    let shown = info.w > 0 && (view.x..view.right()).contains(&x);
+                    own.push((clean(&wstr(&info.name)), shown.then_some(x)));
+                }
+                (self.release)(vm, cell.ctx);
+            }
+            release(&header);
+        }
+        let headless = own.is_empty();
+        let heads = if own.len() == t.cols as usize {
+            own
+        } else if last_heads.len() == t.cols as usize {
+            last_heads.clone()
+        } else {
+            (1..=t.cols).map(|c| (format!("第{c}列"), None)).collect()
+        };
+        // 只有一列的多半是行号，不能盖掉主表的列
+        if t.cols > 1 {
+            *last_heads = heads.clone();
+        }
+        let row_h = rect.h as f64 / t.rows.max(1) as f64;
+        let limit = MAX_ROWS.min((MAX_CELLS / t.cols).max(1));
+        // 一次列不完就从屏幕上看得见的第一行开始
+        let first = if t.rows <= limit || row_h <= 0.0 {
+            0
+        } else {
+            (((view.y - rect.y) as f64 / row_h) as i32).clamp(0, t.rows - 1)
+        };
+        let rows: Vec<Row> = (first..t.rows.min(first + limit))
+            .map(|r| {
+                let y = (rect.y as f64 + (r as f64 + 0.5) * row_h).round() as i32;
+                let mut selected = false;
+                let cells = (0..t.cols)
+                    .map(|c| {
+                        let mut cell = CellInfo::default();
+                        if (self.cell_info)(vm, t.table, r, c, &mut cell) == 0 || cell.ctx == 0 {
+                            return String::new();
+                        }
+                        selected |= cell.selected != 0;
+                        let text = if (self.info)(vm, cell.ctx, &mut info) == 0 {
+                            String::new()
+                        } else {
+                            self.cell_text(vm, cell.ctx, &info)
+                        };
+                        (self.release)(vm, cell.ctx);
+                        text
+                    })
+                    .collect();
+                Row {
+                    number: r + 1,
+                    y: (view.y..view.bottom()).contains(&y).then_some(y),
+                    selected,
+                    cells,
+                }
+            })
+            .collect();
+        release(&t);
+        Some(Grid {
+            total: t.rows,
+            heads,
+            rows,
+            headless,
+        })
+    }
+
+    unsafe fn cell_text(&self, vm: i32, ac: i64, info: &Info) -> String {
+        let kind = wstr(&info.role_en);
+        if kind == "check box" {
+            let on = wstr(&info.states_en).contains("checked");
+            return if on { "是" } else { "否" }.into();
+        }
+        let name = clean(&wstr(&info.name));
+        if name.is_empty() {
+            clean(&self.value(vm, ac, info, &kind))
+        } else {
+            name
+        }
     }
 
     unsafe fn value(&self, vm: i32, ac: i64, info: &Info, kind: &str) -> String {
@@ -243,6 +520,7 @@ struct Job {
     scale: f64,
     /// 动手：目标的类型、屏幕位置和动作。None = 只读元素。
     act: Option<(String, Rect, BackAct)>,
+    tables: bool,
     /// 谁先置位谁说了算：工作线程动手前置位；请求方等超时后置位，没动手的任务就此作废，不会事后突然点下去。
     claimed: Arc<AtomicBool>,
     reply: Sender<Result<(Vec<Elem>, String), String>>,
@@ -284,8 +562,8 @@ fn worker() -> &'static Worker {
 }
 
 /// 读一个 Java 窗口的元素，阻塞到专用线程做完。`scale`：Java 逻辑像素 → 屏幕物理像素。
-pub fn read(frame: isize, dll: PathBuf, scale: f64) -> Result<Vec<Elem>, String> {
-    submit(frame, dll, scale, None).map(|r| r.0)
+pub fn read(frame: isize, dll: PathBuf, scale: f64, tables: bool) -> Result<Vec<Elem>, String> {
+    submit(frame, dll, scale, None, tables).map(|r| r.0)
 }
 
 /// 在 Java 窗口里对「类型为 `kind`、位置正好是 `rect`」的元素动手（后台），返回给模型的说明。
@@ -297,7 +575,14 @@ pub fn act(
     rect: Rect,
     action: BackAct,
 ) -> Result<String, String> {
-    submit(frame, dll, scale, Some((kind.to_string(), rect, action))).map(|r| r.1)
+    submit(
+        frame,
+        dll,
+        scale,
+        Some((kind.to_string(), rect, action)),
+        false,
+    )
+    .map(|r| r.1)
 }
 
 fn submit(
@@ -305,6 +590,7 @@ fn submit(
     dll: PathBuf,
     scale: f64,
     act: Option<(String, Rect, BackAct)>,
+    tables: bool,
 ) -> Result<(Vec<Elem>, String), String> {
     if busy() {
         return Err("Java 程序正忙，上一次操作还没返回。可能开着弹窗等人处理：用 list_apps 找到弹窗，app_screenshot 看内容，再用 app_click 按坐标点；也可能在等服务器，稍后再试".into());
@@ -319,6 +605,7 @@ fn submit(
             frame,
             scale,
             act,
+            tables,
             claimed: claimed.clone(),
             reply,
         })
@@ -411,7 +698,7 @@ fn handle(api: &mut Option<Api>, job: &Job) -> Result<(Vec<Elem>, String), Strin
     }
     let mut found = Found::default();
     let target = job.act.as_ref().map(|(k, r, _)| (k.as_str(), *r));
-    let elems = unsafe { a.walk(job.frame, job.scale, target, &mut found) }?;
+    let elems = unsafe { a.walk(job.frame, job.scale, target, job.tables, &mut found) }?;
     let msg = match &job.act {
         None => Ok(String::new()),
         Some(_) if found.hit == 0 => {
@@ -472,5 +759,39 @@ impl Api {
                 Ok(format!("已在后台填入并提交（Java Access Bridge），字段现在是「{now}」。Java 程序会短暂到前台约半秒，已还原"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_text_marks_positions_and_folds_empty_columns() {
+        let heads = [
+            ("物料".to_string(), Some(100)),
+            ("备注".to_string(), Some(200)),
+            ("数量".to_string(), None),
+        ];
+        let row = |number, y, selected, cells: [&str; 3]| Row {
+            number,
+            y,
+            selected,
+            cells: cells.map(String::from).to_vec(),
+        };
+        let rows = [
+            row(1, Some(50), true, ["镜片", "", "2"]),
+            row(2, None, false, ["镜架", "", ""]),
+        ];
+        assert_eq!(
+            render_table(9, &heads, &rows),
+            "共 9 行 3 列，列出第 1–2 行\n行 | 物料@100 | 数量\n\
+             1@50 * | 镜片 | 2\n2 | 镜架 | \n这几行里为空的列：备注@200"
+        );
+        assert_eq!(
+            render_table(0, &heads, &[]),
+            "共 0 行 3 列\n行 | 物料@100 | 备注@200 | 数量"
+        );
+        assert_eq!(clean(" a|b\r\nc "), "a b  c");
     }
 }

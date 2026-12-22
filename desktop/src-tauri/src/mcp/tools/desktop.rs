@@ -121,7 +121,7 @@ fn locate(app: &App, n: usize) -> Result<Elem, String> {
 }
 
 fn find_again(app: &App, old: &Elem) -> Result<Option<Elem>, String> {
-    Ok(desktop::elements(app)?.into_iter().find(|e| {
+    Ok(desktop::elements(app, false)?.into_iter().find(|e| {
         e.kind == old.kind && e.name == old.name && e.rect.intersect(&old.rect).is_some()
     }))
 }
@@ -312,7 +312,7 @@ pub mod app_snapshot {
             let app = pick(&args.app, &list)?;
             let shot = desktop::capture_window(&app)?;
             // 读不到元素不算失败：照样返回截图，把原因告诉模型
-            let elems = desktop::elements(&app);
+            let elems = desktop::elements(&app, true);
             Ok((app, shot, elems))
         })
         .await?;
@@ -334,12 +334,16 @@ pub mod app_snapshot {
             .lock()
             .unwrap()
             .insert(app.window_id, elems.clone());
+        let mut has_table = false;
         let lines: Vec<String> = elems
             .iter()
             .enumerate()
             .map(|(i, e)| {
                 let value = if e.value.is_empty() {
                     String::new()
+                } else if e.kind == "table" {
+                    has_table = true;
+                    format!("\n{}\n", e.value)
                 } else {
                     format!(" 值=「{}」", clip(&e.value, 80))
                 };
@@ -365,6 +369,9 @@ pub mod app_snapshot {
         });
         if total > MAX_ELEMS {
             info["truncated"] = json!(format!("共 {total} 个元素，只列了前 {MAX_ELEMS} 个"));
+        }
+        if has_table {
+            info["tables"] = json!("列名后的 @ 是屏幕 x，行号后的 @ 是屏幕 y，点某个单元格就用 coordinate [x, y]；没有 @ 的滚出了屏幕。* 是选中的行");
         }
         if let Some(n) = note {
             info["note"] = json!(n);
@@ -470,7 +477,7 @@ mod tests {
         println!("显示器 {:?}", desktop::monitors().unwrap());
         for app in desktop::windows().unwrap() {
             let t = std::time::Instant::now();
-            let elems = desktop::elements(&app);
+            let elems = desktop::elements(&app, true);
             let ms = t.elapsed().as_millis();
             let summary = match &elems {
                 Ok(v) => format!(
@@ -536,10 +543,17 @@ mod tests {
             );
             return;
         }
-        let elems = desktop::elements(&app).unwrap();
+        let elems = desktop::elements(&app, true).unwrap();
         let Some(kind) = var("CCB_JAVA_KIND") else {
             for e in &elems {
                 println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
+            }
+            // 嵌在外壳里的 Java 界面偶尔截成空白：连截 30 次，每次的颜色数应当差不多
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                let img = desktop::capture_window(&app).unwrap().image;
+                let colors: std::collections::HashSet<_> = img.pixels().step_by(97).collect();
+                println!("截图颜色数 {} {}ms", colors.len(), t.elapsed().as_millis());
             }
             return;
         };
@@ -647,7 +661,7 @@ mod tests {
         let title = "CCB-Spike-Target";
         let appeared = wait_app(title, &[], &Until::Stable, 15.0);
         let app = pick(title, &[]).unwrap();
-        let elems = desktop::elements(&app).unwrap();
+        let elems = desktop::elements(&app, true).unwrap();
         for e in &elems {
             println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
         }
@@ -668,7 +682,7 @@ mod tests {
         ]))
         .unwrap();
         let r = run_batch(&app, &ops, &[], true);
-        let after = desktop::elements(&app).unwrap();
+        let after = desktop::elements(&app, true).unwrap();
         let _ = child.kill();
         let _ = child.wait();
         println!("等窗口：{appeared:?}");
@@ -974,7 +988,7 @@ fn wait_for(
     loop {
         // 读不到界面（如 Java 程序正忙）先当条件没满足，超时了再把原因说出来
         let state = match until {
-            Until::Appears(t) | Until::Disappears(t) => match desktop::elements(app) {
+            Until::Appears(t) | Until::Disappears(t) => match desktop::elements(app, true) {
                 Ok(v) => {
                     let hit = v
                         .into_iter()

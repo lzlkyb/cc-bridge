@@ -477,7 +477,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             app_snapshot,
             AppSnapshotArgs,
-            r#"Like app_screenshot, but also reads the window's UI elements (UI Automation; Java apps such as NC via Java Access Bridge) and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. If an app exposes no elements you get the screenshot and the reason."#,
+            r#"Like app_screenshot, but also reads the window's UI elements (UI Automation; Java apps such as NC via Java Access Bridge) and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. Tables in Java apps (NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
             false
         ),
         // ── 电脑操作工具 · 动手（只在「可以操作」档列出）──

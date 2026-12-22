@@ -207,7 +207,7 @@ pub fn capture_screen(_: Option<Rect>, _: &[Rect]) -> Result<Shot, String> {
     Err(UNSUPPORTED.into())
 }
 #[cfg(not(windows))]
-pub fn elements(_: &App) -> Result<Vec<Elem>, String> {
+pub fn elements(_: &App, _: bool) -> Result<Vec<Elem>, String> {
     Err(UNSUPPORTED.into())
 }
 

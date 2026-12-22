@@ -243,7 +243,52 @@ fn gdi_capture(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> bool) -> Result<Rg
     }
 }
 
+/// 块里只有一种颜色。
+fn flat(shot: &Shot, r: Rect) -> bool {
+    let (w, h) = shot.image.dimensions();
+    let all = Rect {
+        x: shot.origin.0,
+        y: shot.origin.1,
+        w: w as i32,
+        h: h as i32,
+    };
+    let Some(r) = r.intersect(&all) else {
+        return false;
+    };
+    let at = |x: i32, y: i32| shot.image.get_pixel((x - all.x) as u32, (y - all.y) as u32);
+    let first = at(r.x, r.y);
+    (r.y..r.bottom()).all(|y| (r.x..r.right()).all(|x| at(x, y) == first))
+}
+
 pub fn capture_window(app: &App) -> Result<Shot, String> {
+    let h = HWND(app.window_id);
+    let mut shot = capture_once(app)?;
+    // NC 是嵌在 UClient 里的另一个进程画的，偶尔只截到外壳、里面一片空白（实测）：
+    // Java 区域顶部一条是纯色就重截
+    let java = descendants(h)
+        .into_iter()
+        .find(|&c| class(c) == "SunAwtFrame");
+    if let Some(c) = java {
+        // 往里缩 20 像素，避开外壳标题栏下面的分隔线和边框
+        let f = frame(c);
+        let strip = Rect {
+            x: f.x + 20,
+            y: f.y + 20,
+            w: f.w - 40,
+            h: 60,
+        };
+        for _ in 0..4 {
+            if !flat(&shot, strip) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            shot = capture_once(app)?;
+        }
+    }
+    Ok(shot)
+}
+
+fn capture_once(app: &App) -> Result<Shot, String> {
     let h = HWND(app.window_id);
     unsafe {
         if !IsWindow(h).as_bool() {
@@ -342,11 +387,12 @@ pub fn capture_screen(region: Option<Rect>, hide: &[Rect]) -> Result<Shot, Strin
 }
 
 /// Java 程序（NC 的 SunAwtFrame 是嵌在 UClient 窗口里的跨进程子窗口）走 Java Access Bridge，其余走 UIA。
-pub fn elements(app: &App) -> Result<Vec<Elem>, String> {
+/// `tables`：Java 表格连内容一起读（比较慢）。
+pub fn elements(app: &App, tables: bool) -> Result<Vec<Elem>, String> {
     let Some((frame, dll, scale)) = java_target(app)? else {
         return uia::read(HWND(app.window_id));
     };
-    let mut v = jab::read(frame.0, dll, scale)?;
+    let mut v = jab::read(frame.0, dll, scale, tables)?;
     super::pair_labels(&mut v);
     Ok(v)
 }
@@ -433,4 +479,28 @@ pub fn open(target: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_looks_only_inside_the_given_area() {
+        let mut image = RgbImage::new(100, 100);
+        image.put_pixel(50, 50, image::Rgb([255; 3]));
+        let shot = Shot {
+            image,
+            origin: (-10, 20),
+        };
+        let area = |y, h| Rect {
+            x: -10,
+            y,
+            w: 100,
+            h,
+        };
+        assert!(flat(&shot, area(20, 50)));
+        assert!(!flat(&shot, area(20, 51)));
+        assert!(!flat(&shot, area(500, 10)));
+    }
 }
