@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use image::imageops::{self, FilterType};
 use image::RgbImage;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{jab, label, native, uia, App, Elem, Rect, Shot};
+use super::{jab, label, native, overlay, uia, App, Elem, Rect, Shot};
 
 /// 让 DWM 把硬件加速的内容（WebView2、Chromium）也画进来；被挡住的窗口也能截（第零期已验证）。
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -90,7 +90,7 @@ fn to_rect(r: RECT) -> Rect {
 }
 
 /// 窗口看得见的边界。GetWindowRect 含了看不见的阴影边框，偏大约 13 像素。
-fn frame(h: HWND) -> Rect {
+pub(super) fn frame(h: HWND) -> Rect {
     let mut r = RECT::default();
     let size = std::mem::size_of::<RECT>() as u32;
     unsafe {
@@ -103,7 +103,7 @@ fn frame(h: HWND) -> Rect {
     to_rect(r)
 }
 
-fn monitor_dpi(h: HWND) -> u32 {
+pub(super) fn monitor_dpi(h: HWND) -> u32 {
     let (mut x, mut y) = (96, 96);
     let _ = unsafe {
         GetDpiForMonitor(
@@ -399,10 +399,22 @@ pub fn elements(app: &App, tables: bool) -> Result<Vec<Elem>, String> {
 
 /// 在后台动手：Java 程序走 Java Access Bridge，老式控件发消息；都不是返回 None，由调用方改用前台。
 pub fn back_act(app: &App, e: &Elem, action: super::BackAct) -> Result<Option<String>, String> {
-    let Some((frame, dll, scale)) = java_target(app)? else {
-        return native::act(app, e.rect, &action);
+    if super::trail::stopped() {
+        return Err(super::trail::STOPPED.into());
+    }
+    let done = match java_target(app)? {
+        Some((frame, dll, scale)) => {
+            jab::act(frame.0, dll, scale, &e.kind, e.rect, action).map(Some)?
+        }
+        None => native::act(app, e.rect, &action)?,
     };
-    jab::act(frame.0, dll, scale, &e.kind, e.rect, action).map(Some)
+    let (x, y) = (e.rect.x + e.rect.w / 2, e.rect.y + e.rect.h / 2);
+    // 目标被别的窗口挡住时不闪，免得看着像点了上面那个窗口
+    let on_top = unsafe { WindowFromPoint(POINT { x, y }) };
+    if done.is_some() && same_program(HWND(app.window_id), on_top) {
+        overlay::ring(x, y);
+    }
+    Ok(done)
 }
 
 /// `h` 是不是目标程序的窗口：目标窗口自己、同进程的弹窗和菜单，

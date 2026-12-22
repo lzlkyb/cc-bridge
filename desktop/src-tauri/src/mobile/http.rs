@@ -121,7 +121,7 @@ pub(super) fn too_many() -> Response {
     )
 }
 
-fn internal(context: &str, err: String) -> Response {
+pub(super) fn internal(context: &str, err: String) -> Response {
     log::error!("[mobile] {context}：{err}");
     json_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -660,6 +660,7 @@ async fn app_state(
         "lan": lan,
         "sessions": sessions,
         "activity": activity,
+        "desktop": crate::mcp::desktop::trail::brief(),
     }))
     .into_response()
 }
@@ -1150,6 +1151,10 @@ pub fn build_router_tls(
             "/api/sessions/{id}/entry",
             axum::routing::delete(super::http_files_ops::delete),
         )
+        // AI 的电脑操作：最近几步、每步的截图、停止。
+        .route("/api/desktop", get(super::http_desktop::steps))
+        .route("/api/desktop/{id}/image", get(super::http_desktop::image))
+        .route("/api/desktop/stop", post(super::http_desktop::stop))
         .route("/api/handoff", post(handoff_issue))
         .route("/api/lan-handoff", post(handoff_redeem))
         .route("/api/device/logout", post(logout))
@@ -2958,6 +2963,75 @@ mod wire_tests {
         );
 
         running.state.mobile.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_phone_sees_desktop_steps_and_can_stop_them() {
+        use crate::mcp::desktop::trail;
+        let _one = trail::TESTS.lock().await;
+        let server = serve(Entry::Loopback).await;
+        let client = client();
+        let (token, device) = paired(&server).await;
+        {
+            let mut config = server.state.config.write().await;
+            (config.desktop_enabled, config.desktop_control) = (true, true);
+        }
+        // 测试库只建了手机的表，停止时要往设置表里写
+        let table =
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT)";
+        server
+            .state
+            .db
+            .lock()
+            .await
+            .execute(table, [])
+            .expect("建表");
+        trail::allow();
+        trail::start("excel.exe", "点击「保存」");
+        trail::finish("画面变了".into(), true, vec![1, 2, 3]);
+        let get = |path: String| {
+            let req = client
+                .get(format!("{}{path}", server.base))
+                .header("authorization", format!("Bearer {token}"));
+            async move {
+                let res = req.send().await.expect("get");
+                res.json::<serde_json::Value>().await.expect("json")
+            }
+        };
+        let stop = || {
+            client
+                .post(format!("{}/api/desktop/stop", server.base))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&serde_json::json!({}))
+                .send()
+        };
+        let bare = client.get(format!("{}/api/desktop", server.base)).send();
+        assert_eq!(bare.await.expect("get").status(), StatusCode::UNAUTHORIZED);
+
+        let state = get("/api/state".into()).await;
+        assert_eq!(state["desktop"]["title"], "点击「保存」");
+        let body = get("/api/desktop".into()).await;
+        assert_eq!(body["control"], true);
+        assert_eq!(body["steps"][0]["note"], "画面变了");
+        let id = &body["steps"][0]["id"];
+        let image = get(format!("/api/desktop/{id}/image")).await;
+        assert_eq!(image["image"], "data:image/jpeg;base64,AQID");
+
+        for (permission, status) in [
+            (store::PERMISSION_READ, StatusCode::FORBIDDEN),
+            (store::PERMISSION_APPROVE, StatusCode::OK),
+        ] {
+            {
+                let db = server.state.db.lock().await;
+                store::set_permission(&db, &device, permission).expect("改权限");
+            }
+            assert_eq!(stop().await.expect("stop").status(), status);
+            assert_eq!(trail::stopped(), status == StatusCode::OK);
+        }
+        let level = server.state.config.read().await.desktop_level();
+        assert_eq!(level, crate::config::DesktopLevel::View);
+        assert_eq!(get("/api/desktop".into()).await["control"], false);
+        trail::allow();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

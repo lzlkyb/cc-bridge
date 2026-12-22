@@ -27,6 +27,7 @@ pub mod guard;
 pub mod handoff;
 pub mod history;
 pub mod http;
+mod http_desktop;
 pub(super) mod http_files;
 mod http_files_ops;
 mod http_live;
@@ -97,6 +98,14 @@ pub(crate) fn notify_changed() {
     if let Some(Some(handle)) = EMIT_HANDLE.get() {
         use tauri::Emitter as _;
         let _ = handle.emit(EVENT_CHANGED, ());
+    }
+}
+
+/// 手机改了电脑上的设置，让打开着的设置页重新读一遍。
+fn notify_status_changed() {
+    if let Some(Some(handle)) = EMIT_HANDLE.get() {
+        use tauri::Emitter as _;
+        let _ = handle.emit("mcp-status-changed", ());
     }
 }
 

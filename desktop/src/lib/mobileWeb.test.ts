@@ -83,6 +83,9 @@ interface Bridge {
   /** 按键接口的回答。 */
   key: { status: number; body: unknown };
   mouse: { status: number; body: unknown };
+  /** `/api/state` 里最近一步电脑操作，以及「电脑操作」页的内容。 */
+  desktop?: { app: string; title: string; active: boolean; running: boolean };
+  desk: { control: boolean; steps: unknown[] };
   /** 翻页接口的回答。 */
   wheel: { status: number; body: unknown };
   /** 历史接口的回答：按会话 id 与 `before`（手机手里那一屏的编号）给。 */
@@ -214,6 +217,7 @@ function openPhone(options: { url?: string; token?: string; width?: number; panM
     input: { status: 200, body: { status: "sent" } },
     key: { status: 200, body: { status: "keyed" } },
     mouse: { status: 200, body: { status: "clicked" } },
+    desk: { control: true, steps: [] },
     wheel: { status: 200, body: { status: "forwarded" } },
     // 默认没有历史：既覆盖「刚进会话还没攒」的真实状态，也让不关心历史的用例不受影响。
     history: () => ({ status: 404, body: { error: "history-unavailable", message: "没有历史" } }),
@@ -273,9 +277,17 @@ function openPhone(options: { url?: string; token?: string; width?: number; panM
               entry: bridge.entry,
               // 只有经外网入口连着时，电脑才需要报局域网地址。
               lan: bridge.entry === "tunnel" ? bridge.lanUrls : null,
-              sessions: bridge.sessions
+              sessions: bridge.sessions,
+              desktop: bridge.desktop ?? null
             })
           : reply(bridge.stateStatus, { error: "unauthorized", message: "连接已失效，请重新扫码配对" });
+      case "/api/desktop":
+        return reply(200, bridge.desk);
+      case "/api/desktop/2/image":
+        return reply(200, { image: "data:image/jpeg;base64,AQID" });
+      case "/api/desktop/stop":
+        bridge.desk = { ...bridge.desk, control: false };
+        return reply(200, { ok: true });
       case "/api/device/logout":
         return reply(200, { ok: true });
       case "/api/handoff":
@@ -1235,6 +1247,57 @@ it("已配对的手机直接打开就是会话页；进「当前连接」再返�
   expect(bridge.calls.filter((call) => call.path === "/api/state").length).toBeGreaterThan(2);
   await clickLabel(dom, "返回会话列表");
   expect(text(dom)).toContain("会话");
+  expect(errors).toEqual([]);
+});
+
+const DESK_STEPS = [
+  { id: 2, timeMs: 1_797_000_000_000, app: "EXCEL.EXE", title: "点击「保存」", note: "画面变了", ok: true, hasImage: true },
+  { id: 1, timeMs: 1_796_999_990_000, app: "EXCEL.EXE", title: "按 ctrl+s", note: "画面没变，可能没生效", ok: false, hasImage: false }
+];
+const DESK_NOW = { app: "EXCEL.EXE", title: "点击「保存」", active: true, running: false };
+
+it("电脑操作：列表上有提示，点进去看步骤和截图，确认后才停止", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.desktop = DESK_NOW; b.desk.steps = DESK_STEPS; } });
+  await wait();
+  const strip = dom.window.document.querySelector<HTMLButtonElement>(".desk-strip")!;
+  expect(strip.hidden).toBe(false);
+  expect(strip.textContent).toBe("AI 正在操作电脑EXCEL：点击「保存」");
+  strip.click();
+  await wait();
+  expect(text(dom)).toContain("按 ctrl+s");
+  expect(dom.window.document.querySelectorAll(".desk-list small.bad")).toHaveLength(1);
+  expect(dom.window.document.querySelector(".desk-shot img")?.getAttribute("src")).toBe("data:image/jpeg;base64,AQID");
+  await clickLabel(dom, "放大截图：点击「保存」");
+  const zoom = dom.window.document.querySelector<HTMLElement>(".desk-zoom")!;
+  zoom.click();
+  await wait();
+  expect(dom.window.document.querySelector(".desk-zoom")).toBeNull();
+  await click(dom, "停止 AI 操作电脑");
+  expect(bridge.calls.some((call) => call.path === "/api/desktop/stop")).toBe(false);
+  await click(dom, "停止");
+  await wait();
+  expect(bridge.calls.find((call) => call.path === "/api/desktop/stop")).toMatchObject({ method: "POST", auth: `Bearer ${TOKEN}` });
+  expect(dom.window.document.querySelector(".exit-dialog")).toBeNull();
+  expect(text(dom)).toContain("AI 已停止操作电脑");
+  await clickLabel(dom, "返回会话列表");
+  await wait();
+  expect(dom.window.document.querySelector(".session-list")).not.toBeNull();
+  expect(errors).toEqual([]);
+});
+
+it("电脑操作：没有操作时不提示；只有查看权限的手机没有停止按钮", async () => {
+  const { dom, bridge } = openPhone({ token: TOKEN, setup: (b) => { b.permission = "read"; b.desk.steps = DESK_STEPS; } });
+  await wait();
+  const strip = dom.window.document.querySelector<HTMLButtonElement>(".desk-strip")!;
+  expect(strip.hidden).toBe(true);
+  bridge.desktop = { ...DESK_NOW, active: false };
+  await wait(150);
+  expect(strip.hidden).toBe(false);
+  expect(strip.textContent).toContain("AI 刚才操作过电脑");
+  strip.click();
+  await wait();
+  expect(text(dom)).toContain("请在电脑上停止");
+  expect(dom.window.document.querySelector(".desk-foot button")).toBeNull();
   expect(errors).toEqual([]);
 });
 

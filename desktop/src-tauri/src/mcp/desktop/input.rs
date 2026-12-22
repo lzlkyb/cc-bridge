@@ -237,7 +237,10 @@ pub fn session<R>(
     let prev = unsafe { GetForegroundWindow() };
     let mut cursor = POINT::default();
     let _ = unsafe { GetCursorPos(&mut cursor) };
-    let result = bring_to_front(target).and_then(|_| f(&Session { target }));
+    let result = bring_to_front(target).and_then(|_| {
+        let _shown = super::overlay::outline(target);
+        f(&Session { target })
+    });
     let interrupted = INTERRUPTED.load(Ordering::Acquire);
     drop(guard);
     if !interrupted {
@@ -285,6 +288,9 @@ pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
 fn check(target: HWND) -> Result<(), String> {
     if INTERRUPTED.load(Ordering::Acquire) {
         return Err(STOPPED.into());
+    }
+    if super::trail::stopped() {
+        return Err(super::trail::STOPPED.into());
     }
     let fg = unsafe { GetForegroundWindow() };
     if fg != target {
@@ -401,6 +407,7 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
             count,
         } => {
             check_point(target, *x, *y)?;
+            super::overlay::ring(*x, *y);
             let (down, up) = match button {
                 Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                 Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -512,7 +519,10 @@ mod tests {
         }
         let edit = *kids
             .iter()
-            .find(|&&k| super::super::win::class(k).to_uppercase().contains("EDIT"))
+            .find(|&&k| {
+                let read_only = unsafe { GetWindowLongW(k, GWL_STYLE) } & ES_READONLY != 0;
+                !read_only && super::super::win::class(k).to_uppercase().contains("EDIT")
+            })
             .unwrap();
         let label = *kids
             .iter()

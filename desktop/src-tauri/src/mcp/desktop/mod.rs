@@ -15,6 +15,9 @@ pub mod label;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod overlay;
+pub mod trail;
+#[cfg(windows)]
 mod uia;
 #[cfg(windows)]
 mod win;

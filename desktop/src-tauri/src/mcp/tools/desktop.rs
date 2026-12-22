@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::DesktopLevel;
-use crate::mcp::desktop::{self, label, Act, App, BackAct, Button, Elem, Rect, Shot};
+use crate::mcp::desktop::{self, label, trail, Act, App, BackAct, Button, Elem, Rect, Shot};
 use crate::mcp::tools::text_result;
 use crate::state::AppState;
 
@@ -41,6 +41,8 @@ async fn control_list(state: &Arc<AppState>) -> Result<Vec<String>, String> {
     if c.desktop_level() != DesktopLevel::Control {
         return Err("用户没有把 cc-bridge 设置里的「AI 对电脑上的应用」设成「可以操作」。".into());
     }
+    // 读锁还没放：手机上的停止要先拿写锁，不会被这里冲掉
+    trail::allow();
     Ok(c.desktop_blocked_apps.clone())
 }
 
@@ -665,35 +667,69 @@ mod tests {
         for e in &elems {
             println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
         }
-        let at = |kind: &str| {
-            let c = center(elems.iter().find(|e| e.kind == kind).unwrap().rect);
+        let at = |name: &str| {
+            let c = center(elems.iter().find(|e| e.name == name).unwrap().rect);
             json!([c.0, c.1])
         };
         let ops = steps(json!([
-            { "action": "left_click", "coordinate": at("button") },
+            { "action": "left_click", "coordinate": at("ClickMe") },
             { "action": "wait_until", "until": "element_appears", "text": "ClickMe" },
             { "action": "left_click" },
-            { "action": "triple_click", "coordinate": at("edit") },
+            { "action": "triple_click", "coordinate": at("InputBox") },
             { "action": "type", "text": "批量ab" },
-            { "action": "left_click_drag", "start_coordinate": at("edit"), "coordinate": at("button") },
+            { "action": "left_click_drag", "start_coordinate": at("InputBox"), "coordinate": at("ClickMe") },
             { "action": "scroll", "scroll_direction": "down", "scroll_amount": 1 },
             { "action": "left_click", "coordinate": [0, 0] },
             { "action": "type", "text": "不该执行" },
         ]))
         .unwrap();
-        let r = run_batch(&app, &ops, &[], true);
+        let r = acting(&app, "批量", |_| None, || run_batch(&app, &ops, &[], true));
+        let shift = Act::Key {
+            combo: "shift".into(),
+            repeat: 1,
+        };
+        let idle = acting(
+            &app,
+            "按 shift",
+            |_| None,
+            || run_front(&app, std::slice::from_ref(&shift)),
+        );
         let after = desktop::elements(&app, true).unwrap();
         let _ = child.kill();
         let _ = child.wait();
         println!("等窗口：{appeared:?}");
-        let (report, shot) = r.unwrap();
-        println!("{}", report.lines.join("\n"));
+        let ((report, shot), change) = r.unwrap();
+        println!("{}\n{change}\n按 shift：{idle:?}", report.lines.join("\n"));
         for e in &after {
             println!("{} 「{}」 = {:?}", e.kind, e.name, e.value);
         }
         assert_eq!(report.done, 7);
+        assert!(change.starts_with("画面变了"));
+        assert!(idle.unwrap().1.contains("没有变化"));
         assert!(shot.is_some());
         assert!(after.iter().any(|e| e.value == "批量ab"));
+    }
+
+    #[test]
+    fn changed_finds_small_edits_but_ignores_the_caret() {
+        let a = image::RgbImage::new(300, 200);
+        let paint = |x: u32, y: u32, w: u32, h: u32| {
+            let mut b = a.clone();
+            for (i, j) in (x..x + w).flat_map(|i| (y..y + h).map(move |j| (i, j))) {
+                b.put_pixel(i, j, image::Rgb([255; 3]));
+            }
+            b
+        };
+        assert_eq!(changed(&a, &a), None);
+        assert_eq!(changed(&a, &paint(50, 60, 2, 20)), None);
+        let digit = Rect {
+            x: 50,
+            y: 60,
+            w: 6,
+            h: 10,
+        };
+        assert_eq!(changed(&a, &paint(50, 60, 6, 10)), Some(digit));
+        assert!(changed(&a, &image::RgbImage::new(10, 10)).is_some());
     }
 
     #[test]
@@ -727,6 +763,106 @@ fn target_point(app: &App, coordinate: Option<[i32; 2]>) -> Result<(i32, i32, St
     }
 }
 
+/// 两张图不同的范围（图上像素），没有不同返回 None。
+fn changed(a: &image::RgbImage, b: &image::RgbImage) -> Option<Rect> {
+    let (w, h) = b.dimensions();
+    let (mut l, mut t, mut r, mut d) = (w, h, 0, 0);
+    if a.dimensions() != (w, h) {
+        (l, t, r, d) = (0, 0, w, h);
+    } else {
+        for (x, y, p) in b.enumerate_pixels() {
+            if a.get_pixel(x, y) != p {
+                (l, t, r, d) = (l.min(x), t.min(y), r.max(x + 1), d.max(y + 1));
+            }
+        }
+    }
+    // 又窄又矮的一条是输入光标在闪，不算
+    (r > l + 3 || d > t + 60).then(|| Rect {
+        x: l as i32,
+        y: t as i32,
+        w: (r - l) as i32,
+        h: (d - t) as i32,
+    })
+}
+
+/// 比较操作前后的画面。返回变化范围（屏幕像素，None = 没变）和操作后的截图。
+fn compare(app: &App, before: &Shot) -> Result<(Option<Rect>, Shot), String> {
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut after = desktop::capture_window(app)?;
+    let mut diff = changed(&before.image, &after.image);
+    if diff.is_none() {
+        // 有的程序反应慢，多等一会儿再看一次
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        after = desktop::capture_window(app)?;
+        diff = changed(&before.image, &after.image);
+    }
+    let (x, y) = after.origin;
+    let diff = diff.map(|r| Rect {
+        x: r.x + x,
+        y: r.y + y,
+        ..r
+    });
+    Ok((diff, after))
+}
+
+/// 手机上看的小图。
+fn thumbnail(shot: &Shot) -> Vec<u8> {
+    let (w, h) = shot.image.dimensions();
+    let small = w.min(800);
+    let img = imageops::thumbnail(&shot.image, small, (h * small / w).max(1));
+    let mut jpeg = Vec::new();
+    // 编码失败只是手机上少一张图
+    let _ = JpegEncoder::new_with_quality(&mut jpeg, 65).encode_image(&img);
+    jpeg
+}
+
+/// 执行一个动作：比较窗口前后的画面，记下来给手机看。连同结果返回一句给模型的话。
+/// `stopped`：动作没报错、但中途停下了（批量）时的原因。
+fn acting<T>(
+    app: &App,
+    title: &str,
+    stopped: impl FnOnce(&T) -> Option<String>,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, String), String> {
+    trail::start(&app.app, title);
+    let before = desktop::capture_window(app);
+    let out = f();
+    let seen = before.and_then(|b| compare(app, &b));
+    let (change, note, ok) = match &seen {
+        Ok((Some(r), _)) => {
+            let area = [r.x, r.y, r.w, r.h];
+            (format!("画面变了，范围 {area:?}。"), "画面变了", true)
+        }
+        Ok((None, _)) => (
+            "这个窗口的画面没有变化，如果也没有弹出新窗口，可能没生效。".into(),
+            "画面没变，可能没生效",
+            false,
+        ),
+        // 截不到（如窗口最小化）就没法比较，不影响动作本身
+        Err(e) => (format!("没法比较操作前后的画面：{e}。"), "已完成", true),
+    };
+    let failed = match &out {
+        Ok(v) => stopped(v),
+        Err(e) => Some(e.clone()),
+    };
+    let ok = ok && failed.is_none();
+    let image = seen.as_ref().map(|s| thumbnail(&s.1)).unwrap_or_default();
+    trail::finish(failed.unwrap_or(note.into()), ok, image);
+    Ok((out?, change))
+}
+
+/// 手机上写的「点了哪里」：元素有名字用名字，没有就用类型。
+fn target_name(app: &App, element: Option<usize>, coordinate: Option<[i32; 2]>) -> String {
+    let all = snapshots().lock().unwrap();
+    let elem = element.and_then(|n| all.get(&app.window_id)?.get(n.wrapping_sub(1)));
+    match (elem, coordinate) {
+        (Some(e), _) if e.name.is_empty() => format!("「{}」", e.kind),
+        (Some(e), _) => format!("「{}」", clip(&e.name, 20)),
+        (None, Some([x, y])) => format!(" ({x}, {y})"),
+        (None, None) => String::new(),
+    }
+}
+
 const FRONT_NOTE: &str = "这个程序只能在前台模拟鼠标键盘：短暂切到前台，做完已还原。";
 
 pub mod app_click {
@@ -748,7 +884,7 @@ pub mod app_click {
 
     pub async fn handle(args: AppClickArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = control_list(state).await?;
-        let msg = blocking(move || {
+        let (msg, change) = blocking(move || {
             let app = pick(&args.app, &list)?;
             let button = match args.button.as_deref().unwrap_or("left") {
                 "left" => Button::Left,
@@ -758,32 +894,46 @@ pub mod app_click {
             };
             tier(&app, button == Button::Left)?;
             let count = args.clicks.unwrap_or(1).clamp(1, 3);
-            let (x, y, what) = match args.element {
-                Some(n) => {
-                    let e = locate(&app, n)?;
-                    if button == Button::Left && count == 1 {
-                        if let Some(m) = try_back(&app, &e, BackAct::Click)? {
-                            return Ok(m);
-                        }
-                    }
-                    let (x, y) = center(e.rect);
-                    (x, y, format!("[{n}] {} 「{}」", e.kind, clip(&e.name, 40)))
-                }
-                None => target_point(&app, args.coordinate)?,
+            let verb = match (button, count) {
+                (Button::Left, 1) => "点击",
+                (Button::Left, _) => "双击",
+                (Button::Right, _) => "右键点击",
+                (Button::Middle, _) => "中键点击",
             };
-            run_front(
+            let title = verb.to_string() + &target_name(&app, args.element, args.coordinate);
+            acting(
                 &app,
-                &[Act::Click {
-                    x,
-                    y,
-                    button,
-                    count,
-                }],
-            )?;
-            Ok(format!("已点击 {what}。{FRONT_NOTE}"))
+                &title,
+                |_| None,
+                || {
+                    let (x, y, what) = match args.element {
+                        Some(n) => {
+                            let e = locate(&app, n)?;
+                            if button == Button::Left && count == 1 {
+                                if let Some(m) = try_back(&app, &e, BackAct::Click)? {
+                                    return Ok(m);
+                                }
+                            }
+                            let (x, y) = center(e.rect);
+                            (x, y, format!("[{n}] {} 「{}」", e.kind, clip(&e.name, 40)))
+                        }
+                        None => target_point(&app, args.coordinate)?,
+                    };
+                    run_front(
+                        &app,
+                        &[Act::Click {
+                            x,
+                            y,
+                            button,
+                            count,
+                        }],
+                    )?;
+                    Ok(format!("已点击 {what}。{FRONT_NOTE}"))
+                },
+            )
         })
         .await?;
-        Ok(text_result(&json!({ "result": msg })))
+        Ok(text_result(&json!({ "result": msg + &change })))
     }
 }
 
@@ -804,56 +954,70 @@ pub mod app_type {
 
     pub async fn handle(args: AppTypeArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = control_list(state).await?;
-        let msg = blocking(move || {
+        let (msg, change) = blocking(move || {
             let app = pick(&args.app, &list)?;
             tier(&app, false)?;
-            let mut acts = Vec::new();
-            let field = match args.element {
-                Some(n) => {
-                    let e = locate(&app, n)?;
-                    if e.kind.contains("password") {
-                        return Err("不往密码框里填，请让用户自己输入".into());
-                    }
-                    if let Some(m) = try_back(&app, &e, BackAct::SetText(args.text.clone()))? {
-                        return Ok(m);
-                    }
-                    let (x, y) = center(e.rect);
-                    acts.push(Act::Click {
-                        x,
-                        y,
-                        button: Button::Left,
-                        count: 1,
-                    });
-                    acts.push(Act::Key {
-                        combo: "ctrl+a".into(),
-                        repeat: 1,
-                    });
-                    Some(e)
-                }
-                None => None,
+            // 不写输入的内容，可能是敏感信息
+            let title = match args.element {
+                Some(_) => format!("在{}输入文字", target_name(&app, args.element, None)),
+                None => "输入文字".into(),
             };
-            acts.push(Act::Type(args.text.clone()));
-            run_front(&app, &acts)?;
-            let Some(old) = field else {
-                return Ok(format!("已输入到当前焦点。{FRONT_NOTE}"));
-            };
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            // 读不到值的控件（有的程序不提供）不核对，如实说明
-            match find_again(&app, &old)? {
-                Some(e) if e.value.trim() == args.text.trim() => {
-                    Ok(format!("已填入并读回核对一致。{FRONT_NOTE}"))
-                }
-                Some(e) if !e.value.is_empty() => Err(format!(
-                    "已输入，但读回来是「{}」，与要填的不一致",
-                    clip(&e.value, 80)
-                )),
-                _ => Ok(format!(
-                    "已输入，这个输入框读不到值，没能核对。{FRONT_NOTE}"
-                )),
-            }
+            acting(
+                &app,
+                &title,
+                |_| None,
+                || {
+                    let mut acts = Vec::new();
+                    let field = match args.element {
+                        Some(n) => {
+                            let e = locate(&app, n)?;
+                            if e.kind.contains("password") {
+                                return Err("不往密码框里填，请让用户自己输入".into());
+                            }
+                            if let Some(m) =
+                                try_back(&app, &e, BackAct::SetText(args.text.clone()))?
+                            {
+                                return Ok(m);
+                            }
+                            let (x, y) = center(e.rect);
+                            acts.push(Act::Click {
+                                x,
+                                y,
+                                button: Button::Left,
+                                count: 1,
+                            });
+                            acts.push(Act::Key {
+                                combo: "ctrl+a".into(),
+                                repeat: 1,
+                            });
+                            Some(e)
+                        }
+                        None => None,
+                    };
+                    acts.push(Act::Type(args.text.clone()));
+                    run_front(&app, &acts)?;
+                    let Some(old) = field else {
+                        return Ok(format!("已输入到当前焦点。{FRONT_NOTE}"));
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    // 读不到值的控件（有的程序不提供）不核对，如实说明
+                    match find_again(&app, &old)? {
+                        Some(e) if e.value.trim() == args.text.trim() => {
+                            Ok(format!("已填入并读回核对一致。{FRONT_NOTE}"))
+                        }
+                        Some(e) if !e.value.is_empty() => Err(format!(
+                            "已输入，但读回来是「{}」，与要填的不一致",
+                            clip(&e.value, 80)
+                        )),
+                        _ => Ok(format!(
+                            "已输入，这个输入框读不到值，没能核对。{FRONT_NOTE}"
+                        )),
+                    }
+                },
+            )
         })
         .await?;
-        Ok(text_result(&json!({ "result": msg })))
+        Ok(text_result(&json!({ "result": msg + &change })))
     }
 }
 
@@ -872,21 +1036,28 @@ pub mod app_key {
 
     pub async fn handle(args: AppKeyArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = control_list(state).await?;
-        let msg = blocking(move || {
+        let (msg, change) = blocking(move || {
             let app = pick(&args.app, &list)?;
             tier(&app, false)?;
             let repeat = args.repeat.unwrap_or(1).clamp(1, 50);
-            run_front(
+            acting(
                 &app,
-                &[Act::Key {
-                    combo: args.key.clone(),
-                    repeat,
-                }],
-            )?;
-            Ok(format!("已按 {} ×{repeat}。{FRONT_NOTE}", args.key))
+                &format!("按 {}", args.key),
+                |_| None,
+                || {
+                    run_front(
+                        &app,
+                        &[Act::Key {
+                            combo: args.key.clone(),
+                            repeat,
+                        }],
+                    )?;
+                    Ok(format!("已按 {} ×{repeat}。{FRONT_NOTE}", args.key))
+                },
+            )
         })
         .await?;
-        Ok(text_result(&json!({ "result": msg })))
+        Ok(text_result(&json!({ "result": msg + &change })))
     }
 }
 
@@ -930,7 +1101,14 @@ pub mod open_application {
                 "不启动脚本文件，请改用 run_command（受用户设置的命令开关和白名单管理）".into(),
             );
         }
-        blocking(move || desktop::open(&args.app)).await?;
+        blocking(move || {
+            trail::start(&exe, "启动程序");
+            let r = desktop::open(&args.app);
+            let note = r.as_ref().err().cloned().unwrap_or("已启动".into());
+            trail::finish(note, r.is_ok(), vec![]);
+            r
+        })
+        .await?;
         Ok(text_result(&json!({
             "result": "已启动（不抢前台）。窗口出现要一点时间，稍后用 list_apps 找它。"
         })))
@@ -1408,10 +1586,14 @@ pub mod computer_batch {
     pub async fn handle(args: ComputerBatchArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = control_list(state).await?;
         let ops = plan(&args.steps)?;
-        let (report, shot) = blocking(move || {
+        let ((report, shot), change) = blocking(move || {
             let app = pick(&args.app, &list)?;
             tier(&app, ops.iter().all(Op::ok_in_terminal))?;
-            run_batch(&app, &ops, &list, args.screenshot.unwrap_or(false))
+            let title = format!("连续操作 {} 步", ops.len());
+            let stopped = |r: &(BatchReport, Option<Shot>)| r.0.stopped.clone();
+            acting(&app, &title, stopped, || {
+                run_batch(&app, &ops, &list, args.screenshot.unwrap_or(false))
+            })
         })
         .await?;
         let lines: Vec<String> = report
@@ -1421,7 +1603,7 @@ pub mod computer_batch {
             .map(|(i, l)| format!("{}. {l}", i + 1))
             .collect();
         let mut info = json!({
-            "done": report.done, "total": lines.len(), "steps": lines.join("\n"),
+            "done": report.done, "total": lines.len(), "steps": lines.join("\n"), "change": change,
         });
         if let Some(why) = report.stopped {
             info["stopped"] = json!(why);

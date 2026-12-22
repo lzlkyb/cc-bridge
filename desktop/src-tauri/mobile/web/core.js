@@ -123,6 +123,10 @@
         var query = activity ? "?activityAfter=" + encodeURIComponent(activity.cursor) + "&activityEpoch=" + encodeURIComponent(activity.epoch) : "";
         return call("GET", "/api/state" + query, undefined, true);
       },
+      /** AI 最近的电脑操作（新的在前）；截图按步另取，免得每轮都传。 */
+      desktop: function () { return call("GET", "/api/desktop", undefined, true); },
+      desktopImage: function (id) { return call("GET", "/api/desktop/" + id + "/image", undefined, true); },
+      stopDesktop: function () { return call("POST", "/api/desktop/stop", {}, true); },
       logout: function () {
         return call("POST", "/api/device/logout", {}, true);
       },
