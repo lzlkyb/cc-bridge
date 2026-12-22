@@ -670,7 +670,7 @@ async fn mcp_handler(
                     c.shell_type.clone(),
                     c.journal_enabled,
                     c.browser_enabled,
-                    c.desktop_enabled,
+                    c.desktop_level(),
                 )
             };
             let proxy_hint = crate::mcp::tools::mcp_proxy::keyword_hint(&state).await;
@@ -1288,13 +1288,13 @@ fn build_instructions(strong_notify: bool, journal: bool) -> String {
 ///
 /// `browser`：浏览器工具是否开启。关闭时不列那 14 个浏览器工具。
 ///
-/// `desktop`：「允许 AI 查看电脑上的应用」是否打开。关闭时不列电脑操作工具。
+/// `desktop`：AI 对电脑上应用的档位。关闭时不列电脑操作工具，只看时不列动手工具。
 pub fn get_tool_definitions(
     shell_type: &str,
     proxy_hint: Option<&str>,
     journal: bool,
     browser: bool,
-    desktop: bool,
+    desktop: crate::config::DesktopLevel,
 ) -> serde_json::Value {
     // 数据驱动：遍历注册表生成 tools/list 的 inputSchema（schema 由 XxxArgs 的
     // ToolSchema derive 自动生成，单一来源，消除手写 json! 与字段漂移）。
@@ -2016,11 +2016,25 @@ mod over_wire_tests {
             "变更日志必须默认关闭"
         );
 
-        let off = super::get_tool_definitions("bash", None, false, false, false).to_string();
+        let off = super::get_tool_definitions(
+            "bash",
+            None,
+            false,
+            false,
+            crate::config::DesktopLevel::Off,
+        )
+        .to_string();
         for key in ["change_sets", "\"changeSet\"", "\"reason\""] {
             assert!(!off.contains(key), "关闭时 tools/list 不应出现 {key}");
         }
-        let on = super::get_tool_definitions("bash", None, true, false, false).to_string();
+        let on = super::get_tool_definitions(
+            "bash",
+            None,
+            true,
+            false,
+            crate::config::DesktopLevel::Off,
+        )
+        .to_string();
         assert!(on.contains("change_sets") && on.contains("\"changeSet\""));
         for kind in [ClientKind::ClaudeCode, ClientKind::WorkBuddy] {
             assert!(!server_instructions(kind, false).contains("changeSet"));
@@ -2054,7 +2068,7 @@ mod over_wire_tests {
         // 被摘掉。下面「与注册表对齐」必须套同一个过滤条件，否则永远少一个。
         let journal_on = cfg.journal_enabled;
         let browser_on = cfg.browser_enabled;
-        let desktop_on = cfg.desktop_enabled;
+        let desktop_on = cfg.desktop_level();
         let srv = spawn_server(cfg, root.clone()).await;
         let r = rpc(&srv.base, &srv.token, "tools/list", json!({})).await;
         let tools = r["result"]["tools"].as_array().expect("tools 应是数组");
@@ -2116,8 +2130,20 @@ mod over_wire_tests {
     #[test]
     fn proxy_hint_is_appended_only_to_mcp_proxy() {
         let sentinel = "\n\nHINT-SENTINEL codegraph_callers";
-        let base = super::get_tool_definitions("bash", None, false, false, false);
-        let with = super::get_tool_definitions("bash", Some(sentinel), false, false, false);
+        let base = super::get_tool_definitions(
+            "bash",
+            None,
+            false,
+            false,
+            crate::config::DesktopLevel::Off,
+        );
+        let with = super::get_tool_definitions(
+            "bash",
+            Some(sentinel),
+            false,
+            false,
+            crate::config::DesktopLevel::Off,
+        );
 
         let desc = |v: &serde_json::Value, name: &str| -> String {
             v.as_array()

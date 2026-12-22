@@ -1,0 +1,449 @@
+//! 前台输入：用 SendInput 模拟鼠标键盘（第三期第 3 层，后台做不了的程序走这里）。
+//!
+//! - 每次发输入前都核对目标窗口确实在前台：SetForegroundWindow 返回成功不代表已经切过去
+//!   （激活是异步的，探针曾因此把按键打进了别的窗口）。
+//! - 动手期间挂低级钩子，用户一动鼠标或键盘（非程序注入的输入）就停，这就是紧急停止。
+//! - 打字一律走 Unicode：普通虚拟键会被中文输入法截走（探针实测）。
+//! - 做完把用户原来的前台窗口和光标位置还回去；用户中途动过就不还，免得和用户抢。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::{Act, Button};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+const STOPPED: &str = "用户动了鼠标或键盘，操作已停下";
+
+unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && (*(l.0 as *const MSLLHOOKSTRUCT)).flags & LLMHF_INJECTED == 0 {
+        INTERRUPTED.store(true, Ordering::Release);
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && (*(l.0 as *const KBDLLHOOKSTRUCT)).flags.0 & LLKHF_INJECTED.0 == 0
+    {
+        INTERRUPTED.store(true, Ordering::Release);
+    }
+    CallNextHookEx(None, code, w, l)
+}
+
+/// 低级钩子要在一条泵消息的线程里，只在前台动作期间挂上。
+struct Guard {
+    thread: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    fn start() -> Result<Guard, String> {
+        INTERRUPTED.store(false, Ordering::Release);
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn(move || unsafe {
+            let mut m = MSG::default();
+            // 先建好消息队列，否则退出时 PostThreadMessage 会丢
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+            let module = GetModuleHandleW(None)
+                .map(|h| HINSTANCE(h.0))
+                .unwrap_or_default();
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0);
+            let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0);
+            let ok = mouse.is_ok() && key.is_ok();
+            let _ = tx.send(ok.then(|| GetCurrentThreadId()));
+            while ok && GetMessageW(&mut m, None, 0, 0).as_bool() {}
+            for h in [mouse, key].into_iter().flatten() {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        });
+        match rx.recv() {
+            Ok(Some(thread)) => Ok(Guard {
+                thread,
+                handle: Some(handle),
+            }),
+            _ => Err("挂不上输入钩子，就没法在用户操作时及时停下，所以不动手".into()),
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub(super) fn set_foreground(h: HWND) {
+    unsafe {
+        // 后台进程直接 SetForegroundWindow 会被系统拦下；挂到当前前台线程的输入上就行（探针实测）
+        let cur = GetForegroundWindow();
+        let (me, their) = (GetCurrentThreadId(), GetWindowThreadProcessId(cur, None));
+        let _ = AttachThreadInput(me, their, true);
+        let _ = SetForegroundWindow(h);
+        let _ = AttachThreadInput(me, their, false);
+    }
+}
+
+fn send(inputs: &[INPUT]) -> Result<(), String> {
+    let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if n as usize != inputs.len() {
+        return Err("系统拒绝了模拟输入（目标可能以管理员身份运行）".into());
+    }
+    Ok(())
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// 导航键要带扩展标记，否则有的程序会当成小键盘上的同名键。
+const EXTENDED: &[u16] = &[
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B,
+];
+
+/// 把 `ctrl+shift+s`、`Page_Down` 这类写法解析成虚拟键码，修饰键在前。
+pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
+    combo
+        .split('+')
+        .map(|part| {
+            let name = part.trim().to_lowercase().replace(['_', ' '], "");
+            let vk = match name.as_str() {
+                "ctrl" | "control" => 0x11,
+                "alt" => 0x12,
+                "shift" => 0x10,
+                "win" | "meta" | "super" | "cmd" => 0x5B,
+                "enter" | "return" => 0x0D,
+                "esc" | "escape" => 0x1B,
+                "tab" => 0x09,
+                "backspace" => 0x08,
+                "delete" | "del" => 0x2E,
+                "insert" => 0x2D,
+                "home" => 0x24,
+                "end" => 0x23,
+                "pageup" | "prior" => 0x21,
+                "pagedown" | "next" => 0x22,
+                "left" => 0x25,
+                "up" => 0x26,
+                "right" => 0x27,
+                "down" => 0x28,
+                "space" => 0x20,
+                n if n.len() == 1 && n.as_bytes()[0].is_ascii_alphanumeric() => {
+                    n.to_ascii_uppercase().as_bytes()[0] as u16
+                }
+                n => match n.strip_prefix('f').and_then(|d| d.parse::<u16>().ok()) {
+                    Some(i @ 1..=24) => 0x6F + i,
+                    _ => return Err(format!("不认识的按键「{}」", part.trim())),
+                },
+            };
+            Ok(vk)
+        })
+        .collect()
+}
+
+/// 一次前台操作：挂钩子 → 把目标提到前台并确认 → 依次执行 → 还原。
+/// 返回成功执行的动作数和（停下时的）原因。
+pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+    // 同时只做一个：并发调用会互相抢前台，还会清掉对方的「用户动了」标记
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = match Guard::start() {
+        Ok(g) => g,
+        Err(e) => return (0, Err(e)),
+    };
+    let target = unsafe { GetAncestor(HWND(window), GA_ROOT) };
+    let prev = unsafe { GetForegroundWindow() };
+    let mut cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut cursor) };
+    let mut done = 0;
+    let result = (|| {
+        unsafe {
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindow(target, SW_RESTORE);
+            }
+        }
+        set_foreground(target);
+        let end = Instant::now() + Duration::from_millis(1500);
+        while unsafe { GetForegroundWindow() } != target {
+            if Instant::now() > end {
+                return Err("没能把窗口切到前台，未操作".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        for act in acts {
+            step(target, act)?;
+            done += 1;
+            // 给程序一点时间处理，也让下一步前的「是否弹窗」检查有意义
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        Ok(())
+    })();
+    let interrupted = INTERRUPTED.load(Ordering::Acquire);
+    drop(guard);
+    if !interrupted {
+        unsafe {
+            if prev != target && IsWindow(prev).as_bool() {
+                set_foreground(prev);
+            }
+            let _ = SetCursorPos(cursor.x, cursor.y);
+        }
+    }
+    (done, result)
+}
+
+/// 每步前核对：用户没动、目标仍在前台（没被弹窗或别的窗口替掉）。
+fn check(target: HWND) -> Result<(), String> {
+    if INTERRUPTED.load(Ordering::Acquire) {
+        return Err(STOPPED.into());
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg != target {
+        let title = super::win::title(fg);
+        return Err(format!(
+            "前台变成了「{title}」（可能弹出了对话框），已停下，请先截图看看"
+        ));
+    }
+    Ok(())
+}
+
+fn step(target: HWND, act: &Act) -> Result<(), String> {
+    check(target)?;
+    match act {
+        Act::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            // 绝对坐标归一到 0..65535，覆盖整个虚拟桌面（多显示器）
+            let nx = ((x - vx) as i64 * 65535 / (vw - 1).max(1) as i64) as i32;
+            let ny = ((y - vy) as i64 * 65535 / (vh - 1).max(1) as i64) as i32;
+            let (down, up) = match button {
+                Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            };
+            let mut inputs = vec![mouse_input(
+                nx,
+                ny,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )];
+            for _ in 0..*count {
+                inputs.push(mouse_input(0, 0, down));
+                inputs.push(mouse_input(0, 0, up));
+            }
+            send(&inputs)
+        }
+        Act::Type(text) => {
+            // 分批发，批与批之间再核对一次，长文本也能及时停
+            let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
+            for chunk in chars.chunks(32) {
+                check(target)?;
+                let mut inputs = Vec::new();
+                for &c in chunk {
+                    match c {
+                        '\n' | '\t' => {
+                            let vk = if c == '\n' { 0x0D } else { 0x09 };
+                            inputs.push(key_input(vk, 0, KEYBD_EVENT_FLAGS(0)));
+                            inputs.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+                        }
+                        _ => {
+                            let mut buf = [0u16; 2];
+                            for &u in c.encode_utf16(&mut buf).iter() {
+                                inputs.push(key_input(0, u, KEYEVENTF_UNICODE));
+                                inputs.push(key_input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                            }
+                        }
+                    }
+                }
+                send(&inputs)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        }
+        Act::Key { combo, repeat } => {
+            let keys = parse_combo(combo)?;
+            let flag = |vk: u16| {
+                if EXTENDED.contains(&vk) {
+                    KEYEVENTF_EXTENDEDKEY
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                }
+            };
+            for _ in 0..*repeat {
+                check(target)?;
+                let mut inputs: Vec<INPUT> =
+                    keys.iter().map(|&vk| key_input(vk, 0, flag(vk))).collect();
+                inputs.extend(
+                    keys.iter()
+                        .rev()
+                        .map(|&vk| key_input(vk, 0, flag(vk) | KEYEVENTF_KEYUP)),
+                );
+                send(&inputs)?;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+
+    fn text(h: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe {
+            SendMessageW(
+                h,
+                WM_GETTEXT,
+                WPARAM(buf.len()),
+                LPARAM(buf.as_mut_ptr() as isize),
+            )
+        };
+        String::from_utf16_lossy(&buf[..n.0 as usize])
+    }
+
+    fn center(h: HWND) -> (i32, i32) {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+    }
+
+    /// 真机：`CCB_SPIKE_TARGET=...\cc-bridge-spike\target.ps1 cargo test --lib act_live -- --ignored --nocapture`。
+    /// 会短暂切前台；跑的时候别动鼠标键盘（动了应当报「已停下」）。
+    #[test]
+    #[ignore = "真机：会切前台，需要靶窗口脚本"]
+    fn act_live() {
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let script = std::env::var("CCB_SPIKE_TARGET").expect("设 CCB_SPIKE_TARGET");
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script])
+            .spawn()
+            .unwrap();
+        let mut top = HWND::default();
+        for _ in 0..100 {
+            top = unsafe { FindWindowW(None, w!("CCB-Spike-Target")) };
+            if top.0 != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let button = unsafe { FindWindowExW(top, None, None, w!("ClickMe")) };
+        let mut kids = Vec::new();
+        let mut c = unsafe { FindWindowExW(top, None, None, None) };
+        while c.0 != 0 {
+            kids.push(c);
+            c = unsafe { FindWindowExW(top, c, None, None) };
+        }
+        let edit = *kids
+            .iter()
+            .find(|&&k| super::super::win::class(k).to_uppercase().contains("EDIT"))
+            .unwrap();
+        let label = *kids
+            .iter()
+            .find(|&&k| text(k).starts_with("clicked"))
+            .unwrap();
+        let (bx, by) = center(button);
+        let (ex, ey) = center(edit);
+        let t = Instant::now();
+        let (done, r) = run(
+            top.0,
+            &[
+                Act::Click {
+                    x: bx,
+                    y: by,
+                    button: Button::Left,
+                    count: 1,
+                },
+                Act::Click {
+                    x: ex,
+                    y: ey,
+                    button: Button::Left,
+                    count: 1,
+                },
+                Act::Type("中文ab".into()),
+                Act::Key {
+                    combo: "end".into(),
+                    repeat: 1,
+                },
+            ],
+        );
+        println!(
+            "做了 {done} 步 {r:?} {} ms；计数=「{}」 输入框=「{}」 前台=「{}」",
+            t.elapsed().as_millis(),
+            text(label),
+            text(edit),
+            super::super::win::title(unsafe { GetForegroundWindow() })
+        );
+        let typed = text(edit);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!((done, typed.as_str()), (4, "中文ab"));
+    }
+
+    #[test]
+    fn combos_parse_modifiers_and_named_keys() {
+        assert_eq!(parse_combo("ctrl+s").unwrap(), vec![0x11, b'S' as u16]);
+        assert_eq!(
+            parse_combo("Ctrl + Shift + Page_Down").unwrap(),
+            vec![0x11, 0x10, 0x22]
+        );
+        assert_eq!(parse_combo("Return").unwrap(), vec![0x0D]);
+        assert_eq!(parse_combo("F5").unwrap(), vec![0x74]);
+        assert_eq!(parse_combo("alt+F24").unwrap(), vec![0x12, 0x87]);
+        assert!(parse_combo("ctrl+F25").is_err());
+        assert!(parse_combo("ctrl+中").is_err());
+    }
+}

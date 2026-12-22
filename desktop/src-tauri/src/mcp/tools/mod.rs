@@ -13,7 +13,8 @@ pub mod change_sets;
 pub mod desktop;
 // 电脑操作工具同理，重新导出成与工具同名的模块。
 pub use desktop::{
-    app_screenshot, app_snapshot, list_apps, list_granted_applications, request_access, screenshot,
+    app_click, app_key, app_screenshot, app_snapshot, app_type, clipboard_read, clipboard_write,
+    list_apps, list_granted_applications, open_application, request_access, screenshot,
 };
 pub mod command_policy;
 pub mod copy_files;

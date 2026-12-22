@@ -184,6 +184,8 @@ pub struct StatusResponse {
     pub browser_blocked_sites: Vec<String>,
     #[serde(rename = "desktopEnabled")]
     pub desktop_enabled: bool,
+    #[serde(rename = "desktopControl")]
+    pub desktop_control: bool,
     #[serde(rename = "desktopBlockedApps")]
     pub desktop_blocked_apps: Vec<String>,
     /// 终端拖拽即选：在 xterm 内拖拽即自动进选择态。默认开启。
@@ -587,6 +589,7 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusRespons
         browser_allow_all_sites: config.browser_allow_all_sites,
         browser_blocked_sites: config.browser_blocked_sites.clone(),
         desktop_enabled: config.desktop_enabled,
+        desktop_control: config.desktop_control,
         desktop_blocked_apps: config.desktop_blocked_apps.clone(),
         ssh_drag_select_enabled: config.ssh_drag_select_enabled,
         ssh_copy_on_select_enabled: config.ssh_copy_on_select_enabled,

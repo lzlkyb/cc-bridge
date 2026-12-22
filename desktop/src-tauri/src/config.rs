@@ -271,6 +271,8 @@ pub struct BridgeConfig {
     pub browser_blocked_sites: Vec<String>,
     /// 「允许 AI 查看电脑上的应用」（电脑操作工具，见 mcp/tools/desktop.rs）。默认关：关闭时这些工具不列进 tools/list。
     pub desktop_enabled: bool,
+    /// 在上面打开的前提下还允许 AI 点击、输入（第三期）。设置里两者合成一个「关闭 / 只看 / 可以操作」选择。
+    pub desktop_control: bool,
     /// 不允许查看的应用（程序名，小写）。cc-bridge 自己不在这里但始终视为在名单内。
     pub desktop_blocked_apps: Vec<String>,
     /// SSH 终端总开关（面板内交互终端）。默认关——遵循「默认关 + 多层闸」，
@@ -364,6 +366,24 @@ pub struct BridgeConfig {
     pub relay: crate::relay::RelaySettings,
 }
 
+/// AI 对电脑上应用的档位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DesktopLevel {
+    Off,
+    View,
+    Control,
+}
+
+impl BridgeConfig {
+    pub fn desktop_level(&self) -> DesktopLevel {
+        match (self.desktop_enabled, self.desktop_control) {
+            (false, _) => DesktopLevel::Off,
+            (true, false) => DesktopLevel::View,
+            (true, true) => DesktopLevel::Control,
+        }
+    }
+}
+
 /// 「不允许的应用」预置常见密码管理器，用户可删。
 pub fn default_blocked_apps() -> Vec<String> {
     ["keepass.exe", "1password.exe", "bitwarden.exe"]
@@ -443,6 +463,7 @@ impl Default for BridgeConfig {
             browser_allow_all_sites: false,
             browser_blocked_sites: vec![],
             desktop_enabled: false,
+            desktop_control: false,
             desktop_blocked_apps: default_blocked_apps(),
             ssh_enabled: false,
             ssh_connections: vec![],
@@ -602,6 +623,7 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
                 config.browser_blocked_sites = parse_or_warn(key, value, vec![])
             }
             "desktop_enabled" => config.desktop_enabled = parse_or_warn(key, value, false),
+            "desktop_control" => config.desktop_control = parse_or_warn(key, value, false),
             "desktop_blocked_apps" => {
                 config.desktop_blocked_apps = parse_or_warn(key, value, default_blocked_apps())
             }
@@ -1086,6 +1108,11 @@ pub fn save_full_config(conn: &Connection, config: &BridgeConfig) -> Result<(), 
         conn,
         "desktop_enabled",
         &to_value(config.desktop_enabled).unwrap(),
+    )?;
+    save_config_field(
+        conn,
+        "desktop_control",
+        &to_value(config.desktop_control).unwrap(),
     )?;
     save_config_field(
         conn,

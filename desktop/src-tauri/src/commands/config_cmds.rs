@@ -123,6 +123,8 @@ pub struct ConfigPatch {
     pub browser_blocked_sites: Option<Vec<String>>,
     #[serde(rename = "desktopEnabled")]
     pub desktop_enabled: Option<bool>,
+    #[serde(rename = "desktopControl")]
+    pub desktop_control: Option<bool>,
     #[serde(rename = "desktopBlockedApps")]
     pub desktop_blocked_apps: Option<Vec<String>>,
     /// SSH 终端总开关（仅布尔，无凭据，可走通用 patch）。
@@ -323,6 +325,7 @@ pub async fn save_config(
         &blocked_patch
     );
     apply_field!(desktop_enabled, "desktop_enabled", &patch.desktop_enabled);
+    apply_field!(desktop_control, "desktop_control", &patch.desktop_control);
     let apps_patch = patch.desktop_blocked_apps.as_deref().map(normalize_list);
     apply_field!(desktop_blocked_apps, "desktop_blocked_apps", &apps_patch);
     // SSH 终端总开关（仅布尔，无凭据，安全可走通用 patch）。

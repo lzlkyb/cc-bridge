@@ -1962,6 +1962,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     st.cc.persist_all(&conn);
                 }
                 st.cc.shutdown_all(std::time::Duration::from_millis(600));
+                // 必须放最后：可能直接结束本进程
+                mcp::desktop::exit_if_java_stuck();
             }
             // 关掉最后一个窗口**不应**退出应用。
             //

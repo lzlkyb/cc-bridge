@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 #[cfg(windows)]
+mod input;
+#[cfg(windows)]
 mod jab;
 pub mod label;
 #[cfg(windows)]
@@ -15,7 +17,7 @@ mod uia;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{capture_screen, capture_window, elements, monitors, windows};
+pub use win::{capture_screen, capture_window, elements, java_act, monitors, open, windows};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Rect {
@@ -73,10 +75,70 @@ pub struct Shot {
     pub origin: (i32, i32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// 前台动作。坐标是屏幕物理像素。
+#[derive(Clone, Debug)]
+pub enum Act {
+    Click {
+        x: i32,
+        y: i32,
+        button: Button,
+        count: u32,
+    },
+    Type(String),
+    Key {
+        combo: String,
+        repeat: u32,
+    },
+}
+
+/// Java 程序的后台动作（Java Access Bridge）。
+#[derive(Clone, Debug)]
+pub enum JavaAct {
+    Click,
+    SetText(String),
+}
+
+#[cfg(not(windows))]
+pub fn java_act(_: &App, _: &Elem, _: JavaAct) -> Result<Option<String>, String> {
+    Err(UNSUPPORTED.into())
+}
+/// 没有动作的元素（如 NC 自绘的图标），工具层看到这个错误会改用前台点击。
+pub const NO_ACTION: &str = "这个元素没有可执行的动作";
+
+/// 把窗口提到前台依次执行动作，做完还原。返回做成的步数和结果（停下时带原因）。
+#[cfg(windows)]
+pub fn act(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+    input::run(window, acts)
+}
+#[cfg(not(windows))]
+pub fn act(_: isize, _: &[Act]) -> (usize, Result<(), String>) {
+    (0, Err(UNSUPPORTED.into()))
+}
+
+/// 退出应用时调用。Java 程序开着弹窗时，桥的 DLL 会让正常退出一直卡到弹窗关掉（实测），这时直接结束本进程。
+pub fn exit_if_java_stuck() {
+    #[cfg(windows)]
+    if jab::busy() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
+}
+
 #[cfg(not(windows))]
 const UNSUPPORTED: &str = "电脑操作工具目前只支持 Windows";
 #[cfg(not(windows))]
 pub fn windows() -> Result<Vec<App>, String> {
+    Err(UNSUPPORTED.into())
+}
+#[cfg(not(windows))]
+pub fn open(_: &str) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
 #[cfg(not(windows))]

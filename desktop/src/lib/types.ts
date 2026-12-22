@@ -137,6 +137,7 @@ export interface StatusResponse {
   browserBlockedSites: string[];
   /** 「允许 AI 查看电脑上的应用」（电脑操作工具）。默认关闭。 */
   desktopEnabled: boolean;
+  desktopControl: boolean;
   /** 不允许查看的应用（程序名）。cc-bridge 自己始终在名单内，不在这里列出。 */
   desktopBlockedApps: string[];
   /**
@@ -329,6 +330,7 @@ export interface ConfigPatch {
   browserAllowAllSites?: boolean;
   browserBlockedSites?: string[];
   desktopEnabled?: boolean;
+  desktopControl?: boolean;
   desktopBlockedApps?: string[];
   /** CC 对话一轮结束通知开关。前端「完成提醒」卡写入。 */
   ccNotifyTurnEnd?: boolean;

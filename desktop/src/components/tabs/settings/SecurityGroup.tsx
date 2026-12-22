@@ -111,6 +111,7 @@ export function SecurityGroup({
           shellEnabled: false,
           browserEnabled: false,
           desktopEnabled: false,
+          desktopControl: false,
         },
       });
       setConfirmReset(false);

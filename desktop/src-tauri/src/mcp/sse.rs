@@ -241,7 +241,7 @@ pub async fn sse_message_handler(
                     c.shell_type.clone(),
                     c.journal_enabled,
                     c.browser_enabled,
-                    c.desktop_enabled,
+                    c.desktop_level(),
                 )
             };
             // 与 HTTP transport 保持一致：`mcp_proxy` 的描述带上已挂载 server 的工具名。

@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
+use crate::config::DesktopLevel;
 use crate::state::AppState;
 
 /// Boxed future alias used by tool runners.
@@ -123,11 +124,24 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
 /// 浏览器工具。「浏览器工具」开关关闭时不列进 tools/list，不占模型上下文；
 /// 各工具内部仍会再查一次开关（batch 能绕过工具清单直接调）。
 /// 某个工具是否列进 tools/list。`get_tool_definitions` 与「清单对齐注册表」的测试共用这一份条件。
-pub fn listed(name: &str, journal: bool, browser: bool, desktop: bool) -> bool {
+pub fn listed(name: &str, journal: bool, browser: bool, desktop: DesktopLevel) -> bool {
     (journal || name != "change_sets")
         && (browser || !BROWSER_TOOLS.contains(&name))
-        && (desktop || !DESKTOP_TOOLS.contains(&name))
+        && (desktop >= DesktopLevel::View || !DESKTOP_TOOLS.contains(&name))
+        && (desktop == DesktopLevel::Control || !DESKTOP_ACT_TOOLS.contains(&name))
 }
+
+/// 电脑操作的动手工具，只在「可以操作」档列出；工具内部仍再查一次档位。
+pub const DESKTOP_ACT_TOOLS: &[&str] = &[
+    "app_click",
+    "app_type",
+    "app_key",
+    "open_application",
+    "computer_batch",
+    "wait_until",
+    "clipboard_read",
+    "clipboard_write",
+];
 
 /// 电脑操作工具，「允许 AI 查看电脑上的应用」关闭时不列，做法同浏览器工具。
 pub const DESKTOP_TOOLS: &[&str] = &[
@@ -465,6 +479,43 @@ fn build_tools() -> Vec<ToolSpec> {
             AppSnapshotArgs,
             r#"Like app_screenshot, but also reads the window's UI elements (UI Automation; Java apps such as NC via Java Access Bridge) and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. If an app exposes no elements you get the screenshot and the reason."#,
             false
+        ),
+        // ── 电脑操作工具 · 动手（只在「可以操作」档列出）──
+        register_tool!(
+            app_click,
+            AppClickArgs,
+            r#"Click in an app: by element number from the window's latest app_snapshot (re-verified before clicking; if the UI changed you are told to snapshot again) or by screen coordinate in physical pixels. The app is briefly brought to the front and the user's previous window and cursor are restored afterwards; if the user touches mouse or keyboard meanwhile, the action stops. Browsers are view-only (use the browser tools); terminals and IDEs allow left click only."#,
+            true
+        ),
+        register_tool!(
+            app_type,
+            AppTypeArgs,
+            r#"Type text into an app. With element: click that field, select all, replace with text, then read the value back and report a mismatch. Without element: type at the current focus. Typed as Unicode, so Chinese works regardless of the input method. Refuses password fields. Never type into payment, transfer or confirmation forms without the user's explicit go-ahead."#,
+            true
+        ),
+        register_tool!(
+            app_key,
+            AppKeyArgs,
+            r#"Press a key or key combination in an app, e.g. enter, ctrl+s, shift+tab, page_down, f5, optionally repeated. Same front-and-restore behaviour and stop-on-user-input as app_click."#,
+            true
+        ),
+        register_tool!(
+            open_application,
+            OpenApplicationArgs,
+            r#"Launch an application (program name such as excel or notepad, a full path, or a document path) without bringing it to the front. Its window takes a moment to appear; find it with list_apps."#,
+            true
+        ),
+        register_tool!(
+            clipboard_read,
+            ClipboardReadArgs,
+            r#"Read the clipboard: text, or an image returned like a screenshot. The user gets a system notification every time, because clipboards often hold passwords; read it only when the task needs it."#,
+            true
+        ),
+        register_tool!(
+            clipboard_write,
+            ClipboardWriteArgs,
+            r#"Put text on the clipboard."#,
+            true
         ),
         register_tool!(
             screenshot,

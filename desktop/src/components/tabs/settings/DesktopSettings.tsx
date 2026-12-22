@@ -3,7 +3,7 @@ import { invoke } from "../../../lib/tauri";
 import type { StaticStatus } from "../../../lib/types";
 import { Button } from "../../ui/button";
 import { Select } from "../../ui/select";
-import { ToggleRow } from "../../ui/ToggleRow";
+import { SettingsChoice } from "../../ui/SettingsChoice";
 import { SettingsRow } from "../../ui/SettingsRow";
 import { useToast } from "../../ui/toast";
 import { useSettingSave } from "./useSettingSave";
@@ -11,14 +11,15 @@ import { SubSetting } from "./SubSetting";
 import { SitesRow } from "./BrowserSettings";
 
 /**
- * 「命令与访问策略」卡末尾的「允许 AI 查看电脑上的应用」块：一个开关 + 一份「不允许的应用」名单，不弹窗。
- * 只在 Windows 上显示。设计见 docs/桌面操作能力规划-2026-12-21.md 第二期。
+ * 「命令与访问策略」卡末尾的电脑操作块：一个「关闭 / 只看 / 可以操作」选择 + 一份「不允许的应用」名单，不弹窗。
+ * 只在 Windows 上显示。设计见 docs/桌面操作能力规划-2026-12-21.md 第二、三期。
  */
 export function DesktopSettings({ status, onSaved }: { status?: StaticStatus; onSaved: () => void }) {
   const setting = useSettingSave(onSaved);
   const { savedKey, save, isPending, errorFor } = setting;
   const { toast } = useToast();
   const on = status?.desktopEnabled ?? false;
+  const mode = !on ? "off" : status?.desktopControl ? "control" : "view";
   const blocked = status?.desktopBlockedApps ?? [];
   const [running, setRunning] = useState<string[]>([]);
   const [javaBridge, setJavaBridge] = useState<boolean>();
@@ -30,9 +31,9 @@ export function DesktopSettings({ status, onSaved }: { status?: StaticStatus; on
   }, [on]);
 
   // MCP 客户端只在连接时取工具清单，切换后必须提示重连。
-  const toggle = async (v: boolean) => {
-    if (await save({ desktopEnabled: v }, "desktop")) {
-      toast(`已${v ? "允许" : "禁止"} AI 查看电脑上的应用。已连接的 AI 客户端需重新连接（Claude Code 里用 /mcp 重连）才生效`, "success");
+  const choose = async (v: string) => {
+    if (await save({ desktopEnabled: v !== "off", desktopControl: v === "control" }, "desktop")) {
+      toast("已保存。已连接的 AI 客户端需重新连接（Claude Code 里用 /mcp 重连）才生效", "success");
     }
   };
 
@@ -50,19 +51,26 @@ export function DesktopSettings({ status, onSaved }: { status?: StaticStatus; on
 
   return (
     <div className="border-t">
-      <ToggleRow
-        id="toggle-desktop"
-        label="允许 AI 查看电脑上的应用"
-        sub="开启后 AI 可以列出正在运行的应用、给窗口截图、读界面上的按钮和输入框，只看不动。切换后 AI 客户端需重新连接"
-        checked={on}
-        onChange={(v) => void toggle(v)}
+      <SettingsRow
+        id="desktop-mode"
+        label="AI 对电脑上的应用"
         saved={savedKey === "desktop"}
         pending={isPending("desktop")}
-        disabled={isPending("desktop") || !status}
         error={errorFor("desktop")}
+        layout="stack"
         last
+        control={
+          <SettingsChoice
+            label="AI 对电脑上的应用"
+            value={mode}
+            options={[{ value: "off", label: "关闭" }, { value: "view", label: "只看" }, { value: "control", label: "可以操作" }]}
+            disabled={isPending("desktop") || !status}
+            onChange={(v) => void choose(v)}
+          />
+        }
+        sub="只看：列出应用、截图、读界面上的按钮和输入框。可以操作：还能点击、输入、按键，能后台做的在后台做；要动鼠标键盘时，你一动就停。切换后 AI 客户端需重新连接"
       />
-      <SubSetting disabled={!on || !status} hint="开关已关闭，以下设置暂不生效">
+      <SubSetting disabled={!on || !status} hint="已关闭，以下设置暂不生效">
         <SitesRow
           id="desktop-blocked"
           label="不允许的应用"

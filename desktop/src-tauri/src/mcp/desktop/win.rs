@@ -45,13 +45,13 @@ fn descendants(h: HWND) -> Vec<HWND> {
     v
 }
 
-fn title(h: HWND) -> String {
+pub(super) fn title(h: HWND) -> String {
     let mut b = [0u16; 512];
     let n = unsafe { GetWindowTextW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
-fn class(h: HWND) -> String {
+pub(super) fn class(h: HWND) -> String {
     let mut b = [0u16; 256];
     let n = unsafe { GetClassNameW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
@@ -305,12 +305,43 @@ pub fn capture_screen(region: Option<Rect>, hide: &[Rect]) -> Result<Shot, Strin
 
 /// Java 程序（NC 的 SunAwtFrame 是嵌在 UClient 窗口里的跨进程子窗口）走 Java Access Bridge，其余走 UIA。
 pub fn elements(app: &App) -> Result<Vec<Elem>, String> {
+    let Some((frame, dll, scale)) = java_target(app)? else {
+        return uia::read(HWND(app.window_id));
+    };
+    let mut v = jab::read(frame.0, dll, scale)?;
+    super::pair_labels(&mut v);
+    Ok(v)
+}
+
+/// Java 程序走 Java Access Bridge 在后台动手；不是 Java 程序返回 None，由调用方改用前台。
+pub fn java_act(app: &App, e: &Elem, action: super::JavaAct) -> Result<Option<String>, String> {
+    let Some((frame, dll, scale)) = java_target(app)? else {
+        return Ok(None);
+    };
+    jab::act(frame.0, dll, scale, &e.kind, e.rect, action).map(Some)
+}
+
+/// 与 `frame` 同一个 Java 进程的、显示着的弹窗。
+pub(super) fn java_dialogs(frame: HWND) -> Vec<HWND> {
+    let pid = pid_of(frame);
+    top_level()
+        .into_iter()
+        .filter(|&h| {
+            unsafe { IsWindowVisible(h) }.as_bool()
+                && pid_of(h) == pid
+                && class(h) == "SunAwtDialog"
+        })
+        .collect()
+}
+
+/// 窗口里的 Java 窗体、桥的 DLL、Java 逻辑像素到屏幕物理像素的倍数。不是 Java 程序返回 None。
+fn java_target(app: &App) -> Result<Option<(HWND, std::path::PathBuf, f64)>, String> {
     let h = HWND(app.window_id);
     let java = std::iter::once(h)
         .chain(descendants(h))
         .find(|&c| matches!(class(c).as_str(), "SunAwtFrame" | "SunAwtDialog"));
     let Some(frame) = java else {
-        return uia::read(h);
+        return Ok(None);
     };
     // DLL 从目标 Java 进程自己的运行环境里加载：JRE 布局在 bin 下，JDK 布局（NC 自带的就是）在 jre\bin 下
     let exe = exe_path(pid_of(frame)).ok_or("找不到这个 Java 程序的安装位置")?;
@@ -321,7 +352,29 @@ pub fn elements(app: &App) -> Result<Vec<Elem>, String> {
         .ok_or("这个 Java 程序的运行环境里没有 Java Access Bridge（WindowsAccessBridge-64.dll），读不了界面元素")?;
     // Java 给的是它自己的逻辑像素；不感知缩放时要乘显示器缩放才是物理像素
     let scale = monitor_dpi(frame) as f64 / unsafe { GetDpiForWindow(frame) }.max(1) as f64;
-    let mut v = jab::read(frame.0, dll, scale)?;
-    super::pair_labels(&mut v);
-    Ok(v)
+    Ok(Some((frame, dll, scale)))
+}
+
+/// 启动应用但不抢前台。`target` 可以是程序名（走系统的 App Paths 登记，如 excel）、完整路径或文档路径。
+pub fn open(target: &str) -> Result<(), String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(target),
+            None,
+            None,
+            SW_SHOWNOACTIVATE,
+        )
+    };
+    // 返回值大于 32 表示成功（ShellExecute 的历史约定）
+    if r.0 as usize <= 32 {
+        return Err(format!(
+            "启动「{target}」失败（错误码 {}），确认程序名或路径是否正确",
+            r.0
+        ));
+    }
+    Ok(())
 }
