@@ -150,7 +150,18 @@ impl TunnelStatus {
         self.disconnected_at.get_or_insert(now);
         self.retry_at = Some(now.saturating_add(delay_ms));
         self.last_failure = Some(reason.clone());
-        self.message = Some(format!("{reason}（{} 秒后重连）", delay_ms / 1000));
+        self.message = Some(if delay_ms == 0 {
+            reason
+        } else {
+            format!("{reason}（{} 秒后重连）", delay_ms / 1000)
+        });
+    }
+
+    /// 探不通，停下等网络变化。`last_failure` 仍留着真正的断开原因。
+    pub(crate) fn wait_for_network(&mut self) {
+        self.phase = "offline";
+        self.retry_at = None;
+        self.message = Some("连不上服务器，请检查 VPN；网络恢复后自动连接".into());
     }
 
     pub(crate) fn request_retry(&mut self, now: u64) -> bool {
@@ -158,6 +169,7 @@ impl TunnelStatus {
             return false;
         }
         self.retry_requested = true;
+        self.phase = "waiting";
         self.retry_at = Some(now);
         true
     }
@@ -577,6 +589,19 @@ mod tests {
         assert_eq!(s.disconnected_at, None);
         assert_eq!(s.last_failure, None);
         assert!(!s.request_retry(20_000));
+    }
+
+    #[test]
+    fn waiting_for_network_has_no_countdown_and_can_be_retried_by_hand() {
+        let mut s = status(&[]);
+        s.begin_attempt();
+        s.wait_for_retry("Connection timed out".into(), 1_000, 0);
+        s.wait_for_network();
+        assert_eq!((s.phase, s.retry_at), ("offline", None));
+        assert_eq!(s.state, TunnelState::Reconnecting);
+        assert_eq!(s.last_failure.as_deref(), Some("Connection timed out"));
+        assert!(s.request_retry(2_000));
+        assert_eq!((s.phase, s.retry_at), ("waiting", Some(2_000)));
     }
 
     #[test]

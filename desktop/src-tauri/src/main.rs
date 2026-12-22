@@ -1389,6 +1389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
                         loop {
                             poll.tick().await;
+                            crate::ip_watch::poll();
                             refresh_and_report_ip_change(
                                 &poll_handle,
                                 &poll_state,
@@ -1428,6 +1429,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let watch_state = app_state.clone();
                 let last_tray = last_tray.clone();
                 let event_alerting = ip_alerting.clone();
+                crate::ip_watch::spawn_routes();
                 // 事件驱动 IP 变化检测（Windows iphlpapi NotifyAddrChange）。
                 // ip_watch::spawn 在专用阻塞线程上等待 OS 通知，通过 channel 通知 async 端。
                 spawn_supervised("本机地址变化事件", move || {
@@ -1734,6 +1736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::ssh_tunnel_stop,
             commands::ssh_tunnel_list,
             commands::stable_tunnel_retry,
+            commands::ssh_tunnel_retry,
             commands::ssh_forward_context,
             commands::stable_connect_get,
             commands::stable_connect_select,

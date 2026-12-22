@@ -659,7 +659,7 @@ export interface TunnelStatus {
   needsSecret: boolean;
   needsJumpSecret?: boolean;
   attempt?: number;
-  phase?: "ssh" | "auth" | "forward" | "confirm" | "waiting" | "ready";
+  phase?: "ssh" | "auth" | "forward" | "confirm" | "waiting" | "offline" | "ready";
   retryAt?: number | null;
   disconnectedAt?: number | null;
   lastFailure?: string | null;

@@ -86,6 +86,7 @@ mod ssh_securecrt;
 /// SSH 端口转发（-L / -R / -D）。
 mod ssh_tunnel_cmds;
 mod ssh_tunnel_process;
+mod ssh_tunnel_wait;
 mod stable_connect_cmds;
 mod stable_connect_run;
 mod stable_discovery_cmds;

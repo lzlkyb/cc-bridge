@@ -29,7 +29,9 @@ export function TunnelConnectionFlow({ access, service, motion, onNavigate }: {
     ? runtime.state === "connecting" || runtime.state === "reconnecting"
     : access.state === "applying" || access.state === "recovery");
   const reconnecting = connecting && access.configured;
-  const waiting = connecting && runtime?.state === "reconnecting" && runtime.retryAt != null;
+  // 探不通已停下：不倒计时，等网络变化或用户点重试。
+  const offline = connecting && runtime?.phase === "offline";
+  const waiting = offline || connecting && runtime?.state === "reconnecting" && runtime.retryAt != null;
   const retrySeconds = Math.max(0, Math.ceil(((runtime?.retryAt ?? now) - now) / 1000));
   const connected = serviceReady && !needsAction && (runtime ? runtime.state === "up" : access.channelReady) && !connecting;
   // A listening forward doesn't prove Claude Code is configured to use it.
@@ -40,7 +42,7 @@ export function TunnelConnectionFlow({ access, service, motion, onNavigate }: {
     // The listener is unmounted while hidden, so its pending idle sample will not arrive.
     else if (hidden) setSample(previous => ({ ...previous, toLocal: 0, toRemote: 0 }));
   }, [clientPath, hidden]);
-  const channelLabel = waiting ? "等待重试" : connecting ? reconnecting ? "正在重连" : "正在连接" : clientPath ? "SSH 加密转发" : serviceReady ? access.short : "SSH 隧道";
+  const channelLabel = offline ? "等待网络" : waiting ? "等待重试" : connecting ? reconnecting ? "正在重连" : "正在连接" : clientPath ? "SSH 加密转发" : serviceReady ? access.short : "SSH 隧道";
   const requestActive = clientPath && !hidden && sample.toLocal > 0;
   const responseActive = clientPath && !hidden && sample.toRemote > 0;
   const active = requestActive || responseActive;
@@ -63,14 +65,15 @@ export function TunnelConnectionFlow({ access, service, motion, onNavigate }: {
     : runtime?.phase === "confirm" ? "正在确认通道就绪" : "正在建立 SSH 连接";
   const failure = runtime?.lastFailure ?? runtime?.message ?? access.channelDetail;
   const attempt = runtime?.attempt;
-  const statusLabel = waiting ? retrySeconds > 0 ? `${tunnelFailureLabel(failure)} · ${retrySeconds} 秒后自动重试` : "即将开始下一次重试"
+  const statusLabel = offline ? "连不上服务器，请检查 VPN"
+    : waiting ? retrySeconds > 0 ? `${tunnelFailureLabel(failure)} · ${retrySeconds} 秒后自动重试` : "即将开始下一次重试"
     : connecting ? `${attempt ? `第 ${attempt} 次尝试 · ` : ""}${phaseLabel}`
     : paused ? "等待手动恢复"
     : needsAction ? runtime?.needsSecret || access.state === "login" ? "需要重新登录服务器" : "隧道连接需要处理"
     : active ? "正在传输数据" : connected ? sample.lastAt ? `最近传输 · ${new Date(sample.lastAt).toLocaleTimeString("zh-CN", { hour12: false })}` : "通道正常 · 等待数据传输" : access.short;
 
   return <>
-    <p className="connection-card-headline" aria-live="polite">{reconnecting ? "正在恢复隧道连接" : access.title}</p>
+    <p className="connection-card-headline" aria-live="polite">{offline ? "隧道已断开，等待网络恢复" : reconnecting ? "正在恢复隧道连接" : access.title}</p>
     <p className="status-summary connection-card-detail">{reconnecting
       ? <>固定接入地址不变{runtime?.disconnectedAt ? ` · 已断开 ${Math.max(0, Math.floor((now - runtime.disconnectedAt) / 1000))} 秒` : "，正在自动恢复连接。"}</> : access.detail}</p>
     <section className="tunnel-route" aria-label="SSH 隧道传输路径" data-reconnecting={connecting}
@@ -119,12 +122,12 @@ export function TunnelConnectionFlow({ access, service, motion, onNavigate }: {
     <div className="tunnel-route-activity" data-tone={connecting ? "reconnecting" : paused ? "idle" : needsAction ? "error" : connected ? "connected" : "idle"}>
       <div className="tunnel-route-activity-heading">
         <span className="tunnel-route-activity-label"><i aria-hidden="true"/>{statusLabel}</span>
-        {waiting && <button type="button" onClick={() => void retry()} disabled={retrying || retrySeconds === 0}>立即重试<Icon name="refresh" size={10}/></button>}
+        {waiting && <button type="button" onClick={() => void retry()} disabled={retrying || !offline && retrySeconds === 0}>立即重试<Icon name="refresh" size={10}/></button>}
         {active && <small>近 1 秒</small>}
       </div>
       <div className="tunnel-route-activity-detail">
         {connecting || needsAction ? <>
-          <span title={failure}>{waiting ? `已尝试 ${attempt ?? "—"} 次 · ${access.configured ? "无需重复配置" : "等待网络恢复后继续"}`
+          <span title={failure}>{offline ? "网络恢复后自动连接" : waiting ? `已尝试 ${attempt ?? "—"} 次 · ${access.configured ? "无需重复配置" : "等待网络恢复后继续"}`
             : paused ? "原有接入配置已保留" : needsAction ? `连接问题：${tunnelFailureLabel(failure)}`
             : runtime?.lastFailure ? `上次失败：${tunnelFailureLabel(failure)}` : "正在等待服务器响应"}</span>
           <button type="button" onClick={() => onNavigate?.("connect", CONNECT_GUIDE_ANCHOR)}>查看详情<Icon name="chevronRight" size={10}/></button>

@@ -51,6 +51,19 @@ describe("隧道连接进度", () => {
     expect(button.disabled).toBe(true);
   });
 
+  it("探不通停下后不倒计时，仍可手动重试", async () => {
+    runtime = { ...runtime!, phase: "offline", retryAt: null };
+    await render();
+    expect(host.textContent).toContain("连不上服务器，请检查 VPN");
+    expect(host.textContent).toContain("网络恢复后自动连接");
+    expect(host.textContent).not.toContain("秒后自动重试");
+    expect(host.querySelector('.tunnel-route-spinner')).toBeNull();
+    const button = [...host.querySelectorAll("button")].find(e => e.textContent?.includes("立即重试"))!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    expect(invoke).toHaveBeenCalledWith("stable_tunnel_retry", { connectionId: "orders" });
+  });
+
   it("按后端阶段显示重连动画，身份失败与本机停止时停止动画", async () => {
     runtime = { ...runtime!, state: "connecting", phase: "auth", retryAt: null };
     await render();

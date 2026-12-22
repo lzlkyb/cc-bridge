@@ -19,7 +19,44 @@
 //! **事件频率硬限流**。即使将来通知 API 又出现「立即返回」行为，最坏也只会
 //! 退化成每 200ms 一次，不会再烧掉一个核。
 
-use std::time::Duration;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+/// 本机网络环境变过几次。断开的隧道靠它知道该不该再试（`commands::ssh_tunnel_wait`）。
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::Relaxed)
+}
+
+fn bump() {
+    EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 两次轮询隔了这么久，说明电脑睡过。
+const SLEPT: Duration = Duration::from_secs(30);
+
+/// 每 5 秒比一次本机地址：mac 没有系统通知，只能靠这里；顺带认出刚从睡眠中唤醒。
+pub fn poll() {
+    static LAST: Mutex<Option<(SystemTime, Vec<IpAddr>)>> = Mutex::new(None);
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return;
+    };
+    let mut ips: Vec<IpAddr> = interfaces.iter().map(|i| i.ip()).collect();
+    ips.sort_unstable();
+    let now = SystemTime::now();
+    let last = LAST
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace((now, ips.clone()));
+    if last
+        .is_some_and(|(at, old)| old != ips || now.duration_since(at).is_ok_and(|gap| gap > SLEPT))
+    {
+        bump();
+    }
+}
 
 /// 两次事件之间的最小间隔（硬限流护栏，≤ 5 次/秒）。
 pub const MIN_EVENT_INTERVAL: Duration = Duration::from_millis(200);
@@ -48,6 +85,8 @@ mod imp {
         /// iphlpapi `NotifyAddrChange`。两参均为 NULL 时同步阻塞，直到地址列表变化
         /// 才返回 `NO_ERROR`。不需要 handle，也不需要 overlapped。
         fn NotifyAddrChange(handle: *mut usize, overlapped: *mut u8) -> u32;
+        /// 用法同上，等的是路由表变化。
+        fn NotifyRouteChange(handle: *mut usize, overlapped: *mut u8) -> u32;
     }
 
     /// 启动一个阻塞线程监听本机地址变化，通过 channel 通知 async 端。
@@ -56,6 +95,19 @@ mod imp {
     /// 注意阻塞中的 `NotifyAddrChange` 无法从外部中断，因此旧线程会在下一次地址变化
     /// 时才发现 channel 已断并退出——这是可接受的：它全程阻塞不吃 CPU，进程退出时随之消亡。
     pub fn spawn(tx: mpsc::UnboundedSender<()>) {
+        listen(NotifyAddrChange, move || tx.send(()).is_ok());
+    }
+
+    /// 监听路由变化：VPN 恢复了但本机地址没变时，只有路由会动。
+    pub fn spawn_routes() {
+        listen(NotifyRouteChange, || true);
+    }
+
+    /// `on_event` 返回 false 时结束监听。
+    fn listen(
+        wait: unsafe extern "system" fn(*mut usize, *mut u8) -> u32,
+        on_event: impl Fn() -> bool + Send + 'static,
+    ) {
         thread::spawn(move || {
             // 初始值减去一个间隔，使首次事件不被限流延迟。
             // 🔴 必须是 checked_sub：Windows 的 Instant 以**系统启动**为原点，开机不满
@@ -67,7 +119,7 @@ mod imp {
                 .unwrap_or_else(Instant::now);
             loop {
                 // SAFETY: 两个指针参数均传 NULL（同步模式），不涉及任何缓冲区读写。
-                let ret = unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null_mut()) };
+                let ret = unsafe { wait(std::ptr::null_mut(), std::ptr::null_mut()) };
                 if ret != NO_ERROR {
                     // 非预期返回：退避后重试。这条分支就是当年那个 bug 的直接防御——
                     // 任何「说不清的返回值」都不得当成事件，也不得立即重试。
@@ -80,7 +132,8 @@ mod imp {
                     thread::sleep(MIN_EVENT_INTERVAL - since);
                 }
                 last_event = Instant::now();
-                if tx.send(()).is_err() {
+                super::bump();
+                if !on_event() {
                     break;
                 }
             }
@@ -103,13 +156,29 @@ mod imp {
     /// 与本文件头那个 Windows 的 WSAEFAULT 空转 bug 是同一类错误：
     /// **把“说不清的/表示结束的返回值”当成了事件。**
     pub fn spawn(_tx: mpsc::UnboundedSender<()>) {}
+
+    pub fn spawn_routes() {}
 }
 
-pub use imp::spawn;
+pub use imp::{spawn, spawn_routes};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 网络没动时不能报变化，否则停下的隧道会被不停叫醒。要在网络平稳的真机上手动跑。
+    #[test]
+    #[ignore]
+    fn live_quiet_network_reports_no_change() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn(tx);
+        spawn_routes();
+        for _ in 0..12 {
+            poll();
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        assert_eq!(epoch(), 0);
+    }
 
     /// 钉住「通道已关闭」与「窗口内又来了一条」的区别。
     ///

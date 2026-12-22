@@ -64,7 +64,16 @@ export function useRelaySshAccess(enabled: boolean) {
     }
   }
 
-  return { servers, connection, connections, select, secret, setSecret, needsSecret, needsKey,
+  async function retryNow() {
+    setError("");
+    try {
+      await invoke("ssh_tunnel_retry", { connectionId: tunnel?.connectionId });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  return { retryNow, servers, connection, connections, select, secret, setSecret, needsSecret, needsKey,
     port, busy, pending, tunnel, canReallocate, error, start };
 }
 
@@ -78,6 +87,7 @@ export function relayTunnelLabel(access: ReturnType<typeof useRelaySshAccess>) {
   if (port) return "SSH 转发已就绪";
   if (tunnel?.needsSecret) return "需要 SSH 凭据";
   if (canReallocate) return "原端口绑定失败";
+  if (tunnel?.phase === "offline") return "等待网络恢复";
   if (tunnel?.state === "reconnecting") return "SSH 正在重连";
   if (busy) return phaseLabels[tunnel?.phase ?? ""] ?? "正在建立 SSH 转发";
   if (tunnel?.state === "error" || error) return "SSH 转发失败";
@@ -130,7 +140,7 @@ export function RelaySshAccess({ access, recovery, onRecover, disabled, onManage
     <div className="relay-ssh-access">
       <div className="relay-inline relay-wrap" role="status">
         <span className="relay-work-badge" data-tone={port ? "ok" : failure || tunnel?.state === "reconnecting" ? "warn" : "accent"}>
-          {connecting && <span className="relay-access-spinner" aria-hidden="true" />}{relayTunnelLabel(access)}
+          {connecting && tunnel?.phase !== "offline" && <span className="relay-access-spinner" aria-hidden="true" />}{relayTunnelLabel(access)}
         </span>
         {port > 0 ? <code>远端 127.0.0.1:{port}</code> : Boolean(oldPort) && <small>原端口 {oldPort}</small>}
         {tunnel?.state === "reconnecting" && tunnel.attempt != null && <small>第 {tunnel.attempt} 次尝试</small>}
@@ -149,6 +159,7 @@ export function RelaySshAccess({ access, recovery, onRecover, disabled, onManage
       {connection && !port && <div className="relay-inline relay-wrap">
         {(!connecting || retry) && <Button size="sm" disabled={disabled || busy || (access.needsSecret && !access.secret) || tunnel?.needsJumpSecret}
           onClick={() => void access.start()}>{retry ? "重试连接" : "建立 SSH 转发"}</Button>}
+        {tunnel?.state === "reconnecting" && <Button size="sm" variant="outline" disabled={disabled} onClick={() => void access.retryNow()}>立即重试</Button>}
         {access.canReallocate && <Button size="sm" variant={recovery ? "default" : "outline"} onClick={onRecover} disabled={disabled || access.pending}>
           {recovery ? "重新分配并部署" : "重新分配端口"}
         </Button>}

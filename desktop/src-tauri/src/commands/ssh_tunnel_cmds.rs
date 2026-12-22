@@ -3,7 +3,8 @@
 //!
 //! 跑在 PTY 里是为了复用终端那套凭据自动填充（密码 / 口令 / 跳板机两段登录）。
 //! 状态从 `-v` 输出解析（`crate::ssh_tunnel`），经 `ssh_tunnel_status` 事件推给前端。
-//! 进程意外退出按指数退避重连；认证失败一类重试无意义的失败直接停住。
+//! 进程意外退出后先探服务器再重连，探不通就停下等网络变化（`ssh_tunnel_wait`）；
+//! 认证失败一类重试无意义的失败直接停住。
 //!
 //! 🔴 与终端同一安全边界：只经 Tauri IPC 暴露，不注册 MCP 工具；受 `ssh_enabled` 总开关约束。
 
@@ -22,6 +23,7 @@ use super::ssh_cmds::{
     resolve_connect_secrets, ssh_base_args, strip_ansi, SshLink, CREDENTIAL_FILL_WINDOW,
 };
 use super::ssh_tunnel_process::{self as process, GuardRun, Output};
+use super::ssh_tunnel_wait::{wait_to_reconnect, BLIND_TRIES};
 use crate::config::{ForwardAuto, ForwardKind, ForwardRule};
 use crate::ssh_proxy::PendingCreds;
 use crate::ssh_tunnel::{forward_args, is_fatal, TunnelState, TunnelStatus};
@@ -229,16 +231,31 @@ pub async fn stable_tunnel_retry(
     {
         return Err("当前隧道不可重试，请检查接入配置和本机服务。".into());
     }
-    let id = crate::stable_connect::runtime_id(&connection_id);
+    retry_now(
+        &state,
+        &app,
+        &crate::stable_connect::runtime_id(&connection_id),
+    )
+}
+
+/// 手动转发与模型中转的「立即重试」。`connection_id` 是状态里带的那个运行 id。
+#[tauri::command]
+pub async fn ssh_tunnel_retry(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    connection_id: String,
+) -> Result<(), String> {
+    retry_now(&state, &app, &connection_id)
+}
+
+fn retry_now(state: &AppState, app: &AppHandle, id: &str) -> Result<(), String> {
     let tunnel = state
         .ssh_tunnels
-        .get(&id)
-        .ok_or("隧道已停止，请从接入卡恢复。")?;
-    if tunnel.stop.load(Ordering::SeqCst) {
-        return Err("隧道已停止，请从接入卡恢复。".into());
-    }
+        .get(id)
+        .filter(|tunnel| !tunnel.stop.load(Ordering::SeqCst))
+        .ok_or("隧道已停止，请重新开启。")?;
     let mut accepted = false;
-    publish(&app, &tunnel.stop, &tunnel.status, |status| {
+    publish(app, &tunnel.stop, &tunnel.status, |status| {
         accepted = status.request_retry(crate::connection_access::now_ms());
         accepted
     });
@@ -736,6 +753,7 @@ fn supervise_loop(
     killer: &StdMutex<Option<Killer>>,
 ) {
     let mut delay = RETRY_MIN;
+    let blind_tries = std::cell::Cell::new(BLIND_TRIES);
     loop {
         // 重连前确认登录身份没被「保存连接」改掉。手动隧道的 `Plan.link` 钉着启动
         // 时的服务器/凭据，保存路径按产品语义不停它（不打断用户正在用的转发），
@@ -837,28 +855,19 @@ fn supervise_loop(
         }
         if was_up {
             delay = RETRY_MIN;
+            blind_tries.set(BLIND_TRIES);
         }
-        publish(app, stop, status, |s| {
-            s.wait_for_retry(
-                reason,
-                crate::connection_access::now_ms(),
-                delay.as_millis() as u64,
-            );
-            true
-        });
-        let wake = Instant::now() + delay;
-        while Instant::now() < wake {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            if status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retry_requested
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if !wait_to_reconnect(
+            app,
+            &plan.ssh,
+            &plan.link,
+            stop,
+            status,
+            &reason,
+            delay,
+            &blind_tries,
+        ) {
+            return;
         }
         delay = (delay * 2).min(RETRY_MAX);
     }
