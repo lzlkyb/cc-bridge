@@ -11,6 +11,7 @@ fn fixture() -> (SshConnection, ManagedForward) {
         connection_id: connection.id.clone(),
         rule: crate::stable_connect::rule(7823, &BridgeConfig::default()),
         phase: "ready".into(),
+        offline: false,
         enabled: true,
         message: None,
     };

@@ -40,6 +40,7 @@ fn saved_record(saved: &StableSaved, config: &BridgeConfig, state: &AppState) ->
         step: 4,
         message: None,
         needs_secret: false,
+        offline: false,
         config_matches: saved.fingerprint == stable::fingerprint(config, &saved.connection_id),
         target: saved.target.clone(),
         verified_at: saved.verified_at,
@@ -50,6 +51,7 @@ fn saved_record(saved: &StableSaved, config: &BridgeConfig, state: &AppState) ->
     {
         let t = t.status.lock().unwrap_or_else(|p| p.into_inner());
         record.needs_secret = t.needs_secret;
+        record.offline = t.phase == "offline";
         record.message = t.message.clone();
         record.phase = match t.state {
             TunnelState::Connecting => "reconnecting",
@@ -252,6 +254,7 @@ pub async fn stable_connect_start(
             step: 0,
             message: None,
             needs_secret: false,
+            offline: false,
             config_matches: false,
             target: if let Some(access) = &access {
                 access.target.clone()
@@ -627,6 +630,7 @@ async fn heal_multi_port(
             step: 0,
             message: None,
             needs_secret: false,
+            offline: false,
             config_matches: false,
             target: access.target.clone().or_else(|| saved.target.clone()),
             verified_at: saved.verified_at,

@@ -35,7 +35,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
     </button>
     <div className="terminal-connection-user" title={conn.username}>{conn.username}</div>
     {jumpName && <small className="terminal-connection-jump">经 {jumpName}</small>}
-    {tunnel && <button type="button" className="terminal-connection-jump text-left" title={tunnel.message ?? undefined} onClick={() => setForwardPanelConnId(conn.id)}>端口转发 · {TUNNEL_LABEL[tunnel.state]}</button>}
+    {tunnel && <button type="button" className="terminal-connection-jump text-left" title={tunnel.message ?? undefined} onClick={() => setForwardPanelConnId(conn.id)}>端口转发 · {tunnel.phase === "offline" ? "等待网络" : TUNNEL_LABEL[tunnel.state]}</button>}
     <div className="terminal-connection-meta">
       <button type="button" className="terminal-connection-expand" disabled={connecting} aria-expanded={tabs.length > 1 ? expanded : undefined} onClick={() => tabs.length > 1 ? setExpanded(v => !v) : connected ? onActivate(session.sessionId) : onConnect(conn)}>
         {tabs.length > 1 && expanded ? "收起会话" : liveCount > 0 ? `${liveCount} 个会话` : tabs.length > 1 ? `${tabs.length} 个终端` : "连接服务器"}<Icon name="chevronRight" size={13}/>

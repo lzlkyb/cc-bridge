@@ -284,6 +284,7 @@ pub(super) fn plan_owned(
             connection_id: link.conn.id.clone(),
             rule: rule.clone(),
             phase: "running".into(),
+            offline: false,
             enabled: true,
             message: None,
         })

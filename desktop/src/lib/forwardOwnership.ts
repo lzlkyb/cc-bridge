@@ -5,6 +5,7 @@ export interface ManagedForward {
   connectionId: string;
   rule: ForwardRule;
   phase: StableConnection["phase"];
+  offline?: boolean;
   enabled: boolean;
   message: string | null;
 }
@@ -55,6 +56,7 @@ export function manualForwardDraft(rules: ForwardRule[], context?: ForwardContex
 
 export const managedForwardLabel = (managed: ManagedForward): string => {
   if (!managed.enabled && managed.phase !== "running") return "已暂停";
+  if (managed.offline) return "等待网络";
   return { idle: "待连接", running: "配置中", ready: "已连通", reconnecting: "重连中", error: "需处理", stopped: "未连接" }[managed.phase];
 };
 

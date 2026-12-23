@@ -84,6 +84,8 @@ pub struct StableRecord {
     pub step: u8,
     pub message: Option<String>,
     pub needs_secret: bool,
+    /// 探不通已停止重连，在等网络变化。
+    pub offline: bool,
     pub config_matches: bool,
     pub target: Option<StableTarget>,
     pub verified_at: Option<u64>,

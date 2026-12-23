@@ -122,7 +122,7 @@ export function useStableConnect(status: StaticStatus | undefined, draft?: Stabl
     busy, ready, configured: !!record?.configured, copyDisabled: !record?.configured || changed || busy,
     cancelDisabled: ui.cancelling || record?.phase !== "running",
     disabled: ready || reconnecting || ui.selecting || snapshot.isPending || servers.isPending || !servers.data?.enabled,
-    label: busy ? `正在${stableProgressLabels[stableProgressIndex(record?.step ?? 0)]}…` : reconnecting ? "自动重连中…" : changed ? "应用接入配置" : ready ? "配置完成" : record?.needsSecret ? "继续接入" : record?.phase === "error" ? "重新检测" : record?.phase === "stopped" ? "重新接入" : "一键接入",
+    label: busy ? `正在${stableProgressLabels[stableProgressIndex(record?.step ?? 0)]}…` : record?.offline ? "等待网络恢复" : reconnecting ? "自动重连中…" : changed ? "应用接入配置" : ready ? "配置完成" : record?.needsSecret ? "继续接入" : record?.phase === "error" ? "重新检测" : record?.phase === "stopped" ? "重新接入" : "一键接入",
     message: error || (changed ? "接入配置已更改，点击「应用接入配置」后生效。" : undefined),
     onStart: () => void start(), onCancel: () => void cancel(), showNextStep,
     onDismissNextStep: () => update({ nextStepConnectionId: "" }),

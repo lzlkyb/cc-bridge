@@ -51,7 +51,7 @@ function ForwardPanel({ conn, onBack, onNavigate }: PanelProps) {
   const needsApply = running && !matchesRunning(draft.manualRules, status!);
   const conflict = draft.manualRules.some(rule => forwardConflict(rule, draft.manualRules, context.data));
   const state = context.error || conflict || status?.rules.some(rule => rule.state === "failed") ? "需处理"
-    : status?.state === "up" && status.rules.some(rule => rule.state === "pending") ? "监听待确认" : STATES[status?.state ?? "stopped"];
+    : status?.state === "up" && status.rules.some(rule => rule.state === "pending") ? "监听待确认" : status?.phase === "offline" ? "等待网络" : STATES[status?.state ?? "stopped"];
   const removed = running ? status!.rules.filter(live => !draft.manualRules.some(rule => rule.id === live.rule.id)).map(live => live.rule) : [];
   const visible = [...draft.manualRules, ...removed];
   const disabled = actions.busy || !actions.ready;

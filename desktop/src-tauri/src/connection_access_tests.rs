@@ -34,6 +34,7 @@ fn fixture() -> (BridgeConfig, StableRecord, Vec<String>) {
         step: 4,
         message: None,
         needs_secret: false,
+        offline: false,
         config_matches: true,
         target: None,
         verified_at: Some(1000),
@@ -103,6 +104,17 @@ fn vpn_recovery_keeps_endpoint_even_when_direct_ip_has_disappeared() {
     assert!(!access.can_update_ip);
     assert!(access.title.contains("固定地址不变"));
     assert_eq!(config.last_selected_ip.as_deref(), Some("10.0.0.2"));
+}
+
+#[test]
+fn a_tunnel_waiting_for_the_network_does_not_claim_to_be_reconnecting() {
+    let (config, mut record, ips) = fixture();
+    record.phase = "reconnecting".into();
+    record.offline = true;
+    let access = summary(&config, &[record], &ips, true, None, None, false);
+    assert_eq!(access.state, "recovery");
+    assert_eq!(access.short, "等待网络");
+    assert!(access.can_copy_address);
 }
 
 #[test]

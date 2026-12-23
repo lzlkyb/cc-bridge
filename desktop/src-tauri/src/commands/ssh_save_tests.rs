@@ -113,6 +113,7 @@ impl SaveFixture {
                     step: 1,
                     message: None,
                     needs_secret: false,
+                    offline: false,
                     config_matches: true,
                     target: None,
                     verified_at: None,

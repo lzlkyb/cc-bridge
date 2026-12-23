@@ -33,6 +33,8 @@ describe("统一当前接入", () => {
   it("重连事件早于状态轮询时保留固定地址，并且不显示直连故障", () => {
     const next = currentConnection({ ...status, ipChanged: true, remoteReachable: false, firewallEnabled: true, firewallPortOpen: false }, snapshot({ phase: "reconnecting" }))!;
     expect(next.state).toBe("recovery");
+    expect(next.short).toBe("正在重连");
+    expect(currentConnection(status, snapshot({ phase: "reconnecting", offline: true }))!.short).toBe("等待网络");
     expect(next.address).toBe(access.address);
     expect(next.canUpdateIp).toBe(false);
     const chain = currentAccessChain(status, next);

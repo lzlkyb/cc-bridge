@@ -634,15 +634,16 @@ pub(super) async fn start_plan(
 
 pub(super) fn tunnel_args(link: &SshLink, id: &str, rules: &[ForwardRule]) -> Vec<String> {
     let mut args = ssh_base_args(link, "-p");
+    // VPN 断开后约 30 秒（3 次心跳）就能发现。
+    for argument in &mut args {
+        if argument.starts_with("ServerAliveInterval=") {
+            // OpenSSH uses the first value; appending a second -o would leave the old 30s interval active.
+            *argument = "ServerAliveInterval=10".into();
+        }
+    }
     // A managed tunnel has one required listener: exit and retry while an old VPN peer releases it.
     // Manual mixed rules keep their successful listeners when another rule fails.
     if id == crate::stable_connect::runtime_id(&link.conn.id) {
-        for argument in &mut args {
-            if argument.starts_with("ServerAliveInterval=") {
-                // OpenSSH uses the first value; appending a second -o would leave the old 30s interval active.
-                *argument = "ServerAliveInterval=10".into();
-            }
-        }
         // Windows OpenSSH needs terminal mode to forward submitted heartbeat frames promptly.
         args.extend(["-tt".into(), "-v".into()]);
         args.extend(["-o".into(), "ExitOnForwardFailure=yes".into()]);
@@ -1636,11 +1637,14 @@ mod tests {
         );
         assert!(!args.iter().any(|argument| argument == "-N"));
         assert!(args.iter().any(|argument| argument == "-tt"));
-        let alive: Vec<_> = args
-            .iter()
-            .filter(|argument| argument.starts_with("ServerAliveInterval="))
-            .collect();
-        assert_eq!(alive, [&"ServerAliveInterval=10".to_string()]);
+        // 手动转发与托管隧道一样快发现断线。
+        for args in [&args, &tunnel_args(&link, "server", &[])] {
+            let alive: Vec<_> = args
+                .iter()
+                .filter(|argument| argument.starts_with("ServerAliveInterval="))
+                .collect();
+            assert_eq!(alive, [&"ServerAliveInterval=10".to_string()]);
+        }
         assert!(args.windows(2).any(|a| a == ["-o", "ExitOnForwardFailure=yes"]),
             "A failed managed listener must exit so the supervisor can retry; ssh -N otherwise stays alive forever");
         assert!(args

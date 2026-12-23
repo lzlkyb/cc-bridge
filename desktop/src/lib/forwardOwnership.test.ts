@@ -38,6 +38,7 @@ it("暂停、重连、配置中分别显示，并且均不释放旧规则的托�
   const managed = context.managed[0];
   expect(managedForwardLabel({ ...managed, phase: "stopped", enabled: false })).toBe("已暂停");
   expect(managedForwardLabel({ ...managed, phase: "reconnecting" })).toBe("重连中");
+  expect(managedForwardLabel({ ...managed, phase: "reconnecting", offline: true })).toBe("等待网络");
   expect(managedForwardLabel({ ...managed, phase: "running", enabled: false })).toBe("配置中");
   expect(manualForwardDraft([legacy], { ...context, managed: [{ ...managed, enabled: false }] }).manualRules).toEqual([]);
 });

@@ -92,6 +92,7 @@ fn operation(connection: &SshConnection, active: bool) -> Arc<StableOperation> {
             step: 1,
             message: None,
             needs_secret: false,
+            offline: false,
             config_matches: false,
             target: None,
             verified_at: None,

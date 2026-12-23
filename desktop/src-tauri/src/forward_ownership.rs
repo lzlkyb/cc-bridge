@@ -9,6 +9,7 @@ pub struct ManagedForward {
     pub connection_id: String,
     pub rule: ForwardRule,
     pub phase: String,
+    pub offline: bool,
     pub enabled: bool,
     pub message: Option<String>,
 }

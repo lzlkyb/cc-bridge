@@ -16,6 +16,8 @@ export interface StableConnection {
   step: number;
   message: string | null;
   needsSecret: boolean;
+  /** 探不通已停止重连，在等网络变化。 */
+  offline?: boolean;
   configMatches: boolean;
   target?: StableTarget | null;
   verifiedAt?: number | null;

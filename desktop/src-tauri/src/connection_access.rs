@@ -524,6 +524,16 @@ pub fn summary_with_client(
             "重新登录",
             "等待登录",
         ))
+    } else if tunnel && record.is_some_and(|r| r.offline) {
+        Some((
+            "recovery",
+            "warn",
+            "隧道已断开，等待网络恢复",
+            "连不上服务器，请检查 VPN；网络恢复后自动连接，MCP 地址不变。",
+            "等待网络",
+            "查看连接状态",
+            "等待网络",
+        ))
     } else if tunnel && phase == "reconnecting" {
         Some((
             "recovery",

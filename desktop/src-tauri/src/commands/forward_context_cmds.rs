@@ -57,6 +57,7 @@ pub(super) fn context_for(
                 connection_id: owner.id.clone(),
                 rule,
                 phase: record.phase.clone(),
+                offline: record.offline,
                 enabled: record.enabled,
                 message: record.message.clone(),
             });

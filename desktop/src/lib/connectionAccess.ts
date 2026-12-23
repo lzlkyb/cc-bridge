@@ -166,6 +166,9 @@ export function currentConnection(status?: StaticStatus, snapshot?: StableConnec
       paused: ["stopped", "隧道已暂停，配置已保留", "已暂停", "恢复当前隧道后继续使用，无需再次添加 MCP。", "恢复隧道"],
       error: ["warn", "隧道连接需要处理", "连接异常", "查看当前原因，处理后重新连接。", "处理连接问题"],
     };
+    // 与后端 connection_access.rs 的同名分支一致。
+    if (record.offline) descriptions.recovery = ["warn", "隧道已断开，等待网络恢复", "等待网络",
+      "连不上服务器，请检查 VPN；网络恢复后自动连接，MCP 地址不变。", "查看连接状态"];
     const [tone, title, short, detail, action] = descriptions[state];
     Object.assign(access, { state, tone, title, short, detail, action, channelDetail: state === "waiting" ? "已连通" : short,
       channelReady: record.phase === "ready" && !!status.running, canCopyCommand: !!record.configMatches && record.phase !== "running",
