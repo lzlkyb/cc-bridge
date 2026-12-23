@@ -59,6 +59,13 @@ function esc(opts: { composing?: boolean; target?: Element } = {}) {
 }
 
 describe("跨标签搜索：跳转与 Esc", () => {
+  it("改过名的标签在结果里显示新名字", async () => {
+    act(() => root.render(<TerminalGlobalSearch sessions={[{ ...sessions[0], label: "构建" }]} onActivate={h.activate} onClose={h.close} />));
+    type("hello");
+    await waitDebounce();
+    expect(host.querySelector("button[title^='跳到 构建']")).not.toBeNull();
+  });
+
   it("🔴 点结果跳转即关窗：否则焦点已交给终端，遮罩还盖着整屏，Esc 只能发给远端", async () => {
     type("hello");
     await waitDebounce();

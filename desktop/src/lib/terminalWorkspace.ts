@@ -2,6 +2,11 @@ import { paneIds } from "./terminalPaneTree";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { SplitInfo } from "../components/tabs/useTerminalSplit";
 
+/** 标签对外显示的名字：用户起的名字优先，其次连接名、主机名。 */
+export function terminalSessionName(session: SshSessionRef): string {
+  return session.label || session.conn.name || session.conn.host;
+}
+
 /** Visible tabs get the first numbers; split-only sessions follow, so both headers agree. */
 export function terminalSessionOrdinal(sessions: SshSessionRef[], session: SshSessionRef): number | null {
   const siblings = sessions.filter(s => s.conn.id === session.conn.id).sort((a, b) => Number(!!a.splitOnly) - Number(!!b.splitOnly));

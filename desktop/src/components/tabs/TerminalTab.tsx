@@ -209,7 +209,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
               onActivate={openSession}
               onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
               onCloseTab={ssh.closeTab}
-              onRename={ssh.renameTab}
+              onRename={ssh.renameTab} focusedSession={workspace.focusedSession}
               onNewTerminal={workspace.focusedSession && !workspace.focusedSession.closedReason ? () => newTerminal(workspace.focusedSession!.conn) : null}
               onToggleSplit={activeSession ? splitCtl.toggleSplit : null}
               splitActive={splitCtl.split !== null}
@@ -240,7 +240,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
             onOpenFilePath={(conn, p) => { if (fileConn?.id !== conn.id) files.reset(); setFileConn(conn); setFilePath(p); }}
             onCloseSplit={() => activeSession && splitCtl.closeSplit(activeSession.tabId)} onDetachPane={splitCtl.detachPane}
             onSplitRatio={splitCtl.setRatio}
-            onZoomPane={splitCtl.toggleZoom} onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
+            onRename={ssh.renameTab} onZoomPane={splitCtl.toggleZoom} onDisconnect={(sessionId) => void ssh.disconnect(sessionId)}
           /></TerminalClipboardFiles.Provider>
         </div>
 

@@ -3,11 +3,12 @@ import { Icon } from "../ui/icon";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import { getTerminal, listTerminals } from "../../lib/terminalRegistry";
 import { MAX_HITS, searchAllReport, type GlobalHit, type SearchReport } from "../../lib/terminalGlobalSearch";
+import { terminalSessionName } from "../../lib/terminalWorkspace";
 import { isImeComposing } from "../../lib/utils";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 
 interface Props {
-  /** 全部会话（拿 sessionId → 连接名，用于结果里标「是哪台机器」）。 */
+  /** 全部会话（拿 sessionId → 标签名，用于结果里标「是哪个标签」）。 */
   sessions: SshSessionRef[];
   /** 与标签栏同一个激活回调（TerminalTab 的 openSession：切标签 + 清未读铃 + 关文件面板）。 */
   onActivate: (sessionId: string) => void;
@@ -56,7 +57,7 @@ export function TerminalGlobalSearch({ sessions, onActivate, onClose }: Props) {
 
   const nameOf = useMemo(() => {
     const m = new Map<string, string>();
-    for (const s of sessions) m.set(s.sessionId, s.conn.name || s.conn.host);
+    for (const s of sessions) m.set(s.sessionId, terminalSessionName(s));
     return m;
   }, [sessions]);
 

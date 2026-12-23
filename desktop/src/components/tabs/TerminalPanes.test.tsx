@@ -8,7 +8,7 @@ import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { SplitInfo } from "./useTerminalSplit";
 import type { SshConnection } from "../../lib/types";
 
-const h = vi.hoisted(() => ({ mount: vi.fn(), unmount: vi.fn(), action: vi.fn(), ratio: vi.fn(), zoom: vi.fn(), focus: vi.fn(), closeSplit: vi.fn() }));
+const h = vi.hoisted(() => ({ mount: vi.fn(), unmount: vi.fn(), action: vi.fn(), ratio: vi.fn(), zoom: vi.fn(), focus: vi.fn(), closeSplit: vi.fn(), rename: vi.fn() }));
 vi.mock("../../lib/terminalRegistry", () => ({ getTerminal: (id: string) => ({ focus: () => h.focus(id) }) }));
 vi.mock("./SshTerminal", () => ({ SshTerminal: ({ sessionId, toolbarHost, toolbarActive, pane, visible, fullscreen }: { sessionId: string; toolbarHost: HTMLDivElement | null; toolbarActive: boolean; pane?: string; visible: boolean; fullscreen:boolean }) => {
   useEffect(() => { h.mount(sessionId); return () => { h.unmount(sessionId); }; }, [sessionId]);
@@ -23,7 +23,7 @@ let root: Root, container: HTMLDivElement, host: HTMLDivElement;
 const noop = () => {};
 function Harness({ activeId, splitState, data = sessions, fullscreen=false, retainedData=[] }: { activeId: string; splitState: SplitInfo | null; data?: SshSessionRef[]; fullscreen?: boolean; retainedData?: SshSessionRef[] }) {
   const [focus, setFocus] = useState<string | null>(null);
-  return <TerminalPanes retainedSessions={retainedData} sessions={data} activeId={activeId} split={splitState} toolbarHost={host} focusedTabId={focus} onFocusPane={setFocus} emptyState={<div>空态</div>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={noop} onClosed={noop} onReconnect={noop} onCloseTab={noop} onCwd={noop} onMeta={noop} onOpenFilePath={noop} onCloseSplit={h.closeSplit} onDetachPane={h.closeSplit} onSplitRatio={h.ratio} onZoomPane={h.zoom} onDisconnect={noop}/>;
+  return <TerminalPanes retainedSessions={retainedData} sessions={data} activeId={activeId} split={splitState} toolbarHost={host} focusedTabId={focus} onFocusPane={setFocus} emptyState={<div>空态</div>} dragSelectEnabled copyOnSelectEnabled fullscreen={fullscreen} onToggleFullscreen={noop} onClosed={noop} onReconnect={noop} onCloseTab={noop} onCwd={noop} onMeta={noop} onOpenFilePath={noop} onCloseSplit={h.closeSplit} onDetachPane={h.closeSplit} onSplitRatio={h.ratio} onZoomPane={h.zoom} onRename={h.rename} onDisconnect={noop}/>;
 }
 async function render(activeId = "a", splitState: SplitInfo | null = null, data = sessions, fullscreen=false, retainedData: SshSessionRef[] = []) { await act(async () => root.render(<Harness activeId={activeId} splitState={splitState} data={data} fullscreen={fullscreen} retainedData={retainedData}/>)); }
 async function focus(id: string) { await act(async () => container.querySelector<HTMLElement>(`[data-session="${id}"]`)!.focus()); }
@@ -34,6 +34,22 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); host.remove(); vi.unstubAllGlobals(); });
 
 describe("terminal workspace lifecycle and shared actions", () => {
+  it("🔴 分屏副格没有标签，右键窗格标题也能改名；改名时标题不可拖动", async () => {
+    await render("a", split);
+    const handle = container.querySelector('[data-pane-source="pane"][data-pane-id="tab-b"]')!;
+    await act(async () => { handle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="重命名标签"]')!;
+    expect(input.value).toBe("服务器");
+    expect(input.closest("[data-pane-source]")).toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "日志");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(h.rename).toHaveBeenCalledExactlyOnceWith("tab-b", "日志");
+  });
+
   it("等待副格时显示进度，保留取消入口，不提供无效的选服按钮", async () => {
     await render("a", { ...split, second: "" });
     expect(container.querySelector('[role="status"]')?.textContent).toContain("正在连接");

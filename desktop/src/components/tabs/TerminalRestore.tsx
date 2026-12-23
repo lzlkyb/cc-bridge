@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon } from "../ui/icon";
+import { terminalSessionName } from "../../lib/terminalWorkspace";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 
 /**
@@ -24,7 +25,7 @@ export function RestoredTabPlaceholder({
       <div className="text-xs text-muted-foreground">上次会话（未连接）</div>
       <div className="flex items-center gap-2 text-sm font-medium text-foreground">
         <Icon name="server" size={14} className="text-muted-foreground" />
-        <span className="max-w-56 truncate">{s.conn.name || s.conn.host}</span>
+        <span className="max-w-56 truncate">{terminalSessionName(s)}</span>
       </div>
       <div className="font-mono text-xs text-muted-foreground">
         {s.conn.username}@{s.conn.host}

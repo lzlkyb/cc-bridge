@@ -43,6 +43,7 @@ interface TerminalPanesProps {
   onSplitRatio: (ratio: number, path?: string) => void;
   onZoomPane: (tabId: string) => void;
   onDisconnect: (sessionId: string) => void;
+  onRename?: (tabId: string, label: string) => void;
 }
 
 export function TerminalPanes({
@@ -71,6 +72,7 @@ export function TerminalPanes({
   onSplitRatio,
   onZoomPane,
   onDisconnect,
+  onRename,
 }: TerminalPanesProps) {
   const areaRef = useRef<HTMLDivElement>(null);
   const retained = new Set(retainedSessions.map(s => s.tabId));
@@ -96,7 +98,7 @@ export function TerminalPanes({
             const label = `${s.label || s.conn.name || s.conn.host}${ordinal ? ` #${ordinal}` : ""}`;
             return (
               <TerminalPaneFrame key={s.tabId} session={s} label={label} splitPane={isPane} focused={focused?.tabId === s.tabId} zoomed={zoomed === s.tabId}
-                style={wrapStyle(s)} onFocus={() => onFocusPane(s.tabId)} onZoom={() => { onFocusPane(s.tabId); onZoomPane(s.tabId); }}
+                onRename={onRename} style={wrapStyle(s)} onFocus={() => onFocusPane(s.tabId)} onZoom={() => { onFocusPane(s.tabId); onZoomPane(s.tabId); }}
                 onClosePane={isPane && !ids.includes("") ? () => {
                   const remaining = s === primary ? sessions.find(item => item.tabId === ids.find(id => id !== s.tabId)) : primary;
                   onDetachPane(s.tabId, false);

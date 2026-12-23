@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Terminal } from "@xterm/xterm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerTerminal } from "../../lib/terminalRegistry";
 import { TerminalTabsBar } from "./TerminalTabsBar";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { SshConnection } from "../../lib/types";
@@ -104,7 +106,7 @@ it("🔴 双击标签名可重命名（同名多终端唯一的区分手段）�
   expect(rename).toHaveBeenCalledExactlyOnceWith("ta","构建");
 });
 
-it("🔴 重命名输入框不在 tab 按钮里，且点别处（失焦）不落盘半截名字",async()=>{
+it("🔴 重命名输入框不在 tab 按钮里，点别处（失焦）保存",async()=>{
   const rename=vi.fn();
   await act(async()=>root.render(<TerminalTabsBar sessions={sessions} activeId="a" metaBySession={{}} onActivate={()=>{}} onDisconnect={()=>{}} onCloseTab={()=>{}} onNewTerminal={null} onToggleSplit={null} splitActive={false} onRename={rename}/>));
   const label=host.querySelector<HTMLElement>(".terminal-session-tab span[title]")!;
@@ -114,10 +116,102 @@ it("🔴 重命名输入框不在 tab 按钮里，且点别处（失焦）不落
   expect(input.closest("button")).toBeNull();
   expect(input.closest('[role="tab"]')).toBeNull();
   const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")!.set!;
-  await act(async()=>{setter.call(input,"构建到一半");input.dispatchEvent(new Event("input",{bubbles:true}));});
+  await act(async()=>{setter.call(input,"构建");input.dispatchEvent(new Event("input",{bubbles:true}));});
+  // 切到别的窗口：活动元素仍是输入框，回来接着改
   await act(async()=>input.dispatchEvent(new FocusEvent("focusout",{bubbles:true})));
   expect(rename).not.toHaveBeenCalled();
+  expect(host.contains(input)).toBe(true);
+  await act(async()=>input.blur());
+  expect(rename).toHaveBeenCalledExactlyOnceWith("ta","构建");
   expect(host.querySelector('input[aria-label="重命名标签"]')).toBeNull();
+});
+
+describe("重命名入口与收尾",()=>{
+  const rename=vi.fn();
+  const named:SshSessionRef[]=[{...sessions[0],label:"构建"},sessions[2]];
+  const input=()=>host.querySelector<HTMLInputElement>('input[aria-label="重命名标签"]');
+  const items=()=>[...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  const press=(init:KeyboardEventInit)=>act(async()=>{input()!.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true,cancelable:true,...init}));});
+  const type=(value:string)=>act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")!.set!.call(input(),value);input()!.dispatchEvent(new Event("input",{bubbles:true}));});
+  const rightClick=async(index:number)=>{const e=new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:20,clientY:20});await act(async()=>{tabs()[index].dispatchEvent(e);});return e;};
+  const dblclick=(el:Element)=>act(async()=>{el.dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));});
+  const show=(onRename:typeof rename|null=rename)=>act(async()=>root.render(<TerminalTabsBar sessions={named} activeId="a" focusedSession={named[0]} metaBySession={{}} onActivate={h.activate} onDisconnect={()=>{}} onCloseTab={()=>{}} onNewTerminal={null} onToggleSplit={null} splitActive={false} onRename={onRename}/>));
+
+  it("右键出现「重命名」；改过名的才有「恢复默认名」",async()=>{
+    await show();
+    expect((await rightClick(1)).defaultPrevented).toBe(true);
+    expect(items().map(i=>i.textContent)).toEqual(["重命名"]);
+    await act(async()=>items()[0].click());
+    expect(items()).toHaveLength(0);
+    expect(input()?.value).toBe("示例服务器");
+    await press({key:"Escape"});
+    await rightClick(0);
+    expect(items().map(i=>i.textContent)).toEqual(["重命名","恢复默认名"]);
+    await act(async()=>items()[1].click());
+    expect(rename).toHaveBeenCalledExactlyOnceWith("ta","");
+    // 菜单挂在 body：标签栏自身有滚动裁切
+    expect(items()).toHaveLength(0);
+  });
+
+  it("双击名字以外的位置（状态圆点）也能改名，提示写明入口",async()=>{
+    await show();
+    expect(tabs()[0].title).toContain("双击或右键可重命名");
+    await dblclick(tabs()[0].firstElementChild!);
+    expect(input()?.value).toBe("构建");
+  });
+
+  it("不支持重命名时没有入口，也不写提示",async()=>{
+    await show(null);
+    await rightClick(0);
+    await dblclick(tabs()[0]);
+    expect(items()).toHaveLength(0);
+    expect(input()).toBeNull();
+    expect(tabs()[0].title).toBe("");
+  });
+
+  it("🔴 输入法选词的 Enter / Esc 不结束改名",async()=>{
+    await show();
+    await dblclick(tabs()[0]);
+    await type("gou");
+    await press({key:"Enter",isComposing:true});
+    await press({key:"Escape",keyCode:229});
+    expect(input()).not.toBeNull();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
+  it("没改动时 Enter 或点别处都不算改名，免得把默认名固定下来",async()=>{
+    await show();
+    await dblclick(tabs()[1]);
+    await press({key:"Enter"});
+    await dblclick(tabs()[1]);
+    await act(async()=>input()!.blur());
+    expect(input()).toBeNull();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
+  it("Enter / Esc 后焦点回到终端；点别处结束时不抢焦点",async()=>{
+    const focus=vi.fn();
+    const frame=()=>act(async()=>{await new Promise(r=>requestAnimationFrame(r));});
+    await frame(); // 上一条用例排的归还焦点先跑完，免得算到这条头上
+    const off=registerTerminal("a",{focus} as unknown as Terminal);
+    await show();
+    for(const key of ["Enter","Escape"]){
+      await dblclick(tabs()[0]);
+      await press({key});
+      await frame();
+    }
+    expect(focus).toHaveBeenCalledTimes(2);
+    await dblclick(tabs()[0]);
+    await act(async()=>input()!.blur());
+    await frame();
+    expect(focus).toHaveBeenCalledTimes(2);
+    off();
+  });
+
+  it("断开、关闭按钮的朗读文字用改后的名字",async()=>{
+    await show();
+    expect(host.querySelector(".terminal-session-power")?.getAttribute("aria-label")).toContain("构建");
+  });
 });
 
 it("进度环在后台保留百分比，断开和清除进度时消失",async()=>{

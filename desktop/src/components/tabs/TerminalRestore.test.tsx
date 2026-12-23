@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { RestoreBanner } from "./TerminalRestore";
+import { RestoreBanner, RestoredTabPlaceholder } from "./TerminalRestore";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { SshConnection } from "../../lib/types";
 
@@ -38,6 +38,14 @@ function buttonByText(text: string) {
   expect(found).toBeTruthy();
   return found!;
 }
+
+it("占位卡显示用户起的标签名，没起过才用连接名", () => {
+  const show = (s: SshSessionRef) => render(<RestoredTabPlaceholder s={s} onReconnect={() => {}} onCloseTab={() => {}} />);
+  show({ ...restored("t1"), label: "构建" });
+  expect(host.querySelector(".truncate")?.textContent).toBe("构建");
+  show(restored("t1"));
+  expect(host.querySelector(".truncate")?.textContent).toBe("t1");
+});
 
 it("全部恢复逐条串行：前一条返回前不发下一条", async () => {
   const started: string[] = [];
