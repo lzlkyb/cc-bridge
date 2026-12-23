@@ -1,0 +1,35 @@
+# 中转程序的部署文件，放在服务器 /opt/cc-bridge-relay/，与编译好的 cc-bridge-relay 放一起。
+# 同目录 .env 写两项：RELAY_DOMAIN（例如 m.example.com）、RELAY_VERSION（提交号）。
+# 步骤见 docs/手机连接自建中转方案-2026-12-22.md 第八节。
+services:
+  relay:
+    container_name: cc-bridge-relay
+    image: cc-bridge-relay:${RELAY_VERSION:?}
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM scratch
+        COPY cc-bridge-relay /cc-bridge-relay
+        USER 10001:10001
+        ENTRYPOINT ["/cc-bridge-relay"]
+    command: ["serve", "${RELAY_DOMAIN:?}", "/data/computers.json", "127.0.0.1:3001"]
+    # 必须用主机网络：中转只信任从回环来的 X-Real-IP，走网桥时所有手机会变成同一个来源。
+    network_mode: host
+    # 程序不处理停止信号，作为 1 号进程会收不到，要由 init 转达。
+    init: true
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    mem_limit: 128m
+    memswap_limit: 256m
+    cpus: 1.0
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"

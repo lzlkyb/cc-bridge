@@ -72,6 +72,12 @@ async fn local_app() -> u16 {
                 "ok"
             }),
         )
+        .route(
+            "/origin",
+            get(|headers: axum::http::HeaderMap| async move {
+                headers["cf-connecting-ip"].to_str().unwrap().to_string()
+            }),
+        )
         .route("/ws", get(echo));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -302,6 +308,132 @@ async fn a_phone_pairs_through_the_relay_on_a_fixed_address() {
     assert!(RelayCode::load(&state.data_dir).is_none());
     relay.task.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真服务器上的连接码，路径由环境变量给；没给就跳过。
+fn live_code() -> Option<String> {
+    let Some(path) = std::env::var_os("CCBRIDGE_RELAY_CODE_FILE") else {
+        eprintln!("skip: set CCBRIDGE_RELAY_CODE_FILE to run");
+        return None;
+    };
+    Some(std::fs::read_to_string(path).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn real_server_carries_every_kind_of_traffic() {
+    let Some(code) = live_code() else { return };
+    let tunnel = connect(&code, local_app().await).await.expect("接入");
+    let base = format!("https://{}", tunnel.host());
+    let client = client();
+
+    let started = Instant::now();
+    let echoed = client
+        .get(format!("{base}/origin"))
+        .header("cf-connecting-ip", "203.0.113.7")
+        .header("x-real-ip", "203.0.113.7")
+        .send()
+        .await
+        .unwrap();
+    let origin = echoed.text().await.unwrap();
+    eprintln!("[live] 首次请求 {:?}", started.elapsed());
+    let ip: std::net::IpAddr = origin.parse().expect(&origin);
+    assert!(
+        !ip.is_loopback() && origin != "203.0.113.7",
+        "来源不对：{origin}"
+    );
+
+    let started = Instant::now();
+    for _ in 0..10 {
+        client.get(format!("{base}/origin")).send().await.unwrap();
+    }
+    eprintln!("[live] 小请求平均 {:?}", started.elapsed() / 10);
+
+    let started = Instant::now();
+    let big = client.get(format!("{base}/big")).send().await.unwrap();
+    assert_eq!(big.bytes().await.unwrap().len(), BIG);
+    eprintln!("[live] 下载 20 MB 用时 {:?}", started.elapsed());
+    let started = Instant::now();
+    let sent = client
+        .post(format!("{base}/len"))
+        .body(vec![1u8; BIG])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.text().await.unwrap(), BIG.to_string());
+    eprintln!("[live] 上传 20 MB 用时 {:?}", started.elapsed());
+
+    let upgraded = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .build()
+        .unwrap()
+        .get(format!("{base}/ws"))
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap()
+        .upgrade()
+        .await
+        .expect("WebSocket 握手");
+    let role = tungstenite::protocol::Role::Client;
+    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(upgraded, role, None).await;
+    // 空等 90 秒再收发：路上的入口不能把安静的连接掐掉。
+    for (text, wait) in [("一", 0), ("二", 90)] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        ws.send(tungstenite::Message::text(text)).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap().into_text().unwrap(), text);
+    }
+    assert!(tunnel.is_alive());
+}
+
+/// 用生产的时限、真的备用入口走一遍中转 → 备用 → 中转。服务器由跑测试的人停和启。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn real_server_outage_switches_to_cloudflare_and_back() {
+    let Some(code) = live_code() else { return };
+    let state = state_with(
+        "relay-live",
+        Arc::new(MobileRuntime::with_engine_and_reach(
+            Arc::new(super::super::engine::QuickTunnelEngine),
+            Arc::new(super::super::reach::HttpReachability),
+        )),
+    );
+    save_code(&state.data_dir, Some(&code)).unwrap();
+    state.config.write().await.mobile_enabled = true;
+    state.mobile.start_on(&state, false, 0, 0).await.unwrap();
+
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    let mut last = None;
+    while seen != ["中转", "备用", "中转"] {
+        assert!(
+            started.elapsed() < Duration::from_secs(480),
+            "只走到 {seen:?}"
+        );
+        let status = state.mobile.snapshot(&state).await.tunnel;
+        let now = status.map(|s| (s.state, s.host));
+        if now != last {
+            eprintln!("[live] {:>5.1}s {now:?}", started.elapsed().as_secs_f32());
+            if let Some((TunnelState::Ready, Some(host))) = &now {
+                let name = if host.ends_with(".trycloudflare.com") {
+                    "备用"
+                } else {
+                    "中转"
+                };
+                if seen.last() != Some(&name) {
+                    seen.push(name);
+                }
+            }
+            last = now;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    state.mobile.stop().await;
+    save_code(&state.data_dir, None).unwrap();
 }
 
 #[test]
