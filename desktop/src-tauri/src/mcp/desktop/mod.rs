@@ -22,7 +22,9 @@ mod uia;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{back_act, capture_screen, capture_window, elements, monitors, open, shown, windows};
+pub use win::{
+    app_windows, back_act, capture_screen, capture_window, elements, monitors, open, shown, windows,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Rect {
@@ -192,6 +194,10 @@ const UNSUPPORTED: &str = "电脑操作工具目前只支持 Windows";
 #[cfg(not(windows))]
 pub fn windows() -> Result<Vec<App>, String> {
     Err(UNSUPPORTED.into())
+}
+#[cfg(not(windows))]
+pub fn app_windows(_: &App) -> Vec<App> {
+    vec![]
 }
 #[cfg(not(windows))]
 pub fn shown() -> Vec<(String, Rect)> {

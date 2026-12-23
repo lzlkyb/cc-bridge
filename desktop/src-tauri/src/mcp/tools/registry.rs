@@ -135,6 +135,8 @@ pub fn listed(name: &str, journal: bool, browser: bool, desktop: DesktopLevel) -
 pub const DESKTOP_ACT_TOOLS: &[&str] = &[
     "app_click",
     "app_type",
+    "app_fill_form",
+    "app_batch",
     "app_key",
     "open_application",
     "computer_batch",
@@ -482,7 +484,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             app_snapshot,
             AppSnapshotArgs,
-            r#"Like app_screenshot, but also reads the window's UI elements and draws numbered boxes [1]..[N] on the image, with a table of number, type, name, value and rect (physical screen pixels). Slower and costs more tokens than app_screenshot; use it when you need to know which controls are there. Tables in Java apps (e.g. NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
+            r#"Read the UI elements of one app window as text: number, type, name, value and rect (physical screen pixels). Start here before operating an app. Pass `screenshot: true` to also get the image with the numbered boxes. Later actions report which elements changed and keep the other numbers valid, so snapshot again only when told to or for another window. Tables in Java apps (e.g. NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
             false
         ),
         // ── 电脑操作工具 · 动手（只在「可以操作」档列出）──
@@ -496,6 +498,18 @@ fn build_tools() -> Vec<ToolSpec> {
             app_type,
             AppTypeArgs,
             r#"Type text into an app; Chinese works regardless of the input method. With `element`: replaces that field's content, reads it back and reports a mismatch. Without: types at the current focus. Refused in password fields, browsers, terminals, IDEs and Windows Explorer / Start / Run (use run_command for commands). Never type into payment, transfer or confirmation forms without the user's explicit go-ahead."#,
+            true
+        ),
+        register_tool!(
+            app_fill_form,
+            AppFillFormArgs,
+            r#"Fill several fields of an app window in one call; much faster than one app_type per field. All fields are located first: if any is missing or ambiguous, nothing is filled. Works in the background where the app allows it, stops when a dialog pops up, and reads every value back at the end. Does not submit or save. Check boxes need app_click. Same restrictions as app_type; at most 45 seconds."#,
+            true
+        ),
+        register_tool!(
+            app_batch,
+            AppBatchArgs,
+            r#"Run several click / fill / wait steps on the controls of ONE app window in a single call, e.g. click "New", wait until a field appears, fill it. Prefer this over computer_batch when the controls show up in app_snapshot: it works in the background where the app allows it. Each control is located again right before its step. Stops at the first failure or when a dialog pops up; the rest is not run. At most 30 steps and 45 seconds. Same restrictions as app_type. Do not include a step that saves, submits, approves or deletes unless the user asked for it."#,
             true
         ),
         register_tool!(
@@ -519,7 +533,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             computer_batch,
             ComputerBatchArgs,
-            r#"Run a sequence of mouse and keyboard actions in ONE app in a single call, e.g. click a field, type, press enter, wait until a result appears. Use it whenever you already know the next few steps. The app is brought to the front once; the user's window and cursor are restored at the end. Stops at the first failure, when a dialog pops up, or when the user touches mouse or keyboard; you then get what was done, why it stopped and a screenshot. At most 30 steps and 45 seconds. Same restrictions as app_click / app_type; terminals, IDEs and Windows Explorer / Start / Run also allow scrolling and waiting."#,
+            r#"Run a sequence of mouse and keyboard actions in ONE app in a single call, e.g. click a field, type, press enter, wait until a result appears. Use it when you already know the next few steps and need the mouse or keys; for plain clicking and filling of controls prefer app_batch. The app is brought to the front once; the user's window and cursor are restored at the end. Stops at the first failure, when a dialog pops up, or when the user touches mouse or keyboard; you then get what was done, why it stopped and a screenshot. At most 30 steps and 45 seconds. Same restrictions as app_click / app_type; terminals, IDEs and Windows Explorer / Start / Run also allow scrolling and waiting."#,
             true
         ),
         register_tool!(

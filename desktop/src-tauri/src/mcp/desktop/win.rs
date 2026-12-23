@@ -220,6 +220,13 @@ pub fn windows() -> Result<Vec<App>, String> {
         .collect())
 }
 
+/// 这个程序开着的全部窗口（含弹窗，以及嵌在里面的 Java 进程弹出的）。
+pub fn app_windows(app: &App) -> Vec<App> {
+    let mut all = windows().unwrap_or_default();
+    all.retain(|w| same_program(HWND(app.window_id), HWND(w.window_id)));
+    all
+}
+
 /// 各显示器范围，主显示器（原点在 0,0）排第一。
 pub fn monitors() -> Result<Vec<Rect>, String> {
     unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, l: LPARAM) -> BOOL {
