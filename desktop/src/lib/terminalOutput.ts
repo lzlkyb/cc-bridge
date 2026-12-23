@@ -1,5 +1,6 @@
 import { invoke, listen } from "./tauri";
 import { sshOutputEvent } from "./terminalEvents";
+import { markTerminalLatency } from "./terminalLatency";
 import type { SshOutput } from "./types";
 
 interface Output extends SshOutput { streamId?: string; sequence?: number }
@@ -13,6 +14,7 @@ export async function listenTerminalOutput(sessionId: string, write: (data: stri
     if (disposed || isCancelled() || p.sessionId !== sessionId || (p.streamId && p.streamId !== streamId)) return;
     if (p.sequence != null && p.sequence <= lastSequence) return;
     if (p.sequence != null) lastSequence = p.sequence;
+    markTerminalLatency(sessionId, "output");
     write(p.data, () => {
       if (disposed || isCancelled() || p.streamId !== streamId || p.sequence == null) return;
       void invoke("ssh_output_ack", { sessionId, streamId, sequence: p.sequence }).catch(() => {});

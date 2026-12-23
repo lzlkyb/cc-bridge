@@ -517,7 +517,11 @@ export function createEchoStripper(token: string, opts: EchoStripOptions = {}): 
       // 一条**不终止的 VT 序列**（远端发了 `\x1b]…` 却没有 BEL / ST），此时继续扣会让
       // 后续所有输出一起冻在 pending 里（整屏卡住 + 内存无界）。fail-open：原样交给
       // xterm 自己对付——它的解析器同样会等终止符，但我们不再替它囤积。
-      if (pending.length > PENDING_MAX) {
+      //
+      // 用户刚敲过键时也不扣（2026-12-23 报障：TUI 里输入卡一会才出现）：这时就算拼齐
+      // token 也会原样放行（见上面的 userTypedRecently 分支），扣着只会推迟回显；TUI 随后
+      // 不断送来的控制序列还会反复重置空闲定时器，实测能拖到 350ms。
+      if (pending.length > PENDING_MAX || (k > 0 && opts.userTypedRecently?.())) {
         out += pending;
         pending = "";
         k = 0;

@@ -1,4 +1,5 @@
 import { invoke } from "./tauri";
+import { markTerminalLatency } from "./terminalLatency";
 import { createMotionThrottle, type MotionThrottle } from "./terminalMouseMotion";
 
 type InputInterceptor = (data: string) => boolean;
@@ -9,6 +10,7 @@ export const TERMINAL_INPUT_FAILED = "terminal-input-failed";
 async function writeInput(sessionId: string, data: string): Promise<void> {
   try {
     await invoke("ssh_input", { sessionId, data });
+    markTerminalLatency(sessionId, "accepted");
   } catch (error) {
     if (typeof window !== "undefined") window.dispatchEvent(new Event(TERMINAL_INPUT_FAILED));
     throw error;

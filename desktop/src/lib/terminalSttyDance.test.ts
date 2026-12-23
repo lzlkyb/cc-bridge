@@ -24,6 +24,7 @@ import {
   STRIP_TOKENS,
   SWALLOWED_NOTICE,
   tuiOnScreen,
+  USER_INPUT_WINDOW_MS,
   type DanceEvent,
   type DancePhase,
   type EchoRestoreCtx,
@@ -457,6 +458,31 @@ describe("attachEchoStrip（write 包装 + 多 token 串行链）", () => {
     vi.advanceTimersByTime(40);
     expect(writes).toEqual(["", "s"]);
     h.end();
+  });
+
+  it("🔴 刚敲过键：以 s 结尾的 TUI 帧当场整帧放行，不等空闲定时器", () => {
+    vi.useFakeTimers();
+    const writes: string[] = [];
+    let type = () => {};
+    const term = {
+      write: (d: string) => void writes.push(d),
+      onData: (cb: () => void) => {
+        type = cb;
+        return { dispose: () => {} };
+      },
+    } as unknown as Terminal;
+    const h = attachEchoStrip(term, STRIP_TOKENS);
+    const frame = "\x1b[?2026h\x1b[5;3Ha\x1b[7;1H? for shortcuts\x1b[5;4H\x1b[?2026l";
+    type();
+    term.write(frame);
+    expect(writes).toEqual([frame]);
+    // 离上次敲键超过关联窗口：注入残渣即使拆成两块也照样要擦掉
+    vi.advanceTimersByTime(USER_INPUT_WINDOW_MS);
+    writes.length = 0;
+    term.write("$ st");
+    term.write("ty echo\r\n");
+    h.end();
+    expect(screenOf(writes.join(""))).toEqual(["", ""]);
   });
 
   it("拆包间隔小于空闲窗口：token 仍能拼齐并剥掉（不能因为加了超时就漏剥）", () => {

@@ -14,6 +14,8 @@ import { WheelOwnerPopover } from "./WheelOwnerPopover";
 import { useWheelGuide } from "../../hooks/useWheelGuide";
 import { registerPathLinkProvider } from "../../lib/terminalPathLink";
 import { registerTerminal } from "../../lib/terminalRegistry";
+import { attachTerminalImeGuard } from "../../lib/terminalImeGuard";
+import { attachTerminalLatency } from "../../lib/terminalLatency";
 import { useTerminalExport } from "./useTerminalExport";
 import { useTerminalTabMeta, type TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
 import { useSshClipboardPaste } from "./useSshClipboardPaste";
@@ -151,9 +153,13 @@ export function SshTerminal({
     if (!term) return;
     const offLink = registerPathLinkProvider(term, (p) => onOpenFilePathRef.current(p));
     const offRegistry = registerTerminal(sessionId, term);
+    const offImeGuard = attachTerminalImeGuard(term);
+    const offLatency = attachTerminalLatency(sessionId, term);
     return () => {
       offLink();
       offRegistry();
+      offImeGuard();
+      offLatency();
       // 换会话 / 卸载：鼠标移动削峰器的定时器不能在死会话上再发一次 ssh_input。
       releaseTerminalInputThrottle(sessionId);
     };
