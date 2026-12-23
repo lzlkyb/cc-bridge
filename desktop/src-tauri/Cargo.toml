@@ -122,6 +122,8 @@ if-addrs = "0.13"
 # 已有的版本，不会链第二份；真正新增的只有 quinn / capnp / hickory-resolver 这一串。
 # 体积影响在第 5 批打安装包时核对（规则8）。
 cloudflare-quick-tunnel = { path = "vendor/cloudflare-quick-tunnel" }
+# 手机连接的自建中转：只用长连接多路复用那部分，服务器程序不链进来。新增的只有 yamux 一串。
+cc-bridge-relay = { path = "../../relay-server", default-features = false }
 
 # Concurrency
 dashmap = "6"
@@ -334,6 +336,8 @@ tokio = { version = "1", features = ["test-util"] }
 # Windows 侧因为 windows 段已声明该 crate 而毫无察觉。dev-dependencies 不进 release
 # 构建，macOS 的安装包不会因此变大。
 tempfile = "3"
+# 中转的端到端用例要在进程里起一个真的中转服务器。
+cc-bridge-relay = { path = "../../relay-server" }
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "gzip",

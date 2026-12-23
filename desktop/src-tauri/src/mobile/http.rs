@@ -222,7 +222,8 @@ async fn gate_mw(State(gate): State<Gate>, mut req: Request, next: Next) -> Resp
     }
     let headers = req.headers().clone();
     let lan_ips = gate.state.cached_lan_ips();
-    let tunnel_host = gate.state.mobile.tunnel_host();
+    let (host_name, _) = guard::split_host_port(text_header(&headers, "host").unwrap_or("").trim());
+    let tunnel_host = gate.state.mobile.tunnel_host_for(host_name);
     let policy = GuardPolicy {
         port: gate.port,
         lan_ips: &lan_ips,

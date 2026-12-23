@@ -14,6 +14,7 @@ dist/
 
 # Rust / Tauri
 desktop/src-tauri/target/
+relay-server/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/binaries/
 

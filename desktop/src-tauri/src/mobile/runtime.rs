@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use super::approval::Approvals;
 use super::demand::Demand;
 use super::engine::{Engine, QuickTunnelEngine};
+use super::failover;
 use super::frame::Frames;
 use super::guard::Entry;
 use super::handoff::Handoffs;
@@ -27,6 +28,7 @@ use super::input::Inputs;
 use super::pair::{Pairing, QrInfo, QrKind};
 use super::ratelimit::RateLimiter;
 use super::reach::Reachability;
+use super::relay_link::{RelayCode, RelayEngine};
 use super::sessions::Sessions;
 use super::store::{self, DeviceView};
 use super::tunnel::{self, TunnelCell, TunnelState, TunnelStatus};
@@ -104,6 +106,8 @@ pub struct MobileRuntime {
     demand: Demand,
     /// 监督任务写、这里读的那一格外网入口状态。
     tunnel: Arc<TunnelCell>,
+    /// 配置了自建中转时，中转与备用两条入口各自的状态；`tunnel` 是其中正显示的那条。
+    failover: StdMutex<Option<failover::Cells>>,
     /// 起隧道的方式。生产是库引擎；单测换成不出网的假引擎。
     engine: Arc<dyn Engine>,
     /// 拿到外网域名后确认它真的能访问到手机入口。生产走网络；单测换成假校验。
@@ -189,6 +193,7 @@ impl MobileRuntime {
             }),
             demand: Demand::with_screens(Arc::clone(&frames), Arc::clone(&history)),
             tunnel: Arc::new(TunnelCell::default()),
+            failover: StdMutex::new(None),
             engine,
             reach,
             pairing: Pairing::new(),
@@ -316,10 +321,24 @@ impl MobileRuntime {
     /// 校验期间若不认它，校验请求会被守卫当成 DNS rebinding 挡掉。能不能出二维码是另一回事，
     /// 见 [`Self::ready_host`]。
     pub fn tunnel_host(&self) -> Option<String> {
-        self.tunnel
-            .get()
-            .filter(|status| matches!(status.state, TunnelState::Ready | TunnelState::Verifying))
-            .and_then(|status| status.host)
+        self.tunnel.active_host()
+    }
+
+    /// 守卫核对 `Host` 用：`name` 是中转或备用任一条在用的域名时返回它，否则同 [`Self::tunnel_host`]。
+    pub fn tunnel_host_for(&self, name: &str) -> Option<String> {
+        self.failover_cells()
+            .into_iter()
+            .flat_map(|cells| [cells.relay, cells.backup])
+            .filter_map(|cell| cell.active_host())
+            .find(|host| host.eq_ignore_ascii_case(name))
+            .or_else(|| self.tunnel_host())
+    }
+
+    fn failover_cells(&self) -> Option<failover::Cells> {
+        self.failover
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     /// 已经确认可访问（`Ready`）的隧道域名；校验中、重试中都不算。
@@ -332,7 +351,12 @@ impl MobileRuntime {
 
     /// 当前隧道域名开始使用的时刻；没有隧道时为 `None`。设备列表据此判断谁要重扫。
     pub fn tunnel_ready_since_ms(&self) -> Option<i64> {
-        self.tunnel.get().and_then(|status| status.ready_at_ms)
+        let status = self.tunnel.get()?;
+        // 中转的域名固定，重连多少次手机里的令牌都还能用，不算换过地址。
+        let on_relay = self.failover_cells().is_some_and(|cells| {
+            status.host.is_some() && cells.relay.get().and_then(|s| s.host) == status.host
+        });
+        status.ready_at_ms.map(|at| if on_relay { 0 } else { at })
     }
 
     /// 起入口。**幂等**：监听已在跑就先停掉再按新设置起，所以改局域网开关也走这里；
@@ -383,14 +407,7 @@ impl MobileRuntime {
         }
         if inner.tunnel.is_none() {
             inner.tunnel_port = Some(loopback_port);
-            let task = tunnel::spawn(
-                state.clone(),
-                Arc::clone(&self.engine),
-                Arc::clone(&self.reach),
-                loopback_port,
-                Arc::clone(&self.tunnel),
-            );
-            inner.tunnel = Some(task);
+            inner.tunnel = Some(self.spawn_tunnel(state, loopback_port));
         }
 
         if lan_enabled {
@@ -409,6 +426,37 @@ impl MobileRuntime {
         // 重建后换域名）。幂等：改局域网开关重起监听不会重复申请。
         super::keepawake::acquire();
         Ok(())
+    }
+
+    fn spawn_tunnel(&self, state: &Arc<AppState>, local_port: u16) -> tunnel::TunnelTask {
+        let backup = Arc::clone(&self.engine);
+        let reach = Arc::clone(&self.reach);
+        let public = Arc::clone(&self.tunnel);
+        let Some(code) = RelayCode::load(&state.data_dir) else {
+            return tunnel::spawn(state.clone(), backup, reach, local_port, public);
+        };
+        let cells = failover::Cells::default();
+        *self.failover.lock().unwrap_or_else(|err| err.into_inner()) = Some(cells.clone());
+        let engines = failover::Engines {
+            relay: Arc::new(RelayEngine { code }),
+            backup,
+        };
+        failover::spawn(state.clone(), engines, reach, local_port, public, cells)
+    }
+
+    /// 中转连接码换了：在跑的话按新的重起外网入口，监听不动。
+    pub async fn reload_relay(&self, state: &Arc<AppState>) {
+        let mut inner = self.inner.lock().await;
+        if inner.tunnel.is_none() {
+            return;
+        }
+        let Some(port) = inner.loopback_port else {
+            return;
+        };
+        self.stop_tunnel_locked(&mut inner);
+        self.pairing.clear();
+        inner.tunnel_port = Some(port);
+        inner.tunnel = Some(self.spawn_tunnel(state, port));
     }
 
     /// 全停：监听、隧道、手里的码与票、谁在线的记录。
@@ -442,6 +490,7 @@ impl MobileRuntime {
         if let Some(task) = inner.tunnel.take() {
             task.stop();
         }
+        *self.failover.lock().unwrap_or_else(|err| err.into_inner()) = None;
         self.tunnel.reset();
     }
 

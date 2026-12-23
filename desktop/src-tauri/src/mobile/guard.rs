@@ -189,7 +189,7 @@ fn host_allowed<I: AsRef<str>>(entry: Entry, host: &str, policy: &GuardPolicy<'_
 }
 
 /// 拆 `host[:port]`。IPv6 必须带方括号才算带端口；裸 IPv6 与解析不了的「端口」整体当主机名。
-fn split_host_port(host: &str) -> (&str, Option<u16>) {
+pub(super) fn split_host_port(host: &str) -> (&str, Option<u16>) {
     if let Some(rest) = host.strip_prefix('[') {
         return match rest.split_once(']') {
             Some((name, tail)) => (name, tail.strip_prefix(':').and_then(|p| p.parse().ok())),

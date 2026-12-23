@@ -111,6 +111,23 @@ impl TunnelCell {
         Ok(())
     }
 
+    /// 等到用户点「重试」。
+    pub(super) async fn retry_requested(&self) {
+        self.retry.notified().await;
+    }
+
+    /// 叫醒正在等下一轮的监督任务，不限次数：限次数在 [`Self::retry_now`]。
+    pub(super) fn wake_retry(&self) {
+        self.retry.notify_waiters();
+    }
+
+    /// 此刻守卫该认的域名。`Verifying` 也算：校验请求本身要经它进来。
+    pub(super) fn active_host(&self) -> Option<String> {
+        self.get()
+            .filter(|status| matches!(status.state, TunnelState::Ready | TunnelState::Verifying))
+            .and_then(|status| status.host)
+    }
+
     /// 换一份；返回是否真的变了（没变就别惊动桌面端）。
     fn set(&self, status: Option<TunnelStatus>) -> bool {
         let mut slot = self.lock();
@@ -148,7 +165,7 @@ impl TunnelCell {
     }
 }
 
-fn publish(cell: &TunnelCell, status: Option<TunnelStatus>) {
+pub(super) fn publish(cell: &TunnelCell, status: Option<TunnelStatus>) {
     if cell.set(status) {
         super::notify_changed();
     }
@@ -161,11 +178,14 @@ pub struct Backoff {
     pub steps_ms: &'static [u64],
     /// 活满多久算站稳（毫秒）。
     pub stable_ms: u64,
+    /// 从没连上过时，档位用完就停。
+    pub give_up: bool,
 }
 
 pub const PRODUCTION: Backoff = Backoff {
     steps_ms: &BACKOFF_MS,
     stable_ms: STABLE_MS,
+    give_up: true,
 };
 
 /// 监督的决策部分：下一次失败该往上数一档，还是从头数。
@@ -212,7 +232,7 @@ impl TunnelPlan {
         self.ready_at_ms = None;
         self.failures = self.failures.saturating_add(1);
         let used_up = self.failures as usize > self.backoff.steps_ms.len();
-        (self.connected_once || !used_up).then(|| self.delay_ms())
+        (!self.backoff.give_up || self.connected_once || !used_up).then(|| self.delay_ms())
     }
 
     /// 手里那条隧道死了。站稳过的从头数，没站稳的接着往上数。
@@ -234,16 +254,27 @@ impl TunnelPlan {
 
 /// 监督任务跑多勤、退避多陡、校验不过隔多久再确认。生产用默认值；单测把它压到毫秒级。
 #[derive(Debug, Clone, Copy)]
-struct Cadence {
+pub(super) struct Cadence {
     backoff: Backoff,
     tick: Duration,
     recheck: Duration,
 }
 
-const PRODUCTION_CADENCE: Cadence = Cadence {
+pub(super) const PRODUCTION_CADENCE: Cadence = Cadence {
     backoff: PRODUCTION,
     tick: TICK,
     recheck: RECHECK_INTERVAL,
+};
+
+/// 自建中转的节奏：自己的服务器没有申请额度，可以试得勤；也不停下——备用地址顶着的时候，
+/// 全靠它继续试才知道中转恢复了。
+pub(super) const RELAY_CADENCE: Cadence = Cadence {
+    backoff: Backoff {
+        steps_ms: &[1_000, 2_000, 5_000, 15_000, 30_000, 60_000],
+        stable_ms: STABLE_MS,
+        give_up: false,
+    },
+    ..PRODUCTION_CADENCE
 };
 
 enum Phase {
@@ -274,6 +305,17 @@ pub(super) struct TunnelTask {
 }
 
 impl TunnelTask {
+    pub fn spawn<F>(run: impl FnOnce(watch::Receiver<bool>) -> F) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (stop, rx) = watch::channel(false);
+        Self {
+            stop,
+            _handle: tauri::async_runtime::spawn(run(rx)),
+        }
+    }
+
     /// 发停止信号。不等任务收尾：退出路径上不能被一次网络握手拖住，任务自己会把状态清掉。
     pub fn stop(self) {
         let _ = self.stop.send(true);
@@ -288,23 +330,18 @@ pub(super) fn spawn(
     local_port: u16,
     cell: Arc<TunnelCell>,
 ) -> TunnelTask {
-    let (stop, rx) = watch::channel(false);
-    let handle = tauri::async_runtime::spawn(async move {
-        supervise(
-            state,
-            engine,
-            reach,
-            local_port,
-            cell,
-            rx,
-            PRODUCTION_CADENCE,
-        )
-        .await;
-    });
-    TunnelTask {
-        stop,
-        _handle: handle,
-    }
+    spawn_with(state, engine, reach, local_port, cell, PRODUCTION_CADENCE)
+}
+
+pub(super) fn spawn_with(
+    state: Arc<AppState>,
+    engine: Arc<dyn Engine>,
+    reach: Arc<dyn Reachability>,
+    local_port: u16,
+    cell: Arc<TunnelCell>,
+    cadence: Cadence,
+) -> TunnelTask {
+    TunnelTask::spawn(|stop| supervise(state, engine, reach, local_port, cell, stop, cadence))
 }
 
 struct Ctx {
@@ -607,7 +644,7 @@ fn schedule(ctx: &mut Ctx, now_ms: u64, delay_ms: Option<u64>, message: String) 
     delay_ms.map(|ms| Instant::now() + Duration::from_millis(ms))
 }
 
-fn connecting(attempt: u32, last_error: Option<String>) -> TunnelStatus {
+pub(super) fn connecting(attempt: u32, last_error: Option<String>) -> TunnelStatus {
     TunnelStatus {
         state: TunnelState::Connecting,
         host: None,
@@ -799,6 +836,7 @@ mod tests {
         Backoff {
             steps_ms: &[10, 20, 30],
             stable_ms: 1_000,
+            give_up: true,
         }
     }
 

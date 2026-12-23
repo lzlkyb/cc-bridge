@@ -1,0 +1,42 @@
+# 手机连接的自建中转。方案见 docs/手机连接自建中转方案-2026-12-22.md
+#
+# lib 的 mux 部分电脑端（desktop/src-tauri）也用；服务器程序的依赖都收在 server feature 里，
+# 电脑端以 default-features = false 引用，不会把它们链进安装包。
+[package]
+name = "cc-bridge-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["server"]
+server = [
+  "dep:http-body-util",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:rand",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:sha2",
+]
+
+[[bin]]
+name = "cc-bridge-relay"
+path = "src/main.rs"
+required-features = ["server"]
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+yamux = "0.14"
+
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+rand = { version = "0.8", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[profile.release]
+strip = true
