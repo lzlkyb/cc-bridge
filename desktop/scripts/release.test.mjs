@@ -20,7 +20,7 @@ it.each([[false, false], [true, false], [false, true]])("发版保护，上一�
     for (const file of ["release.mjs", "check-release-notes.mjs", "sync-version.mjs", "gen-changelog.mjs"]) {
       copyFileSync(join(scripts, file), join(cwd, "desktop/scripts", file));
     }
-    write("README.md", "# 版本历史\n\n| v3.4.0 | 当前版本 |\n");
+    write("README.zh-CN.md", "# 版本历史\n\n| v3.4.0 | 当前版本 |\n");
     write("CHANGELOG.md", [
       "# 更新日志", "", "## [Unreleased]", "", "### 更新摘要", "",
       "这次更新让发布过程更加稳定可靠。", "", "### 修复", "",
