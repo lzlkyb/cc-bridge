@@ -43,7 +43,19 @@ pub fn ensure_table(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_mobile_tokens_device ON mobile_tokens(device_id);",
     )
-    .map_err(|e| format!("Failed to create mobile tables: {e}"))
+    .map_err(|e| format!("Failed to create mobile tables: {e}"))?;
+    let has_fixed = conn
+        .prepare("SELECT fixed FROM mobile_tokens LIMIT 0")
+        .is_ok();
+    if !has_fixed {
+        // 1 = 在中转的固定地址上配的对，那个地址不会变。
+        conn.execute(
+            "ALTER TABLE mobile_tokens ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0",
+            (),
+        )
+        .map_err(|e| format!("Failed to upgrade mobile tables: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {
@@ -82,9 +94,22 @@ pub struct DeviceView {
     pub last_entry: Option<String>,
     /// 隧道域名变过之后没再出现过：那个域名下已经没有它的令牌，要重扫。
     pub needs_rescan: bool,
+    /// 在固定地址上配的对，此刻正用备用地址：切回后自动可用，不必重扫。
+    pub waits_relay: bool,
     /// 此刻在线（最近半分钟内带着有效令牌来过）。存储层不知道谁在线，这里恒为 `false`，
     /// 由运行时出快照时盖章——`last_seen` 十分钟才落一次盘，当不了在线依据。
     pub connected: bool,
+}
+
+/// 手机此刻用的外网地址。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicAddress {
+    /// 现在没有。
+    None,
+    /// 中转的固定地址。
+    Fixed,
+    /// 会变的临时地址，从这个时刻起用。
+    Temporary(i64),
 }
 
 pub fn create_device(
@@ -116,6 +141,16 @@ pub fn create_token(
     )
     .map(|_| ())
     .map_err(|e| format!("写入手机令牌失败：{e}"))
+}
+
+/// 这枚令牌是在固定地址上发的。
+pub fn mark_fixed(conn: &Connection, token_hash: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE mobile_tokens SET fixed = 1 WHERE token_hash = ?1",
+        params![token_hash],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("更新手机令牌失败：{e}"))
 }
 
 /// 按令牌哈希找出设备。超过 7 天没活动、或设备已不存在 → `None`。
@@ -225,12 +260,10 @@ pub fn device_brief(conn: &Connection, device_id: &str) -> Result<Option<DeviceB
 }
 
 /// 设备列表，最近活跃的在前。过期令牌不算活动，也不决定 `last_entry`。
-///
-/// `tunnel_ready_since_ms`：当前隧道域名是什么时候开始用的。`None` = 现在没有隧道。
 pub fn list_devices(
     conn: &Connection,
     now: i64,
-    tunnel_ready_since_ms: Option<i64>,
+    address: PublicAddress,
 ) -> Result<Vec<DeviceView>, String> {
     let mut stmt = conn
         .prepare(
@@ -238,7 +271,10 @@ pub fn list_devices(
                     MAX(t.last_seen_ms) AS last_seen,
                     (SELECT t2.entry FROM mobile_tokens t2
                       WHERE t2.device_id = d.id AND t2.last_seen_ms > ?1
-                      ORDER BY t2.last_seen_ms DESC LIMIT 1) AS last_entry
+                      ORDER BY t2.last_seen_ms DESC LIMIT 1) AS last_entry,
+                    (SELECT t3.fixed FROM mobile_tokens t3
+                      WHERE t3.device_id = d.id AND t3.last_seen_ms > ?1
+                      ORDER BY t3.last_seen_ms DESC LIMIT 1) AS last_fixed
              FROM mobile_devices d
              LEFT JOIN mobile_tokens t
                     ON t.device_id = d.id AND t.last_seen_ms > ?1
@@ -250,14 +286,19 @@ pub fn list_devices(
         .query_map(params![now - SESSION_TTL_MS], |row| {
             let last_seen: Option<i64> = row.get(4)?;
             let last_entry: Option<String> = row.get(5)?;
+            let tunnel = last_entry.as_deref() == Some(ENTRY_TUNNEL);
+            let fixed = row.get::<_, Option<bool>>(6)?.unwrap_or(false);
+            let outdated = match address {
+                PublicAddress::Temporary(since) => last_seen.is_some_and(|t| t < since),
+                PublicAddress::Fixed | PublicAddress::None => true,
+            };
             Ok(DeviceView {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 permission: row.get(2)?,
                 created_at_ms: row.get(3)?,
-                needs_rescan: last_entry.as_deref() == Some(ENTRY_TUNNEL)
-                    && tunnel_ready_since_ms
-                        .is_none_or(|since| last_seen.is_some_and(|t| t < since)),
+                needs_rescan: tunnel && !fixed && outdated,
+                waits_relay: tunnel && fixed && matches!(address, PublicAddress::Temporary(_)),
                 last_seen_ms: last_seen,
                 last_entry,
                 connected: false,
@@ -414,7 +455,12 @@ mod tests {
             authenticate(&conn, "h2", 10_001).unwrap().is_some(),
             "别的设备不受影响"
         );
-        assert_eq!(list_devices(&conn, 10_001, None).unwrap().len(), 1);
+        assert_eq!(
+            list_devices(&conn, 10_001, PublicAddress::None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -469,7 +515,7 @@ mod tests {
         seed(&conn, "fresh", "h-fresh", ENTRY_TUNNEL, live(1_000));
         seed(&conn, "idle", "h-idle", ENTRY_LAN, live(SESSION_TTL_MS + 1));
         // 当前隧道域名是 now - 1_500 起用的。
-        let views = list_devices(&conn, now, Some(live(1_500))).unwrap();
+        let views = list_devices(&conn, now, PublicAddress::Temporary(live(1_500))).unwrap();
         let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -491,9 +537,45 @@ mod tests {
         );
 
         // 现在没有隧道：所有最近走隧道的设备都得重扫。
-        let none = list_devices(&conn, now, None).unwrap();
+        let none = list_devices(&conn, now, PublicAddress::None).unwrap();
         assert!(none.iter().find(|v| v.id == "fresh").unwrap().needs_rescan);
         assert!(!none.iter().find(|v| v.id == "lan").unwrap().needs_rescan);
+    }
+
+    #[test]
+    fn a_phone_on_the_fixed_address_never_has_to_rescan() {
+        let conn = db();
+        let now = 1_700_000_000_000;
+        seed(&conn, "fixed", "h-fixed", ENTRY_TUNNEL, now - 9_000);
+        mark_fixed(&conn, "h-fixed").unwrap();
+        seed(&conn, "temp", "h-temp", ENTRY_TUNNEL, now - 1_000);
+        // 每台（要重扫，等中转恢复）。
+        let flags = |address| {
+            let views = list_devices(&conn, now, address).unwrap();
+            ["fixed", "temp"].map(|id| {
+                let view = views.iter().find(|v| v.id == id).unwrap();
+                (view.needs_rescan, view.waits_relay)
+            })
+        };
+        assert_eq!(flags(PublicAddress::Fixed), [(false, false), (true, false)]);
+        assert_eq!(
+            flags(PublicAddress::Temporary(now - 5_000)),
+            [(false, true), (false, false)],
+            "备用地址上配的那台此刻能用"
+        );
+        assert_eq!(flags(PublicAddress::None), [(false, false), (true, false)]);
+    }
+
+    #[test]
+    fn tables_from_before_the_relay_are_upgraded_in_place() {
+        let conn = db();
+        conn.execute("ALTER TABLE mobile_tokens DROP COLUMN fixed", ())
+            .unwrap();
+        seed(&conn, "old", "h-old", ENTRY_TUNNEL, 1_000);
+        ensure_table(&conn).unwrap();
+        ensure_table(&conn).unwrap();
+        mark_fixed(&conn, "h-old").unwrap();
+        assert!(authenticate(&conn, "h-old", 1_001).unwrap().is_some());
     }
 
     #[test]
@@ -506,7 +588,7 @@ mod tests {
         seed(&conn, "half", "h-half-old", ENTRY_LAN, dead);
         create_token(&conn, "h-half-live", "half", ENTRY_TUNNEL, now - 1_000).unwrap();
         assert_eq!(purge_expired(&conn, now).unwrap(), 2);
-        let ids: Vec<String> = list_devices(&conn, now, None)
+        let ids: Vec<String> = list_devices(&conn, now, PublicAddress::None)
             .unwrap()
             .into_iter()
             .map(|v| v.id)

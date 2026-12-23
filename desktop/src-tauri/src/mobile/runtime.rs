@@ -28,9 +28,9 @@ use super::input::Inputs;
 use super::pair::{Pairing, QrInfo, QrKind};
 use super::ratelimit::RateLimiter;
 use super::reach::Reachability;
-use super::relay_link::{RelayCode, RelayEngine};
+use super::relay_link::{official_hub, RelayEngine};
 use super::sessions::Sessions;
-use super::store::{self, DeviceView};
+use super::store::{self, DeviceView, PublicAddress};
 use super::tunnel::{self, TunnelCell, TunnelState, TunnelStatus};
 use crate::security::ban::BanRegistry;
 use crate::state::AppState;
@@ -81,6 +81,8 @@ pub struct MobileStatus {
     pub lan: Option<LanStatus>,
     /// 外网入口的状态；`None` = 手机连接没开。
     pub tunnel: Option<TunnelStatus>,
+    /// 中转那条自己的状态。`tunnel` 是此刻给手机用的那条，可能是备用地址。
+    pub relay: Option<TunnelStatus>,
     pub qr: Option<QrInfo>,
     pub devices: Vec<DeviceView>,
     pub default_permission: String,
@@ -106,7 +108,9 @@ pub struct MobileRuntime {
     demand: Demand,
     /// 监督任务写、这里读的那一格外网入口状态。
     tunnel: Arc<TunnelCell>,
-    /// 配置了自建中转时，中转与备用两条入口各自的状态；`tunnel` 是其中正显示的那条。
+    /// 中转服务器。`None` = 只用 `engine`，只有单测这样用。
+    hub: Option<reqwest::Url>,
+    /// 中转与备用两条入口各自的状态；`tunnel` 是其中正显示的那条。
     failover: StdMutex<Option<failover::Cells>>,
     /// 起隧道的方式。生产是库引擎；单测换成不出网的假引擎。
     engine: Arc<dyn Engine>,
@@ -152,7 +156,10 @@ pub(crate) fn ban_policy() -> (u32, u64) {
 
 impl MobileRuntime {
     pub fn new() -> Self {
-        Self::with_engine(Arc::new(QuickTunnelEngine))
+        Self {
+            hub: Some(official_hub()),
+            ..Self::with_engine(Arc::new(QuickTunnelEngine))
+        }
     }
 
     /// 换一个起隧道的方式。只有单测会传别的东西。
@@ -182,6 +189,14 @@ impl MobileRuntime {
         Self::with_parts(engine, reach)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_hub(self, hub: reqwest::Url) -> Self {
+        Self {
+            hub: Some(hub),
+            ..self
+        }
+    }
+
     fn with_parts(engine: Arc<dyn Engine>, reach: Arc<dyn Reachability>) -> Self {
         let (threshold, window_min) = ban_policy();
         let frames = Arc::new(Frames::new());
@@ -193,6 +208,7 @@ impl MobileRuntime {
             }),
             demand: Demand::with_screens(Arc::clone(&frames), Arc::clone(&history)),
             tunnel: Arc::new(TunnelCell::default()),
+            hub: None,
             failover: StdMutex::new(None),
             engine,
             reach,
@@ -349,14 +365,23 @@ impl MobileRuntime {
             .and_then(|status| status.host)
     }
 
-    /// 当前隧道域名开始使用的时刻；没有隧道时为 `None`。设备列表据此判断谁要重扫。
-    pub fn tunnel_ready_since_ms(&self) -> Option<i64> {
-        let status = self.tunnel.get()?;
-        // 中转的域名固定，重连多少次手机里的令牌都还能用，不算换过地址。
-        let on_relay = self.failover_cells().is_some_and(|cells| {
-            status.host.is_some() && cells.relay.get().and_then(|s| s.host) == status.host
-        });
-        status.ready_at_ms.map(|at| if on_relay { 0 } else { at })
+    /// `name` 是不是中转分给这台电脑的固定域名。
+    pub fn is_fixed_host(&self, name: &str) -> bool {
+        self.failover_cells()
+            .and_then(|cells| cells.relay.active_host())
+            .is_some_and(|host| host.eq_ignore_ascii_case(name))
+    }
+
+    /// 手机此刻该用哪种外网地址。设备列表据此判断谁要重扫。
+    fn public_address(&self) -> PublicAddress {
+        let Some(status) = self.tunnel.get() else {
+            return PublicAddress::None;
+        };
+        match (status.host, status.ready_at_ms) {
+            (Some(host), Some(_)) if self.is_fixed_host(&host) => PublicAddress::Fixed,
+            (_, Some(since)) => PublicAddress::Temporary(since),
+            _ => PublicAddress::None,
+        }
     }
 
     /// 起入口。**幂等**：监听已在跑就先停掉再按新设置起，所以改局域网开关也走这里；
@@ -432,31 +457,16 @@ impl MobileRuntime {
         let backup = Arc::clone(&self.engine);
         let reach = Arc::clone(&self.reach);
         let public = Arc::clone(&self.tunnel);
-        let Some(code) = RelayCode::load(&state.data_dir) else {
+        let Some(hub) = self.hub.clone() else {
             return tunnel::spawn(state.clone(), backup, reach, local_port, public);
         };
         let cells = failover::Cells::default();
         *self.failover.lock().unwrap_or_else(|err| err.into_inner()) = Some(cells.clone());
         let engines = failover::Engines {
-            relay: Arc::new(RelayEngine { code }),
+            relay: Arc::new(RelayEngine::new(hub, state.data_dir.clone())),
             backup,
         };
         failover::spawn(state.clone(), engines, reach, local_port, public, cells)
-    }
-
-    /// 中转连接码换了：在跑的话按新的重起外网入口，监听不动。
-    pub async fn reload_relay(&self, state: &Arc<AppState>) {
-        let mut inner = self.inner.lock().await;
-        if inner.tunnel.is_none() {
-            return;
-        }
-        let Some(port) = inner.loopback_port else {
-            return;
-        };
-        self.stop_tunnel_locked(&mut inner);
-        self.pairing.clear();
-        inner.tunnel_port = Some(port);
-        inner.tunnel = Some(self.spawn_tunnel(state, port));
     }
 
     /// 全停：监听、隧道、手里的码与票、谁在线的记录。
@@ -572,8 +582,7 @@ impl MobileRuntime {
         let live = self.live_ids(Instant::now());
         let mut devices = {
             let conn = state.db.lock().await;
-            store::list_devices(&conn, store::now_ms(), self.tunnel_ready_since_ms())
-                .unwrap_or_default()
+            store::list_devices(&conn, store::now_ms(), self.public_address()).unwrap_or_default()
         };
         for device in &mut devices {
             device.connected = live.contains(&device.id);
@@ -583,6 +592,7 @@ impl MobileRuntime {
             running,
             lan,
             tunnel: self.tunnel.get(),
+            relay: self.failover_cells().and_then(|cells| cells.relay.get()),
             qr: self.pairing.current(unix_ms()),
             devices,
             default_permission,
@@ -862,7 +872,10 @@ mod tests {
             runtime.tunnel_host().as_deref(),
             Some("abc-123.trycloudflare.com")
         );
-        assert!(runtime.tunnel_ready_since_ms().is_some());
+        assert!(matches!(
+            runtime.public_address(),
+            PublicAddress::Temporary(_)
+        ));
         let qr = runtime.issue_code(&state, false, None).await.unwrap();
         assert_eq!(qr.kind, QrKind::Tunnel);
         assert!(
@@ -939,7 +952,7 @@ mod tests {
             Some("pending-001.trycloudflare.com"),
             "校验中的域名也要放行守卫，否则校验自己会被挡掉"
         );
-        assert_eq!(runtime.tunnel_ready_since_ms(), None);
+        assert_eq!(runtime.public_address(), PublicAddress::None);
         let err = runtime.issue_code(&state, false, None).await.unwrap_err();
         assert!(err.contains("还在生效"), "{err}");
         runtime.stop().await;

@@ -8,10 +8,13 @@ import {
   firewallLabel,
   hasEntrance,
   hostOf,
+  onBackup,
+  onRelay,
   permissionLabel,
   qrSecondsLeft,
   qrTarget,
   relativeTime,
+  relayLine,
   sortDevices,
   summarizeMobile,
   tunnelLabel,
@@ -524,6 +527,7 @@ describe("手机连接的状态文案", () => {
     running: true,
     lan: { port: 7825, urls: ["http://192.168.31.20:7825"], firewall: "allowed" },
     tunnel: null,
+    relay: null,
     qr: null,
     devices: [],
     defaultPermission: "approve",
@@ -538,6 +542,7 @@ describe("手机连接的状态文案", () => {
     lastSeenMs: null,
     lastEntry: "lan",
     needsRescan: false,
+    waitsRelay: false,
     connected: false,
     ...patch,
   });
@@ -729,6 +734,36 @@ describe("手机连接的状态文案", () => {
       "稍后再试 · 约 5 分钟后自动重试"
     );
     expect(tunnelLabel(null, now)).toBe("未开启");
+  });
+
+  it("固定地址与备用地址：说清此刻用的是哪个、为什么、要不要重扫", () => {
+    const fixed = tunnelUp({ host: "abc.m.example.com" });
+    const down = tunnelUp({ ...noHost, state: "connecting", attempt: 2, lastError: "本月中转流量已用完（下月恢复）" });
+
+    const main: MobileStatus = { ...ready, tunnel: fixed, relay: fixed };
+    expect([onRelay(main), onBackup(main)]).toEqual([true, false]);
+    expect(relayLine(main)).toMatchObject({ text: "已连接", tone: "ok" });
+    expect(summarizeMobile(main).text).toBe("等待扫码");
+
+    const backup: MobileStatus = { ...ready, tunnel: tunnelUp(), relay: down };
+    expect([onRelay(backup), onBackup(backup)]).toEqual([false, true]);
+    expect(summarizeMobile(backup)).toMatchObject({ text: "正在用备用地址", tone: "warn" });
+    expect(entranceNote(backup)).toBe(
+      "本月中转流量已用完（下月恢复），正在用备用地址，恢复后自动切回。之前配对的手机到时自动可用，急用就扫这个码。"
+    );
+    // 中转刚恢复、还没切回去的那一分钟。
+    expect(relayLine({ ...backup, relay: fixed })).toMatchObject({ text: "已恢复", tone: "ok" });
+    // 第一次连，还没有结果：不能说成出了问题。
+    expect(relayLine({ ...ready, relay: { ...down, attempt: 0, lastError: null } })).toMatchObject({
+      text: "正在连接…",
+      tone: "",
+    });
+    expect(relayLine({ ...ready, relay: down })?.note).toContain("正在自动重试");
+    expect(relayLine(ready)).toBeNull();
+
+    const waiting = phone({ waitsRelay: true });
+    expect(deviceActivity(waiting, 0)).toBe("切回固定地址后自动可用 · 急用可重新扫码");
+    expect(deviceActivity({ ...waiting, connected: true }, 0)).toBe("刚刚活跃");
   });
 
   it("倒计时向上取整，过期或没有码都是 0", () => {

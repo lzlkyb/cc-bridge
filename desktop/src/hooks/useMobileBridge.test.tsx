@@ -19,6 +19,7 @@ const ready: MobileStatus = {
   running: true,
   lan: null,
   tunnel: null,
+  relay: null,
   qr: null,
   devices: [],
   defaultPermission: "approve",

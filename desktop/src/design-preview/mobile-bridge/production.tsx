@@ -25,13 +25,14 @@ import './harness.css';
  * 是不是那样」——定位、层级、深浅色、折叠态这些只有真浏览器里才看得出来。
  *
  * 构建：node scripts/build-mobile-bridge-preview.mjs --live [--out <path>]
- * 地址栏：?scenario=ready|firewall|devices|multi|lan-off|lan-failed|tunnel-connecting|tunnel-retry|stuck|broken|off
+ * 地址栏：?scenario=relay-ready|relay-backup|relay-back|relay-quota|ready|firewall|devices|multi|lan-off|lan-failed|tunnel-connecting|tunnel-retry|stuck|broken|off
  *         &panel=quick|drawer &tab=pair|devices|diagnostics &theme=dark &style=glass|classic &collapsed=1
  * 浏览器控制台：window.__mobileFixture.scenario("firewall") / .pair() / .online(id, false) / .tunnelDown() / .tunnelUp()
  */
 
 const query = new URLSearchParams(location.search);
 const scenarios: Record<FixtureScenario, string> = {
+  'relay-ready': '固定地址', 'relay-backup': '中转连不上', 'relay-back': '中转已恢复', 'relay-quota': '中转流量用完',
   off: '未开启', ready: '等待扫码', firewall: '防火墙未放行', devices: '已配对设备', multi: '多网卡',
   'lan-off': '仅外网入口', 'lan-failed': '直连起不来', 'tunnel-connecting': '外网建立中', 'tunnel-verifying': '外网地址生效中', 'tunnel-retry': '外网连不上',
   stuck: '入口被占用', broken: 'IPC 不可用',

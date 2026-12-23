@@ -1,12 +1,13 @@
 //! 真的中转服务器 + 真的长连接，全在回环上跑。公网 HTTPS 那一段（Nginx、证书、解析）不在这里。
 
-use std::time::Instant;
+use std::path::Path;
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use cc_bridge_relay::server::{add_computer, Server};
+use cc_bridge_relay::registry;
+use cc_bridge_relay::server::{Limits, Server, LIMITS};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite;
@@ -22,23 +23,33 @@ struct Relay {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// 起一个中转并登记一台电脑，返回给电脑用的连接码。
-async fn relay(dir: &Path) -> (Relay, String) {
+/// 不限速，免得大文件用例跑一分钟。
+const FAST: Limits = Limits {
+    bytes_per_sec: 1_000_000_000,
+    settle_every: Duration::from_millis(100),
+    ..LIMITS
+};
+
+/// 起一个中转，登记文件放在 `dir`。
+async fn relay(dir: &Path, limits: Limits) -> Relay {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let data = dir.join("computers.json");
-    let code = add_computer(&data, "localhost", "测试").unwrap();
-    let task = tokio::spawn(Server::new("localhost", data).serve(listener));
-    let code = code.replace(
-        "https://hub.localhost",
-        &format!("http://hub.localhost:{port}"),
-    );
-    (Relay { port, task }, code)
+    let server = Server::new("localhost", dir.join("computers.json"), limits);
+    let task = tokio::spawn(server.serve(listener));
+    Relay { port, task }
 }
 
-async fn connect(code: &str, local_port: u16) -> Result<Arc<dyn Tunnel>, String> {
-    let code = RelayCode::parse(code).unwrap();
-    RelayEngine { code }.start(local_port).await
+impl Relay {
+    fn hub(&self) -> Url {
+        Url::parse(&format!("http://hub.localhost:{}", self.port)).unwrap()
+    }
+
+    /// 用 `dir` 里的凭据接入，没有就先登记。
+    async fn connect(&self, dir: &Path, local_port: u16) -> Result<Arc<dyn Tunnel>, String> {
+        RelayEngine::new(self.hub(), dir.to_path_buf())
+            .start(local_port)
+            .await
+    }
 }
 
 fn client() -> reqwest::Client {
@@ -88,8 +99,11 @@ async fn local_app() -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_kind_of_traffic_gets_through() {
     let state = state("relay-traffic");
-    let (relay, code) = relay(&state.data_dir).await;
-    let tunnel = connect(&code, local_app().await).await.expect("接入");
+    let relay = relay(&state.data_dir, FAST).await;
+    let tunnel = relay
+        .connect(&state.data_dir, local_app().await)
+        .await
+        .expect("接入");
     let base = format!("http://127.0.0.1:{}", relay.port);
     let request = |method, path: &str| {
         client()
@@ -134,8 +148,11 @@ async fn open_ws(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_websockets_count_towards_the_limit() {
     let state = state("relay-ws");
-    let (relay, code) = relay(&state.data_dir).await;
-    let tunnel = connect(&code, local_app().await).await.expect("接入");
+    let relay = relay(&state.data_dir, FAST).await;
+    let tunnel = relay
+        .connect(&state.data_dir, local_app().await)
+        .await
+        .expect("接入");
     let mut sockets = Vec::new();
     for _ in 0..128 {
         sockets.push(open_ws(relay.port, tunnel.host()).await.expect("握手"));
@@ -163,7 +180,8 @@ async fn open_websockets_count_towards_the_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_newest_connection_wins_and_offline_is_said_plainly() {
     let state = state("relay-replace");
-    let (relay, code) = relay(&state.data_dir).await;
+    let dir = &state.data_dir;
+    let relay = relay(dir, FAST).await;
     let app = local_app().await;
     let get = |host: String| {
         client()
@@ -183,10 +201,10 @@ async fn the_newest_connection_wins_and_offline_is_said_plainly() {
         }
     };
 
-    let old = connect(&code, app).await.expect("第一次接入");
+    let old = relay.connect(dir, app).await.expect("第一次接入");
     let host = old.host().to_string();
     wait_status(host.clone(), StatusCode::OK).await;
-    let new = connect(&code, app).await.expect("同一台电脑再接入");
+    let new = relay.connect(dir, app).await.expect("同一台电脑再接入");
     assert_eq!(new.host(), host, "地址不变");
     let deadline = Instant::now() + Duration::from_secs(10);
     while old.is_alive() {
@@ -208,15 +226,98 @@ async fn the_newest_connection_wins_and_offline_is_said_plainly() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    let wrong = format!("{}0", &code[..code.len() - 1]);
-    let wrong = if wrong == code {
-        format!("{}1", &code[..code.len() - 1])
-    } else {
-        wrong
-    };
-    let error = connect(&wrong, app).await.err().expect("凭据不对");
-    assert!(error.contains("重新登记"), "{error}");
     relay.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_computer_registers_again_but_a_disabled_one_stays_out() {
+    let state = state("relay-register");
+    let dir = &state.data_dir;
+    let data = dir.join("computers.json");
+    let relay = relay(dir, FAST).await;
+    let app = local_app().await;
+    let id_of = |tunnel: &Arc<dyn Tunnel>| tunnel.host().split_once('.').unwrap().0.to_string();
+    let gone = |tunnel: Arc<dyn Tunnel>| async move {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tunnel.is_alive() {
+            assert!(Instant::now() < deadline, "连接没有被断开");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    let first = relay.connect(dir, app).await.expect("自动登记");
+    let first_id = id_of(&first);
+    let stored = std::fs::read_to_string(dir.join(CREDENTIAL_FILE)).unwrap();
+    assert!(!stored.contains(&first_id), "落盘的必须是密文");
+
+    // 太久没用被服务器清掉：自动重新登记，用户什么都不用做。
+    registry::update(&data, |r| {
+        r.computers.clear();
+        Ok(())
+    })
+    .unwrap();
+    gone(first).await;
+    let second = relay.connect(dir, app).await.expect("重新登记");
+    let second_id = id_of(&second);
+    assert_ne!(first_id, second_id);
+
+    registry::update(&data, |r| {
+        r.computers.get_mut(&second_id).unwrap().disabled = true;
+        Ok(())
+    })
+    .unwrap();
+    gone(second).await;
+    let error = relay.connect(dir, app).await.err().expect("停用了");
+    assert!(error.contains("停用"), "{error}");
+    let left = registry::load(&data).unwrap().computers;
+    assert_eq!(
+        left.into_keys().collect::<Vec<_>>(),
+        [second_id],
+        "不能借重新登记绕过停用"
+    );
+    relay.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computer_over_its_monthly_traffic_is_cut_off() {
+    let state = state("relay-quota");
+    let dir = &state.data_dir;
+    let limits = Limits {
+        monthly_bytes: BIG as u64,
+        registrations_per_day: 1,
+        ..FAST
+    };
+    let relay = relay(dir, limits).await;
+    let app = local_app().await;
+    let engine = RelayEngine::new(relay.hub(), dir.clone());
+    let tunnel = engine.start(app).await.expect("接入");
+    let big = client()
+        .get(format!("http://127.0.0.1:{}/big", relay.port))
+        .header("host", tunnel.host())
+        .send()
+        .await
+        .unwrap();
+    // 内容刚好用完额度，断开可能赶在收完之前。
+    let _ = big.bytes().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tunnel.is_alive() {
+        assert!(Instant::now() < deadline, "超额后没有断开");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let error = engine.start(app).await.err().expect("流量用完了");
+    assert!(error.contains("流量"), "{error}");
+
+    // 同一来源当天的名额只有 1 台，另一台登记不上。
+    let other = std::env::temp_dir().join(format!("ccb-relay-other-{}", std::process::id()));
+    std::fs::create_dir_all(&other).unwrap();
+    let error = relay.connect(&other, app).await.err().expect("名额满了");
+    assert!(error.contains("不接新电脑"), "{error}");
+
+    // 被拒绝之后不再每次都去问：服务器关了也还是那句话。
+    relay.task.abort();
+    let error = engine.start(app).await.err().unwrap();
+    assert!(error.contains("流量"), "{error}");
+    let _ = std::fs::remove_dir_all(&other);
 }
 
 /// 经中转的明文端口校验。生产的校验走公网 HTTPS。
@@ -235,23 +336,50 @@ impl Reachability for ThroughRelay {
     }
 }
 
-/// 从保存连接码到手机配对，经过真的手机入口与守卫。备用引擎的剧本是空的：一旦去申请就会 panic。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everyone_is_cut_off_once_the_shared_traffic_is_used_up() {
+    let state = state("relay-total");
+    let dir = &state.data_dir;
+    let limits = Limits {
+        total_bytes: 1_000,
+        ..FAST
+    };
+    let relay = relay(dir, limits).await;
+    let app = local_app().await;
+    let tunnel = relay.connect(dir, app).await.expect("接入");
+    // 用量记在别的电脑头上，这一台自己没超。
+    registry::update(&dir.join("computers.json"), |r| {
+        r.total_bytes = 1_000;
+        Ok(())
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tunnel.is_alive() {
+        assert!(Instant::now() < deadline, "合计用完后在线的没有断开");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let error = relay.connect(dir, app).await.err().expect("合计用完了");
+    assert!(error.contains("流量"), "{error}");
+    relay.task.abort();
+}
+
+/// 从自动登记到手机配对，经过真的手机入口与守卫。备用引擎的剧本是空的：一旦去申请就会 panic。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_pairs_through_the_relay_on_a_fixed_address() {
     let dir = std::env::temp_dir().join(format!("ccb-relay-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (relay, code) = relay(&dir).await;
+    let relay = relay(&dir, FAST).await;
     let backup = super::super::engine::test_support::Scripted::new(vec![]);
     let state = state_with(
         "relay-e2e",
-        Arc::new(MobileRuntime::with_engine_and_reach(
-            backup.clone(),
-            Arc::new(ThroughRelay(relay.port)),
-        )),
+        Arc::new(
+            MobileRuntime::with_engine_and_reach(
+                backup.clone(),
+                Arc::new(ThroughRelay(relay.port)),
+            )
+            .with_hub(relay.hub()),
+        ),
     );
-    save_code(&state.data_dir, Some(&code)).unwrap();
-    let stored = std::fs::read_to_string(state.data_dir.join(CODE_FILE)).unwrap();
-    assert!(!stored.contains("hub."), "落盘的必须是密文");
     state.config.write().await.mobile_enabled = true;
     state.mobile.start_on(&state, false, 0, 0).await.unwrap();
 
@@ -264,8 +392,11 @@ async fn a_phone_pairs_through_the_relay_on_a_fixed_address() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let id = code.split_once('#').unwrap().1.split_once('.').unwrap().0;
-    assert_eq!(host, format!("{id}.localhost"));
+    let computers = registry::load(&dir.join("computers.json"))
+        .unwrap()
+        .computers;
+    let ids: Vec<_> = computers.into_keys().collect();
+    assert_eq!(vec![host.clone()], [format!("{}.localhost", ids[0])]);
 
     let qr = state.mobile.issue_code(&state, false, None).await.unwrap();
     let pair_code = qr
@@ -290,7 +421,7 @@ async fn a_phone_pairs_through_the_relay_on_a_fixed_address() {
     let paired = post(format!("https://{host}")).await.unwrap();
     assert_eq!(paired.status(), StatusCode::OK);
 
-    // 打错配对码到封禁：封的是 Nginx 报的那个来源，不是全部手机共用的 127.0.0.1。
+    // 打错配对码到封禁：封的是 Caddy 报的那个来源，不是全部手机共用的 127.0.0.1。
     for _ in 0..6 {
         let _ = post(format!("https://{host}")).await.unwrap();
     }
@@ -298,32 +429,42 @@ async fn a_phone_pairs_through_the_relay_on_a_fixed_address() {
     for innocent in ["127.0.0.1", "203.0.113.7"] {
         assert!(state.mobile.ban().check(innocent.parse().unwrap()));
     }
-    assert_eq!(state.mobile.tunnel_ready_since_ms(), Some(0));
+    let status = state.mobile.snapshot(&state).await;
+    assert_eq!(status.relay.unwrap().host.as_deref(), Some(host.as_str()));
+    let phone = &status.devices[0];
+    assert!(!phone.needs_rescan && !phone.waits_relay);
+    let fixed: bool = state
+        .db
+        .lock()
+        .await
+        .query_row("SELECT fixed FROM mobile_tokens", (), |row| row.get(0))
+        .unwrap();
+    assert!(fixed, "要记下是在固定地址上配的对");
 
     // 中转没了：30 秒之内只重连，不去申请备用地址。
     state.mobile.stop().await;
     assert_eq!(state.mobile.tunnel_host_for(&host), None);
     assert_eq!(backup.starts(), 0);
-    save_code(&state.data_dir, None).unwrap();
-    assert!(RelayCode::load(&state.data_dir).is_none());
     relay.task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 真服务器上的连接码，路径由环境变量给；没给就跳过。
-fn live_code() -> Option<String> {
-    let Some(path) = std::env::var_os("CCBRIDGE_RELAY_CODE_FILE") else {
-        eprintln!("skip: set CCBRIDGE_RELAY_CODE_FILE to run");
-        return None;
-    };
-    Some(std::fs::read_to_string(path).unwrap())
+/// 电脑在真服务器上的凭据放在哪个目录，由环境变量给；没给就跳过。反复跑要用同一个，
+/// 免得每次都占一个登记名额。
+fn live_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("CCBRIDGE_LIVE_RELAY_DIR");
+    if dir.is_none() {
+        eprintln!("skip: set CCBRIDGE_LIVE_RELAY_DIR to run");
+    }
+    dir.map(PathBuf::from)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn real_server_carries_every_kind_of_traffic() {
-    let Some(code) = live_code() else { return };
-    let tunnel = connect(&code, local_app().await).await.expect("接入");
+    let Some(dir) = live_dir() else { return };
+    let engine = RelayEngine::new(official_hub(), dir);
+    let tunnel = engine.start(local_app().await).await.expect("接入");
     let base = format!("https://{}", tunnel.host());
     let client = client();
 
@@ -394,15 +535,22 @@ async fn real_server_carries_every_kind_of_traffic() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn real_server_outage_switches_to_cloudflare_and_back() {
-    let Some(code) = live_code() else { return };
+    let Some(dir) = live_dir() else { return };
     let state = state_with(
         "relay-live",
-        Arc::new(MobileRuntime::with_engine_and_reach(
-            Arc::new(super::super::engine::QuickTunnelEngine),
-            Arc::new(super::super::reach::HttpReachability),
-        )),
+        Arc::new(
+            MobileRuntime::with_engine_and_reach(
+                Arc::new(super::super::engine::QuickTunnelEngine),
+                Arc::new(super::super::reach::HttpReachability),
+            )
+            .with_hub(official_hub()),
+        ),
     );
-    save_code(&state.data_dir, Some(&code)).unwrap();
+    // 沿用已有的登记：凭据与加密它的钥匙一起搬过来。
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), state.data_dir.join(file.file_name())).unwrap();
+    }
     state.config.write().await.mobile_enabled = true;
     state.mobile.start_on(&state, false, 0, 0).await.unwrap();
 
@@ -433,18 +581,4 @@ async fn real_server_outage_switches_to_cloudflare_and_back() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     state.mobile.stop().await;
-    save_code(&state.data_dir, None).unwrap();
-}
-
-#[test]
-fn only_a_complete_https_code_is_accepted() {
-    assert!(RelayCode::parse(" https://hub.m.example.com/#pc.secret \n").is_ok());
-    for bad in [
-        "http://hub.m.example.com/#pc.secret",
-        "https://hub.m.example.com/",
-        "https://hub.m.example.com/#pc.",
-        "pc.secret",
-    ] {
-        assert!(RelayCode::parse(bad).is_err(), "{bad}");
-    }
 }

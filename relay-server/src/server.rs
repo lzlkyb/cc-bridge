@@ -1,29 +1,32 @@
 //! 服务器端：收电脑的长连接，按子域名把手机的请求转过去。
 //!
-//! 只说明文 HTTP，HTTPS 由前面的 Nginx 解开。Nginx 必须用自己看到的来源**覆盖**写入
+//! 只说明文 HTTP，HTTPS 由前面的 Caddy 解开。Caddy 必须用自己看到的来源**覆盖**写入
 //! `X-Real-IP`：手机入口按来源 IP 限流与封禁，这个值错了，所有手机会共用一份额度。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Version};
+use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::TokioIo;
-use rand::Rng;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
+use crate::meter::{Meter, Metered};
 use crate::mux::{self, Mode, OpenRequest};
-use crate::{CONNECT_PATH, HOST_HEADER, HUB, PROTOCOL};
+use crate::registry::{self, Computer, Registry};
+use crate::{
+    CONNECT_PATH, HOST_HEADER, HUB, PROTOCOL, REFUSED_DISABLED, REFUSED_FULL, REFUSED_HEADER,
+    REFUSED_QUOTA, REFUSED_UNKNOWN, REGISTER_PATH,
+};
 
 /// 一台电脑同时在转的请求数。低于多路复用的上限（256）：流的回收比请求结束晚一拍，
 /// 顶到那个上限会让整条长连接断开。
@@ -31,86 +34,75 @@ const MAX_REQUESTS: usize = 128;
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
-/// 登记过的电脑：编号 → 名字与凭据的哈希。
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Computers(BTreeMap<String, Computer>);
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Computer {
-    name: String,
-    secret_sha256: String,
+/// 给所有人共用的一台小服务器定的限制。
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// 每台电脑每个方向的速度。
+    pub bytes_per_sec: u64,
+    /// 每台电脑每月的流量。
+    pub monthly_bytes: u64,
+    /// 全部电脑每月合计：到了就全部断开，下月再接。
+    pub total_bytes: u64,
+    pub computers: usize,
+    /// 同一来源每天最多登记几台。一个办公室共用一个出口，不能太小。
+    pub registrations_per_day: u32,
+    /// 多久把流量记进文件、并断开超额与被停用的电脑。
+    pub settle_every: Duration,
 }
 
-fn load(path: &PathBuf) -> Result<Computers, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("登记文件内容不对：{e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Computers::default()),
-        Err(e) => Err(format!("读不了登记文件：{e}")),
-    }
-}
-
-/// 登记一台电脑，返回要填到电脑上的连接码。凭据只在这里出现一次，文件里只存哈希。
-pub fn add_computer(path: &PathBuf, domain: &str, name: &str) -> Result<String, String> {
-    let mut computers = load(path)?;
-    let mut rng = rand::thread_rng();
-    let id: String = (0..12)
-        .map(|_| char::from(b"abcdefghijkmnpqrstuvwxyz23456789"[rng.gen_range(0..32)]))
-        .collect();
-    let secret = hex(&rng.gen::<[u8; 32]>());
-    computers.0.insert(
-        id.clone(),
-        Computer {
-            name: name.to_string(),
-            secret_sha256: hash(&secret),
-        },
-    );
-    let text = serde_json::to_string_pretty(&computers).map_err(|e| e.to_string())?;
-    // 先写旁边再改名：写到一半断电不会把已登记的电脑全丢掉。
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, text)
-        .and_then(|_| std::fs::rename(&temp, path))
-        .map_err(|e| format!("写不了登记文件：{e}"))?;
-    Ok(format!("https://{HUB}.{domain}/#{id}.{secret}"))
-}
-
-fn hash(secret: &str) -> String {
-    hex(&Sha256::digest(secret.as_bytes()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub const LIMITS: Limits = Limits {
+    bytes_per_sec: 3_000_000 / 8,
+    monthly_bytes: 5_000_000_000,
+    total_bytes: 400_000_000_000,
+    computers: 200,
+    registrations_per_day: 20,
+    settle_every: Duration::from_secs(30),
+};
 
 /// 一台在线的电脑。
 #[derive(Clone)]
 struct Link {
     open: mpsc::Sender<OpenRequest>,
     requests: Arc<Semaphore>,
+    meter: Arc<Meter>,
 }
 
 pub struct Server {
     domain: String,
     data: PathBuf,
+    limits: Limits,
     links: Mutex<HashMap<String, Link>>,
+    /// 今天（第几天）各来源登记了几台。
+    registrations: Mutex<(i64, HashMap<IpAddr, u32>)>,
 }
 
 impl Server {
-    pub fn new(domain: &str, data: PathBuf) -> Arc<Self> {
+    pub fn new(domain: &str, data: PathBuf, limits: Limits) -> Arc<Self> {
         Arc::new(Self {
             domain: domain.to_ascii_lowercase(),
             data,
+            limits,
             links: Mutex::default(),
+            registrations: Mutex::default(),
         })
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        let mut settle = tokio::time::interval(self.limits.settle_every);
         loop {
-            let (stream, peer) = match listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                _ = settle.tick() => {
+                    self.settle();
+                    continue;
+                }
+            };
+            let (stream, peer) = match accepted {
                 Ok(accepted) => accepted,
                 Err(e) => {
                     // 多半是文件句柄用完，歇一下再收，不空转。
                     eprintln!("接受连接失败：{e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
             };
@@ -147,7 +139,13 @@ impl Server {
             return text(StatusCode::NOT_FOUND, "没有这个地址");
         };
         if id == HUB {
-            return self.accept_computer(req);
+            return match (req.method(), req.uri().path()) {
+                (&Method::POST, REGISTER_PATH) => {
+                    self.register(source_ip(req.headers(), peer.ip()))
+                }
+                (_, CONNECT_PATH) => self.accept_computer(req),
+                _ => text(StatusCode::NOT_FOUND, "没有这个地址"),
+            };
         }
         // 没登记的编号与不在线的电脑回同一句话，不让人试出哪些编号存在。
         let link = self.links.lock().unwrap().get(id).cloned();
@@ -163,35 +161,86 @@ impl Server {
         }
     }
 
+    fn register(&self, source: IpAddr) -> Response<Body> {
+        let now = registry::now();
+        let mut registrations = self.registrations.lock().unwrap();
+        let today = now / (24 * 60 * 60);
+        if registrations.0 != today {
+            *registrations = (today, HashMap::new());
+        }
+        let count = registrations.1.entry(source).or_default();
+        if *count >= self.limits.registrations_per_day {
+            return refuse(StatusCode::TOO_MANY_REQUESTS, REFUSED_FULL);
+        }
+        let registered = registry::update(&self.data, |registry| {
+            registry.purge(now);
+            Ok((registry.computers.len() < self.limits.computers).then(|| registry.register(now)))
+        });
+        match registered {
+            Ok(Some(credential)) => {
+                *count += 1;
+                text(StatusCode::OK, credential)
+            }
+            Ok(None) => refuse(StatusCode::TOO_MANY_REQUESTS, REFUSED_FULL),
+            Err(e) => broken(e),
+        }
+    }
+
+    fn within_quota(&self, registry: &Registry, computer: &Computer) -> bool {
+        computer.bytes < self.limits.monthly_bytes && registry.total_bytes < self.limits.total_bytes
+    }
+
+    /// 把各台刚用掉的流量记进文件，并断开超额、被停用的电脑。
+    fn settle(&self) {
+        let mut links = self.links.lock().unwrap();
+        if links.is_empty() {
+            return;
+        }
+        let now = registry::now();
+        let kept = registry::update(&self.data, |registry| {
+            for (id, link) in links.iter() {
+                registry.record(id, link.meter.take(), now);
+            }
+            registry.purge(now);
+            let keep = |(id, computer): (&String, &Computer)| {
+                (!computer.disabled && self.within_quota(registry, computer)).then(|| id.clone())
+            };
+            Ok(registry
+                .computers
+                .iter()
+                .filter_map(keep)
+                .collect::<HashSet<_>>())
+        });
+        match kept {
+            // 放开发送端，那条长连接随之结束。
+            Ok(kept) => links.retain(|id, _| kept.contains(id)),
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+
     /// 电脑接入。校验通过后把这条 HTTP 连接升级成长连接。
     fn accept_computer(self: Arc<Self>, mut req: Request<Incoming>) -> Response<Body> {
         let headers = req.headers();
-        if req.uri().path() != CONNECT_PATH || upgrade_protocol(headers) != Some(PROTOCOL) {
+        if upgrade_protocol(headers) != Some(PROTOCOL) {
             return text(StatusCode::NOT_FOUND, "没有这个地址");
         }
-        let computers = match load(&self.data) {
-            Ok(computers) => computers,
-            Err(e) => {
-                eprintln!("{e}");
-                return text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "中转服务器的登记文件有问题",
-                );
-            }
+        let registry = match registry::load(&self.data) {
+            Ok(registry) => registry,
+            Err(e) => return broken(e),
         };
-        let id = headers
+        let found = headers
             .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")?.split_once('.'))
-            .filter(|(id, secret)| {
-                computers
-                    .0
-                    .get(*id)
-                    .is_some_and(|computer| computer.secret_sha256 == hash(secret))
-            })
-            .map(|(id, _)| id.to_string());
-        let Some(id) = id else {
-            return text(StatusCode::UNAUTHORIZED, "凭据不对");
+            .and_then(|v| registry.find(v.to_str().ok()?.strip_prefix("Bearer ")?));
+        let Some((id, computer)) = found else {
+            return refuse(StatusCode::UNAUTHORIZED, REFUSED_UNKNOWN);
         };
+        if computer.disabled {
+            return refuse(StatusCode::FORBIDDEN, REFUSED_DISABLED);
+        }
+        if !self.within_quota(&registry, computer) {
+            return refuse(StatusCode::TOO_MANY_REQUESTS, REFUSED_QUOTA);
+        }
+        let id = id.to_string();
 
         let host = format!("{id}.{}", self.domain);
         let upgrade = hyper::upgrade::on(&mut req);
@@ -220,9 +269,11 @@ impl Server {
         io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     ) {
         let (open, opens) = mpsc::channel(MAX_REQUESTS);
+        let meter = Arc::new(Meter::new(self.limits.bytes_per_sec));
         let link = Link {
             open: open.clone(),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            meter: Arc::clone(&meter),
         };
         // 同一台电脑重连时旧连接可能还没发现自己断了：直接顶掉，旧的随发送端放开而结束。
         self.links.lock().unwrap().insert(id.clone(), link);
@@ -232,6 +283,13 @@ impl Server {
         println!("{id} 已接入");
         let reason = mux::run(io, Mode::Client, mux::DEAD_AFTER, opens, drop).await;
         println!("{id} 已断开：{reason}");
+        let recorded = registry::update(&self.data, |registry| {
+            registry.record(&id, meter.take(), registry::now());
+            Ok(())
+        });
+        if let Err(e) = recorded {
+            eprintln!("{e}");
+        }
         let mut links = self.links.lock().unwrap();
         let still_mine = links.get(&id).is_some_and(|link| {
             mine.upgrade()
@@ -264,6 +322,7 @@ async fn forward(
     drop(link.open);
     let stream = rx.await.map_err(|_| LOST)?;
 
+    let stream = Metered::new(stream, link.meter);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| LOST)?;
@@ -277,7 +336,7 @@ async fn forward(
         .is_some()
         .then(|| hyper::upgrade::on(&mut req));
     rewrite_headers(req.headers_mut(), peer, phone.is_some());
-    // Nginx 可能用 HTTP/1.0 转过来，那样写不了分块正文。
+    // 前面的代理可能用 HTTP/1.0 转过来，那样写不了分块正文。
     *req.version_mut() = Version::HTTP_11;
     let mut res = sender.send_request(req).await.map_err(|_| LOST)?;
 
@@ -305,12 +364,7 @@ async fn forward(
 /// 来源信息一律由这里写，外部带来的全部删掉：手机入口在回环上信任 `CF-Connecting-IP` 与
 /// `X-Forwarded-Proto`，放过一个伪造的，按来源的限流与封禁就形同虚设。
 fn rewrite_headers(headers: &mut HeaderMap, peer: IpAddr, upgrade: bool) {
-    // 只有本机的 Nginx 能替别人报来源；直接连上来的人只算他自己。
-    let ip = headers
-        .get("x-real-ip")
-        .filter(|_| peer.is_loopback())
-        .and_then(|v| v.to_str().ok()?.trim().parse::<IpAddr>().ok())
-        .unwrap_or(peer);
+    let ip = source_ip(headers, peer);
     let forged: Vec<_> = headers
         .keys()
         .filter(|name| {
@@ -334,13 +388,37 @@ fn rewrite_headers(headers: &mut HeaderMap, peer: IpAddr, upgrade: bool) {
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
 }
 
+/// 只有本机的 Caddy 能替别人报来源；直接连上来的人只算他自己。
+fn source_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    headers
+        .get("x-real-ip")
+        .filter(|_| peer.is_loopback())
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
 fn upgrade_protocol(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::UPGRADE)?.to_str().ok()
 }
 
-fn text(status: StatusCode, message: &'static str) -> Response<Body> {
+fn refuse(status: StatusCode, reason: &'static str) -> Response<Body> {
+    let mut res = text(status, reason);
+    res.headers_mut()
+        .insert(REFUSED_HEADER, HeaderValue::from_static(reason));
+    res
+}
+
+fn broken(reason: String) -> Response<Body> {
+    eprintln!("{reason}");
+    text(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "中转服务器的登记文件有问题",
+    )
+}
+
+fn text(status: StatusCode, message: impl Into<Bytes>) -> Response<Body> {
     let mut res = Response::new(
-        Full::new(Bytes::from_static(message.as_bytes()))
+        Full::new(message.into())
             .map_err(|never| match never {})
             .boxed(),
     );
@@ -375,7 +453,7 @@ mod tests {
             headers
         };
 
-        // 经本机 Nginx 来：来源取它写的 X-Real-IP。
+        // 经本机 Caddy 来：来源取它写的 X-Real-IP。
         let mut headers = forged();
         rewrite_headers(&mut headers, "127.0.0.1".parse().unwrap(), false);
         assert_eq!(headers["cf-connecting-ip"], "203.0.113.9");
@@ -383,27 +461,9 @@ mod tests {
         assert_eq!(headers["cookie"], "keep=1");
         assert_eq!(headers.len(), 3, "{headers:?}");
 
-        // 绕过 Nginx 直接连上来：自称的来源不算数。
+        // 绕过 Caddy 直接连上来：自称的来源不算数。
         let mut headers = forged();
         rewrite_headers(&mut headers, "198.51.100.7".parse().unwrap(), false);
         assert_eq!(headers["cf-connecting-ip"], "198.51.100.7");
-    }
-
-    #[test]
-    fn only_the_hash_of_a_credential_is_stored() {
-        let path = std::env::temp_dir().join(format!("ccb-relay-{}.json", std::process::id()));
-        let code = add_computer(&path, "m.example.com", "甲").unwrap();
-        let second = add_computer(&path, "m.example.com", "乙").unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        for code in [code, second] {
-            let (id, secret) = code
-                .strip_prefix("https://hub.m.example.com/#")
-                .and_then(|rest| rest.split_once('.'))
-                .expect(&code);
-            assert!(text.contains(id), "两台都要在");
-            assert!(!text.contains(secret));
-            assert!(text.contains(&hash(secret)));
-        }
     }
 }

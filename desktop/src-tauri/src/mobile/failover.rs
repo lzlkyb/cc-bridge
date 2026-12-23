@@ -1,4 +1,4 @@
-//! 主备切换：自建中转为主，Cloudflare 临时地址兜底。只在配置了中转时才有这一层。
+//! 主备切换：中转为主，Cloudflare 临时地址兜底。
 //!
 //! 两条入口各由一个 `tunnel::spawn_with` 监督、各写各的状态；这里只决定备用要不要开、
 //! 对外显示哪一条。备用要向 Cloudflare 申请地址（同一出口 IP 共用额度），地址一变手机
@@ -131,7 +131,7 @@ fn spawn_with(
         let mut backup = None;
         run(&public, &cells, timing, stop, |on| {
             if on && backup.is_none() {
-                log::warn!("[mobile] 自建中转一直连不上，启用 Cloudflare 备用地址");
+                log::warn!("[mobile] 中转连不上，启用 Cloudflare 备用地址");
                 backup = Some(start(
                     &engines.backup,
                     &cells.backup,
@@ -139,7 +139,7 @@ fn spawn_with(
                 ));
             } else if !on {
                 if let Some(task) = backup.take() {
-                    log::info!("[mobile] 自建中转已恢复，关掉 Cloudflare 备用地址");
+                    log::info!("[mobile] 中转已恢复，关掉 Cloudflare 备用地址");
                     TunnelTask::stop(task);
                 }
             }

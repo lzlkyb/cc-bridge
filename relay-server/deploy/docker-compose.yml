@@ -1,5 +1,6 @@
 # 中转程序的部署文件，放在服务器 /opt/cc-bridge-relay/，与编译好的 cc-bridge-relay 放一起。
 # 同目录 .env 写两项：RELAY_DOMAIN（例如 m.example.com）、RELAY_VERSION（提交号）。
+# data/ 的属主要改成下面的 10010（换一台服务器时先确认这个编号没人用）。
 # 步骤见 docs/手机连接自建中转方案-2026-12-22.md 第八节。
 services:
   relay:
@@ -10,7 +11,7 @@ services:
       dockerfile_inline: |
         FROM scratch
         COPY cc-bridge-relay /cc-bridge-relay
-        USER 10001:10001
+        USER 10010:10010
         ENTRYPOINT ["/cc-bridge-relay"]
     command: ["serve", "${RELAY_DOMAIN:?}", "/data/computers.json", "127.0.0.1:3001"]
     # 必须用主机网络：中转只信任从回环来的 X-Real-IP，走网桥时所有手机会变成同一个来源。

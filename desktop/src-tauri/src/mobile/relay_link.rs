@@ -1,159 +1,215 @@
-//! 自建中转这条外网入口：电脑主动连上用户自己的服务器，手机访问服务器分给这台电脑的固定域名。
+//! 中转这条外网入口：电脑主动连上中转服务器，手机访问服务器分给这台电脑的固定域名。
 //!
-//! 服务器程序在 `relay-server/`。与 Cloudflare 那条怎么主备切换见 `failover.rs`。
+//! 第一次用时自动登记，用户不用配置。服务器程序在 `relay-server/`；与 Cloudflare 那条怎么
+//! 主备切换见 `failover.rs`。
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cc_bridge_relay::mux::{self, Mode, OpenRequest};
-use cc_bridge_relay::{CONNECT_PATH, HOST_HEADER, PROTOCOL};
-use reqwest::{header, StatusCode};
+use cc_bridge_relay::{
+    CONNECT_PATH, HOST_HEADER, PROTOCOL, REFUSED_DISABLED, REFUSED_FULL, REFUSED_HEADER,
+    REFUSED_QUOTA, REFUSED_UNKNOWN, REGISTER_PATH,
+};
+use reqwest::{header, StatusCode, Url};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::engine::{BoxFuture, Engine, Tunnel};
 use crate::ssh_crypto;
 
-/// 连接码加密后放在这个文件里。不进配置表：配置会导出，也会整份交给界面。
-const CODE_FILE: &str = "mobile_relay.key";
+/// 软件自带的中转服务器。
+const OFFICIAL_HUB: &str = "https://hub.m.ccbridges.xyz";
+/// 登记得到的 `<编号>.<凭据>`，加密后放在这个文件里。不进配置表：配置会导出。
+const CREDENTIAL_FILE: &str = "mobile_relay.key";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 服务器明确拒绝（流量用完、被停用）之后，这么久内不再去问。
+const REFUSED_PAUSE: Duration = Duration::from_secs(60 * 60);
 
-/// 服务器登记电脑时给出的连接码：`https://hub.<域名>/#<编号>.<凭据>`。
-#[derive(Clone, PartialEq, Eq)]
-pub struct RelayCode {
-    url: reqwest::Url,
-    credential: String,
+pub fn official_hub() -> Url {
+    Url::parse(OFFICIAL_HUB).expect("内置地址是合法的 URL")
 }
 
-impl RelayCode {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut url = reqwest::Url::parse(text.trim()).map_err(|_| "连接码格式不对")?;
-        // 明文只用于本机联调：凭据在公网上必须走 HTTPS。
-        if url.scheme() != "https" && !is_localhost(&url) {
-            return Err("连接码必须是 https 地址".into());
-        }
-        let credential = url
-            .fragment()
-            .filter(|f| {
-                f.split_once('.')
-                    .is_some_and(|(id, s)| !id.is_empty() && !s.is_empty())
-            })
-            .ok_or("连接码不完整，请重新复制")?
-            .to_string();
-        url.set_fragment(None);
-        url.set_path(CONNECT_PATH);
-        Ok(Self { url, credential })
+pub struct RelayEngine(Arc<Client>);
+
+struct Client {
+    hub: Url,
+    data_dir: PathBuf,
+    refused: Mutex<Option<(Instant, String)>>,
+}
+
+impl RelayEngine {
+    pub fn new(hub: Url, data_dir: PathBuf) -> Self {
+        Self(Arc::new(Client {
+            hub,
+            data_dir,
+            refused: Mutex::new(None),
+        }))
     }
-
-    /// 没配置过中转时为 `None`。
-    pub fn load(data_dir: &Path) -> Option<Self> {
-        let sealed = std::fs::read_to_string(data_dir.join(CODE_FILE)).ok()?;
-        let code = ssh_crypto::load_or_create_key(data_dir)
-            .and_then(|key| ssh_crypto::decrypt_password(&key, &sealed))
-            .and_then(|text| Self::parse(&text));
-        code.map_err(|e| log::warn!("[mobile] 读不出中转的连接码，只用 Cloudflare 入口：{e}"))
-            .ok()
-    }
-}
-
-/// 保存连接码；`None` = 不再用中转。
-pub fn save_code(data_dir: &Path, text: Option<&str>) -> Result<(), String> {
-    let path = data_dir.join(CODE_FILE);
-    let Some(text) = text else {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("清除中转连接码失败：{e}"))
-            }
-            _ => Ok(()),
-        };
-    };
-    RelayCode::parse(text)?;
-    let key = ssh_crypto::load_or_create_key(data_dir)?;
-    let sealed = ssh_crypto::encrypt_password(&key, text.trim())?;
-    std::fs::write(&path, sealed).map_err(|e| format!("保存中转连接码失败：{e}"))
-}
-
-fn is_localhost(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(|h| h.ends_with(".localhost"))
-}
-
-pub struct RelayEngine {
-    pub code: RelayCode,
 }
 
 impl Engine for RelayEngine {
     fn start(&self, local_port: u16) -> BoxFuture<'static, Result<Arc<dyn Tunnel>, String>> {
-        let code = self.code.clone();
+        let client = Arc::clone(&self.0);
         Box::pin(async move {
-            // 先直连：系统代理经常把境内站点绕坏；直连不通再按系统代理试一次。
-            let mut last = String::new();
-            for proxy in [false, true] {
-                match tokio::time::timeout(DIAL_TIMEOUT, dial(&code, proxy)).await {
-                    Ok(Ok((io, host))) => return Ok(hold(io, host, local_port)),
-                    Ok(Err(Refusal::Rejected(message))) => return Err(message),
-                    Ok(Err(Refusal::Unreachable(message))) => last = message,
-                    Err(_) => last = "连接中转服务器超时".into(),
-                }
-            }
-            Err(last)
+            let (io, host) = client.connect().await?;
+            Ok(hold(io, host, local_port))
         })
     }
 }
 
 enum Refusal {
-    /// 服务器答了话但不接受，换一条网络路径也一样。
-    Rejected(String),
+    /// 服务器没有这台电脑的登记。
+    Unknown,
+    /// 服务器明确拒绝，换一条网络路径也一样。
+    Refused(String),
     Unreachable(String),
 }
 
-async fn dial(code: &RelayCode, proxy: bool) -> Result<(reqwest::Upgraded, String), Refusal> {
-    let mut builder = reqwest::Client::builder().http1_only();
-    if !proxy {
-        builder = builder.no_proxy();
-    }
-    if let Some(host) = code.url.host_str().filter(|_| is_localhost(&code.url)) {
-        // Windows 不解析 *.localhost；端口 0 表示沿用地址里的端口。
-        builder = builder.resolve(host, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    }
-    let unreachable = |e: reqwest::Error| {
-        log::warn!("[mobile] 连不上中转服务器（走系统代理：{proxy}）：{e:?}");
-        Refusal::Unreachable("连不上中转服务器，请检查网络".into())
-    };
-    let res = builder
-        .build()
-        .map_err(unreachable)?
-        .get(code.url.clone())
-        .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, PROTOCOL)
-        .bearer_auth(&code.credential)
-        .send()
-        .await
-        .map_err(unreachable)?;
-    match res.status() {
-        StatusCode::SWITCHING_PROTOCOLS => {}
-        StatusCode::UNAUTHORIZED => {
-            return Err(Refusal::Rejected(
-                "中转服务器不认这台电脑的连接码，请重新登记".into(),
-            ))
-        }
-        // 路上的代理或网关也会回错误码，换一条路还有希望。
-        status => {
-            return Err(Refusal::Unreachable(format!(
-                "中转服务器没有接受连接（HTTP {}）",
-                status.as_u16()
-            )))
-        }
-    }
-    let host = res
+fn unreachable(e: reqwest::Error) -> Refusal {
+    log::warn!("[mobile] 连不上中转服务器：{e:?}");
+    Refusal::Unreachable("连不上中转服务器".into())
+}
+
+/// 没成功的回答是什么意思。不带原因头的是路上的代理或网关回的，换一条路还有希望。
+fn refusal(res: &reqwest::Response) -> Refusal {
+    let reason = res
         .headers()
-        .get(HOST_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Refusal::Rejected("中转服务器没有分配域名，请检查服务器版本".into()))?
-        .to_string();
-    let io = res.upgrade().await.map_err(unreachable)?;
-    Ok((io, host))
+        .get(REFUSED_HEADER)
+        .and_then(|v| v.to_str().ok());
+    match reason {
+        Some(REFUSED_UNKNOWN) => Refusal::Unknown,
+        Some(REFUSED_QUOTA) => Refusal::Refused("本月中转流量已用完（下月恢复）".into()),
+        Some(REFUSED_DISABLED) => Refusal::Refused("这台电脑的中转已被停用".into()),
+        Some(REFUSED_FULL) => Refusal::Refused("中转服务器暂时不接新电脑".into()),
+        _ => Refusal::Unreachable(format!(
+            "中转服务器没有接受连接（HTTP {}）",
+            res.status().as_u16()
+        )),
+    }
+}
+
+impl Client {
+    async fn connect(&self) -> Result<(reqwest::Upgraded, String), String> {
+        if let Some((until, message)) = &*self.refused.lock().unwrap() {
+            if Instant::now() < *until {
+                return Err(message.clone());
+            }
+        }
+        // 先直连：系统代理经常把境内站点绕坏；直连不通再按系统代理试一次。
+        let mut last = String::new();
+        for proxy in [false, true] {
+            match tokio::time::timeout(DIAL_TIMEOUT, self.attempt(proxy)).await {
+                Ok(Ok(connected)) => return Ok(connected),
+                Ok(Err(Refusal::Refused(message))) => {
+                    let until = Instant::now() + REFUSED_PAUSE;
+                    *self.refused.lock().unwrap() = Some((until, message.clone()));
+                    return Err(message);
+                }
+                Ok(Err(Refusal::Unreachable(message))) => last = message,
+                Ok(Err(Refusal::Unknown)) => last = "中转服务器不认刚登记的凭据".into(),
+                Err(_) => last = "连接中转服务器超时".into(),
+            }
+        }
+        Err(last)
+    }
+
+    async fn attempt(&self, proxy: bool) -> Result<(reqwest::Upgraded, String), Refusal> {
+        let http = self.http(proxy).map_err(unreachable)?;
+        if let Some(credential) = self.load() {
+            match self.dial(&http, &credential).await {
+                // 太久没用被服务器清掉了。
+                Err(Refusal::Unknown) => log::info!("[mobile] 中转登记已失效，重新登记"),
+                other => return other,
+            }
+        }
+        let credential = self.register(&http).await?;
+        self.save(&credential).map_err(Refusal::Unreachable)?;
+        self.dial(&http, &credential).await
+    }
+
+    fn http(&self, proxy: bool) -> reqwest::Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder().http1_only();
+        if !proxy {
+            builder = builder.no_proxy();
+        }
+        // 只有本机联调用 *.localhost，Windows 不解析它；端口 0 表示沿用地址里的端口。
+        if let Some(host) = self.hub.host_str().filter(|h| h.ends_with(".localhost")) {
+            builder = builder.resolve(host, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        }
+        builder.build()
+    }
+
+    fn url(&self, path: &str) -> Url {
+        let mut url = self.hub.clone();
+        url.set_path(path);
+        url
+    }
+
+    async fn register(&self, http: &reqwest::Client) -> Result<String, Refusal> {
+        let res = http
+            .post(self.url(REGISTER_PATH))
+            .send()
+            .await
+            .map_err(unreachable)?;
+        if res.status() != StatusCode::OK {
+            return Err(refusal(&res));
+        }
+        let credential = res.text().await.map_err(unreachable)?;
+        // 需要网页登录的 Wi‑Fi 会用自己的页面回 200。
+        let looks_right = credential
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+            && credential.contains('.');
+        if !looks_right {
+            return Err(Refusal::Unreachable("连不上中转服务器".into()));
+        }
+        Ok(credential)
+    }
+
+    async fn dial(
+        &self,
+        http: &reqwest::Client,
+        credential: &str,
+    ) -> Result<(reqwest::Upgraded, String), Refusal> {
+        let res = http
+            .get(self.url(CONNECT_PATH))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, PROTOCOL)
+            .bearer_auth(credential)
+            .send()
+            .await
+            .map_err(unreachable)?;
+        if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(refusal(&res));
+        }
+        let host = res
+            .headers()
+            .get(HOST_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Refusal::Unreachable("中转服务器没有分配域名".into()))?
+            .to_string();
+        let io = res.upgrade().await.map_err(unreachable)?;
+        Ok((io, host))
+    }
+
+    /// 没登记过、或文件解不开时为 `None`。
+    fn load(&self) -> Option<String> {
+        let sealed = std::fs::read_to_string(self.data_dir.join(CREDENTIAL_FILE)).ok()?;
+        ssh_crypto::load_or_create_key(&self.data_dir)
+            .and_then(|key| ssh_crypto::decrypt_password(&key, &sealed))
+            .map_err(|e| log::warn!("[mobile] 读不出中转凭据，重新登记：{e}"))
+            .ok()
+    }
+
+    fn save(&self, credential: &str) -> Result<(), String> {
+        let key = ssh_crypto::load_or_create_key(&self.data_dir)?;
+        let sealed = ssh_crypto::encrypt_password(&key, credential)?;
+        std::fs::write(self.data_dir.join(CREDENTIAL_FILE), sealed)
+            .map_err(|e| format!("保存中转凭据失败：{e}"))
+    }
 }
 
 fn hold(io: reqwest::Upgraded, host: String, local_port: u16) -> Arc<dyn Tunnel> {

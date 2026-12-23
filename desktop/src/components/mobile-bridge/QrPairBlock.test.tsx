@@ -15,6 +15,7 @@ const ready: MobileStatus = {
   running: true,
   lan: { port: 7825, urls: [LAN_A], firewall: "allowed" },
   tunnel: null,
+  relay: null,
   qr: null,
   devices: [],
   defaultPermission: "approve",
@@ -107,7 +108,7 @@ it("有新设备配对成功时立刻换码——那张码已经用掉了", asyn
   await render(ready);
   await flush();
   expect(issued).toHaveLength(1);
-  await render({ ...ready, devices: [{ id: "d1", name: "iPhone · Safari", permission: "approve", createdAtMs: 1, lastSeenMs: null, lastEntry: "lan", needsRescan: false, connected: false }] });
+  await render({ ...ready, devices: [{ id: "d1", name: "iPhone · Safari", permission: "approve", createdAtMs: 1, lastSeenMs: null, lastEntry: "lan", needsRescan: false, waitsRelay: false, connected: false }] });
   await flush();
   expect(issued).toHaveLength(2);
   expect(issued[1].force).toBe(true);

@@ -266,11 +266,11 @@ pub(super) const PRODUCTION_CADENCE: Cadence = Cadence {
     recheck: RECHECK_INTERVAL,
 };
 
-/// 自建中转的节奏：自己的服务器没有申请额度，可以试得勤；也不停下——备用地址顶着的时候，
-/// 全靠它继续试才知道中转恢复了。
+/// 中转的节奏：先试得勤，短暂断线很快接上；一直不通就放到 5 分钟一次。不停下——备用地址
+/// 顶着的时候，全靠它继续试才知道中转恢复了。
 pub(super) const RELAY_CADENCE: Cadence = Cadence {
     backoff: Backoff {
-        steps_ms: &[1_000, 2_000, 5_000, 15_000, 30_000, 60_000],
+        steps_ms: &[1_000, 2_000, 5_000, 15_000, 30_000, 60_000, 300_000],
         stable_ms: STABLE_MS,
         give_up: false,
     },
@@ -758,7 +758,12 @@ mod live_tests {
             eprintln!("skip: set CCBRIDGE_LIVE_TUNNEL=1 to run");
             return;
         }
-        let state = super::super::testing::state("live");
+        let state = super::super::testing::state_with(
+            "live",
+            Arc::new(super::super::runtime::MobileRuntime::with_engine(Arc::new(
+                super::super::engine::QuickTunnelEngine,
+            ))),
+        );
         // 隧道要跑在 `AppState` 自己的那份运行时里：接口 handler 是从它那里问「当前隧道域名」的。
         state.mobile.start(&state, false).await.expect("start");
 

@@ -8,6 +8,9 @@ import {
   firewallLabel,
   hostOf,
   mobileApi,
+  onBackup,
+  onRelay,
+  relayLine,
   tunnelLabel,
   type MobileFirewallState,
   type MobileStatus,
@@ -57,6 +60,7 @@ export function DiagnosticsTab() {
     setAllowing(false);
   };
 
+  const relay = status ? relayLine(status) : null;
   const rows: Array<readonly [string, ReactNode]> = [
     [
       "入口方式",
@@ -83,6 +87,13 @@ export function DiagnosticsTab() {
         )}
       </>,
     ],
+    ...(relay ? [[
+      "中转服务器",
+      <>
+        <span className={relay.tone === "warn" || relay.tone === "bad" ? "mb-text-warn" : ""}>{relay.text}</span>
+        {relay.note && <span className="mb-caption mb-diagnostic-note">{relay.note}</span>}
+      </>,
+    ] as const] : []),
     [
       "局域网监听",
       lan ? `0.0.0.0:${lan.port} · 仅手机接口` : status?.lanEnabled ? "没有启动" : "已关闭",
@@ -108,7 +119,7 @@ export function DiagnosticsTab() {
     ],
     [
       "地址有效期",
-      tunnel?.state === "ready" ? "外网地址随隧道重建而改变" : "本次运行期间",
+      status && onRelay(status) ? "固定不变" : status && onBackup(status) ? "切回固定地址前" : tunnel?.state === "ready" ? "外网地址随隧道重建而改变" : "本次运行期间",
     ],
   ];
 
@@ -153,7 +164,7 @@ export function DiagnosticsTab() {
           <Icon name="chevronDown" size={14} />
         </summary>
         <p>同一网络直连只在局域网内使用；每台设备的访问都可以在「已配对设备」里随时撤销。</p>
-        <p>外网入口使用临时地址，无需注册域名。固定域名接入保留为后续可选升级。</p>
+        <p>外网入口默认走中转服务器，地址固定不变；连不上时自动改用临时备用地址。</p>
       </details>
     </>
   );

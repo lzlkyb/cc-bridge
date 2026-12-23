@@ -34,11 +34,14 @@ const state = {
   lastError: null as string | null,
   qr: null as MobileQrInfo | null,
   tunnel: null as MobileTunnelStatus | null,
+  relay: null as MobileTunnelStatus | null,
   /** 每重建一次隧道换一个域名：对应真机「隧道重建后外网地址会变」。 */
   generation: 0,
   /** 模拟 IPC 整体不可用。 */
   broken: false,
 };
+const RELAY_HOST = "x4k9t2mw7qhd.m.example.com";
+const IDLE: MobileTunnelStatus = { state: "retry", host: null, readyAtMs: null, retryAtMs: null, attempt: 0, lastError: null };
 const listeners = new Set<() => void>();
 const changed = () => {
   for (const listener of listeners) listener();
@@ -67,6 +70,7 @@ function snapshot(): MobileStatus {
         ? null
         : { port: state.lanPort, urls: state.urls, firewall: state.firewall },
     tunnel: state.tunnel ? { ...state.tunnel } : null,
+    relay: state.relay ? { ...state.relay } : null,
     qr: state.qr && state.qr.expiresAtMs > Date.now() ? { ...state.qr } : null,
     devices: state.devices.map((device) => ({ ...device })),
     defaultPermission: state.defaultPermission,
@@ -183,12 +187,13 @@ function device(id: string, name: string, connected: boolean, permission: Mobile
     lastSeenMs: connected ? Date.now() : Date.now() - 42 * 60_000,
     lastEntry: "lan",
     needsRescan: false,
+    waitsRelay: false,
     connected,
   };
 }
 
 export type FixtureScenario =
-  | "off" | "ready" | "firewall" | "devices" | "multi" | "lan-off" | "lan-failed" | "tunnel-connecting" | "tunnel-verifying" | "tunnel-retry" | "stuck" | "broken";
+  | "relay-ready" | "relay-backup" | "relay-back" | "relay-quota" | "off" | "ready" | "firewall" | "devices" | "multi" | "lan-off" | "lan-failed" | "tunnel-connecting" | "tunnel-verifying" | "tunnel-retry" | "stuck" | "broken";
 
 /** 页面工具条与浏览器控制台共用的开关：`window.__mobileFixture.scenario("firewall")`。 */
 export const fixture = {
@@ -204,6 +209,7 @@ export const fixture = {
       lastError: null as string | null,
       qr: null as MobileQrInfo | null,
       tunnel: null as MobileTunnelStatus | null,
+      relay: null as MobileTunnelStatus | null,
       broken: name === "broken",
     });
     if (state.enabled && state.running) state.tunnel = tunnelUp();
@@ -219,6 +225,17 @@ export const fixture = {
       ];
       // 这台是经外网入口配对的：隧道一换域名它就要重扫。
       state.devices[1].lastEntry = "tunnel";
+    }
+    if (name.startsWith("relay-")) {
+      state.lanPort = null;
+      state.lanEnabled = false;
+      state.devices = [device("d1", "iPhone · Safari", name === "relay-ready"), device("d2", "Android · Chrome", false, "read")];
+      const ready: MobileTunnelStatus = { ...IDLE, state: "ready", host: RELAY_HOST, readyAtMs: Date.now() };
+      if (name === "relay-ready") { state.relay = ready; state.tunnel = { ...ready }; }
+      if (name === "relay-back") state.relay = ready;
+      if (name === "relay-backup") state.relay = { ...IDLE, attempt: 4, retryAtMs: Date.now() + 30_000, lastError: "连不上中转服务器" };
+      if (name === "relay-quota") state.relay = { ...IDLE, attempt: 4, retryAtMs: Date.now() + 30_000, lastError: "本月中转流量已用完（下月恢复）" };
+      if (name !== "relay-ready") for (const item of state.devices) Object.assign(item, { waitsRelay: true, lastEntry: "tunnel" });
     }
     if (name === "lan-failed") {
       state.lastError = "局域网直连没有启动：0.0.0.0 上从 7825 起 8 个端口都无法监听：由于目标计算机积极拒绝，无法连接。(os error 10048)";

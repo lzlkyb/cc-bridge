@@ -2,7 +2,7 @@ import { Select } from "../ui/select";
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { Icon } from "../ui/icon";
-import { mobileApi, qrTarget, type MobilePermission } from "../../lib/mobileBridge";
+import { mobileApi, onBackup, onRelay, qrTarget, relayLine, type MobilePermission } from "../../lib/mobileBridge";
 import { runMobileAction, useMobileBridgeUi } from "./context";
 
 export const PERMISSION_OPTIONS: ReadonlyArray<readonly [MobilePermission, string]> = [
@@ -51,14 +51,19 @@ export function PairTab() {
       ) : (
         <div className="mb-address-list">
           {target === "tunnel" && <div className="mb-address"><Icon name="external" size={14} />
-            <span title={`https://${status.tunnel?.host}`}>{status.tunnel?.host}</span></div>}
+            <span title={`https://${status.tunnel?.host}`}>{status.tunnel?.host}</span>
+            {status.relay && <span className="mb-caption">{onBackup(status) ? "备用" : "固定"}</span>}</div>}
           {verifying && <div className="mb-address"><Icon name="clock" size={14} />
             <span title={status.tunnel?.host ? `https://${status.tunnel.host}` : undefined}>{status.tunnel?.host ?? "外网地址"}</span>
             <span className="mb-caption">生效中</span></div>}
           {status.lan && <div className="mb-address"><Icon name="plug" size={14} />
             <span title={status.lan.urls[0]}>{status.lan.urls[0]}</span>
             <span className="mb-caption">仅同一网络</span></div>}
-          <p className="mb-caption mb-address-help">{target === "tunnel"
+          <p className="mb-caption mb-address-help">{onRelay(status)
+            ? "这个地址固定不变，电脑重启或断网重连后，手机不用重新扫码。"
+            : onBackup(status)
+            ? `${relayLine(status)?.note ?? ""}现在新扫码的手机，切回固定地址后要再扫一次。`
+            : target === "tunnel"
             ? "临时外网地址随隧道重建而改变。地址变更后，已配对手机需要重新扫码确认。"
             : verifying
               ? "外网地址正在确认能不能访问，确认后手机在任何网络下都能扫码。"

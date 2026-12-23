@@ -29,6 +29,8 @@ export interface MobileDevice {
   lastEntry: string | null;
   /** 隧道域名变过之后没再出现过：要重扫。 */
   needsRescan: boolean;
+  /** 在固定地址上配的对，此刻正用备用地址：恢复后自动可用。 */
+  waitsRelay: boolean;
   /** 此刻在线（最近半分钟内带着有效令牌来过）。 */
   connected: boolean;
 }
@@ -60,6 +62,8 @@ export interface MobileTunnelStatus {
 }
 
 export interface MobileStatus {
+  /** 中转服务器那条的状态；`null` = 手机连接没开。`tunnel` 是此刻给手机用的那条，可能是备用地址。 */
+  relay: MobileTunnelStatus | null;
   /** 用户开关（已落盘，下次启动恢复）。 */
   enabled: boolean;
   /** 现在有没有监听在跑。开了开关但端口被占时会是 `enabled && !running`。 */
@@ -131,6 +135,7 @@ export function summarizeMobile(status: MobileStatus | null, error: string | nul
     const block = entranceBlock(status);
     return { text: block.title, tone: block.tone, connected };
   }
+  if (onBackup(status)) return { text: "正在用备用地址", tone: "warn", connected };
   if (status.devices.some((device) => device.needsRescan)) {
     return { text: "手机需重新扫码", tone: "warn", connected };
   }
@@ -213,6 +218,31 @@ export function sortDevices(devices: readonly MobileDevice[]): MobileDevice[] {
   );
 }
 
+/** 此刻给手机用的是不是中转服务器的固定地址。 */
+export function onRelay(status: MobileStatus): boolean {
+  return status.tunnel?.state === "ready" && !!status.relay && status.tunnel.host === status.relay.host;
+}
+
+/** 中转服务器用不了，此刻用的是 Cloudflare 备用地址。 */
+export function onBackup(status: MobileStatus): boolean {
+  return status.tunnel?.state === "ready" && !!status.relay && !onRelay(status);
+}
+
+/** 中转服务器此刻怎么样：当前入口、扫码浮层、诊断页共用这一句。 */
+export function relayLine(status: MobileStatus): { text: string; tone: MobileTone; note: string } | null {
+  const relay = status.relay;
+  if (!relay || !status.enabled) return null;
+  if (onRelay(status)) return { text: "已连接", tone: "ok", note: "" };
+  if (relay.state === "ready") return { text: "已恢复", tone: "ok", note: "中转服务器已恢复，稳定 1 分钟后切回固定地址。" };
+  if (!relay.lastError) return { text: "正在连接…", tone: "", note: "" };
+  const reason = relay.lastError;
+  return {
+    text: "暂时用不了",
+    tone: "warn",
+    note: onBackup(status) ? `${reason}，正在用备用地址，恢复后自动切回。` : `${reason}，正在自动重试。`,
+  };
+}
+
 /** 现在有没有一个手机够得着的入口可以出二维码。 */
 export function hasEntrance(status: MobileStatus): boolean {
   return qrTarget(status) !== null;
@@ -232,6 +262,8 @@ export function qrBaseUrl(url: string): string {
  * 它还在建立、或起不来时，码只能走局域网，要说清楚。
  */
 export function entranceNote(status: MobileStatus): string {
+  if (onRelay(status)) return "固定地址已就绪：手机在任何网络下都能扫码。";
+  if (onBackup(status)) return `${relayLine(status)?.note ?? ""}之前配对的手机到时自动可用，急用就扫这个码。`;
   if (status.tunnel?.state === "ready") return "外网入口已就绪：手机在任何网络下都能扫码。";
   if (!status.lan) return "没有可用的入口：请开启「允许同一网络直连」。";
   if (status.tunnel?.state === "connecting") return "外网入口正在建立；现在扫码仅同一网络可用。";
@@ -284,6 +316,7 @@ export function relativeTime(ms: number | null, now: number, idleText = "从未�
 
 /** 设备行下面那句说明。要重扫的排最前：那是用户此刻要做的事。 */
 export function deviceActivity(device: MobileDevice, now: number): string {
+  if (device.waitsRelay && !device.connected) return "切回固定地址后自动可用 · 急用可重新扫码";
   if (device.needsRescan) return "入口已更换 · 需重新扫码";
   if (device.connected) return "刚刚活跃";
   return relativeTime(device.lastSeenMs, now, "配对后还没有打开过");

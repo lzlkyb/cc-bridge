@@ -575,6 +575,13 @@ async fn pair(
             return internal("写入手机令牌失败", e);
         }
     };
+    let (host, _) = guard::split_host_port(text_header(&headers, "host").unwrap_or("").trim());
+    if state.mobile.is_fixed_host(host) {
+        let conn = state.db.lock().await;
+        if let Err(e) = store::mark_fixed(&conn, &token_hash) {
+            log::warn!("[mobile] {e}");
+        }
+    }
     state.mobile.ban().record_success(ctx.ip);
     audit(
         &state,
@@ -2535,7 +2542,7 @@ mod wire_tests {
         {
             let conn = server.state.db.lock().await;
             assert_eq!(
-                store::list_devices(&conn, store::now_ms(), None)
+                store::list_devices(&conn, store::now_ms(), store::PublicAddress::None)
                     .unwrap()
                     .len(),
                 1

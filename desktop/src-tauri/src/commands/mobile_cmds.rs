@@ -12,7 +12,6 @@
 //! | `mobile_enable` / `mobile_disable` | 总开关：**同时**改配置与监听 |
 //! | `mobile_pair_code` | 出二维码（不动监听；关浮层再开地址不变） |
 //! | `mobile_retry_tunnel` | 外网入口在等重试时立刻重新申请一次（30 秒内只生效一次） |
-//! | `mobile_set_relay` | 保存或清除自建中转的连接码，并按新的重起外网入口 |
 //! | `mobile_set_lan_enabled` | 局域网直连开关：改配置并按新值重起入口 |
 //! | `mobile_set_default_permission` | 只改配置，影响之后配对的设备 |
 //! | `mobile_device_revoke` / `mobile_device_set_permission` | 动设备记录，写审计 |
@@ -380,18 +379,6 @@ pub async fn mobile_pair_code(
 #[tauri::command]
 pub async fn mobile_retry_tunnel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.mobile.retry_tunnel()
-}
-
-/// `code` 为 `None` = 不再用自建中转，回到只用 Cloudflare 入口。
-#[tauri::command]
-pub async fn mobile_set_relay(
-    state: State<'_, Arc<AppState>>,
-    code: Option<String>,
-) -> Result<MobileStatus, String> {
-    crate::mobile::relay_link::save_code(&state.data_dir, code.as_deref())?;
-    state.mobile.reload_relay(&state).await;
-    crate::mobile::notify_changed();
-    Ok(state.mobile.snapshot(&state).await)
 }
 
 #[tauri::command]
