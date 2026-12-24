@@ -352,7 +352,7 @@ struct Entry<'a> {
 }
 
 /// 路径对外展示形态：去掉 Windows 的 `\\?\` 长路径前缀。
-fn display_path(p: &Path) -> String {
+pub(crate) fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")

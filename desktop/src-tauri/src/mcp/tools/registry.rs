@@ -375,7 +375,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             tabs_context,
             TabsContextArgs,
-            r#"List the tabs of the bridge's own browser (a dedicated Edge/Chrome profile on the user's machine, separate from their daily browser). Call this first in a browser session to get tab ids; never reuse ids from an earlier session. A site may first need the user's approval (a desktop prompt, which you wait on) or be blocked in settings: if a tool reports declined, timed out or blocked, tell the user instead of working around it."#,
+            r#"List the tabs of the bridge's own browser (a dedicated Edge/Chrome profile on the user's machine, separate from their daily browser). Call this first in a browser session to get tab ids; never reuse ids from an earlier session. A site may first need the user's approval (a desktop prompt) or be blocked in settings: if a tool says it is still waiting for approval, tell the user and retry after they answer; if declined or blocked, tell the user instead of working around it."#,
             false
         ),
         register_tool!(
@@ -405,7 +405,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             read_page,
             ReadPageArgs,
-            r#"Read the page's accessibility tree as text: one element per line, `[number] role "name" value=... states`. The number is the element `ref` for computer / form_input. Prefer this and get_page_text over screenshots for reading."#,
+            r#"Read the page's accessibility tree as text: one element per line, `[number] role "name" value=... states`. The number is the element `ref` for computer / form_input. Embedded pages (iframes) are included. Prefer this and get_page_text over screenshots for reading."#,
             false
         ),
         register_tool!(
@@ -423,13 +423,13 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             computer,
             ComputerArgs,
-            r#"Act inside a tab: take a screenshot, click, hover, type, press keys or scroll. Target an element by `ref` (from read_page/find, preferred) or by `coordinate`. Avoid clicking things that open alert/confirm dialogs: they are auto-dismissed (cancelled) and noted in the console log."#,
+            r#"Act inside a tab: take a screenshot, click, hover, type, press keys or scroll. Target an element by `ref` (from read_page/find) or `name`, or by `coordinate`. The result says what happened: new URL, new tabs, downloads, changed elements - no need to re-read the page. Disabled or covered elements are not clicked. Avoid clicking things that open alert/confirm dialogs: they are auto-dismissed (cancelled) and reported."#,
             false
         ),
         register_tool!(
             form_input,
             FormInputArgs,
-            r#"Set the value of an input/textarea/select/checkbox/contenteditable by `ref`, firing input and change events; returns the value read back from the element."#,
+            r#"Set the value of an input/textarea/select/checkbox/contenteditable by `ref` or `name`, firing input and change events; returns the value read back and what changed on the page."#,
             true
         ),
         register_tool!(
@@ -484,14 +484,14 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             app_snapshot,
             AppSnapshotArgs,
-            r#"Read the UI elements of one app window as text: number, type, name, value and rect (physical screen pixels). Start here before operating an app. Pass `screenshot: true` to also get the image with the numbered boxes. Later actions report which elements changed and keep the other numbers valid, so snapshot again only when told to or for another window. Tables in Java apps (e.g. NC) are listed row by row, up to 50 rows, with click positions for the visible rows and columns. If an app exposes no elements you get the screenshot and the reason."#,
+            r#"Read the UI elements of one app window as text: number, type, name, state (checked, selected, read-only, disabled) and value. Start here before operating an app. Pass `screenshot: true` to also get the image with the numbered boxes. Later actions report which elements changed and keep the other numbers valid, so snapshot again only when told to or for another window. Tables in Java apps (e.g. NC) list the visible rows with click positions. If an app exposes no elements you get the screenshot and the reason."#,
             false
         ),
         // ── 电脑操作工具 · 动手（只在「可以操作」档列出）──
         register_tool!(
             app_click,
             AppClickArgs,
-            r#"Click in an app by `element` (preferred; re-verified first, and if the UI changed you are told to snapshot again) or by `coordinate`. Some controls are clicked in the background; otherwise the app is briefly brought to the front, then the user's window and cursor are restored. Stops if the user touches mouse or keyboard. Apps marked elevated in list_apps cannot be operated. Browsers are refused (use the browser tools); terminals, IDEs and Windows Explorer / Start / Run accept left clicks only."#,
+            r#"Click in an app by `element` (preferred; re-verified first, and if the UI changed you are told to snapshot again) or by `coordinate`. Some controls are clicked in the background; otherwise the app is briefly brought to the front (results then say （前台）) and the user's window and cursor are restored. A dialog that pops up is returned with its elements, ready to act on by its windowId. Stops if the user touches mouse or keyboard. Apps marked elevated in list_apps cannot be operated. Browsers are refused (use the browser tools); terminals, IDEs and Windows Explorer / Start / Run accept left clicks only."#,
             true
         ),
         register_tool!(
@@ -521,13 +521,13 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             open_application,
             OpenApplicationArgs,
-            r#"Launch an application or open a document without bringing it to the front. Scripts (.bat, .ps1, .py, ...) are refused: use run_command. The window takes a moment to appear; wait for it with wait_until or find it with list_apps."#,
+            r#"Launch an application or open a document without bringing it to the front. Scripts (.bat, .ps1, .py, ...) are refused: use run_command. Waits for the window and returns its windowId and elements."#,
             true
         ),
         register_tool!(
             wait_until,
             WaitUntilArgs,
-            r#"Wait locally until something happens in an app, instead of taking repeated screenshots. Also waits for the app itself to appear, e.g. after open_application. Returns as soon as the condition holds, or an error describing the current state on timeout."#,
+            r#"Wait locally until something happens in an app, instead of taking repeated screenshots. Also waits for the app itself to appear. Returns as soon as the condition holds, or an error describing the current state on timeout."#,
             false
         ),
         register_tool!(

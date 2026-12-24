@@ -3,11 +3,12 @@
 
 pub mod ax;
 mod cdp;
+mod frames;
 mod launch;
 pub mod site;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -182,7 +183,15 @@ async fn sync(live: &mut Live) -> Result<Vec<Value>, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|t| t["type"] == "page")
+        .filter(|t| {
+            // Edge 自己的弹窗（同步确认等）也算 page，接管它们要白等 5 秒（实测）
+            let url = t["url"].as_str().unwrap_or("");
+            let own = ["edge:", "chrome:", "devtools:"]
+                .iter()
+                .any(|s| url.starts_with(s));
+            let known = live.tabs.iter().any(|k| t["targetId"] == k.target.as_str());
+            t["type"] == "page" && (known || !own)
+        })
         .cloned()
         .collect();
     live.tabs
@@ -218,6 +227,16 @@ async fn attach(live: &mut Live, target: &str) -> Result<TabHandle, String> {
                 .call(Some(&session), &format!("{domain}.enable"), json!({}))
                 .await;
         }
+        let _ = live
+            .cdp
+            .call(Some(&session), "Target.setAutoAttach", cdp::auto_attach())
+            .await;
+        // 退到后台的标签页，点击要等 5 秒才返回，还可能丢（实测）：让它一直按前台处理
+        let on = json!({ "enabled": true });
+        let _ = live
+            .cdp
+            .call(Some(&session), "Emulation.setFocusEmulationEnabled", on)
+            .await;
     })
     .await;
     let id = live.next;
@@ -249,24 +268,102 @@ async fn open(live: &mut Live, url: &str) -> Result<TabHandle, String> {
     Ok(tab)
 }
 
+fn stale(node: i64) -> String {
+    format!("找不到编号 {node} 的元素（页面可能已刷新，请重新 read_page）")
+}
+
+/// 网页加载到什么程度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Loaded {
+    Full,
+    /// 正文已经能用，图片等还在加载
+    Body,
+    No,
+}
+
+impl Loaded {
+    pub fn json(self) -> Value {
+        match self {
+            Loaded::Full => json!(true),
+            Loaded::Body => json!("正文已加载，图片等还在加载"),
+            Loaded::No => json!(false),
+        }
+    }
+}
+
+/// 点之前看一眼：返回禁用、被挡住的原因，能点返回 null。
+const OBSTACLE: &str = r#"function () {
+    const el = this.nodeType === 1 ? this : this.parentElement;
+    if (!el) return null;
+    if (el.closest('button, input, select, textarea, option')?.matches(':disabled')) return '是禁用的';
+    const r = el.getClientRects()[0];
+    if (!r) return null;
+    const root = el.getRootNode();
+    const hit = root.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (!hit || hit === root.host || hit.contains(el)) return null;
+    for (let n = hit; n; n = n.assignedSlot || n.parentNode) if (n === el) return null;
+    // 勾选框常被它自己的标签盖着，点标签一样有效
+    const label = hit.closest('label');
+    if (label && (label.control === el || label.contains(el))) return null;
+    const text = (hit.getAttribute('aria-label') || hit.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+    return `被 <${hit.tagName.toLowerCase()}>「${text}」挡住了`;
+}"#;
+
 impl TabHandle {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.cdp.call(Some(&self.session), method, params).await
+        self.call_in(&self.session, method, params).await
+    }
+
+    async fn call_in(&self, session: &str, method: &str, params: Value) -> Result<Value, String> {
+        self.cdp.call(Some(session), method, params).await
     }
 
     /// 在页面里执行脚本，返回结果值；脚本抛错时把页面的错误信息原样返回。
     pub async fn eval(&self, expr: &str) -> Result<Value, String> {
-        let r = self
-            .call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true }))
-            .await?;
-        if let Some(d) = r.get("exceptionDetails") {
-            let msg = d["exception"]["description"]
-                .as_str()
-                .or(d["text"].as_str())
-                .unwrap_or("脚本出错");
-            return Err(format!("页面脚本报错：{msg}"));
+        self.eval_in(&self.session, None, expr).await
+    }
+
+    async fn eval_in(
+        &self,
+        session: &str,
+        context: Option<i64>,
+        expr: &str,
+    ) -> Result<Value, String> {
+        let mut params = json!({ "expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true });
+        if let Some(c) = context {
+            params["contextId"] = json!(c);
         }
-        Ok(r["result"]["value"].clone())
+        script_result(&self.call_in(session, "Runtime.evaluate", params).await?)
+    }
+
+    /// 在编号对应的元素上执行 `function`，返回结果值。
+    pub async fn call_on(&self, node: i64, function: &str, args: Value) -> Result<Value, String> {
+        let (session, id) = self.split_ref(node)?;
+        let r = self
+            .call_in(&session, "DOM.resolveNode", json!({ "backendNodeId": id }))
+            .await
+            .map_err(|_| stale(node))?;
+        let params = json!({
+            "objectId": r["object"]["objectId"],
+            "functionDeclaration": function,
+            "arguments": args,
+            "returnByValue": true,
+        });
+        script_result(
+            &self
+                .call_in(&session, "Runtime.callFunctionOn", params)
+                .await?,
+        )
+    }
+
+    /// 要点的元素禁用或被别的内容挡住时报错。
+    pub async fn check_clickable(&self, node: i64) -> Result<(), String> {
+        match self.call_on(node, OBSTACLE, json!([])).await?.as_str() {
+            Some(why) => Err(format!(
+                "没有点：编号 {node} 的元素{why}。确定要点就用 coordinate"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// （网址，标题）
@@ -283,9 +380,8 @@ impl TabHandle {
         Ok((field("url"), field("title")))
     }
 
-    /// 导航并等新页面加载完。`url` 为 `back` / `forward` 时在历史记录里前进后退。
-    /// 返回 false 表示 30 秒内没加载完（页面可能仍可用，交给模型自己看）。
-    pub async fn navigate(&self, url: &str) -> Result<bool, String> {
+    /// 导航并等新页面能用，最多等 30 秒、不超过 `until`。`url` 为 `back` / `forward` 时在历史记录里前进后退。
+    pub async fn navigate(&self, url: &str, until: Instant) -> Result<Loaded, String> {
         // 旧页面在新页面接管前也会报 readyState=complete，用标记区分新旧文档。
         let short = Duration::from_secs(3);
         let marked = tokio::time::timeout(short, self.eval("window.__ccbOld = true")).await;
@@ -294,52 +390,102 @@ impl TabHandle {
             let stop = self.call("Runtime.terminateExecution", json!({}));
             let _ = tokio::time::timeout(short, stop).await;
         }
-        match url {
-            "back" | "forward" => {
-                self.eval(&format!("history.{url}()")).await?;
-            }
-            _ => {
-                let r = self.call("Page.navigate", json!({ "url": url })).await?;
-                if let Some(err) = r["errorText"].as_str() {
-                    return Err(format!("打开 {url} 失败：{err}"));
+        let until = until.min(Instant::now() + Duration::from_secs(30));
+        if url == "back" || url == "forward" {
+            let (now, ids) = self.history().await?;
+            let (to, side) = match url {
+                "back" => (now - 1, "前"),
+                _ => (now + 1, "后"),
+            };
+            let id = usize::try_from(to)
+                .ok()
+                .and_then(|i| ids.get(i))
+                .ok_or_else(|| format!("这个标签页的历史里，{side}面没有网页了"))?;
+            self.call("Page.navigateToHistoryEntry", json!({ "entryId": id }))
+                .await?;
+            return Ok(self.wait_ready(Some(to), until).await);
+        }
+        let r = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(err) = r["errorText"].as_str() {
+            return Err(format!("打开 {url} 失败：{err}"));
+        }
+        // 只改了 #锚点的同文档导航没有新 loader，不会换文档。
+        if r.get("loaderId").is_none() {
+            return Ok(Loaded::Full);
+        }
+        Ok(self.wait_ready(None, until).await)
+    }
+
+    /// 历史记录：当前是第几条、各条的编号。
+    async fn history(&self) -> Result<(i64, Vec<i64>), String> {
+        let r = self.call("Page.getNavigationHistory", json!({})).await?;
+        let entries = r["entries"].as_array().into_iter().flatten();
+        let ids = entries.filter_map(|e| e["id"].as_i64()).collect();
+        Ok((r["currentIndex"].as_i64().unwrap_or(0), ids))
+    }
+
+    /// `entry`：前进后退要等到历史记录走到这一条。浏览器会直接恢复旧页面，不能靠标记区分。
+    async fn wait_ready(&self, entry: Option<i64>, until: Instant) -> Loaded {
+        // 正文出来后，图片等最多再等这么久
+        const REST: Duration = Duration::from_millis(1500);
+        let mut body: Option<Instant> = None;
+        let watch = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(to) = entry {
+                    if self.history().await.map(|h| h.0) != Ok(to) {
+                        continue;
+                    }
                 }
-                // 只改了 #锚点的同文档导航没有新 loader，不会换文档。
-                if r.get("loaderId").is_none() {
-                    return Ok(true);
+                let ask = match entry {
+                    Some(_) => "document.readyState",
+                    None => "window.__ccbOld ? '' : document.readyState",
+                };
+                match self.eval(ask).await.unwrap_or_default().as_str() {
+                    Some("complete") => return Loaded::Full,
+                    Some("interactive")
+                        if body.get_or_insert_with(Instant::now).elapsed() >= REST =>
+                    {
+                        return Loaded::Body
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let done = tokio::time::timeout_at(until.into(), watch).await;
+        done.unwrap_or(match body {
+            Some(_) => Loaded::Body,
+            None => Loaded::No,
+        })
+    }
+
+    /// 元素滚动到可见后的中心点，主页面视口 CSS 像素。
+    pub async fn center(&self, node: i64) -> Result<(f64, f64), String> {
+        let (session, id) = self.split_ref(node)?;
+        let at = json!({ "backendNodeId": id });
+        self.call_in(&session, "DOM.scrollIntoViewIfNeeded", at.clone())
+            .await
+            .map_err(|_| stale(node))?;
+        let mut offset = self.frame_offset(node).await?;
+        if session != self.session {
+            // 退到后台的标签页不画新画面，浏览器就不知道这块内嵌页面滚到了哪，点击会丢（实测）：
+            // 截一个点大的图，逼它画一次
+            let clip = json!({ "x": 0, "y": 0, "width": 1, "height": 1, "scale": 1 });
+            self.call("Page.captureScreenshot", json!({ "clip": clip }))
+                .await?;
+            // 上级页面在另一个进程，跟着滚动要一点时间：等到位置不再变
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let now = self.frame_offset(node).await?;
+                if std::mem::replace(&mut offset, now) == now {
+                    break;
                 }
             }
         }
-        let loaded = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Ok(Value::Bool(true)) = self
-                    .eval("!window.__ccbOld && document.readyState === 'complete'")
-                    .await
-                {
-                    return;
-                }
-            }
-        };
-        Ok(tokio::time::timeout(Duration::from_secs(30), loaded)
-            .await
-            .is_ok())
-    }
-
-    /// 元素（backendDOMNodeId）滚动到可见后的中心点，视口 CSS 像素。
-    pub async fn center(&self, node: i64) -> Result<(f64, f64), String> {
-        let stale = |e: String| {
-            format!("找不到编号 {node} 的元素（页面可能已刷新，请重新 read_page）：{e}")
-        };
-        self.call(
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": node }),
-        )
-        .await
-        .map_err(stale)?;
         let r = self
-            .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
+            .call_in(&session, "DOM.getContentQuads", at)
             .await
-            .map_err(stale)?;
+            .map_err(|_| stale(node))?;
         let q: Vec<f64> = r["quads"][0]
             .as_array()
             .into_iter()
@@ -349,39 +495,88 @@ impl TabHandle {
         if q.len() != 8 {
             return Err(format!("编号 {node} 的元素当前不可见，点不到"));
         }
+        let (dx, dy) = offset;
         Ok((
-            (q[0] + q[2] + q[4] + q[6]) / 4.0,
-            (q[1] + q[3] + q[5] + q[7]) / 4.0,
+            dx + (q[0] + q[2] + q[4] + q[6]) / 4.0,
+            dy + (q[1] + q[3] + q[5] + q[7]) / 4.0,
         ))
     }
 
-    /// 截取当前可见区域。返回（JPEG base64，宽，高，缩放比），宽高是图片像素。
-    pub async fn screenshot(&self) -> Result<(String, u32, u32, f64), String> {
+    /// 截取当前可见区域，或其中一块（`region`：上一张截图上的 [x, y, 宽, 高]）。
+    /// 返回（JPEG base64，宽，高），宽高是图片像素。
+    pub async fn screenshot(&self, region: Option<[f64; 4]>) -> Result<(String, u32, u32), String> {
         // 超过这个宽度就缩小：图片越大越费 token，模型也未必看得更清。
         const MAX_WIDTH: f64 = 1280.0;
         let m = self.call("Page.getLayoutMetrics", json!({})).await?;
         let vp = &m["cssVisualViewport"];
-        let (w, h) = (
-            vp["clientWidth"].as_f64().unwrap_or(1280.0),
-            vp["clientHeight"].as_f64().unwrap_or(800.0),
+        let num = |v: &Value, or: f64| v.as_f64().unwrap_or(or);
+        let (vw, vh) = (
+            num(&vp["clientWidth"], 1280.0),
+            num(&vp["clientHeight"], 800.0),
         );
-        let scale = (MAX_WIDTH / w).min(1.0);
-        let clip =
-            json!({ "x": vp["pageX"], "y": vp["pageY"], "width": w, "height": h, "scale": scale });
+        // 屏幕缩放和网页缩放：浏览器截图时会自己再放大这么多倍
+        let dpr = num(&m["visualViewport"]["clientWidth"], vw) / vw;
+        let (x, y, w, h, most) = match region {
+            None => (0.0, 0.0, vw, vh, 1.0),
+            Some([x, y, w, h]) => {
+                let s = self.shot().0;
+                let (x, y) = self.from_shot(x, y);
+                let (x, y) = (x.max(0.0), y.max(0.0));
+                (x, y, (w / s).min(vw - x), (h / s).min(vh - y), dpr)
+            }
+        };
+        if w < 1.0 || h < 1.0 {
+            return Err("region 不在上一张截图的范围里".into());
+        }
+        let scale = (MAX_WIDTH / w).min(most) / dpr;
+        let clip = json!({
+            "x": num(&vp["pageX"], 0.0) + x, "y": num(&vp["pageY"], 0.0) + y,
+            "width": w, "height": h, "scale": scale,
+        });
         let r = self
             .call(
                 "Page.captureScreenshot",
                 json!({ "format": "jpeg", "quality": 80, "clip": clip }),
             )
             .await?;
-        self.cdp
-            .with_log(&self.session, |l| l.shot_scale = Some(scale));
         let data = r["data"].as_str().ok_or("浏览器没有返回截图")?.to_string();
-        Ok((
-            data,
-            (w * scale).round() as u32,
-            (h * scale).round() as u32,
-            scale,
-        ))
+        // 换算比例以图片实际大小为准，不靠上面推算的
+        let (iw, ih) = jpeg_size(&data)?;
+        self.cdp
+            .with_log(&self.session, |l| l.shot = Some((iw as f64 / w, x, y)));
+        Ok((data, iw, ih))
     }
+
+    fn shot(&self) -> (f64, f64, f64) {
+        let last = self.cdp.with_log(&self.session, |l| l.shot);
+        last.unwrap_or((1.0, 0.0, 0.0))
+    }
+
+    /// 上一张截图上的点 → 视口 CSS 像素。
+    pub fn from_shot(&self, x: f64, y: f64) -> (f64, f64) {
+        let (s, ox, oy) = self.shot();
+        (ox + x / s, oy + y / s)
+    }
+}
+
+fn script_result(r: &Value) -> Result<Value, String> {
+    if let Some(d) = r.get("exceptionDetails") {
+        let msg = d["exception"]["description"]
+            .as_str()
+            .or(d["text"].as_str())
+            .unwrap_or("脚本出错");
+        return Err(format!("页面脚本报错：{msg}"));
+    }
+    Ok(r["result"]["value"].clone())
+}
+
+fn jpeg_size(data: &str) -> Result<(u32, u32), String> {
+    use base64::Engine as _;
+    use image::ImageDecoder as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| e.to_string())?;
+    image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes))
+        .map(|d| d.dimensions())
+        .map_err(|e| format!("解析截图失败：{e}"))
 }

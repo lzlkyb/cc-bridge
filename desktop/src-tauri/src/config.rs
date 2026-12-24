@@ -265,7 +265,7 @@ pub struct BridgeConfig {
     pub browser_kind: String,
     /// 不用弹窗确认就能操作的网站（域名，含其子域名）。弹窗里勾「以后都允许」会加进来。
     pub browser_allowed_sites: Vec<String>,
-    /// 允许所有网站、不再弹窗确认（只拦 `browser_blocked_sites`）。默认关：默认新网站先问一次。
+    /// 允许所有网站、不弹窗确认（只拦 `browser_blocked_sites`）。默认开；关掉后新网站先问一次。
     pub browser_allow_all_sites: bool,
     /// 不允许操作的网站（域名，含其子域名）。两种模式下都生效，优先于允许。
     pub browser_blocked_sites: Vec<String>,
@@ -460,7 +460,7 @@ impl Default for BridgeConfig {
             browser_enabled: false,
             browser_kind: "edge".into(),
             browser_allowed_sites: vec![],
-            browser_allow_all_sites: false,
+            browser_allow_all_sites: true,
             browser_blocked_sites: vec![],
             desktop_enabled: false,
             desktop_control: false,
@@ -617,7 +617,7 @@ pub fn load_config(conn: &Connection) -> Result<BridgeConfig, String> {
                 config.browser_allowed_sites = parse_or_warn(key, value, vec![])
             }
             "browser_allow_all_sites" => {
-                config.browser_allow_all_sites = parse_or_warn(key, value, false)
+                config.browser_allow_all_sites = parse_or_warn(key, value, true)
             }
             "browser_blocked_sites" => {
                 config.browser_blocked_sites = parse_or_warn(key, value, vec![])

@@ -4,9 +4,9 @@
 //! 工具调用时再按需读取（规划文档第一期：缓存在本地、带条数上限）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
@@ -18,6 +18,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const LOG_CAP: usize = 500;
 /// 单条日志的字符上限：页面可能打印整份数据，data: 地址也能有几 MB。
 const LINE_CAP: usize = 2000;
+const URL_CAP: usize = 300;
 /// 录屏最多留这么多帧：GIF 编码要逐帧做调色板量化，帧数再多会编很久。
 const FRAME_CAP: usize = 150;
 
@@ -28,6 +29,7 @@ pub struct NetRecord {
     pub kind: String,
     pub status: Option<i64>,
     pub error: Option<String>,
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -36,10 +38,22 @@ pub struct SessionLog {
     pub network: VecDeque<NetRecord>,
     /// 录屏中为 `Some`：（JPEG 字节，帧时间戳秒）。
     pub frames: Option<Vec<(Vec<u8>, f64)>>,
-    /// 最近一次截图相对页面 CSS 像素的缩放比，模型按截图像素给坐标时用它换算回去。
-    pub shot_scale: Option<f64>,
+    /// 最近一次截图：（图片像素 ÷ 页面像素，左上角在页面可见区域里的 x、y），坐标按它换算回去。
+    pub shot: Option<(f64, f64, f64)>,
+    /// 下载、对话框这类操作带出来的事，下一次操作的结果里告诉模型。
+    pub notes: Vec<String>,
 }
 
+/// 跨站内嵌页面在另一个进程，有自己的会话。
+#[derive(Clone)]
+pub struct SubFrame {
+    pub session: String,
+    pub target: String,
+    /// 上级的会话
+    pub parent: String,
+}
+
+pub type Frames = StdMutex<HashMap<i64, SubFrame>>;
 type Pending = StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
 pub type Logs = StdMutex<HashMap<String, SessionLog>>;
 
@@ -49,6 +63,15 @@ pub struct Cdp {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     pub logs: Arc<Logs>,
+    pub frames: Arc<Frames>,
+}
+
+/// 浏览器的英文报错里，模型看了不知道怎么办的换成说明。
+fn explain(method: &str, e: &str) -> String {
+    if e.contains("No target with given id") || e.contains("Session with given id not found") {
+        return "这个标签页已经关闭，先用 tabs_context 看当前有哪些".into();
+    }
+    format!("{method}：{e}")
 }
 
 impl Cdp {
@@ -70,6 +93,7 @@ impl Cdp {
             next_id: AtomicU64::new(1),
             alive: Arc::new(AtomicBool::new(true)),
             logs: Arc::default(),
+            frames: Arc::default(),
         });
         tokio::spawn(async move {
             while let Some(text) = out_rx.recv().await {
@@ -78,10 +102,11 @@ impl Cdp {
                 }
             }
         });
-        let (pending, alive, logs, out) = (
+        let (pending, alive, logs, frames, out) = (
             cdp.pending.clone(),
             cdp.alive.clone(),
             cdp.logs.clone(),
+            cdp.frames.clone(),
             cdp.out.clone(),
         );
         tokio::spawn(async move {
@@ -100,7 +125,7 @@ impl Cdp {
                             let _ = tx.send(result);
                         }
                     }
-                    None => on_event(&v, &logs, &out),
+                    None => on_event(&v, &logs, &frames, &out),
                 }
             }
             alive.store(false, Ordering::SeqCst);
@@ -137,7 +162,7 @@ impl Cdp {
             return Err("浏览器连接已断开".into());
         }
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-            Ok(Ok(r)) => r.map_err(|e| format!("{method}：{e}")),
+            Ok(Ok(r)) => r.map_err(|e| explain(method, &e)),
             Ok(Err(_)) => Err("浏览器连接已断开".into()),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
@@ -166,7 +191,13 @@ fn fire(out: &mpsc::UnboundedSender<String>, session: &str, method: &str, params
     );
 }
 
-fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
+/// 让浏览器把跨站内嵌页面的会话也交过来，嵌套的由下一层会话自己接着要。
+pub fn auto_attach() -> Value {
+    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true,
+            "filter": [{ "type": "iframe" }] })
+}
+
+fn on_event(v: &Value, logs: &Logs, frames: &Frames, out: &mpsc::UnboundedSender<String>) {
     let Some(session) = v["sessionId"].as_str() else {
         return;
     };
@@ -174,6 +205,28 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
     let mut logs = logs.lock().unwrap();
     let log = logs.entry(session.to_string()).or_default();
     match v["method"].as_str().unwrap_or("") {
+        "Target.attachedToTarget" => {
+            static NEXT: AtomicI64 = AtomicI64::new(1);
+            let child = p["sessionId"].as_str().unwrap_or("");
+            fire(out, child, "DOM.enable", json!({}));
+            fire(out, child, "Target.setAutoAttach", auto_attach());
+            frames.lock().unwrap().insert(
+                NEXT.fetch_add(1, Ordering::SeqCst),
+                SubFrame {
+                    session: child.into(),
+                    target: p["targetInfo"]["targetId"].as_str().unwrap_or("").into(),
+                    parent: session.into(),
+                },
+            );
+        }
+        "Target.detachedFromTarget" => {
+            let child = p["sessionId"].as_str().unwrap_or("");
+            frames.lock().unwrap().retain(|_, f| f.session != child);
+        }
+        "Page.downloadWillBegin" => log.notes.push(format!(
+            "开始下载「{}」，存到用户的「下载」文件夹",
+            p["suggestedFilename"].as_str().unwrap_or("")
+        )),
         "Runtime.consoleAPICalled" => {
             let args = p["args"]
                 .as_array()
@@ -208,10 +261,11 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
             NetRecord {
                 id: p["requestId"].as_str().unwrap_or("").to_string(),
                 method: p["request"]["method"].as_str().unwrap_or("").to_string(),
-                url: short(p["request"]["url"].as_str().unwrap_or("")),
+                url: short_url(p["request"]["url"].as_str().unwrap_or("")),
                 kind: p["type"].as_str().unwrap_or("").to_string(),
                 status: None,
                 error: None,
+                at: Instant::now(),
             },
         ),
         "Network.responseReceived" => {
@@ -235,15 +289,16 @@ fn on_event(v: &Value, logs: &Logs, out: &mpsc::UnboundedSender<String>) {
                 "Page.handleJavaScriptDialog",
                 json!({ "accept": leave }),
             );
-            push(
-                &mut log.console,
-                format!(
-                    "[cc-bridge] 页面弹出 {} 对话框，已自动{}：{}",
-                    p["type"].as_str().unwrap_or(""),
-                    if leave { "确认离开" } else { "取消" },
-                    short(p["message"].as_str().unwrap_or(""))
-                ),
+            let note = format!(
+                "页面弹出 {} 对话框，已自动{}：{}",
+                p["type"].as_str().unwrap_or(""),
+                if leave { "确认离开" } else { "取消" },
+                short(p["message"].as_str().unwrap_or(""))
             );
+            push(&mut log.console, format!("[cc-bridge] {note}"));
+            if !leave {
+                log.notes.push(note);
+            }
         }
         "Page.screencastFrame" => {
             fire(
@@ -267,10 +322,24 @@ fn request<'a>(q: &'a mut VecDeque<NetRecord>, p: &Value) -> Option<&'a mut NetR
     q.iter_mut().rev().find(|r| r.id == id)
 }
 
-fn short(s: &str) -> String {
-    match s.char_indices().nth(LINE_CAP) {
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
+    }
+}
+
+fn short(s: &str) -> String {
+    clip(s, LINE_CAP)
+}
+
+/// `data:` 地址就是整份内容，只留类型和长度。
+fn short_url(url: &str) -> String {
+    match url.split_once(',') {
+        Some((head, body)) if head.starts_with("data:") => {
+            format!("{}（内嵌数据 {} 字符）", clip(head, 60), body.len())
+        }
+        _ => clip(url, URL_CAP),
     }
 }
 

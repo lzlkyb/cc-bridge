@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{win, BackAct, Elem, Rect, INPUT_ROLES, NO_ACTION};
+use super::{win, BackAct, Elem, Rect, Tables, INPUT_ROLES, NO_ACTION};
 
 const NOT_ENABLED: &str = "读不到这个 Java 程序的界面元素：可能是它开着弹窗或在等服务器，\
 先截图看看；都不是的话多半是 Java Access Bridge 没启用，请用户到 cc-bridge 设置里启用，然后重启该程序";
@@ -266,7 +266,7 @@ impl Api {
         frame: isize,
         scale: f64,
         target: Option<(&str, Rect)>,
-        tables: bool,
+        tables: Tables,
         found: &mut Found,
     ) -> Result<Vec<Elem>, String> {
         let (mut vm, mut root) = (0, 0);
@@ -321,10 +321,10 @@ impl Api {
                         (found.other, keep) = (ac, true);
                     }
                 }
-                let table = if tables && showing && kind == "table" {
+                let table = if tables != Tables::Skip && showing && kind == "table" {
                     let view = view.unwrap_or(rect);
                     let (top, narrow) = (rect.y, (rect.w as f64) < 80.0 * scale);
-                    let grid = self.table(vm, ac, rect, view, |v| at(v, dx), &mut heads);
+                    let grid = self.table(vm, ac, rect, view, tables, |v| at(v, dx), &mut heads);
                     // 空表高度是 0，留 1 像素才不会被当成不在屏幕上
                     rect.h = rect.h.max(1);
                     rect = rect.intersect(&view).unwrap_or(rect);
@@ -361,6 +361,8 @@ impl Api {
                 {
                     let value = table.unwrap_or_else(|| self.value(vm, ac, &info, &kind));
                     out.push(Elem {
+                        state: state(&kind, &states),
+                        chrome: false,
                         kind,
                         name,
                         value,
@@ -376,12 +378,14 @@ impl Api {
     }
 
     /// 读一个表格。`rect` 是整个表格（可能远大于屏幕），`view` 是看得见的那块。
+    #[allow(clippy::too_many_arguments)]
     unsafe fn table(
         &self,
         vm: i32,
         ac: i64,
         rect: Rect,
         view: Rect,
+        tables: Tables,
         to_x: impl Fn(f64) -> i32,
         last_heads: &mut Vec<Column>,
     ) -> Option<Grid> {
@@ -438,9 +442,17 @@ impl Api {
         } else {
             (((view.y - rect.y) as f64 / row_h) as i32).clamp(0, t.rows - 1)
         };
-        let rows: Vec<Row> = (first..t.rows.min(first + limit))
+        let mid = |r: i32| (rect.y as f64 + (r as f64 + 0.5) * row_h).round() as i32;
+        let shown = |y: i32| (view.y..view.bottom()).contains(&y);
+        let mut range: Vec<i32> = (first..t.rows.min(first + limit)).collect();
+        // 位置算不准时可能一行都不在屏幕上，那就照旧全列
+        if tables == Tables::Visible && range.iter().any(|&r| shown(mid(r))) {
+            range.retain(|&r| shown(mid(r)));
+        }
+        let rows: Vec<Row> = range
+            .into_iter()
             .map(|r| {
-                let y = (rect.y as f64 + (r as f64 + 0.5) * row_h).round() as i32;
+                let y = mid(r);
                 let mut selected = false;
                 let cells = (0..t.cols)
                     .map(|c| {
@@ -460,7 +472,7 @@ impl Api {
                     .collect();
                 Row {
                     number: r + 1,
-                    y: (view.y..view.bottom()).contains(&y).then_some(y),
+                    y: shown(y).then_some(y),
                     selected,
                     cells,
                 }
@@ -523,13 +535,33 @@ impl Api {
     }
 }
 
+fn state(kind: &str, states: &str) -> String {
+    let has = |s: &str| states.split(',').any(|x| x.trim() == s);
+    let mut v = vec![];
+    match kind {
+        "check box" | "radio button" | "toggle button" => v.push(if has("checked") {
+            "已勾选"
+        } else {
+            "未勾选"
+        }),
+        "page tab" if has("selected") => v.push("当前页签"),
+        _ => {}
+    }
+    if kind != "label" && !has("enabled") {
+        v.push("禁用");
+    } else if matches!(kind, "text" | "formatted text") && !has("editable") {
+        v.push("只读");
+    }
+    v.join(" ")
+}
+
 struct Job {
     dll: PathBuf,
     frame: isize,
     scale: f64,
     /// 动手：目标的类型、屏幕位置和动作。None = 只读元素。
     act: Option<(String, Rect, BackAct)>,
-    tables: bool,
+    tables: Tables,
     /// 谁先置位谁说了算：工作线程动手前置位；请求方等超时后置位，没动手的任务就此作废，不会事后突然点下去。
     claimed: Arc<AtomicBool>,
     reply: Sender<Result<(Vec<Elem>, String), String>>,
@@ -571,7 +603,7 @@ fn worker() -> &'static Worker {
 }
 
 /// 读一个 Java 窗口的元素，阻塞到专用线程做完。`scale`：Java 逻辑像素 → 屏幕物理像素。
-pub fn read(frame: isize, dll: PathBuf, scale: f64, tables: bool) -> Result<Vec<Elem>, String> {
+pub fn read(frame: isize, dll: PathBuf, scale: f64, tables: Tables) -> Result<Vec<Elem>, String> {
     submit(frame, dll, scale, None, tables).map(|r| r.0)
 }
 
@@ -589,7 +621,7 @@ pub fn act(
         dll,
         scale,
         Some((kind.to_string(), rect, action)),
-        false,
+        Tables::Skip,
     )
     .map(|r| r.1)
 }
@@ -599,7 +631,7 @@ fn submit(
     dll: PathBuf,
     scale: f64,
     act: Option<(String, Rect, BackAct)>,
-    tables: bool,
+    tables: Tables,
 ) -> Result<(Vec<Elem>, String), String> {
     if busy() {
         return Err("Java 程序正忙，上一次操作还没返回。可能开着弹窗等人处理：用 list_apps 找到弹窗，app_screenshot 看内容，再用 app_click 按坐标点；也可能在等服务器，稍后再试".into());
@@ -747,7 +779,7 @@ impl Api {
                 if (self.do_actions)(f.vm, f.hit, &mut *todo, &mut failure) == 0 {
                     return Err("Java 程序拒绝了这次点击".into());
                 }
-                Ok("已在后台点击（Java Access Bridge，没动鼠标）。如果弹出了窗口（如 NC 的参照），它会到前台，用 list_apps / app_snapshot 看".into())
+                Ok("已在后台点击。".into())
             }
             BackAct::SetText(text) => {
                 // 写入接口会无视字段是否可编辑（探针：单据号也写得进去），必须自己拦
@@ -776,7 +808,7 @@ impl Api {
                 let mut info: Info = std::mem::zeroed();
                 (self.info)(f.vm, f.hit, &mut info);
                 let now = self.value(f.vm, f.hit, &info, kind);
-                Ok(format!("已在后台填入并提交（Java Access Bridge），字段现在是「{now}」。Java 程序会短暂到前台约半秒，已还原"))
+                Ok(format!("已填入，字段现在是「{now}」。"))
             }
         }
     }
@@ -813,5 +845,17 @@ mod tests {
             "共 0 行 3 列\n行 | 物料@100 | 备注@200 | 数量"
         );
         assert_eq!(clean(" a|b\r\nc "), "a b  c");
+    }
+
+    #[test]
+    fn states_show_what_can_be_done() {
+        let on = "enabled,focusable,visible,showing";
+        assert_eq!(state("check box", on), "未勾选");
+        assert_eq!(state("check box", &format!("{on},checked")), "已勾选");
+        assert_eq!(state("page tab", &format!("{on},selected")), "当前页签");
+        assert_eq!(state("text", on), "只读");
+        assert_eq!(state("text", &format!("{on},editable")), "");
+        assert_eq!(state("push button", "visible,showing"), "禁用");
+        assert_eq!(state("label", "visible,showing"), "");
     }
 }

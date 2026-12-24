@@ -18,7 +18,7 @@ export const status = {
   rateLimitEnabled: true, encodingDetectEnabled: true, shellEnabled: false, sessionCwdEnabled: false, shellType: "bash", transport: "http", bashAvailable: true,
   running: true, lanIps: ["192.168.31.81", "10.203.5.36"], lastSelectedIp: "192.168.31.81", ipChanged: false, remoteReachable: true, scope: "user", projectPath: "", hasOnboarded: true,
   startupError: null, firewallEnabled: true, firewallPortOpen: true, firewallCheckedSecondsAgo: 0, firewallAvailable: true, rootProfiles: [], activeProfile: "默认",
-  commandAllowlistEnabled: false, commandAllowlist: [], notifyCommandComplete: true, notifyTaskComplete: true, browserEnabled: false, browserKind: "edge", browserAllowedSites: [], browserAllowAllSites: false, browserBlockedSites: [], desktopEnabled: false, desktopControl: false, desktopBlockedApps: [], sshEnabled: true, sshDragSelectEnabled: true,
+  commandAllowlistEnabled: false, commandAllowlist: [], notifyCommandComplete: true, notifyTaskComplete: true, browserEnabled: false, browserKind: "edge", browserAllowedSites: [], browserAllowAllSites: true, browserBlockedSites: [], desktopEnabled: false, desktopControl: false, desktopBlockedApps: [], sshEnabled: true, sshDragSelectEnabled: true,
   sshCopyOnSelectEnabled: true, platform: "windows", deviceId: "demo", deviceName: "我的电脑", multiDeviceMode: false, authFailureSources: 0,
   // 预览里中转默认关闭 —— 与真实默认一致（开关在设置 › 网络与接入）。
   relayEnabled: false,

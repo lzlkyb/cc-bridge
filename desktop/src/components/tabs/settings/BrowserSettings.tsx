@@ -13,7 +13,7 @@ const parse = (text: string) => text.split(/[\s,，]+/).map(s => s.trim().toLowe
 
 /**
  * 「命令与访问策略」卡末尾的「浏览器工具」块：开关 + 用哪个浏览器 + 网站授权。
- * 网站授权默认新网站弹窗问一次；打开「允许所有网站」后不再问，只拦「不允许的网站」。
+ * 网站默认全部允许，只拦「不允许的网站」；关掉「允许所有网站」后，新网站弹窗问一次。
  * 设计见 docs/桌面操作能力规划-2026-12-21.md 第一期。
  */
 export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; onSaved: () => void }) {
@@ -21,7 +21,7 @@ export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; on
   const { savedKey, save, isPending, errorFor } = setting;
   const { toast } = useToast();
   const on = status?.browserEnabled ?? false;
-  const allowAll = status?.browserAllowAllSites ?? false;
+  const allowAll = status?.browserAllowAllSites ?? true;
 
   // MCP 客户端只在连接时取工具清单，切换后必须提示重连，否则用户以为没生效。
   const toggle = async (v: boolean) => {
@@ -66,7 +66,7 @@ export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; on
         <ToggleRow
           id="toggle-browser-allow-all"
           label="允许所有网站"
-          sub="关闭时 AI 第一次操作某个网站会弹窗问你；打开后不再问，只拦下「不允许的网站」"
+          sub="默认打开，不弹窗，只拦下「不允许的网站」。关闭后，AI 第一次操作某个网站会先弹窗问你"
           checked={allowAll}
           onChange={(v) => void save({ browserAllowAllSites: v }, "browser-allow-all")}
           saved={savedKey === "browser-allow-all"}

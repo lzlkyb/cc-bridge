@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use crate::mcp::browser::site::{Answer, SiteRequest};
+use crate::mcp::browser::site::{self, Answer, SiteRequest};
 use crate::state::AppState;
 
-/// 返回 false：请求已超时（工具那边已按拒绝处理），前端应提示用户。
+/// 返回 false：请求已经不在了（cc-bridge 重启过），前端应提示用户。
 #[tauri::command]
 pub async fn browser_site_respond(
     state: State<'_, Arc<AppState>>,
@@ -15,7 +15,7 @@ pub async fn browser_site_respond(
     allow: bool,
     always: bool,
 ) -> Result<bool, String> {
-    Ok(state.browser.sites.respond(id, Answer { allow, always }))
+    site::respond(&state, id, Answer { allow, always }).await
 }
 
 /// 窗口晚于请求打开或刷新过时，用它补上还在等的请求。

@@ -3,10 +3,12 @@
 
 use std::path::PathBuf;
 
-use image::imageops::{self, FilterType};
+use image::imageops;
 use image::RgbImage;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -27,7 +29,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{jab, label, native, overlay, uia, App, Elem, Rect, Shot};
+use super::{jab, label, native, overlay, uia, App, Elem, Rect, Shot, Tables};
 
 /// 让 DWM 把硬件加速的内容（WebView2、Chromium）也画进来；被挡住的窗口也能截（第零期已验证）。
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -130,7 +132,39 @@ pub(super) fn off_primary(h: HWND) -> Option<(i32, i32)> {
     ((m.rcMonitor.left, m.rcMonitor.top) != (0, 0)).then_some((r.left, r.top))
 }
 
-pub(super) const HUNG: &str = "这个程序没有响应（可能卡住了），稍后再试";
+pub const HUNG: &str = "这个程序没有响应（可能卡住了），稍后再试";
+pub const CLOSED: &str = "窗口已经关闭，请重新调 list_apps";
+
+/// 嵌在窗口里的 Java 界面（NC 在 UClient 里就是这样）。
+fn java_child(h: HWND) -> Option<HWND> {
+    descendants(h)
+        .into_iter()
+        .find(|&c| class(c) == "SunAwtFrame")
+}
+
+/// 程序还在处理消息。读元素、截图都要它自己配合，卡死时会一直等下去，所以先问一声。
+/// 系统要卡住 5 秒后才认定「未响应」，不能只靠 IsHungAppWindow。
+pub fn check_alive(app: &App) -> Result<(), String> {
+    let h = HWND(app.window_id);
+    for w in std::iter::once(h).chain(java_child(h)) {
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                w,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                2000,
+                None,
+            )
+        };
+        if answered.0 == 0 {
+            let open = unsafe { IsWindow(h) }.as_bool();
+            return Err(if open { HUNG } else { CLOSED }.into());
+        }
+    }
+    Ok(())
+}
 
 /// 用户看得到的应用窗口：可见、没被系统隐藏（cloaked，如其它虚拟桌面上的）、不是工具窗口、有标题。
 fn is_app_window(h: HWND) -> bool {
@@ -289,56 +323,73 @@ fn gdi_capture(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> bool) -> Result<Rg
     }
 }
 
-/// 块里只有一种颜色。
+/// 屏幕上的这一块只有一种颜色。
 fn flat(shot: &Shot, r: Rect) -> bool {
-    let (w, h) = shot.image.dimensions();
-    let all = Rect {
-        x: shot.origin.0,
-        y: shot.origin.1,
-        w: w as i32,
-        h: h as i32,
-    };
-    let Some(r) = r.intersect(&all) else {
+    let Some(r) = shot.area(r) else {
         return false;
     };
-    let at = |x: i32, y: i32| shot.image.get_pixel((x - all.x) as u32, (y - all.y) as u32);
+    let at = |x: i32, y: i32| shot.image.get_pixel(x as u32, y as u32);
     let first = at(r.x, r.y);
     (r.y..r.bottom()).all(|y| (r.x..r.right()).all(|x| at(x, y) == first))
 }
 
 pub fn capture_window(app: &App) -> Result<Shot, String> {
-    let h = HWND(app.window_id);
     let mut shot = capture_once(app)?;
     // NC 是嵌在 UClient 里的另一个进程画的，偶尔只截到外壳、里面一片空白（实测）：
     // Java 区域顶部一条是纯色就重截
-    let java = descendants(h)
-        .into_iter()
-        .find(|&c| class(c) == "SunAwtFrame");
-    if let Some(c) = java {
+    if let Some(c) = java_child(HWND(app.window_id)) {
         // 往里缩 20 像素，避开外壳标题栏下面的分隔线和边框
         let f = frame(c);
-        let strip = Rect {
+        let inside = Rect {
             x: f.x + 20,
             y: f.y + 20,
             w: f.w - 40,
-            h: 60,
+            h: f.h - 40,
         };
-        for _ in 0..4 {
+        let strip = Rect { h: 60, ..inside };
+        for _ in 0..2 {
             if !flat(&shot, strip) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
             shot = capture_once(app)?;
         }
+        // 还是整片空白：换成只截 Java 那一块贴回去，再不行就如实标出来
+        shot.blank = flat(&shot, inside) && !patch(&mut shot, c, inside);
     }
     Ok(shot)
+}
+
+fn patch(shot: &mut Shot, child: HWND, inside: Rect) -> bool {
+    let f = frame(child);
+    let dpi = unsafe { GetDpiForWindow(child) }.max(1);
+    let zoom = monitor_dpi(child) as f64 / dpi as f64;
+    let px = |v: i32| (v as f64 / zoom).round() as i32;
+    [PRINT_WINDOW_FLAGS(0), PW_RENDERFULLCONTENT]
+        .into_iter()
+        .any(|flag| {
+            let img = gdi_capture(px(f.w), px(f.h), |mem, _| unsafe {
+                PrintWindow(child, mem, flag).as_bool()
+            });
+            let (Ok(img), Some(to)) = (img, shot.area(f)) else {
+                return false;
+            };
+            let mut piece = Shot::new(img, (f.x, f.y));
+            piece.zoom = zoom;
+            if flat(&piece, inside) {
+                return false;
+            }
+            let img = imageops::thumbnail(&piece.image, to.w as u32, to.h as u32);
+            imageops::replace(&mut shot.image, &img, to.x as i64, to.y as i64);
+            true
+        })
 }
 
 fn capture_once(app: &App) -> Result<Shot, String> {
     let h = HWND(app.window_id);
     unsafe {
         if !IsWindow(h).as_bool() {
-            return Err("窗口已经关闭，请重新调 list_apps".into());
+            return Err(CLOSED.into());
         }
         if IsIconic(h).as_bool() {
             return Err(format!(
@@ -346,40 +397,28 @@ fn capture_once(app: &App) -> Result<Shot, String> {
                 app.app
             ));
         }
-        // 截图要目标程序自己画，卡死的程序会让这里一直等
-        if IsHungAppWindow(h).as_bool() {
-            return Err(HUNG.into());
-        }
+        // 截图要目标程序自己画
+        check_alive(app)?;
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr).map_err(|e| e.to_string())?;
-        let (w, hh) = (wr.right - wr.left, wr.bottom - wr.top);
-        // 不感知缩放的窗口（如 NC）画出来是未放大的原始画面，只占左上一块（第零期约 80%）；
+        // 不感知缩放的窗口（如 NC）画出来是未放大的原始画面（第零期约 80%）；
         // 按主屏缩放的程序放到缩放更小的副屏上则相反，画出来比窗口大。
-        // 裁出实际画面再缩放回窗口大小，图上像素才与屏幕物理像素对得上。
-        let (wd, md) = (GetDpiForWindow(h) as i32, monitor_dpi(h) as i32);
-        let (cw, ch) = if wd == 0 {
-            (w, hh)
-        } else {
-            (w * wd / md, hh * wd / md)
-        };
-        let mut img = gdi_capture(w.max(cw), hh.max(ch), |mem, _| {
+        // 保留原始画面，比例记在 zoom 里：放大再缩小白白花时间。
+        let (wd, md) = (GetDpiForWindow(h), monitor_dpi(h));
+        let zoom = if wd == 0 { 1.0 } else { md as f64 / wd as f64 };
+        let px = |v: i32| (v as f64 / zoom).round() as i32;
+        let img = gdi_capture(px(wr.right - wr.left), px(wr.bottom - wr.top), |mem, _| {
             PrintWindow(h, mem, PW_RENDERFULLCONTENT).as_bool()
         })?;
-        if (cw, ch) != (w, hh) {
-            img = imageops::resize(
-                &imageops::crop_imm(&img, 0, 0, cw as u32, ch as u32).to_image(),
-                w as u32,
-                hh as u32,
-                FilterType::Triangle,
-            );
-        }
         let f = frame(h);
-        let (dx, dy) = ((f.x - wr.left).max(0) as u32, (f.y - wr.top).max(0) as u32);
-        let img = imageops::crop_imm(&img, dx, dy, f.w as u32, f.h as u32).to_image();
-        Ok(Shot {
-            image: img,
-            origin: (f.x, f.y),
-        })
+        let (dx, dy) = (px(f.x - wr.left).max(0), px(f.y - wr.top).max(0));
+        let img = imageops::crop_imm(&img, dx as u32, dy as u32, px(f.w) as u32, px(f.h) as u32);
+        let mut shot = Shot::new(img.to_image(), (f.x, f.y));
+        shot.zoom = zoom;
+        // 光标宽度跟着屏幕缩放变
+        let caret = |v: u32| (v as f64 * md as f64 / 96.0 / zoom).round() as u32;
+        shot.caret = (caret(4), caret(60));
+        Ok(shot)
     }
 }
 
@@ -435,15 +474,12 @@ pub fn capture_screen(region: Option<Rect>, hide: &[Rect]) -> Result<Shot, Strin
             label::BLACK,
         );
     }
-    Ok(Shot {
-        image: img,
-        origin: (r.x, r.y),
-    })
+    Ok(Shot::new(img, (r.x, r.y)))
 }
 
 /// Java 程序（NC 的 SunAwtFrame 是嵌在 UClient 窗口里的跨进程子窗口）走 Java Access Bridge，其余走 UIA。
-/// `tables`：Java 表格连内容一起读（比较慢）。
-pub fn elements(app: &App, tables: bool) -> Result<Vec<Elem>, String> {
+pub fn elements(app: &App, tables: Tables) -> Result<Vec<Elem>, String> {
+    check_alive(app)?;
     let Some((frame, dll, scale)) = java_target(app)? else {
         return uia::read(HWND(app.window_id));
     };
@@ -452,12 +488,31 @@ pub fn elements(app: &App, tables: bool) -> Result<Vec<Elem>, String> {
     Ok(v)
 }
 
+/// 上一次读或点 Java 界面还没返回。
+pub fn java_busy() -> bool {
+    jab::busy()
+}
+
+pub fn is_java(app: &App) -> bool {
+    let h = HWND(app.window_id);
+    class(h).starts_with("SunAwt") || java_child(h).is_some()
+}
+
 /// 在后台动手：Java 程序走 Java Access Bridge，老式控件发消息；都不是返回 None，由调用方改用前台。
 pub fn back_act(app: &App, e: &Elem, action: super::BackAct) -> Result<Option<String>, String> {
     if super::trail::stopped() {
         return Err(super::trail::STOPPED.into());
     }
     let done = match java_target(app)? {
+        // 用接口点按钮，Java 那边要等它弹出的窗口关掉才返回，期间谁都读不了弹窗里的内容（实测，
+        // 换个进程也一样）。真实鼠标点没有这个问题。窗口最小化时没法用鼠标，还走接口
+        Some(_)
+            if matches!(action, super::BackAct::Click)
+                && matches!(e.kind.as_str(), "push button" | "menu item")
+                && !app.minimized =>
+        {
+            None
+        }
         Some((frame, dll, scale)) => {
             // 填字段会短暂抢前台，不能和前台操作同时做
             let _one = match action {
@@ -472,7 +527,7 @@ pub fn back_act(app: &App, e: &Elem, action: super::BackAct) -> Result<Option<St
     // 目标被别的窗口挡住时不闪，免得看着像点了上面那个窗口
     let on_top = unsafe { WindowFromPoint(POINT { x, y }) };
     if done.is_some() && same_program(HWND(app.window_id), on_top) {
-        overlay::ring(x, y);
+        overlay::point(x, y);
     }
     Ok(done)
 }
@@ -484,15 +539,6 @@ pub(super) fn same_program(target: HWND, h: HWND) -> bool {
     (unsafe { GetAncestor(h, GA_ROOT) }) == target
         || pid_of(target) == pid
         || descendants(target).into_iter().any(|c| pid_of(c) == pid)
-}
-
-/// 与 `h` 同一个进程的、用户看得到的窗口。
-pub(super) fn own_windows(h: HWND) -> Vec<HWND> {
-    let pid = pid_of(h);
-    top_level()
-        .into_iter()
-        .filter(|&w| pid_of(w) == pid && is_app_window(w))
-        .collect()
 }
 
 /// 与 `frame` 同一个 Java 进程的、显示着的弹窗。
@@ -561,10 +607,7 @@ mod tests {
     fn flat_looks_only_inside_the_given_area() {
         let mut image = RgbImage::new(100, 100);
         image.put_pixel(50, 50, image::Rgb([255; 3]));
-        let shot = Shot {
-            image,
-            origin: (-10, 20),
-        };
+        let shot = Shot::new(image, (-10, 20));
         let area = |y, h| Rect {
             x: -10,
             y,

@@ -23,7 +23,8 @@ mod uia;
 mod win;
 #[cfg(windows)]
 pub use win::{
-    app_windows, back_act, capture_screen, capture_window, elements, monitors, open, shown, windows,
+    app_windows, back_act, capture_screen, capture_window, check_alive, elements, is_java,
+    java_busy, monitors, open, shown, windows, CLOSED, HUNG,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -70,18 +71,78 @@ pub struct App {
 }
 
 /// 界面元素。`kind` 用各自接口的英文角色名（UIA 的 control type、Java 的 role）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Elem {
     pub kind: String,
     pub name: String,
     pub value: String,
+    /// 勾选、选中、只读、禁用，空格分隔
+    pub state: String,
+    /// 标题栏按钮和滚动条的零件：给模型看的清单里不列
+    pub chrome: bool,
     pub rect: Rect,
 }
 
-/// 截图：`image` 的左上角对应屏幕上的 `origin`，像素与屏幕物理像素一比一。
+/// 读元素时表格内容读多少（只有 Java 程序的表格读得到内容，逐格读比较慢）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tables {
+    Skip,
+    Visible,
+    All,
+}
+
+/// 截图：`image` 的左上角对应屏幕上的 `origin`。
 pub struct Shot {
     pub image: image::RgbImage,
     pub origin: (i32, i32),
+    /// 一个图上像素对应多少屏幕物理像素。不感知缩放的程序（如 NC）画出来是没放大过的
+    pub zoom: f64,
+    /// 嵌在里面的 Java 界面没截到，那一块是空白
+    pub blank: bool,
+    /// 不超过这么宽、这么高（图上像素）的变化当作输入光标在闪
+    pub caret: (u32, u32),
+}
+
+impl Shot {
+    pub fn new(image: image::RgbImage, origin: (i32, i32)) -> Self {
+        Shot {
+            image,
+            origin,
+            zoom: 1.0,
+            blank: false,
+            caret: (3, 60),
+        }
+    }
+
+    /// 屏幕上的一块在图上是哪里，超出图的部分裁掉。
+    pub fn area(&self, r: Rect) -> Option<Rect> {
+        let px = |v: i32| (v as f64 / self.zoom).round() as i32;
+        let (x, y) = (px(r.x - self.origin.0), px(r.y - self.origin.1));
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: self.image.width() as i32,
+            h: self.image.height() as i32,
+        };
+        Rect {
+            x,
+            y,
+            w: px(r.w),
+            h: px(r.h),
+        }
+        .intersect(&all)
+    }
+
+    /// 图上的一块在屏幕上是哪里。
+    pub fn on_screen(&self, r: Rect) -> Rect {
+        let px = |v: i32| (v as f64 * self.zoom).round() as i32;
+        Rect {
+            x: self.origin.0 + px(r.x),
+            y: self.origin.1 + px(r.y),
+            w: px(r.w),
+            h: px(r.h),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,8 +281,24 @@ pub fn capture_screen(_: Option<Rect>, _: &[Rect]) -> Result<Shot, String> {
     Err(UNSUPPORTED.into())
 }
 #[cfg(not(windows))]
-pub fn elements(_: &App, _: bool) -> Result<Vec<Elem>, String> {
+pub fn elements(_: &App, _: Tables) -> Result<Vec<Elem>, String> {
     Err(UNSUPPORTED.into())
+}
+#[cfg(not(windows))]
+pub const CLOSED: &str = "";
+#[cfg(not(windows))]
+pub const HUNG: &str = "";
+#[cfg(not(windows))]
+pub fn check_alive(_: &App) -> Result<(), String> {
+    Err(UNSUPPORTED.into())
+}
+#[cfg(not(windows))]
+pub fn is_java(_: &App) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn java_busy() -> bool {
+    false
 }
 
 pub fn self_exe() -> String {
@@ -270,7 +347,8 @@ pub const INPUT_ROLES: &[&str] = &[
 pub fn pair_labels(elems: &mut [Elem]) {
     let labels: Vec<(Rect, String)> = elems
         .iter()
-        .filter(|e| e.kind == "label" && !e.name.is_empty())
+        // 高度为 0 的是没显示出来的表头
+        .filter(|e| e.kind == "label" && !e.name.is_empty() && e.rect.h > 0)
         .map(|e| {
             (
                 e.rect,
@@ -289,6 +367,19 @@ pub fn pair_labels(elems: &mut [Elem]) {
                 (r.y + r.h / 2 - cy).abs() <= e.rect.h / 2 && r.right() <= e.rect.x + 4
             })
             .max_by_key(|(r, _)| r.right());
+        // 大文本框的标题常在上方：取紧挨着的那个
+        let best = best.or_else(|| {
+            labels
+                .iter()
+                .filter(|(r, _)| {
+                    let gap = e.rect.y - r.bottom();
+                    e.rect.h >= r.h * 2
+                        && (-4..=r.h).contains(&gap)
+                        && r.x < e.rect.right()
+                        && r.right() > e.rect.x
+                })
+                .min_by_key(|(r, _)| (r.x - e.rect.x).abs())
+        });
         if let Some((_, name)) = best {
             e.name = name.clone();
         }
@@ -347,8 +438,8 @@ mod tests {
         Elem {
             kind: kind.into(),
             name: name.into(),
-            value: String::new(),
             rect: Rect { x, y, w, h: 20 },
+            ..Default::default()
         }
     }
 
@@ -387,6 +478,28 @@ mod tests {
         assert_eq!(v[2].name, "单据号");
         assert_eq!(v[3].name, "日期");
         assert_eq!(v[4].name, "", "不同行的标签不配");
+
+        // 标题在上方：只给高的文本框配
+        let mut v = vec![
+            el("label", "发送json", 10, 100, 60),
+            el("label", "返回json", 300, 100, 60),
+            el("text", "", 10, 122, 250),
+            el("text", "", 300, 122, 250),
+        ];
+        v[2].rect.h = 90;
+        pair_labels(&mut v);
+        assert_eq!((v[2].name.as_str(), v[3].name.as_str()), ("发送json", ""));
+    }
+
+    #[test]
+    fn areas_convert_between_screen_and_a_smaller_picture() {
+        let mut shot = Shot::new(image::RgbImage::new(400, 200), (100, 50));
+        shot.zoom = 1.25;
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let on = shot.area(r(225, 100, 125, 50)).unwrap();
+        assert_eq!(on, r(100, 40, 100, 40));
+        assert_eq!(shot.on_screen(on), r(225, 100, 125, 50));
+        assert!(shot.area(r(0, 0, 50, 20)).is_none());
     }
 
     #[test]

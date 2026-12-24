@@ -1,7 +1,5 @@
 //! 老式 Win32 控件（Win32、MFC、WinForms、Delphi 的按钮和编辑框）：直接给控件发它自己的消息，不抢前台。
 
-use std::time::Duration;
-
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -98,23 +96,9 @@ pub fn act(app: &App, r: Rect, action: &BackAct) -> Result<Option<String>, Strin
 }
 
 fn click(h: HWND) -> Result<String, String> {
-    let before = win::own_windows(h);
-    // 用 Post：按钮弹出模态框时 Send 要等它关掉才返回
+    // 用 Post：按钮弹出模态框时 Send 要等它关掉才返回。效果由调用方比较画面、看新窗口
     unsafe { PostMessageW(h, BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())?;
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(100));
-        let new = win::own_windows(h)
-            .into_iter()
-            .find(|w| !before.contains(w));
-        if let Some(w) = new {
-            return Ok(format!(
-                "已在后台点击，弹出了「{}」窗口（windowId {}），不要重复点",
-                win::title(w),
-                w.0
-            ));
-        }
-    }
-    Ok("已在后台点击（没动鼠标），效果请看界面确认".into())
+    Ok("已在后台点击。".into())
 }
 
 fn set_text(h: HWND, t: &str) -> Result<Option<String>, String> {
@@ -147,13 +131,14 @@ fn set_text(h: HWND, t: &str) -> Result<Option<String>, String> {
         ));
     }
     Ok(Some(
-        "已在后台填入并读回核对一致（没动鼠标键盘）。有的程序要离开这个输入框才生效".into(),
+        "已在后台填入并读回核对一致（没动鼠标键盘）。有的程序要离开这个输入框才生效。".into(),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn class_names_cover_the_usual_toolkits_only() {
@@ -187,7 +172,7 @@ mod tests {
             .into_iter()
             .find(|a| a.title == "CCB-Spike-Target")
             .unwrap();
-        let elems = win::elements(&app, false).unwrap();
+        let elems = win::elements(&app, super::super::Tables::Skip).unwrap();
         let at = |name: &str| elems.iter().find(|e| e.name == name).unwrap().rect;
         let fg = || unsafe { GetForegroundWindow() };
         let before = fg();
@@ -198,7 +183,10 @@ mod tests {
             act(&app, at("ReadOnlyBox"), &set("x")),
             act(&app, at("InputBox"), &BackAct::Click),
             act(&app, at("Modal"), &BackAct::Click),
-            act(&app, at("ClickMe"), &BackAct::Click),
+            {
+                std::thread::sleep(Duration::from_millis(500));
+                act(&app, at("ClickMe"), &BackAct::Click)
+            },
         ];
         let after = fg();
         let label = win::descendants(HWND(app.window_id))
@@ -213,12 +201,7 @@ mod tests {
         println!("计数 {label:?}，前台 {before:?} → {after:?}");
         assert_eq!(label.as_deref(), Some("clicked 1"));
         assert!(r[1].is_ok() && r[2].is_err() && r[3] == Ok(None));
-        assert!(r[4]
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("CCB-Confirm"));
+        assert!(r[4].is_ok());
         assert!(r[5].as_ref().unwrap_err().contains("对话框"));
     }
 }

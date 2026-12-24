@@ -10,12 +10,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
-use image::imageops::{self, FilterType};
+use image::imageops;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::DesktopLevel;
-use crate::mcp::desktop::{self, label, trail, Act, App, BackAct, Button, Elem, Rect, Shot};
+use crate::mcp::desktop::{
+    self, label, trail, Act, App, BackAct, Button, Elem, Rect, Shot, Tables,
+};
 use crate::mcp::tools::text_result;
 use crate::state::AppState;
 
@@ -163,7 +165,7 @@ fn locate(app: &App, n: usize) -> Result<Elem, String> {
 }
 
 fn find_again(app: &App, old: &Elem) -> Result<Option<Elem>, String> {
-    Ok(best_match(desktop::elements(app, false)?, old))
+    Ok(best_match(desktop::elements(app, Tables::Skip)?, old))
 }
 
 /// 同类型同名里与原位置重叠最多的那个。重叠不到六成就算界面变了：
@@ -184,12 +186,49 @@ fn best_index(elems: &[Elem], old: &Elem) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-/// 只留在窗口范围里的元素。
-fn visible(app: &App, elems: Vec<Elem>) -> Vec<Elem> {
+/// 给模型看的清单：只留窗口范围里的，去掉标题栏按钮、滚动条，以及与输入框同名的标签。
+fn listed(app: &App, elems: Vec<Elem>) -> Vec<Elem> {
+    let plain = |s: &str| s.trim_matches(['*', ':', '：', ' ']).to_string();
+    let is_label = |e: &Elem| matches!(e.kind.as_str(), "label" | "text") && e.value.is_empty();
+    // UIA 的标签叫 text、输入框叫 edit；Java 的标签叫 label、输入框叫 text
+    let java = elems.iter().any(|e| e.kind == "label");
+    let named: Vec<String> = elems
+        .iter()
+        .filter(|e| match e.kind.as_str() {
+            "text" => java,
+            k => k != "label" && (k == "edit" || desktop::INPUT_ROLES.contains(&k)),
+        })
+        .map(|e| plain(&e.name))
+        .collect();
     elems
         .into_iter()
-        .filter(|e| e.rect.intersect(&app.rect).is_some())
+        .filter(|e| {
+            let label = is_label(e) && (e.kind == "label" || !java);
+            !e.chrome
+                && e.rect.intersect(&app.rect).is_some()
+                && !(label && named.contains(&plain(&e.name)))
+        })
         .collect()
+}
+
+/// 读一遍窗口的元素并记下编号。返回元素和截断前的总数。
+fn snapshot(app: &App, tables: Tables) -> Result<(Vec<Elem>, usize), String> {
+    let mut elems = listed(app, desktop::elements(app, tables)?);
+    let total = elems.len();
+    elems.truncate(MAX_ELEMS);
+    let mut all = snapshots().lock().unwrap();
+    all.insert(app.window_id, elems.clone());
+    Ok((elems, total))
+}
+
+fn lines(elems: &[Elem], coordinates: bool) -> String {
+    let one = |(i, e)| element_line(i + 1, e, coordinates);
+    elems
+        .iter()
+        .enumerate()
+        .map(one)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn window_ids(app: &App) -> Vec<isize> {
@@ -204,6 +243,37 @@ fn new_windows(app: &App, before: &[isize]) -> Vec<App> {
     all
 }
 
+/// 等 Java 程序空出来最多几秒，给客户端约 60 秒的限制留余地。
+const JAVA_WAIT: f64 = 25.0;
+
+/// Java 程序点下按钮后常要等服务器几秒（如 NC），期间界面没变化、弹窗也还没出来。
+/// 等到它空出来，最多 `secs` 秒；到时间还在忙返回 false。`windows`：动手前已有的窗口。
+fn wait_java(app: &App, windows: &[isize], secs: f64) -> bool {
+    use std::time::{Duration, Instant};
+    if !desktop::is_java(app) {
+        return true;
+    }
+    if desktop::java_busy() {
+        return !new_windows(app, windows).is_empty();
+    }
+    // 界面线程空出来之前，读元素不会返回；读成读不成都说明不忙了
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = app.clone();
+    std::thread::spawn(move || tx.send(desktop::elements(&target, Tables::Skip).is_ok()));
+    let mut end = Instant::now() + Duration::from_secs_f64(secs);
+    let mut popup = false;
+    while Instant::now() < end {
+        if rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+            return true;
+        }
+        if !popup && !new_windows(app, windows).is_empty() {
+            popup = true;
+            end = end.min(Instant::now() + Duration::from_secs(1));
+        }
+    }
+    popup
+}
+
 /// 变化超过这么多处就不逐条列，让模型重新读一遍更清楚。
 const MAX_CHANGES: usize = 40;
 
@@ -212,16 +282,67 @@ fn element_changes(app: &App) -> String {
     let Some(old) = snapshots().lock().unwrap().get(&app.window_id).cloned() else {
         return String::new();
     };
-    let Ok(fresh) = desktop::elements(app, true) else {
+    let read = || desktop::elements(app, Tables::Visible).map(|v| listed(app, v));
+    let Ok(mut fresh) = read() else {
         return String::new();
     };
-    match merge(old, visible(app, fresh)) {
+    // NC 查询完，页脚先刷出条数、表格的行后到：Java 程序要等两次读到的一样才算数，
+    // 界面变了而表格还是空的就多等一会儿。单据上常有本来就空的表格，不能等太久
+    if desktop::is_java(app) {
+        let start = std::time::Instant::now();
+        let past = |ms| start.elapsed() >= std::time::Duration::from_millis(ms);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let Ok(again) = read() else { break };
+            let empty = again
+                .iter()
+                .any(|e| e.kind == "table" && e.value.starts_with("共 0 行"));
+            let same = again == fresh && (!empty || again == old || past(1200));
+            fresh = again;
+            if same || past(3000) {
+                break;
+            }
+        }
+    }
+    match merge(old, fresh.clone()) {
         Some((_, lines)) if lines.is_empty() => String::new(),
         Some((now, lines)) => {
             snapshots().lock().unwrap().insert(app.window_id, now);
             format!("\n变化的元素（其它编号不变）：\n{}", lines.join("\n"))
         }
-        None => "\n界面变化较大，请重新 app_snapshot。".into(),
+        None => {
+            fresh.truncate(MAX_ELEMS);
+            let text = lines(&fresh, false);
+            snapshots().lock().unwrap().insert(app.window_id, fresh);
+            format!("\n界面变化较大，现在的元素（编号重新排过）：\n{text}")
+        }
+    }
+}
+
+/// 弹出的窗口里有什么，下一步就能直接按编号操作。用户不让看的程序只说弹了窗。
+fn describe_popup(w: &App, list: &[String]) -> String {
+    if desktop::blocked(list, &w.app) {
+        return format!("\n弹出了 {} 的窗口，用户不允许查看它。", w.app);
+    }
+    let head = format!(
+        "\n弹出了「{}」窗口（windowId {}）",
+        clip(&w.title, 60),
+        w.window_id
+    );
+    // 刚出来的窗口可能还没画完
+    let mut last = None;
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let now = desktop::elements(w, Tables::Skip).ok();
+        if now.as_ref().is_some_and(|v| !v.is_empty()) && now == last {
+            break;
+        }
+        last = now;
+    }
+    match snapshot(w, Tables::Visible) {
+        Ok((v, _)) if !v.is_empty() => format!("{head}，里面有：\n{}", lines(&v, false)),
+        Ok(_) => format!("{head}，读不到里面的元素，用 app_screenshot 看。"),
+        Err(e) => format!("{head}，读不到里面的元素：{e}"),
     }
 }
 
@@ -245,7 +366,7 @@ fn merge(mut old: Vec<Elem>, mut fresh: Vec<Elem>) -> Option<(Vec<Elem>, Vec<Str
             continue;
         };
         let now = fresh.swap_remove(k);
-        if now.value != o.value {
+        if now.value != o.value || now.state != o.state {
             lines.push(value_change(i + 1, o, &now));
         }
         *o = now;
@@ -255,7 +376,7 @@ fn merge(mut old: Vec<Elem>, mut fresh: Vec<Elem>) -> Option<(Vec<Elem>, Vec<Str
             old.push(e);
             lines.push(format!(
                 "新出现 {}",
-                element_line(old.len(), &old[old.len() - 1])
+                element_line(old.len(), &old[old.len() - 1], false)
             ));
         }
     }
@@ -264,9 +385,18 @@ fn merge(mut old: Vec<Elem>, mut fresh: Vec<Elem>) -> Option<(Vec<Elem>, Vec<Str
 
 fn value_change(n: usize, old: &Elem, now: &Elem) -> String {
     let head = format!("[{n}] {} 「{}」", now.kind, clip(&now.name, 60));
+    let state = match (old.state.as_str(), now.state.as_str()) {
+        (a, b) if a == b => String::new(),
+        (a, "") => format!(" 不再是「{a}」"),
+        ("", b) => format!(" 现在是「{b}」"),
+        (a, b) => format!(" {a}→{b}"),
+    };
+    if now.value == old.value {
+        return head + &state;
+    }
     if now.kind != "table" {
         return format!(
-            "{head} 「{}」→「{}」",
+            "{head}{state} 「{}」→「{}」",
             clip(&old.value, 80),
             clip(&now.value, 80)
         );
@@ -276,24 +406,47 @@ fn value_change(n: usize, old: &Elem, now: &Elem) -> String {
     format!("{head} 变了的行：\n{}", rows.join("\n"))
 }
 
-fn element_line(n: usize, e: &Elem) -> String {
-    let value = if e.value.is_empty() {
-        String::new()
-    } else if e.kind == "table" {
-        format!("\n{}\n", e.value)
-    } else {
-        format!(" 值=「{}」", clip(&e.value, 80))
-    };
-    let r = e.rect;
-    format!(
-        "[{n}] {} 「{}」{value} @{},{} {}×{}",
-        e.kind,
-        clip(&e.name, 60),
-        r.x,
-        r.y,
-        r.w,
-        r.h
-    )
+fn element_line(n: usize, e: &Elem, coordinates: bool) -> String {
+    let mut s = format!("[{n}] {} 「{}」", e.kind, clip(&e.name, 60));
+    if !e.state.is_empty() {
+        s += &format!(" {}", e.state);
+    }
+    if !e.value.is_empty() && e.kind != "table" {
+        s += &format!(" 值=「{}」", clip(&e.value, 80));
+    }
+    if coordinates {
+        let r = e.rect;
+        s += &format!(" @{},{} {}×{}", r.x, r.y, r.w, r.h);
+    }
+    if !e.value.is_empty() && e.kind == "table" {
+        s += &format!("\n{}\n", ditto(&e.value));
+    }
+    s
+}
+
+/// 表格里与上一行相同的格子写成一个引号，省 token。
+fn ditto(table: &str) -> String {
+    let mut above: Vec<&str> = vec![];
+    let mut out = vec![];
+    for line in table.lines() {
+        let cells: Vec<&str> = line.split(" | ").collect();
+        // 前两行是说明和列名；第一格是行号
+        let short: Vec<&str> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let same = out.len() > 2 && i > 0 && c.chars().count() > 1;
+                if same && above.get(i) == Some(c) {
+                    "\""
+                } else {
+                    c
+                }
+            })
+            .collect();
+        out.push(short.join(" | "));
+        above = cells;
+    }
+    out.join("\n")
 }
 
 /// 前台执行一串动作；停下时把做到第几步写进错误。
@@ -331,21 +484,54 @@ fn pick(query: &str, list: &[String]) -> Result<App, String> {
     Ok(app.clone())
 }
 
+/// 按面积平均缩小。`imageops::resize` 大窗口要 200 多毫秒；`imageops::thumbnail` 快，
+/// 但小号宋体会丢笔画（实测）。
+fn shrink_to(img: &image::RgbImage, w: u32, h: u32) -> image::RgbImage {
+    // 每个新像素对应哪几个原像素、各占多少（总共约 4096）
+    let spans = |from: u32, to: u32| {
+        let r = from as f64 / to as f64;
+        (0..to).map(move |i| {
+            let (a, b) = (i as f64 * r, ((i + 1) as f64 * r).min(from as f64));
+            let part = move |p: usize| {
+                let len = b.min((p + 1) as f64) - a.max(p as f64);
+                (p, (len / r * 4096.0).round() as u32)
+            };
+            (a as usize..b.ceil() as usize).map(part)
+        })
+    };
+    let row = img.width() as usize * 3;
+    let columns: Vec<Vec<_>> = spans(img.width(), w).map(Iterator::collect).collect();
+    let mut out = Vec::with_capacity((w * h * 3) as usize);
+    let mut line = vec![0u32; row];
+    for rows in spans(img.height(), h) {
+        line.fill(0);
+        for (y, part) in rows {
+            for (sum, v) in line.iter_mut().zip(&img.as_raw()[y * row..][..row]) {
+                *sum += *v as u32 * part;
+            }
+        }
+        for column in &columns {
+            for c in 0..3 {
+                let sum: u32 = column.iter().map(|(x, part)| line[x * 3 + c] * part).sum();
+                out.push(((sum + (1 << 23)) >> 24).min(255) as u8);
+            }
+        }
+    }
+    image::RgbImage::from_raw(w, h, out).unwrap_or_default()
+}
+
 /// 缩到上限以内、画编号框、转 JPEG。`boxes` 是屏幕物理像素。返回图片内容块和缩放比例。
 fn encode(shot: Shot, boxes: &[Rect]) -> Result<(Value, f64), String> {
     let (ox, oy) = shot.origin;
     let (w, h) = shot.image.dimensions();
-    let scale = (w as f64 / MAX_W).max(h as f64 / MAX_H).max(1.0);
-    let mut img = if scale > 1.0 {
-        imageops::resize(
-            &shot.image,
-            (w as f64 / scale) as u32,
-            (h as f64 / scale) as u32,
-            FilterType::Triangle,
-        )
+    let shrink = (w as f64 / MAX_W).max(h as f64 / MAX_H).max(1.0);
+    let mut img = if shrink > 1.0 {
+        let small = |v: u32| (v as f64 / shrink) as u32;
+        shrink_to(&shot.image, small(w), small(h))
     } else {
         shot.image
     };
+    let scale = shrink * shot.zoom;
     let px = |v: i32| (v as f64 / scale) as i32;
     let boxes: Vec<Rect> = boxes
         .iter()
@@ -366,6 +552,23 @@ fn encode(shot: Shot, boxes: &[Rect]) -> Result<(Value, f64), String> {
         scale,
     ))
 }
+
+/// 只留屏幕上的一块。
+fn crop(shot: Shot, region: [i32; 4]) -> Result<Shot, String> {
+    let [x, y, w, h] = region;
+    let a = shot
+        .area(Rect { x, y, w, h })
+        .ok_or("region 不在这个窗口里（用屏幕物理像素）")?;
+    let at = shot.on_screen(a);
+    let part = imageops::crop_imm(&shot.image, a.x as u32, a.y as u32, a.w as u32, a.h as u32);
+    Ok(Shot {
+        image: part.to_image(),
+        origin: (at.x, at.y),
+        ..shot
+    })
+}
+
+const BLANK: &str = "嵌在窗口里的 Java 界面这次没截到（一片空白），程序本身多半是正常的：用 app_snapshot 读元素，或过一会儿再截";
 
 fn image_result(image: Value, info: Value) -> Value {
     json!({ "content": [image, { "type": "text", "text": info.to_string() }] })
@@ -459,6 +662,10 @@ pub mod app_screenshot {
             desc = "windowId from list_apps, executable name (e.g. excel.exe) or part of the window title."
         )]
         pub app: String,
+        #[schema(
+            desc = "Only this part, sharper and cheaper: [x, y, w, h] in physical screen pixels."
+        )]
+        pub region: Option<[i32; 4]>,
     }
 
     pub async fn handle(args: AppScreenshotArgs, state: &Arc<AppState>) -> Result<Value, String> {
@@ -466,12 +673,19 @@ pub mod app_screenshot {
         let (app, shot) = blocking(move || {
             let app = pick(&args.app, &list)?;
             let shot = desktop::capture_window(&app)?;
+            let shot = match args.region {
+                Some(r) => crop(shot, r)?,
+                None => shot,
+            };
             Ok((app, shot))
         })
         .await?;
-        let origin = shot.origin;
+        let (origin, blank) = (shot.origin, shot.blank);
         let (image, scale) = encode(shot, &[])?;
-        let info = json!({ "windowId": app.window_id, "app": app.app, "title": app.title, "origin": origin, "scale": scale, "coordinates": COORDS });
+        let mut info = json!({ "windowId": app.window_id, "app": app.app, "title": app.title, "origin": origin, "scale": scale, "coordinates": COORDS });
+        if blank {
+            info["note"] = json!(BLANK);
+        }
         Ok(image_result(image, info))
     }
 }
@@ -489,53 +703,62 @@ pub mod app_snapshot {
             desc = "Attach the screenshot with numbered boxes. Default: only when no elements can be read."
         )]
         pub screenshot: Option<bool>,
+        #[schema(
+            desc = "Append each element's position (physical screen pixels). Default false: act by element number instead."
+        )]
+        pub coordinates: Option<bool>,
+        #[schema(
+            desc = "Java tables: also read rows scrolled out of view, up to 50. Default: visible rows only."
+        )]
+        pub all_rows: Option<bool>,
     }
 
     pub async fn handle(args: AppSnapshotArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = blocked_list(state).await?;
+        let coordinates = args.coordinates == Some(true);
         let (app, shot, elems) = blocking(move || {
             let app = pick(&args.app, &list)?;
+            if app.minimized {
+                return Err(format!(
+                    "{} 的窗口已最小化，读到的内容不完整。请用户把它还原（不必放到最前面）",
+                    app.app
+                ));
+            }
+            // 卡死的程序截图也截不到，直接说
+            desktop::check_alive(&app)?;
+            let tables = match args.all_rows {
+                Some(true) => Tables::All,
+                _ => Tables::Visible,
+            };
             // 读不到元素不算失败：改为返回截图，把原因告诉模型
-            let elems = desktop::elements(&app, true).map(|v| visible(&app, v));
-            let blind = elems.as_ref().map_or(true, Vec::is_empty);
+            let elems = snapshot(&app, tables);
+            let blind = elems.as_ref().map_or(true, |v| v.0.is_empty());
             let shot = (blind || args.screenshot == Some(true))
                 .then(|| desktop::capture_window(&app))
                 .transpose()?;
             Ok((app, shot, elems))
         })
         .await?;
-        let (elems, note) = match elems {
-            Ok(v) if v.is_empty() => (
+        let ((elems, total), note) = match elems {
+            Ok(v) if v.0.is_empty() => (
                 v,
                 Some("这个窗口读不到界面元素（程序没有提供无障碍信息），只能看截图".to_string()),
             ),
             Ok(v) => (v, None),
-            Err(e) => (vec![], Some(e)),
+            Err(e) => ((vec![], 0), Some(e)),
         };
-        let mut elems = elems;
-        let total = elems.len();
-        elems.truncate(MAX_ELEMS);
-        snapshots()
-            .lock()
-            .unwrap()
-            .insert(app.window_id, elems.clone());
         let has_table = elems
             .iter()
             .any(|e| e.kind == "table" && !e.value.is_empty());
-        let lines: Vec<String> = elems
-            .iter()
-            .enumerate()
-            .map(|(i, e)| element_line(i + 1, e))
-            .collect();
         let mut info = json!({
             "windowId": app.window_id, "app": app.app, "title": app.title,
-            "elements": lines.join("\n"),
+            "elements": lines(&elems, coordinates),
         });
         if total > MAX_ELEMS {
             info["truncated"] = json!(format!("共 {total} 个元素，只列了前 {MAX_ELEMS} 个"));
         }
         if has_table {
-            info["tables"] = json!("列名后的 @ 是屏幕 x，行号后的 @ 是屏幕 y，点某个单元格就用 coordinate [x, y]；没有 @ 的滚出了屏幕。* 是选中的行");
+            info["tables"] = json!("列名后的 @ 是屏幕 x，行号后的 @ 是屏幕 y，点某个单元格就用 coordinate [x, y]；没有 @ 的滚出了屏幕。* 是选中的行，\" 表示与上一行相同");
         }
         if let Some(n) = note {
             info["note"] = json!(n);
@@ -544,6 +767,9 @@ pub mod app_snapshot {
             return Ok(text_result(&info));
         };
         info["origin"] = json!(shot.origin);
+        if shot.blank {
+            info["picture"] = json!(BLANK);
+        }
         let (image, scale) = encode(shot, &elems.iter().map(|e| e.rect).collect::<Vec<_>>())?;
         info["scale"] = json!(scale);
         info["coordinates"] = json!(COORDS);
@@ -608,11 +834,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shrinking_averages_by_area() {
+        let white = image::RgbImage::from_pixel(1602, 982, image::Rgb([255; 3]));
+        let out = shrink_to(&white, 1251, 767);
+        assert_eq!(out.dimensions(), (1251, 767));
+        assert!(out.pixels().all(|p| p.0 == [255; 3]), "纯白不能变灰");
+        // 3 个像素缩成 2 个：中间那个一边分一半
+        let img = image::RgbImage::from_fn(3, 1, |x, _| image::Rgb([[0, 90, 255][x as usize]; 3]));
+        let out = shrink_to(&img, 2, 1);
+        assert_eq!([out[(0, 0)][0], out[(1, 0)][0]], [30, 200]);
+    }
+
+    #[test]
     fn encode_downscales_and_reports_scale() {
-        let shot = Shot {
-            image: image::RgbImage::new(2732, 1000),
-            origin: (100, 50),
-        };
+        let mut shot = Shot::new(image::RgbImage::new(2732, 1000), (100, 50));
+        shot.zoom = 1.5;
         let (img, scale) = encode(
             shot,
             &[Rect {
@@ -623,7 +859,7 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(scale, 2.0);
+        assert_eq!(scale, 3.0, "缩小的倍数乘上程序自己没放大的倍数");
         let bytes = B64.decode(img["data"].as_str().unwrap()).unwrap();
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (1366, 500));
@@ -650,7 +886,7 @@ mod tests {
         println!("显示器 {:?}", desktop::monitors().unwrap());
         for app in desktop::windows().unwrap() {
             let t = std::time::Instant::now();
-            let elems = desktop::elements(&app, true);
+            let elems = desktop::elements(&app, Tables::Visible);
             let ms = t.elapsed().as_millis();
             let summary = match &elems {
                 Ok(v) => format!(
@@ -687,6 +923,78 @@ mod tests {
         );
     }
 
+    /// 真机：走完整的 app_snapshot，打印模型看到的内容：
+    /// `CCB_APPS=标题1,标题2 cargo test --lib snapshot_live -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "真机：需要先开好窗口"]
+    async fn snapshot_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let (state, _) = crate::mcp::tools::testutil::make_state(|c| c.desktop_enabled = true);
+        for app in std::env::var("CCB_APPS").expect("设 CCB_APPS").split(',') {
+            let args = serde_json::from_value(json!({ "app": app })).unwrap();
+            let t = std::time::Instant::now();
+            let r = app_snapshot::handle(args, &state).await;
+            let text = r.map(|v| {
+                v["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .replace("\\n", "\n")
+            });
+            println!("【{app}】{}ms", t.elapsed().as_millis());
+            println!("{}\n", text.unwrap_or_else(|e| format!("报错：{e}")));
+        }
+    }
+
+    /// 真机：靶窗口（不感知缩放，和 NC 一样）截图，按图上坐标点按钮，整窗和局部各一次。
+    /// 先开靶窗口；按钮在图上的位置靠它的颜色边界不好找，这里由屏幕位置反算后取整，与模型看图取点等价。
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "真机：需要先开靶窗口"]
+    async fn screenshot_click_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let (state, _) = crate::mcp::tools::testutil::make_state(|c| {
+            c.desktop_enabled = true;
+            c.desktop_control = true;
+        });
+        let title = "CCB-Spike-Target";
+        let b = desktop::elements(&pick(title, &[]).unwrap(), Tables::Skip).unwrap();
+        let b = b.into_iter().find(|e| e.name == "ClickMe").unwrap().rect;
+        for region in [None, Some([b.x - 20, b.y - 20, b.w + 40, b.h + 40])] {
+            let args = serde_json::from_value(json!({ "app": title, "region": region })).unwrap();
+            let r = app_screenshot::handle(args, &state).await.unwrap();
+            let blocks = r["content"].as_array().unwrap();
+            let text = blocks.iter().find(|c| c["type"] == "text").unwrap()["text"].as_str();
+            let info: Value = serde_json::from_str(text.unwrap()).unwrap();
+            let data = blocks.iter().find(|c| c["type"] == "image").unwrap()["data"].as_str();
+            let img = B64.decode(data.unwrap()).unwrap();
+            let img = image::load_from_memory(&img).unwrap().to_rgb8();
+            if let Ok(p) = std::env::var("CCB_SHOT") {
+                img.save(format!("{p}-{}.png", region.is_some())).unwrap();
+            }
+            let (scale, o) = (info["scale"].as_f64().unwrap(), &info["origin"]);
+            let on = |v: i32, k: usize| ((v - o[k].as_i64().unwrap() as i32) as f64 / scale) as i32;
+            let (x, y) = (on(center(b).0, 0), on(center(b).1, 1));
+            println!(
+                "图 {:?} scale {scale} origin {o}，按钮在图上 ({x}, {y})",
+                img.dimensions()
+            );
+            let back = |v: i32, k: usize| (o[k].as_f64().unwrap() + v as f64 * scale) as i32;
+            let at = [back(x, 0), back(y, 1)];
+            let args = serde_json::from_value(json!({ "app": title, "coordinate": at })).unwrap();
+            let r = app_click::handle(args, &state).await.unwrap();
+            println!("{}", r["content"][0]["text"].as_str().unwrap());
+        }
+    }
+
     /// 真机：对 Java 程序（NC）走正式的后台动作。不设 `CCB_JAVA_KIND` 时只列元素，不动手：
     /// `CCB_JAVA_APP=UClient CCB_JAVA_KIND=text CCB_JAVA_NAME=字段名 [CCB_JAVA_VALUE=值] cargo test --lib java_live -- --ignored --nocapture`
     #[cfg(windows)]
@@ -716,7 +1024,7 @@ mod tests {
             );
             return;
         }
-        let elems = desktop::elements(&app, true).unwrap();
+        let elems = desktop::elements(&app, Tables::Visible).unwrap();
         let Some(kind) = var("CCB_JAVA_KIND") else {
             for e in &elems {
                 println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
@@ -798,13 +1106,13 @@ mod tests {
         let row = |y| Elem {
             kind: "button".into(),
             name: "删除".into(),
-            value: String::new(),
             rect: Rect {
                 x: 0,
                 y,
                 w: 50,
                 h: 20,
             },
+            ..Default::default()
         };
         let hit = |ys: [i32; 2]| best_match(ys.map(row).into(), &row(100)).map(|e| e.rect.y);
         assert_eq!(hit([83, 103]), Some(103), "取重叠最多的，不是第一个");
@@ -856,7 +1164,7 @@ mod tests {
         let title = "CCB-Spike-Target";
         let appeared = wait_app(title, &[], &Until::Stable, 15.0);
         let app = pick(title, &[]).unwrap();
-        let elems = desktop::elements(&app, true).unwrap();
+        let elems = desktop::elements(&app, Tables::Visible).unwrap();
         for e in &elems {
             println!("{} 「{}」 = {:?} {:?}", e.kind, e.name, e.value, e.rect);
         }
@@ -876,18 +1184,25 @@ mod tests {
             { "action": "type", "text": "不该执行" },
         ]))
         .unwrap();
-        let r = acting(&app, "批量", |_| None, || run_batch(&app, &ops, &[], true));
+        let r = acting(
+            &app,
+            &[],
+            "批量",
+            |_| None,
+            || run_batch(&app, &ops, &[], true),
+        );
         let shift = Act::Key {
             combo: "shift".into(),
             repeat: 1,
         };
         let idle = acting(
             &app,
+            &[],
             "按 shift",
             |_| None,
             || run_front(&app, std::slice::from_ref(&shift)),
         );
-        let after = desktop::elements(&app, true).unwrap();
+        let after = desktop::elements(&app, Tables::Visible).unwrap();
         let _ = child.kill();
         let _ = child.wait();
         println!("等窗口：{appeared:?}");
@@ -913,6 +1228,8 @@ mod tests {
             }
             b
         };
+        let caret = (3, 60);
+        let changed = |a: &_, b: &_| super::changed(a, b, caret);
         assert_eq!(changed(&a, &a), None);
         assert_eq!(changed(&a, &paint(50, 60, 2, 20)), None);
         let digit = Rect {
@@ -937,6 +1254,7 @@ mod tests {
                 w: 80,
                 h: 20,
             },
+            ..Default::default()
         };
         let old = vec![
             el("text", "客户", "", 0),
@@ -960,9 +1278,15 @@ mod tests {
                 "[1] text 「客户」 「」→「甲公司」",
                 "[2] button 「取消」 不见了",
                 "[3] table 「」 变了的行：\n2 | 镜架",
-                "新出现 [4] button 「保存」 @0,90 80×20",
+                "新出现 [4] button 「保存」",
             ]
         );
+        let mut on = el("check box", "启用", "", 0);
+        on.state = "已勾选".into();
+        let mut off = on.clone();
+        off.state = "未勾选".into();
+        let (_, l) = merge(vec![off], vec![on]).unwrap();
+        assert_eq!(l, ["[1] check box 「启用」 未勾选→已勾选"]);
         // 消失的只报一次，编号也不会再匹配上别的元素
         assert!(merge(now.clone(), fresh).unwrap().1.is_empty());
         assert!(best_match(old, &now[1]).is_none());
@@ -971,11 +1295,69 @@ mod tests {
     }
 
     #[test]
-    fn small_images_keep_their_size() {
-        let shot = Shot {
-            image: image::RgbImage::new(800, 600),
-            origin: (0, 0),
+    fn the_list_skips_window_parts_and_labels_repeated_by_their_field() {
+        let app = App {
+            window_id: 1,
+            app: "a.exe".into(),
+            pid: 1,
+            title: String::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 500,
+                h: 500,
+            },
+            minimized: false,
+            elevated: false,
         };
+        let el = |kind: &str, name: &str, x: i32| Elem {
+            kind: kind.into(),
+            name: name.into(),
+            rect: Rect {
+                x,
+                y: 10,
+                w: 40,
+                h: 20,
+            },
+            ..Default::default()
+        };
+        let mut close = el("button", "关闭", 400);
+        close.chrome = true;
+        let names = |v: Vec<Elem>| -> Vec<String> {
+            listed(&app, v)
+                .iter()
+                .map(|e| format!("{}/{}", e.kind, e.name))
+                .collect()
+        };
+        let v = vec![
+            close,
+            el("text", "姓名：", 0),
+            el("edit", "姓名：", 50),
+            el("text", "共 3 条", 100),
+            el("button", "远处", 900),
+        ];
+        assert_eq!(names(v), ["edit/姓名：", "text/共 3 条"]);
+        // Java 的输入框叫 text，不能当标签去掉
+        let v = vec![
+            el("label", "*单据号", 0),
+            el("text", "单据号", 50),
+            el("label", "制单人", 100),
+        ];
+        assert_eq!(names(v), ["text/单据号", "label/制单人"]);
+    }
+
+    #[test]
+    fn repeated_cells_are_written_as_ditto_marks() {
+        let t = "共 3 行 2 列\n行 | 物料@1 | 仓库@2 | 数\n1@5 | 镜片 | 主仓 | 1\n2@6 | 镜片 | 副仓 | 1\n3@7 | 镜片 | 副仓 | 2";
+        assert_eq!(
+            ditto(t),
+            "共 3 行 2 列\n行 | 物料@1 | 仓库@2 | 数\n1@5 | 镜片 | 主仓 | 1\n2@6 | \" | 副仓 | 1\n3@7 | \" | \" | 2"
+        );
+    }
+
+    #[test]
+    fn small_images_keep_their_size() {
+        let shot = Shot::new(image::RgbImage::new(800, 600), (0, 0));
         assert_eq!(encode(shot, &[]).unwrap().1, 1.0);
     }
 }
@@ -1002,7 +1384,7 @@ fn target_point(app: &App, coordinate: Option<[i32; 2]>) -> Result<(i32, i32, St
 }
 
 /// 两张图不同的范围（图上像素），没有不同返回 None。
-fn changed(a: &image::RgbImage, b: &image::RgbImage) -> Option<Rect> {
+fn changed(a: &image::RgbImage, b: &image::RgbImage, caret: (u32, u32)) -> Option<Rect> {
     let (w, h) = b.dimensions();
     let (mut l, mut t, mut r, mut d) = (w, h, 0, 0);
     if a.dimensions() != (w, h) {
@@ -1015,7 +1397,7 @@ fn changed(a: &image::RgbImage, b: &image::RgbImage) -> Option<Rect> {
         }
     }
     // 又窄又矮的一条是输入光标在闪，不算
-    (r > l + 3 || d > t + 60).then(|| Rect {
+    (r > l + caret.0 || d > t + caret.1).then(|| Rect {
         x: l as i32,
         y: t as i32,
         w: (r - l) as i32,
@@ -1024,25 +1406,26 @@ fn changed(a: &image::RgbImage, b: &image::RgbImage) -> Option<Rect> {
 }
 
 /// 比较操作前后的画面。返回变化范围（屏幕像素，None = 没变）和操作后的截图。
-/// 画面变了并且稳定下来就返回；一直没变的等满 0.7 秒，有的程序反应慢。
-fn compare(app: &App, before: &Shot) -> Result<(Option<Rect>, Shot), String> {
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(700);
+/// 画面变了或弹了窗、并且稳定下来就返回；一直没变的等满 0.7 秒，有的程序反应慢。
+fn compare(app: &App, before: &Shot, windows: &[isize]) -> Result<(Option<Rect>, Shot), String> {
+    let start = std::time::Instant::now();
+    let past = |ms| start.elapsed() >= std::time::Duration::from_millis(ms);
     let mut last: Option<Shot> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(60));
         let after = desktop::capture_window(app)?;
-        let diff = changed(&before.image, &after.image);
+        if before.blank || after.blank {
+            let blank = true;
+            return Ok((None, Shot { blank, ..after }));
+        }
+        let diff = changed(&before.image, &after.image, after.caret);
         let settled = last
             .as_ref()
             .is_some_and(|l| same_picture(&l.image, &after.image));
-        if (diff.is_some() && settled) || std::time::Instant::now() >= end {
-            let (x, y) = after.origin;
-            let diff = diff.map(|r| Rect {
-                x: r.x + x,
-                y: r.y + y,
-                ..r
-            });
-            return Ok((diff, after));
+        // 按钮按下的动画也是变化，弹窗可能稍后才出来，所以至少看满 0.2 秒
+        let moved = settled && past(200) && diff.is_some();
+        if moved || past(700) || settled && !new_windows(app, windows).is_empty() {
+            return Ok((diff.map(|r| after.on_screen(r)), after));
         }
         last = Some(after);
     }
@@ -1063,26 +1446,57 @@ fn thumbnail(shot: &Shot) -> Vec<u8> {
 /// `stopped`：动作没报错、但中途停下了（批量）时的原因。
 fn acting<T>(
     app: &App,
+    list: &[String],
     title: &str,
     stopped: impl FnOnce(&T) -> Option<String>,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<(T, String), String> {
+    desktop::check_alive(app)?;
     let id = trail::start(&app.app, title);
     let windows = window_ids(app);
     let before = desktop::capture_window(app);
     let out = f();
-    let seen = before.and_then(|b| compare(app, &b));
+    let busy = out.is_ok() && !wait_java(app, &windows, JAVA_WAIT);
+    let seen = match &out {
+        Ok(_) => before.and_then(|b| compare(app, &b, &windows)),
+        // 没做成就不必比较，只留一张图给手机看
+        Err(_) => desktop::capture_window(app).map(|s| (None, s)),
+    };
     let popups = new_windows(app, &windows);
+    // 有弹窗时下一步要看的是弹窗，不再读原来的窗口
+    let elems = if out.is_ok() && popups.is_empty() && seen.is_ok() {
+        element_changes(app)
+    } else {
+        String::new()
+    };
     let (mut change, note, ok) = match &seen {
-        Ok((None, _)) if !popups.is_empty() => (String::new(), "弹出了窗口", true),
+        _ if busy => (
+            "动作已经发出，程序还在忙（多半在等服务器）：不要重复做，稍后用 app_snapshot 看结果。"
+                .into(),
+            "已发出，程序还在忙",
+            true,
+        ),
         Ok((Some(r), _)) => {
             let area = [r.x, r.y, r.w, r.h];
             (format!("画面变了，范围 {area:?}。"), "画面变了", true)
         }
-        Ok((None, _)) => (
+        Ok(_) if !popups.is_empty() => (String::new(), "弹出了窗口", true),
+        Ok(_) if !elems.is_empty() => (String::new(), "界面变了", true),
+        Ok((None, s)) if s.blank => (
+            "这次没截到这个程序的画面，判断不了有没有生效，用 app_snapshot 看。".into(),
+            "已完成",
+            true,
+        ),
+        Ok(_) => (
             "这个窗口的画面没有变化，也没有弹出新窗口，可能没生效。".into(),
             "画面没变，可能没生效",
             false,
+        ),
+        Err(e) if e == desktop::CLOSED => ("窗口关闭了。".into(), "窗口关闭了", true),
+        Err(e) if e == desktop::HUNG => (
+            "动作已经发出，之后程序没有响应：不要重复做，稍后再看结果。".into(),
+            "已发出，程序没有响应",
+            true,
         ),
         // 截不到（如窗口最小化）就没法比较，不影响动作本身
         Err(e) => (format!("没法比较操作前后的画面：{e}。"), "已完成", true),
@@ -1096,23 +1510,22 @@ fn acting<T>(
     trail::finish(id, failed.unwrap_or(note.into()), ok, image);
     let out = out?;
     for w in &popups {
-        change += &format!(
-            "弹出了「{}」窗口（windowId {}）。",
-            clip(&w.title, 60),
-            w.window_id
-        );
+        change += &describe_popup(w, list);
     }
-    // 有弹窗时下一步要看的是弹窗；画面没变就不必再读一遍元素
-    if popups.is_empty() && !matches!(seen, Ok((None, _))) {
-        change += &element_changes(app);
-    }
-    Ok((out, change))
+    Ok((out, change + &elems))
 }
 
 /// 把一个输入框的内容换成 `text` 并核对。先试后台，不行再短暂切到前台。
 fn fill_field(app: &App, e: &Elem, text: &str) -> Result<String, String> {
     if e.kind.contains("password") {
         return Err("不往密码框里填，请让用户自己输入".into());
+    }
+    if e.state.contains("只读") || e.state.contains("禁用") {
+        return Err(format!(
+            "「{}」现在是{}的，没有填",
+            clip(&e.name, 40),
+            e.state
+        ));
     }
     if let Some(m) = try_back(app, e, BackAct::SetText(text.into()))? {
         return Ok(m);
@@ -1140,7 +1553,7 @@ fn fill_field(app: &App, e: &Elem, text: &str) -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         now = find_again(app, e)?;
         if now.as_ref().is_some_and(|n| n.value.trim() == text.trim()) {
-            return Ok(format!("已填入并读回核对一致。{FRONT_NOTE}"));
+            return Ok(format!("已填入并读回核对一致{FRONT}。"));
         }
     }
     match now {
@@ -1149,9 +1562,7 @@ fn fill_field(app: &App, e: &Elem, text: &str) -> Result<String, String> {
             clip(&n.value, 80)
         )),
         // 读不到值的控件（有的程序不提供）不核对，如实说明
-        _ => Ok(format!(
-            "已输入，这个输入框读不到值，没能核对。{FRONT_NOTE}"
-        )),
+        _ => Ok(format!("已输入{FRONT}，这个输入框读不到值，没能核对。")),
     }
 }
 
@@ -1167,7 +1578,8 @@ fn target_name(app: &App, element: Option<usize>, coordinate: Option<[i32; 2]>) 
     }
 }
 
-const FRONT_NOTE: &str = "这个程序只能在前台模拟鼠标键盘：短暂切到前台，做完已还原。";
+/// 短暂切到前台模拟的鼠标键盘，做完已还原。意思写在工具描述里，结果里只留一个词。
+const FRONT: &str = "（前台）";
 
 pub mod app_click {
     use super::*;
@@ -1209,6 +1621,7 @@ pub mod app_click {
             let title = verb.to_string() + &target_name(&app, args.element, args.coordinate);
             acting(
                 &app,
+                &list,
                 &title,
                 |_| None,
                 || {
@@ -1234,7 +1647,7 @@ pub mod app_click {
                             count,
                         }],
                     )?;
-                    Ok(format!("已点击 {what}。{FRONT_NOTE}"))
+                    Ok(format!("已点击 {what}{FRONT}。"))
                 },
             )
         })
@@ -1270,6 +1683,7 @@ pub mod app_type {
             };
             acting(
                 &app,
+                &list,
                 &title,
                 |_| None,
                 || {
@@ -1277,7 +1691,7 @@ pub mod app_type {
                         return fill_field(&app, &locate(&app, n)?, &args.text);
                     }
                     run_front(&app, &[Act::Type(args.text.clone())])?;
-                    Ok(format!("已输入到当前焦点。{FRONT_NOTE}"))
+                    Ok(format!("已输入到当前焦点{FRONT}。"))
                 },
             )
         })
@@ -1309,6 +1723,7 @@ pub mod app_key {
             let repeat = args.repeat.unwrap_or(1).clamp(1, 50);
             acting(
                 &app,
+                &list,
                 &format!("按 {}", args.key),
                 |_| None,
                 || {
@@ -1319,7 +1734,7 @@ pub mod app_key {
                             repeat,
                         }],
                     )?;
-                    Ok(format!("已按 {} ×{repeat}。{FRONT_NOTE}", args.key))
+                    Ok(format!("已按 {} ×{repeat}{FRONT}。", args.key))
                 },
             )
         })
@@ -1368,17 +1783,70 @@ pub mod open_application {
                 "不启动脚本文件，请改用 run_command（受用户设置的命令开关和白名单管理）".into(),
             );
         }
-        blocking(move || {
+        let info = blocking(move || {
             let id = trail::start(&exe, "启动程序");
+            let before = desktop::windows()?;
             let r = desktop::open(&args.app);
             let note = r.as_ref().err().cloned().unwrap_or("已启动".into());
             trail::finish(id, note, r.is_ok(), vec![]);
-            r
+            r?;
+            opened(&before, exe.trim_end_matches(".exe"), &list)
         })
         .await?;
-        Ok(text_result(&json!({
-            "result": "已启动（不抢前台）。窗口出现要一点时间，稍后用 list_apps 找它。"
-        })))
+        Ok(text_result(&info))
+    }
+
+    /// 等新窗口出来并稳定，连同里面的元素一起返回。
+    fn opened(before: &[App], stem: &str, list: &[String]) -> Result<Value, String> {
+        let secs = std::time::Duration::from_secs;
+        let pause = std::time::Duration::from_millis(250);
+        let mine = |a: &App| a.app.to_lowercase().trim_end_matches(".exe") == stem;
+        // 同名程序优先；打开的是文档时程序名对不上，取最大的新窗口（启动画面比主窗口小）
+        let find = || -> Result<Option<App>, String> {
+            let new = desktop::windows()?
+                .into_iter()
+                .filter(|w| !before.iter().any(|b| b.window_id == w.window_id));
+            Ok(new.max_by_key(|w| (mine(w), w.rect.w as i64 * w.rect.h as i64)))
+        };
+        // 已经开着的程序可能不会再开新窗口，少等一会儿
+        let end = std::time::Instant::now() + secs(if before.iter().any(mine) { 3 } else { 10 });
+        while find()?.is_none() {
+            if std::time::Instant::now() > end {
+                return Ok(json!({
+                    "result": "已启动，但没看到新窗口：可能用了已经开着的窗口，或还在启动。用 list_apps 找它。"
+                }));
+            }
+            std::thread::sleep(pause);
+        }
+        let end = std::time::Instant::now() + secs(8);
+        let mut last: Option<(isize, Shot)> = None;
+        loop {
+            std::thread::sleep(pause);
+            let Some(w) = find()? else {
+                return Ok(json!({ "result": "已启动，但窗口又关掉了" }));
+            };
+            if desktop::blocked(list, &w.app) {
+                return Ok(json!({
+                    "result": format!("已启动。打开它的程序 {} 用户不允许查看和操作", w.app)
+                }));
+            }
+            let shot = desktop::capture_window(&w).ok();
+            let still = match (&last, &shot) {
+                (Some((id, a)), Some(b)) => *id == w.window_id && same_picture(&a.image, &b.image),
+                _ => false,
+            };
+            if still || std::time::Instant::now() > end {
+                let mut info = json!({
+                    "result": "已启动（不抢前台）", "windowId": w.window_id, "app": w.app, "title": w.title,
+                });
+                match snapshot(&w, Tables::Visible) {
+                    Ok((v, _)) if !v.is_empty() => info["elements"] = json!(lines(&v, false)),
+                    _ => info["note"] = json!("读不到里面的元素，用 app_screenshot 看"),
+                }
+                return Ok(info);
+            }
+            last = shot.map(|s| (w.window_id, s));
+        }
     }
 }
 
@@ -1433,20 +1901,22 @@ fn wait_for(
     loop {
         // 读不到界面（如 Java 程序正忙）先当条件没满足，超时了再把原因说出来
         let state = match until {
-            Until::Appears(t) | Until::Disappears(t) => match desktop::elements(app, true) {
-                Ok(v) => {
-                    let hit = v
-                        .into_iter()
-                        .find(|e| e.name.contains(t.as_str()) || e.value.contains(t.as_str()));
-                    match (until, hit) {
-                        (Until::Appears(_), Some(e)) => return Ok(Some(e)),
-                        (Until::Disappears(_), None) => return Ok(None),
-                        (Until::Appears(_), None) => format!("没有出现含「{t}」的元素"),
-                        _ => format!("含「{t}」的元素还在"),
+            Until::Appears(t) | Until::Disappears(t) => {
+                match desktop::elements(app, Tables::Visible) {
+                    Ok(v) => {
+                        let hit = v
+                            .into_iter()
+                            .find(|e| e.name.contains(t.as_str()) || e.value.contains(t.as_str()));
+                        match (until, hit) {
+                            (Until::Appears(_), Some(e)) => return Ok(Some(e)),
+                            (Until::Disappears(_), None) => return Ok(None),
+                            (Until::Appears(_), None) => format!("没有出现含「{t}」的元素"),
+                            _ => format!("含「{t}」的元素还在"),
+                        }
                     }
+                    Err(e) => e,
                 }
-                Err(e) => e,
-            },
+            }
             Until::Title(t) => {
                 let now = desktop::windows()?
                     .into_iter()
@@ -1459,9 +1929,10 @@ fn wait_for(
                 format!("窗口标题现在是「{now}」")
             }
             Until::Stable => {
-                let img = desktop::capture_window(app)?.image;
+                let shot = desktop::capture_window(app)?;
+                let (img, blank) = (shot.image, shot.blank);
                 same = match &last {
-                    Some(l) if same_picture(l, &img) => same + 1,
+                    Some(l) if !blank && same_picture(l, &img) => same + 1,
                     _ => 0,
                 };
                 last = Some(img);
@@ -1878,7 +2349,7 @@ pub mod computer_batch {
             tier(&app, ops.iter().all(Op::ok_in_terminal))?;
             let title = format!("连续操作 {} 步", ops.len());
             let stopped = |r: &(BatchReport, Option<Shot>)| r.0.stopped.clone();
-            acting(&app, &title, stopped, || {
+            acting(&app, &list, &title, stopped, || {
                 run_batch(&app, &ops, &list, args.screenshot.unwrap_or(false))
             })
         })
@@ -1949,10 +2420,8 @@ pub mod clipboard_read {
                 img.bytes.into_owned(),
             )
             .ok_or("剪贴板图片格式不对")?;
-            Ok(Ok(Shot {
-                image: image::DynamicImage::ImageRgba8(rgba).to_rgb8(),
-                origin: (0, 0),
-            }))
+            let image = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+            Ok(Ok(Shot::new(image, (0, 0))))
         })
         .await?;
         notify_clipboard_read(state);

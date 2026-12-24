@@ -12,7 +12,8 @@ interface SiteRequest {
 
 /**
  * 浏览器工具的网站授权弹窗：AI 第一次操作某个网站时后端发 browser_site_request，
- * 这里一次弹一个，用户选完回 browser_site_respond。后端等 2 分钟，超时按拒绝。
+ * 这里一次弹一个，用户选完回 browser_site_respond。AI 那边最多等约 50 秒，
+ * 之后再点也有效，AI 重试时就能用。
  */
 export function BrowserSiteRequestDialog({ onAlways }: { onAlways: () => void }) {
   const [queue, setQueue] = useState<SiteRequest[]>([]);
@@ -38,7 +39,7 @@ export function BrowserSiteRequestDialog({ onAlways }: { onAlways: () => void })
     setAlways(true);
     try {
       const ok = await invoke<boolean>("browser_site_respond", { id: req.id, allow, always: allow && always });
-      if (!ok) toast(`对 ${req.site} 的请求已超时，AI 那边已按拒绝处理`, "warning");
+      if (!ok) toast(`对 ${req.site} 的请求已失效，请让 AI 重试`, "warning");
       else if (allow && always) onAlways();
     } catch (e) {
       toast(`回复失败：${e}`, "error");

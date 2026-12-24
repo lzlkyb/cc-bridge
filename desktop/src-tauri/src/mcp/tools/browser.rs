@@ -4,15 +4,21 @@
 //! 免得拆成 14 个文件。参数结构是我们按官方工具的用法设计的（官方原文拿不到）。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::mcp::browser::{ax, site, TabHandle};
+use crate::mcp::browser::{ax, site, Loaded, TabHandle};
 use crate::mcp::tools::text_result;
 use crate::state::AppState;
 
+mod effect;
+use effect::Before;
+
 const DEFAULT_MAX_CHARS: usize = 20_000;
+/// 打开网页时顺带列元素的字数上限。
+const OPEN_MAX_CHARS: usize = 8_000;
 
 fn plain(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }] })
@@ -27,10 +33,18 @@ fn clip(s: &str, max: usize) -> (String, bool) {
 
 /// 取标签页并检查当前页面所在网站是否已授权。
 async fn page(state: &Arc<AppState>, tab: Option<u32>) -> Result<TabHandle, String> {
+    page_until(state, tab, site::deadline()).await
+}
+
+async fn page_until(
+    state: &Arc<AppState>,
+    tab: Option<u32>,
+    until: Instant,
+) -> Result<TabHandle, String> {
     let h = state.browser.tab(state, tab).await?;
     let mut url = h.info().await?.0;
     for _ in 0..5 {
-        site::authorize(state, &url).await?;
+        site::authorize(state, &url, until).await?;
         // 等用户确认期间页面可能自己跳走了，批准的必须就是现在这个地址
         let now = h.info().await?.0;
         if now == url {
@@ -42,14 +56,18 @@ async fn page(state: &Arc<AppState>, tab: Option<u32>) -> Result<TabHandle, Stri
 }
 
 /// 导航之后再核对一次：重定向、前进后退会落到别的网站。没授权就离开，返回（网址，标题）。
-async fn landed(state: &Arc<AppState>, h: &TabHandle) -> Result<(String, String), String> {
+async fn landed(
+    state: &Arc<AppState>,
+    h: &TabHandle,
+    until: Instant,
+) -> Result<(String, String), String> {
     let info = h.info().await?;
     // 网址为空是网页还没开始加载（很慢的网站），等它打开后由 page() 核对
     if info.0.is_empty() {
         return Ok(info);
     }
-    if let Err(e) = site::authorize(state, &info.0).await {
-        let _ = h.navigate("about:blank").await;
+    if let Err(e) = site::authorize(state, &info.0, until).await {
+        let _ = h.navigate("about:blank", until).await;
         return Err(e);
     }
     Ok(info)
@@ -64,26 +82,52 @@ fn full_url(url: &str) -> String {
     }
 }
 
+/// 打开网页的结果。`elements`：带上能操作的元素，省掉一次 read_page。
+async fn opened(
+    state: &Arc<AppState>,
+    h: &TabHandle,
+    loaded: Loaded,
+    elements: Option<bool>,
+    until: Instant,
+) -> Result<Value, String> {
+    let (url, title) = landed(state, h, until).await?;
+    let mut out = json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded.json() });
+    if elements == Some(true) {
+        let nodes = ax_nodes(state, h).await?;
+        let r = ax::render(&nodes, &ax::Filter::Interactive, OPEN_MAX_CHARS);
+        out["elements"] = json!(r.text);
+        if r.truncated {
+            out["note"] = json!("元素太多，只列了前面的，其余用 find 找");
+        }
+    }
+    Ok(text_result(&out))
+}
+
 /// 新开标签页并打开地址。先过授权再开页，被拒时不会留下空标签。
-async fn open_url(state: &Arc<AppState>, url: Option<&str>) -> Result<Value, String> {
+async fn open_url(
+    state: &Arc<AppState>,
+    url: Option<&str>,
+    elements: Option<bool>,
+) -> Result<Value, String> {
+    let until = site::deadline();
     let url = url.map(full_url);
     if let Some(u) = &url {
-        site::authorize(state, u).await?;
+        site::authorize(state, u, until).await?;
     }
     let h = state.browser.create(state).await?;
     let loaded = match &url {
-        Some(u) => h.navigate(u).await?,
-        None => true,
+        Some(u) => h.navigate(u, until).await?,
+        None => Loaded::Full,
     };
-    let (url, title) = landed(state, &h).await?;
-    Ok(text_result(
-        &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
-    ))
+    opened(state, &h, loaded, elements, until).await
 }
 
-async fn ax_nodes(h: &TabHandle) -> Result<Vec<Value>, String> {
-    let r = h.call("Accessibility.getFullAXTree", json!({})).await?;
-    Ok(r["nodes"].as_array().cloned().unwrap_or_default())
+async fn blocked_sites(state: &Arc<AppState>) -> Vec<String> {
+    state.config.read().await.browser_blocked_sites.clone()
+}
+
+async fn ax_nodes(state: &Arc<AppState>, h: &TabHandle) -> Result<Vec<Value>, String> {
+    Ok(h.ax_tree(&blocked_sites(state).await).await?.nodes)
 }
 
 async fn readonly_guard(state: &Arc<AppState>, what: &str) -> Result<(), String> {
@@ -160,7 +204,7 @@ pub mod tabs_create {
     }
 
     pub async fn handle(args: TabsCreateArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        open_url(state, args.url.as_deref()).await
+        open_url(state, args.url.as_deref(), None).await
     }
 }
 
@@ -187,10 +231,14 @@ pub mod preview_start {
     pub struct PreviewStartArgs {
         #[schema(desc = "A bare domain gets https://.")]
         pub url: String,
+        #[schema(
+            desc = "Also list the interactive elements, saving a read_page call. Default false."
+        )]
+        pub elements: Option<bool>,
     }
 
     pub async fn handle(args: PreviewStartArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        open_url(state, Some(&args.url)).await
+        open_url(state, Some(&args.url), args.elements).await
     }
 }
 
@@ -204,6 +252,10 @@ pub mod navigate {
         pub tab_id: Option<u32>,
         #[schema(desc = "A URL, or back / forward.")]
         pub url: String,
+        #[schema(
+            desc = "Also list the interactive elements, saving a read_page call. Default false."
+        )]
+        pub elements: Option<bool>,
     }
 
     pub async fn handle(args: NavigateArgs, state: &Arc<AppState>) -> Result<Value, String> {
@@ -211,15 +263,13 @@ pub mod navigate {
             "back" | "forward" => args.url.clone(),
             u => full_url(u),
         };
+        let until = site::deadline();
         if url != "back" && url != "forward" {
-            site::authorize(state, &url).await?;
+            site::authorize(state, &url, until).await?;
         }
         let h = state.browser.tab(state, args.tab_id).await?;
-        let loaded = h.navigate(&url).await?;
-        let (url, title) = landed(state, &h).await?;
-        Ok(text_result(
-            &json!({ "tabId": h.id, "url": url, "title": title, "loaded": loaded }),
-        ))
+        let loaded = h.navigate(&url, until).await?;
+        opened(state, &h, loaded, args.elements, until).await
     }
 }
 
@@ -248,17 +298,23 @@ pub mod read_page {
         } else {
             ax::Filter::All
         };
+        let tree = h.ax_tree(&blocked_sites(state).await).await?;
         let r = ax::render(
-            &ax_nodes(&h).await?,
+            &tree.nodes,
             &filter,
             args.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
         );
         let (url, title) = h.info().await?;
-        let tail = if r.truncated {
-            "\n……已截断。可用 filter:\"interactive\" 或 find 缩小范围。"
-        } else {
-            ""
-        };
+        let mut tail = String::new();
+        if r.truncated {
+            tail += "\n……已截断。可用 filter:\"interactive\" 或 find 缩小范围。";
+        }
+        if tree.skipped > 0 {
+            tail += &format!(
+                "\n（{} 个内嵌页面属于用户禁止的网站，没有读取）",
+                tree.skipped
+            );
+        }
         Ok(plain(format!(
             "标签页 {}：{title}\n{url}\n行首 [数字] 是元素编号，可传给 computer / form_input 的 ref。\n\n{}{tail}",
             h.id, r.text
@@ -268,6 +324,24 @@ pub mod read_page {
 
 pub mod get_page_text {
     use super::*;
+
+    /// innerText 不含 Shadow DOM 里的文字，另外收集，接在正文后面。
+    const TEXT: &str = r#"(() => {
+        if (!document.body) return '';
+        const out = [document.body.innerText];
+        const walk = root => {
+            for (const host of root.querySelectorAll('*')) {
+                if (!host.shadowRoot) continue;
+                for (const c of host.shadowRoot.children) {
+                    const t = /^(STYLE|SCRIPT|LINK|TEMPLATE)$/.test(c.tagName) ? '' : (c.innerText || '').trim();
+                    if (t) out.push(t);
+                }
+                walk(host.shadowRoot);
+            }
+        };
+        walk(document.body);
+        return out.join('\n');
+    })()"#;
 
     #[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
     pub struct GetPageTextArgs {
@@ -281,13 +355,13 @@ pub mod get_page_text {
 
     pub async fn handle(args: GetPageTextArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
-        let text = h
-            .eval("document.body ? document.body.innerText : ''")
-            .await?;
-        let (text, cut) = clip(
-            text.as_str().unwrap_or(""),
-            args.max_chars.unwrap_or(DEFAULT_MAX_CHARS),
-        );
+        let mut text = h.eval(TEXT).await?.as_str().unwrap_or("").to_string();
+        for (url, inner) in h.eval_frames(&blocked_sites(state).await, TEXT).await {
+            if let Some(t) = inner.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                text += &format!("\n\n[内嵌页面 {}]\n{t}", clip(&url, 100).0);
+            }
+        }
+        let (text, cut) = clip(&text, args.max_chars.unwrap_or(DEFAULT_MAX_CHARS));
         let (url, title) = h.info().await?;
         let tail = if cut { "\n……已截断。" } else { "" };
         Ok(plain(format!(
@@ -311,7 +385,11 @@ pub mod find {
 
     pub async fn handle(args: FindArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let h = page(state, args.tab_id).await?;
-        let r = ax::render(&ax_nodes(&h).await?, &ax::Filter::Query(&args.query), 8_000);
+        let r = ax::render(
+            &ax_nodes(state, &h).await?,
+            &ax::Filter::Query(&args.query),
+            8_000,
+        );
         if r.lines == 0 {
             return Ok(plain(format!(
                 "没找到匹配「{}」的元素。可用 read_page 看整页结构。",
@@ -340,8 +418,16 @@ pub mod computer {
             desc = "Element number: the [number] in read_page / find. Takes precedence over coordinate."
         )]
         pub ref_id: Option<i64>,
+        #[schema(
+            desc = "Instead of ref: the exact name of the element; must match exactly one interactive element."
+        )]
+        pub name: Option<String>,
         #[schema(desc = "[x, y] in pixels of the latest screenshot.")]
         pub coordinate: Option<Vec<f64>>,
+        #[schema(
+            desc = "screenshot: only this part, [x, y, width, height] in pixels of the latest screenshot."
+        )]
+        pub region: Option<[f64; 4]>,
         #[schema(
             desc = "type: the text to insert (clicks the target first if one is given); key: e.g. Enter, ctrl+a."
         )]
@@ -354,12 +440,13 @@ pub mod computer {
         pub scroll_amount: Option<u32>,
     }
 
-    pub async fn handle(args: ComputerArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        let h = page(state, args.tab_id).await?;
+    pub async fn handle(mut args: ComputerArgs, state: &Arc<AppState>) -> Result<Value, String> {
+        let until = site::deadline();
+        let h = page_until(state, args.tab_id, until).await?;
         if args.action == "screenshot" {
-            let (data, w, hgt, scale) = h.screenshot().await?;
+            let (data, w, hgt) = h.screenshot(args.region).await?;
             let note = format!(
-                "标签页 {}，截图 {w}×{hgt}（页面像素 × {scale:.3}）。点击坐标按这张图的像素给。",
+                "标签页 {}，截图 {w}×{hgt}。点击坐标按这张图的像素给。",
                 h.id
             );
             return Ok(json!({ "content": [
@@ -368,6 +455,28 @@ pub mod computer {
             ] }));
         }
         readonly_guard(state, &args.action).await?;
+        // 滚动只是换个地方看，不必比较前后
+        let before = if args.action == "scroll" {
+            None
+        } else {
+            let nodes = match (&args.name, args.ref_id) {
+                (Some(name), None) => {
+                    let nodes = ax_nodes(state, &h).await?;
+                    args.ref_id = Some(ax::named(&nodes, name, false)?);
+                    Some(nodes)
+                }
+                _ => None,
+            };
+            Some(Before::take(state, &h, nodes.as_deref()).await?)
+        };
+        let mut out = perform(&h, &args).await?;
+        if let Some(b) = before {
+            b.report(state, &h, until, &mut out).await;
+        }
+        Ok(text_result(&out))
+    }
+
+    async fn perform(h: &TabHandle, args: &ComputerArgs) -> Result<Value, String> {
         let need_text = || {
             args.text
                 .clone()
@@ -375,7 +484,7 @@ pub mod computer {
         };
         match args.action.as_str() {
             "left_click" | "right_click" | "double_click" | "hover" => {
-                let (x, y) = point(&h, &args).await?;
+                let (x, y) = point(h, args).await?;
                 h.call(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseMoved", "x": x, "y": y }),
@@ -392,20 +501,18 @@ pub mod computer {
                         h.call("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": button, "clickCount": n })).await?;
                     }
                 }
-                Ok(text_result(&json!({ "done": args.action, "x": x, "y": y })))
+                Ok(json!({ "done": args.action, "x": x.round(), "y": y.round() }))
             }
             "type" => {
                 let text = need_text()?;
                 if args.ref_id.is_some() || args.coordinate.is_some() {
-                    let (x, y) = point(&h, &args).await?;
+                    let (x, y) = point(h, args).await?;
                     for kind in ["mousePressed", "mouseReleased"] {
                         h.call("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 })).await?;
                     }
                 }
                 h.call("Input.insertText", json!({ "text": text })).await?;
-                Ok(text_result(
-                    &json!({ "done": "type", "chars": text.chars().count() }),
-                ))
+                Ok(json!({ "done": "type", "chars": text.chars().count() }))
             }
             "key" => {
                 let spec = need_text()?;
@@ -416,11 +523,11 @@ pub mod computer {
                 up.as_object_mut().unwrap().remove("text");
                 h.call("Input.dispatchKeyEvent", down).await?;
                 h.call("Input.dispatchKeyEvent", up).await?;
-                Ok(text_result(&json!({ "done": "key", "key": spec })))
+                Ok(json!({ "done": "key", "key": spec }))
             }
             "scroll" => {
                 let (x, y) = if args.ref_id.is_some() || args.coordinate.is_some() {
-                    point(&h, &args).await?
+                    point(h, args).await?
                 } else {
                     let c = h.eval("[innerWidth / 2, innerHeight / 2]").await?;
                     (
@@ -440,25 +547,27 @@ pub mod computer {
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
                 )
                 .await?;
-                Ok(text_result(
-                    &json!({ "done": "scroll", "deltaX": dx, "deltaY": dy }),
-                ))
+                Ok(json!({ "done": "scroll", "deltaX": dx, "deltaY": dy }))
             }
             other => Err(format!("不支持的 action：{other}")),
         }
     }
 
-    /// 要操作的视口坐标。元素编号优先；坐标按截图像素给，要除以截图时的缩放比。
+    /// 要操作的视口坐标。元素编号优先；坐标按截图像素给。
     async fn point(h: &TabHandle, args: &ComputerArgs) -> Result<(f64, f64), String> {
         if let Some(node) = args.ref_id {
-            return h.center(node).await;
+            let at = h.center(node).await?;
+            if !matches!(args.action.as_str(), "hover" | "scroll") {
+                h.check_clickable(node).await?;
+            }
+            return Ok(at);
         }
         match args.coordinate.as_deref() {
-            Some([x, y]) => {
-                let scale = h.cdp.with_log(&h.session, |l| l.shot_scale).unwrap_or(1.0);
-                Ok((x / scale, y / scale))
-            }
-            _ => Err(format!("{} 需要 ref 或 coordinate（[x, y]）", args.action)),
+            Some([x, y]) => Ok(h.from_shot(*x, *y)),
+            _ => Err(format!(
+                "{} 需要 ref、name 或 coordinate（[x, y]）",
+                args.action
+            )),
         }
     }
 
@@ -555,6 +664,8 @@ pub mod form_input {
     /// 用原型上的 value setter：React 等框架接管了实例上的 setter，直接赋值它们不认。
     const SET_VALUE: &str = r#"function (v) {
         const el = this;
+        if (el.type === 'file') return { ok: false, error: '这是「选择文件」框，网页不允许脚本填，请让用户自己选' };
+        if (el.disabled || el.readOnly) return { ok: false, error: '这个字段是禁用或只读的' };
         el.scrollIntoView({ block: 'center' });
         if (el.tagName === 'SELECT') {
             const o = [...el.options].find(o => o.value === v || o.text.trim() === v);
@@ -573,6 +684,8 @@ pub mod form_input {
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         const now = el.isContentEditable ? el.textContent : (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
+        // 数字框、日期框不认的内容会被浏览器直接清空
+        if (now === '' && v !== '') return { ok: false, error: `这个 ${el.type} 框不接受「${v}」，现在是空的` };
         return { ok: true, value: now };
     }"#;
 
@@ -583,46 +696,36 @@ pub mod form_input {
         pub tab_id: Option<u32>,
         #[serde(rename = "ref")]
         #[schema(desc = "Element number: the [number] in read_page / find.")]
-        pub ref_id: i64,
+        pub ref_id: Option<i64>,
+        #[schema(desc = "Instead of ref: the exact field name; must match exactly one field.")]
+        pub name: Option<String>,
         #[schema(desc = "For select: the option text or value; for checkbox: true / false.")]
         pub value: String,
     }
 
     pub async fn handle(args: FormInputArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        let h = page(state, args.tab_id).await?;
-        let node = h
-            .call("DOM.resolveNode", json!({ "backendNodeId": args.ref_id }))
-            .await
-            .map_err(|e| {
-                format!(
-                    "找不到编号 {} 的元素（页面可能已刷新，请重新 read_page）：{e}",
-                    args.ref_id
-                )
-            })?;
-        let r = h
-            .call(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": node["object"]["objectId"],
-                    "functionDeclaration": SET_VALUE,
-                    "arguments": [{ "value": args.value }],
-                    "returnByValue": true,
-                }),
-            )
+        let until = site::deadline();
+        let h = page_until(state, args.tab_id, until).await?;
+        let nodes = ax_nodes(state, &h).await?;
+        let node = match (args.ref_id, &args.name) {
+            (Some(r), _) => r,
+            (None, Some(name)) => ax::named(&nodes, name, true)?,
+            (None, None) => return Err("要给 ref 或 name".into()),
+        };
+        let before = Before::take(state, &h, Some(&nodes)).await?;
+        let result = h
+            .call_on(node, SET_VALUE, json!([{ "value": args.value }]))
             .await?;
-        if let Some(d) = r.get("exceptionDetails") {
-            return Err(format!(
-                "填值失败：{}",
-                d["exception"]["description"].as_str().unwrap_or("脚本出错")
-            ));
-        }
-        let result = &r["result"]["value"];
         if result["ok"] != true {
-            return Err(format!("填值失败：{result}"));
+            let mut why = result["error"].as_str().unwrap_or("脚本出错").to_string();
+            if let Some(o) = result.get("options") {
+                why += &format!("，可选：{o}");
+            }
+            return Err(format!("填值失败：{why}"));
         }
-        Ok(text_result(
-            &json!({ "ref": args.ref_id, "value": result["value"] }),
-        ))
+        let mut out = json!({ "ref": node, "value": result["value"] });
+        before.report(state, &h, until, &mut out).await;
+        Ok(text_result(&out))
     }
 }
 
@@ -798,7 +901,7 @@ pub mod gif_creator {
             .await
             .map_err(|e| format!("GIF 编码任务失败：{e}"))??;
         Ok(text_result(
-            &json!({ "path": target.display().to_string(), "frames": count, "bytes": bytes }),
+            &json!({ "path": crate::journal::display_path(&target), "frames": count, "bytes": bytes }),
         ))
     }
 
@@ -923,6 +1026,7 @@ mod tests {
             let args = navigate::NavigateArgs {
                 tab_id: None,
                 url: url(path),
+                elements: None,
             };
             navigate::handle(args, &state)
         };
@@ -961,5 +1065,182 @@ mod tests {
         let _ = h.cdp.call(None, "Browser.close", json!({})).await;
         assert_eq!(typed, "a.b");
         assert!(left.is_ok());
+    }
+
+    /// 真机：内嵌页面、遮挡、前进后退、缩放截图、操作后的反馈。
+    /// `cargo test --lib browser_effects -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "真机：会打开 Edge 窗口"]
+    async fn browser_effects_live() {
+        use axum::{response::Html, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let main = r#"<title>main</title><style>.p{position:absolute}</style>
+            <button onclick="n.textContent='点了'">点我</button><p id=n>没点</p>
+            <button onclick="setTimeout(() => n.textContent = '晚到', 300); fetch('/slow')">慢的</button>
+            <button disabled>灰的</button><button onclick="alert('喂')">弹框</button>
+            <input type=number aria-label=数字><input type=file aria-label=文件><input aria-label=姓名>
+            <a href=/plain target=_blank>新窗口</a> <a href=/file download=a.txt>下载</a> <a href=/plain>普通</a>
+            <button class=p style="top:200px;left:20px">被挡</button>
+            <div class=p style="top:190px;left:10px;width:200px;height:60px;background:#ccc">遮罩</div>
+            <iframe class=p style="top:300px;left:50px" src=/inner></iframe>
+            <iframe class=p style="top:1500px;left:400px" src="http://localhost:PORT/inner"></iframe>
+            <div id=host></div><script>host.attachShadow({mode:'open'}).innerHTML = '<p>影子文字</p>'</script>"#
+            .replace("PORT", &port.to_string());
+        let inner = "<button onclick=\"this.textContent='内层点了'\">内层按钮</button><input aria-label=内层输入>";
+        let app = Router::new()
+            .route("/main", get(move || async move { Html(main) }))
+            .route("/inner", get(move || async move { Html(inner) }))
+            .route("/file", get(|| async { "x" }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    "ok"
+                }),
+            )
+            .route(
+                "/plain",
+                get(|| async { Html("<title>plain</title>普通页") }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = crate::mobile::testing::state("browser-effects-live");
+        {
+            let mut c = state.config.write().await;
+            c.browser_enabled = true;
+            c.browser_allow_all_sites = true;
+        }
+        let text = |v: Value| {
+            let b = v["content"].as_array().unwrap().last().unwrap().clone();
+            b["text"].as_str().unwrap().to_string()
+        };
+        let t0 = Instant::now();
+        let go = |url: String| {
+            let v = json!({ "url": url, "elements": true });
+            navigate::handle(serde_json::from_value(v).unwrap(), &state)
+        };
+        let act = |v: Value| {
+            let state = state.clone();
+            async move {
+                let t = Instant::now();
+                let r = computer::handle(serde_json::from_value(v.clone()).unwrap(), &state).await;
+                let r = r.map(text);
+                println!("{v} {}ms\n    {r:?}", t.elapsed().as_millis());
+                r
+            }
+        };
+        let fill = |name: &str, value: &str| {
+            let v = json!({ "name": name, "value": value });
+            form_input::handle(serde_json::from_value(v).unwrap(), &state)
+        };
+        let r = text(go(format!("http://127.0.0.1:{port}/main")).await.unwrap());
+        println!("打开 {}ms {r}", t0.elapsed().as_millis());
+        assert!(r.contains("点我") && r.contains("内层按钮"));
+        let h = state.browser.tab(&state, None).await.unwrap();
+        let deny = json!({ "behavior": "deny" });
+        h.cdp
+            .call(None, "Browser.setDownloadBehavior", deny)
+            .await
+            .unwrap();
+        let click = |name: &str| act(json!({ "action": "left_click", "name": name }));
+        let mut bad = vec![];
+        let mut want = |what: &str, r: Result<String, String>, ok: bool, has: &str| {
+            let s = r.clone().unwrap_or_else(|e| e);
+            if r.is_ok() != ok || !s.contains(has) {
+                bad.push(format!("{what}：{s}"));
+            }
+        };
+        want("点击", click("点我").await, true, "点了");
+        want("慢的", click("慢的").await, true, "晚到");
+        want("灰的", click("灰的").await, false, "禁用");
+        want("被挡", click("被挡").await, false, "遮罩");
+        want("重名", click("内层按钮").await, false, "2 个");
+        want("弹框", click("弹框").await, true, "alert");
+        want("下载", click("下载").await, true, "a.txt");
+        want(
+            "数字框",
+            fill("数字", "abc").await.map(text),
+            false,
+            "不接受",
+        );
+        want("数字框", fill("数字", "12").await.map(text), true, "12");
+        want("姓名", fill("姓名", "张三").await.map(text), true, "张三");
+
+        let nodes = ax_nodes(&state, &h).await.unwrap();
+        let refs = |name: &str| -> Vec<i64> {
+            let hit = nodes.iter().filter(|n| {
+                n["name"]["value"] == name
+                    && ["button", "textbox"]
+                        .map(Value::from)
+                        .contains(&n["role"]["value"])
+            });
+            hit.filter_map(|n| n["backendDOMNodeId"].as_i64()).collect()
+        };
+        let v = json!({ "ref": refs("文件")[0], "value": "a" });
+        let v = form_input::handle(serde_json::from_value(v).unwrap(), &state).await;
+        want("文件", v.map(text), false, "选择文件");
+        // 之后原来的标签页就在后台了：内嵌页面还没画过，点它照样要有效
+        want("新标签", click("新窗口").await, true, "newTabs");
+        let (buttons, boxes) = (refs("内层按钮"), refs("内层输入"));
+        println!("内嵌页面 {buttons:?} {boxes:?}");
+        for r in &buttons {
+            let v = json!({ "action": "left_click", "ref": r });
+            want("内嵌点击", act(v).await, true, "内层点了");
+        }
+        for r in &boxes {
+            let v = json!({ "ref": r, "value": "里面" });
+            let v = form_input::handle(serde_json::from_value(v).unwrap(), &state).await;
+            want("内嵌填值", v.map(text), true, "里面");
+        }
+        let page = get_page_text::handle(serde_json::from_value(json!({})).unwrap(), &state);
+        let page = page.await.map(text);
+        want("正文", page.clone(), true, "影子文字");
+        want("正文", page, true, "内嵌页面");
+
+        // 按截图坐标点：整页、局部各一次
+        h.eval("scrollTo(0, 0); n.textContent = '没点'")
+            .await
+            .unwrap();
+        let (cx, cy) = h.center(refs("点我")[0]).await.unwrap();
+        let (_, w, _) = h.screenshot(None).await.unwrap();
+        let vw = h.eval("[innerWidth, devicePixelRatio]").await.unwrap();
+        let s = w as f64 / vw[0].as_f64().unwrap();
+        println!("截图宽 {w}，页面 {vw}，比例 {s:.3}");
+        let v = json!({ "action": "left_click", "coordinate": [cx * s, cy * s] });
+        want("坐标", act(v).await, true, "点了");
+        h.eval("n.textContent = '没点'").await.unwrap();
+        let (_, w, _) = h
+            .screenshot(Some([0.0, 0.0, 200.0 * s, 100.0 * s]))
+            .await
+            .unwrap();
+        println!("局部截图宽 {w}");
+        let z = w as f64 / 200.0;
+        let v = json!({ "action": "left_click", "coordinate": [cx * z, cy * z] });
+        want("局部坐标", act(v).await, true, "点了");
+
+        want("跳转", click("普通").await, true, "新网页");
+        for (to, title) in [("back", "main"), ("forward", "plain")] {
+            let t = Instant::now();
+            let r = go(to.into()).await.map(text);
+            println!("{to} {}ms", t.elapsed().as_millis());
+            want(to, r, true, title);
+            assert!(t.elapsed().as_secs() < 5);
+        }
+        want(
+            "前进到头",
+            go("forward".into()).await.map(text),
+            false,
+            "没有网页",
+        );
+        want(
+            "file",
+            go("file:///C:/".into()).await.map(text),
+            false,
+            "http/https",
+        );
+        let _ = h.cdp.call(None, "Browser.close", json!({})).await;
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert_eq!((buttons.len(), boxes.len()), (2, 2));
     }
 }

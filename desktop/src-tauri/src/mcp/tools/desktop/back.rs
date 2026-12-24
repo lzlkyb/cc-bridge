@@ -22,6 +22,9 @@ enum Step {
     Until(Until, f64),
 }
 
+/// 填过的一项：第几步、填之前的元素、要填的内容。
+type Filled<'a> = (usize, Elem, &'a str);
+
 fn target(element: Option<usize>, name: Option<&str>) -> Option<Target> {
     match (element, name.map(str::trim)) {
         (Some(n), _) => Some(Target::Elem(n)),
@@ -106,7 +109,7 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
         Ok(())
     };
     let mut found: Option<Elem> = None;
-    let mut filled: Vec<(usize, Elem, &str)> = vec![];
+    let mut filled: Vec<Filled> = vec![];
     let mut report = BatchReport {
         done: 0,
         lines: vec![],
@@ -114,13 +117,20 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
     };
     let before = window_ids(app);
     for (i, step) in steps.iter().enumerate() {
+        // 点了「确定」窗口就没了，所以点之前先核对填的值
+        if matches!(step, Step::Click(_)) {
+            if let Some(bad) = verify(app, &mut filled, &mut report.lines) {
+                report.stopped = Some(format!("{bad}，所以没有继续点"));
+                break;
+            }
+        }
         let waited = found.clone();
         let find = |t: &Target, fill: bool| {
             let old = match t {
                 Target::Found => waited.clone(),
                 _ => numbered(app, t),
             };
-            resolve(&desktop::elements(app, false)?, t, old, fill)
+            resolve(&desktop::elements(app, Tables::Skip)?, t, old, fill)
         };
         let mut one = || -> Result<String, String> {
             pause(0)?;
@@ -130,7 +140,8 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
             match step {
                 Step::Click(t) => {
                     let e = find(t, false)?;
-                    if try_back(app, &e, BackAct::Click)?.is_none() {
+                    let back = try_back(app, &e, BackAct::Click)?.is_some();
+                    if !back {
                         let (x, y) = center(e.rect);
                         run_front(
                             app,
@@ -144,7 +155,14 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
                     }
                     // 给弹窗一点出现的时间
                     pause(150)?;
-                    Ok(format!("已点击「{}」", clip(&e.name, 40)))
+                    if !wait_java(app, &before, left().min(JAVA_WAIT)) {
+                        return Err(format!(
+                            "已经点了「{}」，程序还在忙，后面的没有做：不要重复点",
+                            clip(&e.name, 40)
+                        ));
+                    }
+                    let how = if back { "" } else { FRONT };
+                    Ok(format!("已点击「{}」{how}", clip(&e.name, 40)))
                 }
                 Step::Fill(t, text) => {
                     let e = fillable(find(t, true)?)?;
@@ -188,15 +206,32 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
         }
     }
     // 后填的字段可能把前面的改掉（如 NC 的联动），所以全部做完再统一读回
-    if !filled.is_empty() {
-        let now = desktop::elements(app, false).unwrap_or_default();
-        for (i, old, want) in filled {
-            let got = best_match(now.clone(), &old).map(|e| e.value);
-            report.lines[i] += &checked(got.as_deref(), want);
-        }
-    }
+    verify(app, &mut filled, &mut report.lines);
     report.lines.resize(steps.len(), "未执行".into());
     report
+}
+
+/// 读回填过的值，写进各步的结果。有明显没填进去的就返回是哪一项。
+fn verify(app: &App, filled: &mut Vec<Filled>, lines: &mut [String]) -> Option<String> {
+    if filled.is_empty() {
+        return None;
+    }
+    let now = desktop::elements(app, Tables::Skip).unwrap_or_default();
+    let mut bad = None;
+    for (i, old, want) in filled.drain(..) {
+        let got = best_match(now.clone(), &old).map(|e| e.value);
+        lines[i] += &checked(got.as_deref(), want);
+        if got.is_some_and(|g| ignored(&g, &old.value, want)) {
+            bad.get_or_insert(format!("「{}」没填进去", clip(&old.name, 40)));
+        }
+    }
+    bad
+}
+
+/// 没填进去：还是空的，或还是原来的值。变成别的值是正常的，如 NC 填编码会带出名称。
+fn ignored(got: &str, old: &str, want: &str) -> bool {
+    let (got, old, want) = (got.trim(), old.trim(), want.trim());
+    got != want && (got.is_empty() || got == old)
 }
 
 fn checked(got: Option<&str>, want: &str) -> String {
@@ -262,6 +297,7 @@ pub mod app_fill_form {
             let title = format!("填表单 {} 项", steps.len());
             acting(
                 &app,
+                &list,
                 &title,
                 |r: &BatchReport| r.stopped.clone(),
                 || Ok(run(&app, &steps)),
@@ -288,7 +324,7 @@ pub mod app_fill_form {
 
     /// 动手前先把所有字段都找一遍，免得填到一半才发现后面的对不上。
     fn check_all(app: &App, steps: &[Step]) -> Result<(), String> {
-        let fresh = desktop::elements(app, false)?;
+        let fresh = desktop::elements(app, Tables::Skip)?;
         let bad: Vec<String> = steps
             .iter()
             .enumerate()
@@ -349,8 +385,16 @@ pub mod app_batch {
             let app = pick(&args.app, &list)?;
             tier(&app, false)?;
             let title = format!("后台连续操作 {} 步", steps.len());
+            // 只是等待就没有「生没生效」可说
+            if steps
+                .iter()
+                .all(|s| matches!(s, Step::Wait(_) | Step::Until(..)))
+            {
+                return Ok((run(&app, &steps), element_changes(&app)));
+            }
             acting(
                 &app,
+                &list,
                 &title,
                 |r: &BatchReport| r.stopped.clone(),
                 || Ok(run(&app, &steps)),
@@ -402,8 +446,8 @@ mod tests {
         Elem {
             kind: kind.into(),
             name: name.into(),
-            value: String::new(),
             rect: Rect { x, y, w: 80, h: 20 },
+            ..Default::default()
         }
     }
 
@@ -441,6 +485,14 @@ mod tests {
         assert!(resolve(&moved, &Target::Elem(9), None, true).is_err());
         assert!(fillable(el("password text", "密码", 0, 0)).is_err());
         assert!(fillable(el("check box", "启用", 0, 0)).is_err());
+    }
+
+    #[test]
+    fn only_values_that_did_not_take_stop_the_click() {
+        assert!(!ignored("甲", "", "甲"));
+        assert!(!ignored("集团", "", "0001"), "带出名称是正常的");
+        assert!(ignored("", "", "甲") && ignored("乙 ", "乙", "甲"));
+        assert!(!ignored("", "乙", ""), "本来就要清空");
     }
 
     #[test]
@@ -494,13 +546,16 @@ mod tests {
         let title = "CCB-Spike-Target";
         wait_app(title, &[], &Until::Stable, 15.0).unwrap();
         let app = pick(title, &[]).unwrap();
-        let base = visible(&app, desktop::elements(&app, true).unwrap());
-        snapshots().lock().unwrap().insert(app.window_id, base);
+        let (base, _) = snapshot(&app, Tables::Visible).unwrap();
+        let base = lines(&base, false);
+        println!("{base}\n");
+        assert!(!base.contains("最小化"), "不列标题栏按钮");
         let name = |s: &str| Target::Name(s.into());
         let go = |steps: Vec<Step>| {
             let t = std::time::Instant::now();
             let r = acting(
                 &app,
+                &[],
                 "后台",
                 |r: &BatchReport| r.stopped.clone(),
                 || Ok(run(&app, &steps)),
@@ -530,6 +585,132 @@ mod tests {
         assert!(good.1.contains("表单ab"), "要带回变化");
         assert_eq!(popup.0.done, 1);
         assert_eq!(popup.0.lines[1], "未执行");
-        assert!(popup.1.starts_with("弹出了"), "不能同时说没生效");
+        assert!(
+            popup.1.trim_start().starts_with("弹出了") && popup.1.contains("button"),
+            "不能同时说没生效"
+        );
+    }
+
+    /// 真机：先开着 cc-bridge-spike/java-target 的小窗口（模仿 NC），`cargo test --lib java_form_live -- --ignored --nocapture`。
+    /// 会短暂切前台，跑的时候别动鼠标键盘。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机：需要 Java 靶窗口"]
+    fn java_form_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let name = |s: &str| Target::Name(s.into());
+        let go = |title: &str, steps: Vec<Step>| {
+            let app = pick(title, &[]).unwrap();
+            let t = std::time::Instant::now();
+            let stopped = |r: &BatchReport| r.stopped.clone();
+            let r = acting(&app, &[], "Java", stopped, || Ok(run(&app, &steps))).unwrap();
+            println!(
+                "{}ms {:?}\n{}\n{}\n",
+                t.elapsed().as_millis(),
+                r.0.stopped,
+                r.0.lines.join("\n"),
+                r.1
+            );
+            r
+        };
+        let main = "CCB-Java-Target";
+        let app = pick(main, &[]).unwrap();
+        let (base, _) = snapshot(&app, Tables::Visible).unwrap();
+        let base = lines(&base, false);
+        println!("{base}\n");
+        let query = go(main, vec![Step::Click(name("查询"))]);
+        let popup = go(main, vec![Step::Click(name("弹窗"))]);
+        let fill = go(
+            "CCB-Java-Dialog",
+            vec![
+                Step::Fill(name("编码"), "甲".into()),
+                Step::Click(name("确定")),
+            ],
+        );
+        let (after, _) = snapshot(&app, Tables::Visible).unwrap();
+        for want in [
+            "「单据号」 只读",
+            "「启用」 已勾选",
+            "「卡片」 当前页签",
+            "text 「发送json」",
+        ] {
+            assert!(base.contains(want), "{want}");
+        }
+        assert!(query.1.contains("共 30 行"), "要等到表格的行出来");
+        assert!(popup.1.contains("「编码」") && popup.1.contains("「确定」"));
+        assert_eq!(fill.0.stopped, None);
+        assert!(fill.0.lines[0].contains("读回一致"));
+        assert!(after.iter().any(|e| e.name == "确定:甲"));
+    }
+
+    /// 真机：同 `java_form_live`。按钮在界面线程上等服务器 4 秒（NC 常见），期间不能说没生效，也不能接着做。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机：需要 Java 靶窗口"]
+    fn java_slow_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let name = |s: &str| Target::Name(s.into());
+        let go = |title: &str, steps: Vec<Step>| {
+            let app = pick(title, &[]).unwrap();
+            let t = std::time::Instant::now();
+            let stopped = |r: &BatchReport| r.stopped.clone();
+            let r = acting(&app, &[], "Java", stopped, || Ok(run(&app, &steps))).unwrap();
+            println!(
+                "{}ms {:?}\n{}\n{}\n",
+                t.elapsed().as_millis(),
+                r.0.stopped,
+                r.0.lines.join("\n"),
+                r.1
+            );
+            r
+        };
+        let main = "CCB-Java-Target";
+        snapshot(&pick(main, &[]).unwrap(), Tables::Visible).unwrap();
+        let one = go(main, vec![Step::Click(name("慢查询"))]);
+        let two = go(
+            main,
+            vec![
+                Step::Click(name("慢查询")),
+                Step::Fill(name("备注"), "后填".into()),
+            ],
+        );
+        let popup = go(
+            main,
+            vec![
+                Step::Click(name("慢弹窗")),
+                Step::Fill(name("备注"), "不该填".into()),
+            ],
+        );
+        let _ = go("CCB-Java-Dialog", vec![Step::Click(name("确定"))]);
+        let app = pick(main, &[]).unwrap();
+        let stuck = desktop::elements(&app, Tables::Skip).unwrap();
+        let e = resolve(&stuck, &name("慢查询"), None, false).unwrap();
+        let (x, y) = center(e.rect);
+        let click = Act::Click {
+            x,
+            y,
+            button: Button::Left,
+            count: 1,
+        };
+        run_front(&app, &[click]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!wait_java(&app, &window_ids(&app), 1.0), "还在等服务器");
+        assert!(!wait_java(&app, &window_ids(&app), 9.0), "上一次读还没返回");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(wait_java(&app, &window_ids(&app), 1.0), "恢复后照常可用");
+        let after = desktop::elements(&pick(main, &[]).unwrap(), Tables::Skip).unwrap();
+        assert!(one.1.contains("慢的回来了"));
+        assert!(two.0.lines[1].contains("读回一致"));
+        assert_eq!(popup.0.lines[1], "未执行");
+        assert!(popup.1.contains("「编码」"));
+        assert!(after.iter().any(|e| e.name == "备注" && e.value == "后填"));
     }
 }

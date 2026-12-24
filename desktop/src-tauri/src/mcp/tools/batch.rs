@@ -110,6 +110,9 @@ pub(crate) fn remaining_budget() -> Option<std::time::Duration> {
         .ok()
 }
 
+/// 一次 batch 最多带回多少张图片，多的只说明。
+const MAX_IMAGES: usize = 8;
+
 /// 嵌套 batch 的深度上限（顶层 = 0；只允许一层）。
 const MAX_BATCH_DEPTH: u32 = 1;
 
@@ -186,7 +189,9 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
     let mut results = Vec::with_capacity(args.operations.len());
     // 审计条目延后到预算层之后写（见循环内注释）：先收集，等知道「哪条被内联」再记字节。
     let mut pending: Vec<PendingAudit> = Vec::new();
-    let mut executed = 0usize;
+    let (mut executed, mut failed) = (0usize, 0usize);
+    // 图片要作为图片块返回：塞进 JSON 文字里就成了几万字的 base64
+    let mut images: Vec<Value> = Vec::new();
     let op_count = args.operations.len();
     // 时间预算用完时还没开始的第一条（之后的都未执行）。
     let mut not_run_from: Option<usize> = None;
@@ -222,8 +227,10 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
         // 子操作自身的分发耗时：修复之前全传 None 导致日志列表里 batch 相关行耗时列一律
         // 显示“—”的问题。
         let duration_ms = t0.elapsed().as_millis() as u64;
+        let mut pictures = vec![];
         let (fields, error) = match res {
-            Ok(v) => {
+            Ok(mut v) => {
+                pictures = take_images(&mut v);
                 let fields = flatten_sub_result(v);
                 let error = sub_op_error(tool, fields.get("data"));
                 (fields, error)
@@ -231,8 +238,21 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
             Err(error) => (serde_json::Map::new(), Some(error)),
         };
         let ok = error.is_none();
-        executed += usize::from(ok);
+        executed += 1;
+        failed += usize::from(!ok);
         let mut entry = json!({ "index": idx, "tool": op.tool, "ok": ok });
+        if !pictures.is_empty() {
+            let room = MAX_IMAGES.saturating_sub(images.len() / 2);
+            entry["images"] = json!(if pictures.len() <= room {
+                "图片附在后面"
+            } else {
+                "这次 batch 的图片太多，这张没有附上，请单独截"
+            });
+            for p in pictures.into_iter().take(room) {
+                let label = format!("index {idx} 的图片：");
+                images.extend([json!({ "type": "text", "text": label }), p]);
+            }
+        }
         if let Some(error) = &error {
             entry["error"] = json!(error);
         }
@@ -301,6 +321,9 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
         "total": total,
         "results": results,
     });
+    if failed > 0 {
+        envelope["failed"] = json!(failed);
+    }
     let mut notes: Vec<String> = budget_note.into_iter().collect();
     if let Some(from) = not_run_from {
         envelope["notExecuted"] = json!({ "fromIndex": from, "count": op_count - from });
@@ -314,12 +337,24 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
     if !notes.is_empty() {
         envelope["note"] = json!(notes.join("\n"));
     }
-    Ok(json!({
-        "content": [{
-            "type": "text",
-            "text": serde_json::to_string(&envelope).unwrap_or_default()
-        }]
-    }))
+    let mut content = vec![json!({
+        "type": "text",
+        "text": serde_json::to_string(&envelope).unwrap_or_default()
+    })];
+    content.extend(images);
+    Ok(json!({ "content": content }))
+}
+
+/// 把结果里的图片块取出来，剩下的文字照常展平。
+fn take_images(v: &mut Value) -> Vec<Value> {
+    let Some(blocks) = v.get_mut("content").and_then(Value::as_array_mut) else {
+        return vec![];
+    };
+    let (images, rest) = std::mem::take(blocks)
+        .into_iter()
+        .partition(|b| b["type"] == "image");
+    *blocks = rest;
+    images
 }
 
 /// 把子结果的 `{content:[{type:"text",text:S}]}` 展平成字段，省掉一层转义。
@@ -329,7 +364,7 @@ async fn handle_inner(args: BatchArgs, state: &Arc<AppState>) -> Result<Value, S
 /// - 全是 text 块、且没有 `content` 以外的字段（如 `isError`）才展平；
 /// - 首块能解析成对象/数组 → `data`（直接内嵌），否则 → `text`（原文字符串）；
 /// - 其余 text 块（如 search_files 的截断提示）→ `notes`；
-/// - 含图片等非文本块或形状异常 → 原样放在 `result`，不动。
+/// - 图片已经先取走（见 `take_images`）；含其它非文本块或形状异常 → 原样放在 `result`，不动。
 fn flatten_sub_result(v: Value) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let flat = v
@@ -918,7 +953,8 @@ mod tests {
             let result: Value =
                 serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(result["total"], 1, "{result}");
-            assert_eq!(result["executed"], 0, "{result}");
+            assert_eq!(result["executed"], 1, "失败的也执行了：{result}");
+            assert_eq!(result["failed"], 1, "{result}");
             assert_eq!(result["results"][0]["ok"], false, "{result}");
             assert_eq!(
                 result["results"][0]["data"][failed_row]["ok"], false,
@@ -1258,6 +1294,18 @@ mod tests {
         assert_eq!(flatten_sub_result(img.clone()).get("result"), Some(&img));
         let err = json!({ "isError": true, "content": [{ "type": "text", "text": "{}" }] });
         assert_eq!(flatten_sub_result(err.clone()).get("result"), Some(&err));
+    }
+
+    #[test]
+    fn images_are_taken_out_and_the_text_still_flattens() {
+        let image = json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" });
+        let mut v = json!({ "content": [image, { "type": "text", "text": "{\"scale\":1}" }] });
+        assert_eq!(take_images(&mut v), vec![image]);
+        assert_eq!(
+            flatten_sub_result(v).get("data"),
+            Some(&json!({ "scale": 1 }))
+        );
+        assert!(take_images(&mut json!({ "content": [] })).is_empty());
     }
 
     /// 展平后的审计字节按展平体积记，不再带第二层转义。

@@ -131,7 +131,7 @@ export interface StatusResponse {
   browserKind: string;
   /** 免弹窗确认的网站（含子域名）。 */
   browserAllowedSites: string[];
-  /** 允许所有网站、不再弹窗确认。默认关闭。 */
+  /** 允许所有网站、不弹窗确认。默认打开。 */
   browserAllowAllSites: boolean;
   /** 不允许操作的网站（含子域名），两种模式下都生效。 */
   browserBlockedSites: string[];

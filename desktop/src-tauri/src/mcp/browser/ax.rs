@@ -40,6 +40,19 @@ const STATES: &[&str] = &[
     "checked", "selected", "expanded", "disabled", "focused", "required",
 ];
 
+/// 能填值的角色。
+const FILLABLE: &[&str] = &[
+    "textbox",
+    "searchbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "switch",
+    "slider",
+    "spinbutton",
+    "listbox",
+];
+
 pub enum Filter<'a> {
     All,
     Interactive,
@@ -53,6 +66,75 @@ pub struct Rendered {
 }
 
 pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
+    let mut out = Rendered {
+        text: String::new(),
+        lines: 0,
+        truncated: false,
+    };
+    let mut chars = 0;
+    walk(nodes, filter, |_, l| {
+        chars += l.chars().count();
+        out.truncated = chars > max_chars;
+        if !out.truncated {
+            out.text.push_str(&l);
+            out.lines += 1;
+        }
+        !out.truncated
+    });
+    out
+}
+
+/// 每个元素（编号，一行文字），给操作前后比较用。焦点跑到哪里不算变化。
+pub fn lines(nodes: &[Value]) -> Vec<(i64, String)> {
+    let mut out = vec![];
+    walk(nodes, &Filter::All, |node, l| {
+        if let Some(id) = node["backendDOMNodeId"].as_i64() {
+            out.push((id, l.trim().replace(" focused", "")));
+        }
+        true
+    });
+    out
+}
+
+/// 按名字找能操作的元素，必须正好一个。`fill`：只找能填值的。
+pub fn named(nodes: &[Value], name: &str, fill: bool) -> Result<i64, String> {
+    let roles = if fill { FILLABLE } else { INTERACTIVE };
+    let name = name.trim();
+    let mut hits: Vec<(i64, String)> = vec![];
+    walk(nodes, &Filter::Interactive, |node, l| {
+        let role = node["role"]["value"].as_str().unwrap_or("");
+        let same = node["name"]["value"].as_str().map(str::trim) == Some(name);
+        if let (true, true, Some(id)) = (
+            same,
+            roles.contains(&role),
+            node["backendDOMNodeId"].as_i64(),
+        ) {
+            hits.push((id, l.trim().into()));
+        }
+        true
+    });
+    match hits.as_slice() {
+        [(id, _)] => Ok(*id),
+        [] => Err(format!(
+            "没有名字正好是「{name}」的元素，用 find 或 read_page 看看"
+        )),
+        _ => {
+            let some: Vec<&str> = hits.iter().take(5).map(|h| h.1.as_str()).collect();
+            Err(format!(
+                "有 {} 个叫「{name}」的元素，改用 ref 指定：
+{}",
+                hits.len(),
+                some.join(
+                    "
+"
+                )
+            ))
+        }
+    }
+}
+
+/// 按页面顺序把要输出的元素（节点，一行文字）交给 `each`，它返回 false 就停。
+fn walk<'a>(nodes: &'a [Value], filter: &Filter, mut each: impl FnMut(&'a Value, String) -> bool) {
     let by_id: HashMap<&str, &Value> = nodes
         .iter()
         .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
@@ -61,12 +143,6 @@ pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
         Filter::Query(q) => q.to_lowercase(),
         _ => String::new(),
     };
-    let mut out = Rendered {
-        text: String::new(),
-        lines: 0,
-        truncated: false,
-    };
-    let mut chars = 0;
     let mut stack: Vec<(&Value, usize, String)> = nodes
         .first()
         .map(|r| (r, 0, String::new()))
@@ -92,14 +168,9 @@ pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
             } else {
                 0
             };
-            let l = line(node, role, name, indent);
-            chars += l.chars().count();
-            if chars > max_chars {
-                out.truncated = true;
-                break;
+            if !each(node, line(node, role, name, indent)) {
+                return;
             }
-            out.text.push_str(&l);
-            out.lines += 1;
             child_depth += 1;
         }
         let next_parent = if skip { parent_name } else { name.to_string() };
@@ -109,7 +180,6 @@ pub fn render(nodes: &[Value], filter: &Filter, max_chars: usize) -> Rendered {
             }
         }
     }
-    out
 }
 
 fn line(node: &Value, role: &str, name: &str, depth: usize) -> String {
@@ -188,6 +258,27 @@ mod tests {
     fn query_matches_role_name_and_value_case_insensitively() {
         assert_eq!(render(&tree(), &Filter::Query("ADMIN"), 10_000).lines, 1);
         assert_eq!(render(&tree(), &Filter::Query("link"), 10_000).lines, 1);
+    }
+
+    #[test]
+    fn a_name_must_match_exactly_one_element() {
+        let mut t = tree();
+        assert_eq!(named(&t, " 用户名 ", true), Ok(50));
+        assert_eq!(named(&t, "帮助", false), Ok(30));
+        assert!(named(&t, "帮助", true).is_err(), "链接不能填值");
+        assert!(named(&t, "用户", true).is_err());
+        t[5]["role"]["value"] = json!("link");
+        t[5]["name"]["value"] = json!("帮助");
+        assert!(named(&t, "帮助", false).unwrap_err().contains("[60]"));
+    }
+
+    #[test]
+    fn focus_is_not_a_change() {
+        let l = lines(&tree());
+        assert_eq!(
+            l[2],
+            (50, r#"[50] textbox "用户名" value="admin""#.to_string())
+        );
     }
 
     #[test]
