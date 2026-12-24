@@ -93,30 +93,15 @@ function report(tag: string, message: string): void {
   void invoke("report_ui_diag", { tag, message }).catch(() => undefined);
 }
 
-type RawInvoke = (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>;
+const slow: Array<[string, number]> = [];
 
 /**
- * 给所有后端调用计时。包在 `__TAURI_INTERNALS__.invoke` 上而不是逐个改调用点：
- * `@tauri-apps/api` 的 `invoke` 就是转调它（core.js），一处包住全部。
+ * 记一次后端调用的耗时，由 lib/tauri.ts 的 invoke 统一报来。
+ * 不包 `__TAURI_INTERNALS__.invoke`：Tauri 把它定义成只读且不可改，赋值会报错，界面就停在骨架屏。
  * Rust 侧异步命令没有统一的结束点，所以在这边量。
  */
-function watchSlowInvokes(slow: Array<[string, number]>): void {
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke: RawInvoke } }).__TAURI_INTERNALS__;
-  if (!internals) return;
-  const raw = internals.invoke;
-  internals.invoke = (cmd, args, options) => {
-    const started = performance.now();
-    const pending = raw(cmd, args, options);
-    // 对话框要等用户点，慢是正常的。
-    if (!cmd.startsWith("plugin:dialog|")) {
-      const done = () => {
-        const ms = performance.now() - started;
-        if (ms >= SLOW_IPC_MS) slow.push([cmd, ms]);
-      };
-      pending.then(done, done);
-    }
-    return pending;
-  };
+export function noteInvoke(cmd: string, ms: number): void {
+  if (ms >= SLOW_IPC_MS) slow.push([cmd, ms]);
 }
 
 export function startPerfDiag(): void {
@@ -124,9 +109,7 @@ export function startPerfDiag(): void {
     if (document.visibilityState === "visible") report("mem", memorySample());
   }, MEMORY_EVERY_MS);
 
-  const slow: Array<[string, number]> = [];
   let slowReportedAt = 0;
-  watchSlowInvokes(slow);
 
   let worstFrame: WorstFrame | null = null;
   watchLongFrames((frame) => {

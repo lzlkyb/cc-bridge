@@ -1,9 +1,15 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import { toast } from "../components/ui/toast";
+import { noteInvoke } from "./uiPerfDiag";
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  return tauriInvoke<T>(cmd, args);
+  const started = performance.now();
+  try {
+    return await tauriInvoke<T>(cmd, args);
+  } finally {
+    noteInvoke(cmd, performance.now() - started);
+  }
 }
 
 /**
@@ -17,7 +23,7 @@ export async function invokeOrToast<T>(
   errMsg?: string,
 ): Promise<T | undefined> {
   try {
-    return await tauriInvoke<T>(cmd, args);
+    return await invoke<T>(cmd, args);
   } catch (e) {
     toast(errMsg ?? `${cmd} 失败：${e}`, "error");
     return undefined;

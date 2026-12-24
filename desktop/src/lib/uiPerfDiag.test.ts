@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { describeFrame, noteTick, type JankWindow } from "./uiPerfDiag";
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { invoke } from "./tauri";
+import { describeFrame, noteTick, startPerfDiag, type JankWindow } from "./uiPerfDiag";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("describeFrame", () => {
   it("归因到耗时最长的脚本：触发者、函数、文件名与位置", () => {
@@ -43,5 +48,26 @@ describe("noteTick", () => {
     expect(noteTick(w, 0, 10_000)).toEqual({ count: 2, worst: 900, since: 0 });
     expect(w).toEqual({ count: 0, worst: 0, since: 10_000 });
     expect(noteTick(w, 0, 30_000)).toBeNull();
+  });
+});
+
+describe("慢调用", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("只上报超过 500 毫秒的后端调用，失败的也算", async () => {
+    vi.useFakeTimers();
+    const cost: Record<string, number> = { slow_cmd: 800, quick_cmd: 100, broken_cmd: 600 };
+    const raw = vi.mocked(tauriInvoke).mockImplementation(async (cmd) => {
+      await new Promise((r) => setTimeout(r, cost[cmd] ?? 0));
+      if (cmd === "broken_cmd") throw new Error("boom");
+    });
+    startPerfDiag();
+    const calls = Promise.allSettled([invoke("slow_cmd"), invoke("quick_cmd"), invoke("broken_cmd")]);
+    await vi.advanceTimersByTimeAsync(12_000);
+    await calls;
+    const reports = raw.mock.calls.filter(([, args]) => (args as { tag?: string })?.tag === "slow-ipc");
+    expect(reports).toEqual([
+      ["report_ui_diag", { tag: "slow-ipc", message: "slow_cmd 800ms，broken_cmd 600ms" }],
+    ]);
   });
 });
