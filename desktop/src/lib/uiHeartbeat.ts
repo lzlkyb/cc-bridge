@@ -33,9 +33,13 @@ function shouldBeat(): boolean {
   return document.visibilityState === "visible";
 }
 
-/** 界面根节点是不是空的。后端要连续两次才算，启动时渲染前的那一拍不会误报。 */
+/**
+ * 界面没渲染出来：根节点是空的，或还停在 index.html 自带的骨架屏（渲染前的脚本报错就会这样）。
+ * 后端要连续两次才算，启动时渲染前的那一拍不会误报。
+ */
 function isBlank(): boolean {
-  return (document.getElementById("root")?.childElementCount ?? 0) === 0;
+  const root = document.getElementById("root");
+  return !root?.childElementCount || root.querySelector(":scope > .boot") !== null;
 }
 
 async function beat(): Promise<void> {

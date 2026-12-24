@@ -44,6 +44,19 @@ it("界面根节点有内容时报「不是空白」", () => {
   }
 });
 
+it("一直停在骨架屏也算没渲染出来", () => {
+  const root = document.createElement("div");
+  root.id = "root";
+  root.innerHTML = '<div class="boot"></div>';
+  document.body.appendChild(root);
+  try {
+    startHeartbeat();
+    expect(mocks.invoke).toHaveBeenCalledWith("ui_heartbeat", { blank: true });
+  } finally {
+    root.remove();
+  }
+});
+
 it("窗口隐藏时不发心跳", async () => {
   // WebView2 对后台窗口降频定时器，后端已按「可见且未最小化」门控；
   // 前端也不该在隐藏时无谓唤醒主线程，更不能让「隐藏」被算成「活着」。

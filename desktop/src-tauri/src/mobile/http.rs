@@ -531,6 +531,10 @@ async fn pair(
             // 手慢一点很正常。记进去会让用户在完全没猜错的情况下被自己的 IP 封 15 分钟
             // （走隧道时封的是手机公网出口），而手机只显示「失败次数过多」，刷新二维码也没用。
             // 能持续猜错的只有 `Invalid`，那才是需要计数的那一种。
+            log::warn!(
+                "[手机连接] 配对失败：二维码已过期（{}）",
+                entry_name(ctx.entry)
+            );
             return json_error(
                 StatusCode::GONE,
                 "expired",
@@ -539,6 +543,10 @@ async fn pair(
         }
         Err(PairError::Invalid) => {
             state.mobile.ban().record_failure(ctx.ip);
+            log::warn!(
+                "[手机连接] 配对失败：配对码无效或已被使用（{}）",
+                entry_name(ctx.entry)
+            );
             return json_error(StatusCode::BAD_REQUEST, "invalid", "配对码无效或已被使用");
         }
     }

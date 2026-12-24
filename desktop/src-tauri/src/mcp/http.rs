@@ -411,8 +411,17 @@ async fn auth_middleware(
         rate_limit_key(addr, req.headers())
     };
 
+    // 后台命令跑着时，客户端每 1.5 秒查一次进度，挂三个就把默认额度（60 秒 100 次）用光，
+    // 所有工具都不能用。查进度很轻，不计数。请求头能伪造，所以只对 `/mcp` 放行：
+    // 那里已验过 token，头与正文不符会被 `handle_standard_headers` 拒掉，伪造了也执行不了工具。
+    let polling = path == "/mcp"
+        && req
+            .headers()
+            .get("mcp-method")
+            .is_some_and(|m| m == "tasks/get");
+
     // 限流开关（默认开）。关闭时跳过整个计数逻辑，鉴权仍在上方独立生效。
-    if rate_limit_enabled {
+    if rate_limit_enabled && !polling {
         let now = std::time::Instant::now();
         let window_duration = std::time::Duration::from_millis(window_ms);
 
@@ -2877,6 +2886,23 @@ mod over_wire_tests {
         assert_eq!(r1.status(), 200, "首次请求应通过");
         let r2 = raw_post(&srv.base, Some(&srv.token), body.clone()).await;
         assert_eq!(r2.status(), 429, "同窗口第二次请求必须 429");
+
+        // 查后台任务进度不占额度；拿这个头冒充去调工具，执行不了
+        let poll = |path: &str, body: &Value| {
+            reqwest::Client::new()
+                .post(format!("{}{path}", srv.base))
+                .header("Authorization", format!("Bearer {}", srv.token))
+                .header("Mcp-Method", "tasks/get")
+                .json(body)
+                .send()
+        };
+        let get = json!({ "jsonrpc": "2.0", "id": 2, "method": "tasks/get",
+            "params": { "taskId": "cmd_none" } });
+        assert_ne!(poll("/mcp", &get).await.unwrap().status(), 429);
+        let v: Value = poll("/mcp", &body).await.unwrap().json().await.unwrap();
+        assert_eq!(v["error"]["data"]["header"].as_str(), Some("Mcp-Method"));
+        let sse = poll("/mcp/messages", &body).await.unwrap();
+        assert_eq!(sse.status(), 429, "不核对请求头的入口不放行");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
