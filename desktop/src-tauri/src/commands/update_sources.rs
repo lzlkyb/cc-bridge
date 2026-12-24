@@ -99,14 +99,8 @@ fn rank_updates<T>(
     if !successful {
         return Err(last_error.unwrap_or_else(|| ("没有可用更新源".into(), "manifest")));
     }
-    if updates.is_empty() {
-        if let Some((message, _)) = last_error {
-            return Err((
-                format!("部分更新源不可用，暂无法确认最新版本。{message}"),
-                "incomplete",
-            ));
-        }
-    }
+    // 有一个源应答且没有新版就算「已是最新」：没有 VPN 时 GitHub 经常连不上，要求全部应答
+    // 会让只连得上 Gitee 的用户一直看到「重试」。代价是发版后 Gitee 同步完成前会晚一点提示。
     updates.sort_by_cached_key(|update| {
         std::cmp::Reverse(super::update_policy::parse_version(version(update)))
     });
@@ -209,14 +203,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stale_mirror_and_unreachable_sources_cannot_confirm_latest() {
-        let result = rank_updates::<&str>(
-            vec![Ok(None), Err(("主源连接超时".to_string(), "timeout"))],
-            |version| version,
+    fn one_responsive_source_confirms_latest_when_others_are_unreachable() {
+        let timeout = || Err(("连接超时".to_string(), "timeout"));
+        assert!(
+            rank_updates::<&str>(vec![Ok(None), timeout(), timeout()], |version| version)
+                .unwrap()
+                .is_empty()
         );
-        let (message, code) = result.expect_err("检查不完整时不能判为已是最新");
-        assert_eq!(code, "incomplete");
-        assert!(message.contains("暂无法确认最新版本"));
     }
 
     #[test]
