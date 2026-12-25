@@ -27,10 +27,14 @@ export function useSessionRestore({
   const sshRef = useRef(ssh);
   sshRef.current = ssh;
   const [phase, setPhase] = useState<"idle" | "done">("idle");
+  // React StrictMode（仅 dev）会把 mount effect 跑两遍（mount → cleanup → mount），两次之间
+  // 组件实例的 ref 保留。没有它，每次 dev 热重载/首开终端都会把快照恢复两份，两个标签变四个。
+  const restoredRef = useRef(false);
 
   // 恢复：一次。connections 变化（增删连接）不重放——那是 dropConnection 的职责。
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || restoredRef.current) return;
+    restoredRef.current = true;
     const snap = loadRestoreSnapshot();
     setPhase("done");
     if (!snap || snap.tabs.length === 0) return;
