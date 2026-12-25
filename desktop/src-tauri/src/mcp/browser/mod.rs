@@ -144,7 +144,7 @@ impl BrowserManager {
             let c = state.config.read().await;
             if !c.browser_enabled {
                 return Err(
-                    "浏览器工具未开启。请在 cc-bridge 设置里打开「浏览器工具」开关。".into(),
+                    "浏览器工具未开启。请在 cc-bridge 设置的「AI 操作浏览器和电脑」里打开「浏览器」。".into(),
                 );
             }
             c.browser_kind.clone()

@@ -91,7 +91,7 @@ impl SiteGate {
         if let Some(req) = new.filter(|r| !ask(r)) {
             self.pending.lock().unwrap().remove(&req.id);
             return Err(format!(
-                "{site} 不在允许名单里，且无法弹出确认框。请让用户在 cc-bridge 设置里把它加入浏览器允许名单。"
+                "{site} 不在允许名单里，且无法弹出确认框。请让用户在 cc-bridge 设置里把它加到「不用问的网站」。"
             ));
         }
         let left = until.saturating_duration_since(Instant::now());

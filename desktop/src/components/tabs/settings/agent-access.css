@@ -1,0 +1,26 @@
+/* 「AI 操作浏览器和电脑」设置卡。设计稿：design/AI操作授权设置-设计稿-2026-12-24.html 方案一 */
+.agent-sec { padding:16px 0 6px; }
+.agent-sec + .agent-sec { border-top:1px solid var(--settings-line);padding-top:20px; }
+.agent-sec:focus,.agent-names:focus { outline:2px solid hsl(var(--primary)/.5);outline-offset:3px;border-radius:5px; }
+.agent-head { display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px 14px;align-items:center;padding-bottom:14px; }
+.agent-ico { width:38px;height:38px;border-radius:10px;display:grid;place-items:center;color:hsl(var(--primary));background:hsl(var(--primary)/.09); }
+.agent-ico.off { color:hsl(var(--muted-foreground));background:hsl(var(--foreground)/.05); }
+.agent-error { margin:0 0 12px 52px; }
+.agent-body { margin-left:52px;border-top:1px solid var(--settings-line); }
+.settings-category .agent-body .srow { padding-top:13px;padding-bottom:13px; }
+.settings-category .agent-body .srow .t { font-size:13px; }
+.agent-names { padding:13px 0 15px; }
+.agent-body > * + .agent-names,.agent-names + .srow { border-top:1px solid var(--settings-line); }
+.agent-tags { display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-height:42px;padding:6px 7px;border:1px solid hsl(var(--foreground)/.16);border-radius:9px;background:hsl(var(--background)/.45);cursor:text;transition:border-color var(--dur-fast),box-shadow var(--dur-fast); }
+.agent-tags:hover { border-color:hsl(var(--foreground)/.28); }
+.agent-tags:focus-within { border-color:hsl(var(--primary));box-shadow:0 0 0 3px hsl(var(--primary)/.13); }
+.agent-tags.bad { border-color:hsl(var(--destructive));box-shadow:0 0 0 3px hsl(var(--destructive)/.1); }
+.agent-tag { display:inline-flex;align-items:center;gap:3px;max-width:100%;height:28px;padding:0 4px 0 10px;border-radius:7px;font-size:12px;background:hsl(var(--foreground)/.07); }
+.agent-tag button { display:grid;place-items:center;flex-shrink:0;width:20px;height:20px;border-radius:5px;color:hsl(var(--muted-foreground)); }
+.agent-tag button:hover { background:hsl(var(--destructive)/.12);color:hsl(var(--destructive-ink)); }
+.agent-tags input { flex:1 1 170px;min-width:120px;height:28px;padding:0 5px;border:0;outline:0;background:transparent;font-size:12px; }
+.agent-tags input::placeholder { color:hsl(var(--muted-foreground)); }
+.agent-pick { display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border:1px solid hsl(var(--foreground)/.14);border-radius:7px;font-size:12px; }
+.agent-pick:hover { border-color:hsl(var(--primary));color:hsl(var(--primary)); }
+.agent-pick:focus-visible,.agent-tag button:focus-visible { outline:2px solid hsl(var(--primary));outline-offset:2px; }
+@container app-content (max-width:760px) { .agent-head{grid-template-columns:auto minmax(0,1fr)}.agent-control{grid-column:1/-1}.agent-body,.agent-error{margin-left:0} }

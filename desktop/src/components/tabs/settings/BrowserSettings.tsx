@@ -1,19 +1,14 @@
-import { useEffect, useRef, useState } from "react";
 import type { StaticStatus } from "../../../lib/types";
-import { Button } from "../../ui/button";
-import { ToggleRow } from "../../ui/ToggleRow";
-import { SettingsRow } from "../../ui/SettingsRow";
 import { SettingsChoice } from "../../ui/SettingsChoice";
+import { SettingsRow } from "../../ui/SettingsRow";
+import { Switch } from "../../ui/switch";
 import { useToast } from "../../ui/toast";
+import { AgentSection, NameList } from "./AgentSection";
 import { useSettingSave } from "./useSettingSave";
-import { SubSetting } from "./SubSetting";
-
-const toLines = (sites: string[] = []) => sites.join("\n");
-const parse = (text: string) => text.split(/[\s,，]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
 
 /**
- * 「命令与访问策略」卡末尾的「浏览器工具」块：开关 + 用哪个浏览器 + 网站授权。
- * 网站默认全部允许，只拦「不允许的网站」；关掉「允许所有网站」后，新网站弹窗问一次。
+ * 浏览器工具：开关 + 用哪个浏览器 + 网站授权。
+ * 网站默认直接打开，只拦「禁止的网站」；选「先问我」后，新网站弹窗问一次。
  * 设计见 docs/桌面操作能力规划-2026-12-21.md 第一期。
  */
 export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; onSaved: () => void }) {
@@ -26,133 +21,81 @@ export function BrowserSettings({ status, onSaved }: { status?: StaticStatus; on
   // MCP 客户端只在连接时取工具清单，切换后必须提示重连，否则用户以为没生效。
   const toggle = async (v: boolean) => {
     if (await save({ browserEnabled: v }, "browser")) {
-      toast(`浏览器工具已${v ? "开启" : "关闭"}。已连接的 AI 客户端需重新连接（Claude Code 里用 /mcp 重连）才生效`, "success");
+      toast(`浏览器已${v ? "开启" : "关闭"}。已连接的 AI 客户端需重新连接（Claude Code 里用 /mcp 重连）才生效`, "success");
     }
   };
 
   return (
-    <div className="border-t">
-      <ToggleRow
-        id="toggle-browser"
-        label="浏览器工具"
-        sub="开启后 AI 可在一个独立配置的浏览器里打开网页、读页面、点击和填表（不碰你日常用的浏览器）。切换后 AI 客户端需重新连接"
-        checked={on}
-        onChange={(v) => void toggle(v)}
-        saved={savedKey === "browser"}
-        pending={isPending("browser")}
-        disabled={isPending("browser") || !status}
-        error={errorFor("browser")}
-        last
-      />
-      <SubSetting disabled={!on || !status} hint="浏览器工具已关闭，以下设置暂不生效">
-        <SettingsRow
-          id="browser-kind"
-          label="使用的浏览器"
-          saved={savedKey === "browser-kind"}
-          pending={isPending("browser-kind")}
-          error={errorFor("browser-kind")}
-          layout="stack"
-          control={
-            <SettingsChoice
-              label="使用的浏览器"
-              value={status?.browserKind ?? "edge"}
-              options={[{ value: "edge", label: "Edge" }, { value: "chrome", label: "Chrome" }]}
-              disabled={isPending("browser-kind")}
-              onChange={(v) => void save({ browserKind: v }, "browser-kind")}
-            />
-          }
-          sub="需已安装。切换后下次调用浏览器工具时启动新选的浏览器"
-        />
-        <ToggleRow
-          id="toggle-browser-allow-all"
-          label="允许所有网站"
-          sub="默认打开，不弹窗，只拦下「不允许的网站」。关闭后，AI 第一次操作某个网站会先弹窗问你"
-          checked={allowAll}
-          onChange={(v) => void save({ browserAllowAllSites: v }, "browser-allow-all")}
-          saved={savedKey === "browser-allow-all"}
-          pending={isPending("browser-allow-all")}
-          disabled={isPending("browser-allow-all")}
-          error={errorFor("browser-allow-all")}
-        />
-        {!allowAll && (
-          <SitesRow
-            id="browser-sites"
-            label="免确认的网站"
-            sub="名单内的域名（含子域名）不再弹窗。弹窗里勾「以后都允许」也会加到这里"
-            value={status?.browserAllowedSites}
-            setting={setting}
-            toPatch={(list) => ({ browserAllowedSites: list })}
-          />
-        )}
-        <SitesRow
-          id="browser-blocked"
-          label="不允许的网站"
-          sub="名单内的域名（含子域名）AI 一律不能操作，优先于上面的允许"
-          value={status?.browserBlockedSites}
-          setting={setting}
-          toPatch={(list) => ({ browserBlockedSites: list })}
-          last
-        />
-      </SubSetting>
-    </div>
-  );
-}
-
-/** 一份名单（网站或应用）：每行一项，改完点「应用」保存。 */
-export function SitesRow({ id, label, sub, placeholder = "每行一个域名，如\nexample.com", value, setting, toPatch, last }: {
-  id: string;
-  label: string;
-  sub: string;
-  placeholder?: string;
-  value?: string[];
-  setting: ReturnType<typeof useSettingSave>;
-  toPatch: (list: string[]) => Record<string, unknown>;
-  last?: boolean;
-}) {
-  const { savedKey, save, isPending, errorFor } = setting;
-  const [text, setText] = useState(toLines(value));
-  const synced = useRef(toLines(value));
-
-  // 名单可能在别处被改（弹窗里勾「以后都允许」）：没在编辑时跟着刷新，正在编辑时不覆盖。
-  useEffect(() => {
-    const next = toLines(value);
-    setText(cur => (cur === synced.current ? next : cur));
-    synced.current = next;
-  }, [value]);
-
-  const dirty = parse(text).join("\n") !== synced.current;
-
-  return (
-    <SettingsRow
-      id={id}
-      label={label}
-      saved={savedKey === id}
-      pending={isPending(id)}
-      error={errorFor(id)}
-      layout="stack"
-      last={last}
+    <AgentSection
+      id="toggle-browser"
+      icon="globe"
+      title="浏览器"
+      sub="AI 用单独的浏览器，不碰你平时用的"
+      info="开启后 AI 能打开网页、读内容、点击和填表。开关之后，AI 客户端要重新连接才生效。"
+      on={on}
+      saved={savedKey === "browser"}
+      error={errorFor("browser")}
       control={
-        <div className="space-y-2">
-          <textarea
-            className="min-h-20 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
-            value={text}
-            aria-label={label}
-            placeholder={placeholder}
-            disabled={isPending(id)}
-            onChange={(e) => setText(e.target.value)}
-          />
-          <Button
-            size="sm"
-            disabled={!dirty || isPending(id)}
-            isLoading={isPending(id)}
-            loadingText="应用中…"
-            onClick={() => void save(toPatch(parse(text)), id)}
-          >
-            应用
-          </Button>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] text-muted-foreground">{isPending("browser") ? "保存中…" : on ? "已开启" : "已关闭"}</span>
+          <Switch checked={on} onChange={(v) => void toggle(v)} ariaLabel="浏览器" disabled={isPending("browser") || !status} />
         </div>
       }
-      sub={sub}
-    />
+    >
+      <SettingsRow
+        id="browser-kind"
+        label="用哪个浏览器"
+        info="电脑上要已经装了它。切换后，AI 下次用浏览器时就打开新选的。"
+        saved={savedKey === "browser-kind"}
+        error={errorFor("browser-kind")}
+        control={
+          <SettingsChoice
+            label="用哪个浏览器"
+            value={status?.browserKind ?? "edge"}
+            options={[{ value: "edge", label: "Edge" }, { value: "chrome", label: "Chrome" }]}
+            disabled={isPending("browser-kind")}
+            onChange={(v) => void save({ browserKind: v }, "browser-kind")}
+          />
+        }
+      />
+      <SettingsRow
+        id="browser-allow-all"
+        label="打开新网站时"
+        saved={savedKey === "browser-allow-all"}
+        error={errorFor("browser-allow-all")}
+        last
+        control={
+          <SettingsChoice
+            label="打开新网站时"
+            value={allowAll ? "open" : "ask"}
+            options={[{ value: "open", label: "直接打开" }, { value: "ask", label: "先问我" }]}
+            disabled={isPending("browser-allow-all")}
+            onChange={(v) => void save({ browserAllowAllSites: v === "open" }, "browser-allow-all")}
+          />
+        }
+      />
+      {!allowAll && (
+        <NameList
+          id="browser-sites"
+          label="不用问的网站"
+          info="包括它们的子域名。"
+          placeholder="输入网址，回车添加"
+          empty="还没有。弹窗里勾了「以后都允许」会加到这里"
+          value={status?.browserAllowedSites}
+          setting={setting}
+          toPatch={(list) => ({ browserAllowedSites: list })}
+        />
+      )}
+      <NameList
+        id="browser-blocked"
+        label="禁止的网站"
+        info="AI 一律不能打开和操作，包括它们的子域名。"
+        placeholder="输入网址，回车添加"
+        empty="没有禁止任何网站"
+        value={status?.browserBlockedSites}
+        setting={setting}
+        toPatch={(list) => ({ browserBlockedSites: list })}
+      />
+    </AgentSection>
   );
 }

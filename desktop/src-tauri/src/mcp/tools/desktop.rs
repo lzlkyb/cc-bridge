@@ -35,7 +35,7 @@ const COORDS: &str =
 async fn blocked_list(state: &Arc<AppState>) -> Result<Vec<String>, String> {
     let c = state.config.read().await;
     if !c.desktop_enabled {
-        return Err("用户把 cc-bridge 设置里的「AI 对电脑上的应用」设成了「关闭」。".into());
+        return Err("用户把 cc-bridge 设置里的「电脑上的应用」设成了「关闭」。".into());
     }
     Ok(c.desktop_blocked_apps.clone())
 }
@@ -48,7 +48,7 @@ async fn can_control(state: &Arc<AppState>) -> bool {
 async fn control_list(state: &Arc<AppState>) -> Result<Vec<String>, String> {
     let c = state.config.read().await;
     if c.desktop_level() != DesktopLevel::Control {
-        return Err("用户没有把 cc-bridge 设置里的「AI 对电脑上的应用」设成「可以操作」。".into());
+        return Err("用户没有把 cc-bridge 设置里的「电脑上的应用」设成「可以操作」。".into());
     }
     // 读锁还没放：手机上的停止要先拿写锁，不会被这里冲掉
     trail::allow();
@@ -618,9 +618,9 @@ pub mod request_access {
             .filter(|a| desktop::blocked(&list, a) || desktop::blocked(&list, &format!("{a}.exe")))
             .collect();
         let granted = if can_control(state).await {
-            "无需申请：用户已在设置里允许查看和操作电脑上的应用，「不允许的应用」名单除外。浏览器只能看，终端、开发工具和资源管理器只能左键点击。"
+            "无需申请：用户已在设置里允许查看和操作电脑上的应用，「禁止的应用」名单除外。浏览器只能看，终端、开发工具和资源管理器只能左键点击。"
         } else {
-            "无需申请：用户已在设置里允许查看电脑上的应用，「不允许的应用」名单除外。只能看，不能点击和输入。"
+            "无需申请：用户已在设置里允许查看电脑上的应用，「禁止的应用」名单除外。只能看，不能点击和输入。"
         };
         Ok(text_result(&json!({
             "granted": granted,

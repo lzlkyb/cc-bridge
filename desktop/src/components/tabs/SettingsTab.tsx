@@ -13,6 +13,7 @@ import { FirewallGroup } from "./firewall/FirewallGroup";
 import { AboutGroup } from "./AboutGroup";
 import { NetworkGroup } from "./settings/NetworkGroup";
 import { SecurityGroup } from "./settings/SecurityGroup";
+import { AgentAccessGroup } from "./settings/AgentAccessGroup";
 import { McpBridgeGroup } from "./settings/mcpbridge/McpBridgeGroup";
 import { NotifyGroup } from "./settings/NotifyGroup";
 import { AdvancedGroup } from "./settings/AdvancedGroup";
@@ -68,7 +69,7 @@ export function SettingsTab({ status, onSaved, highlightAnchor, unreadCount, onR
       case "set-app": return <div className="settings-page-layout"><div className="settings-reading"><AppGroup currentVersion={status?.version} /><InstallGroup platform={status?.platform} onReopenOnboarding={onReopenOnboarding} /></div><ApplicationSettingsPreview /></div>;
       case "set-terminal": return <TerminalGroup status={status} onSaved={onSaved} />;
       case "set-network": return <div className="settings-reading"><NetworkGroup status={status} onSaved={onSaved} /><SecurityGroup status={status} onSaved={onSaved} onNavigate={onNavigate} section="network" />{isWindows(status?.platform) && <FirewallGroup onRefresh={onSaved} />}<AdvancedGroup status={status} onSaved={onSaved} section="network" /></div>;
-      case "set-files": return <div className="settings-reading"><AdvancedGroup status={status} onSaved={onSaved} section="files" /><SecurityGroup status={status} onSaved={onSaved} onNavigate={onNavigate} section="files" /></div>;
+      case "set-files": return <div className="settings-reading"><AdvancedGroup status={status} onSaved={onSaved} section="files" /><SecurityGroup status={status} onSaved={onSaved} onNavigate={onNavigate} section="files" /><AgentAccessGroup status={status} onSaved={onSaved} /></div>;
       case "set-data": return <SettingsDataPage status={status} onSaved={onSaved} onNavigate={onNavigate} anchor={highlightAnchor} />;
       case "set-storage": return <StorageMaintenancePage platform={status?.platform} onNavigate={onNavigate} />;
       case "set-mcpbridge": return <div className="settings-reading"><McpBridgeGroup status={status} /></div>;

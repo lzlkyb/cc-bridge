@@ -35,6 +35,7 @@ const paths: Record<string, string> = {
   server: "M2 2h20v8H2zM2 14h20v8H2zM6 6h.01M6 18h.01",
   monitor: "M2 3h20v14H2zM8 21h8M12 17v4",
   close: "M18 6 6 18M6 6l12 12",
+  globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18",
   minimize: "M5 12h14",
   maximize: "M4 4h16v16H4z",
   restore: "M8 8h12v12H8zM4 16V4h12v12z",
