@@ -82,12 +82,12 @@ fn full_url(url: &str) -> String {
     }
 }
 
-/// 打开网页的结果。`elements`：带上能操作的元素，省掉一次 read_page。
+/// 打开网页的结果。`elements`：带上能操作的元素，省掉一次 read_page；`text`：带上正文，省掉一次 get_page_text。
 async fn opened(
     state: &Arc<AppState>,
     h: &TabHandle,
     loaded: Loaded,
-    elements: Option<bool>,
+    (elements, text): (Option<bool>, Option<bool>),
     until: Instant,
 ) -> Result<Value, String> {
     let (url, title) = landed(state, h, until).await?;
@@ -100,14 +100,62 @@ async fn opened(
             out["note"] = json!("元素太多，只列了前面的，其余用 find 找");
         }
     }
-    Ok(text_result(&out))
+    if text != Some(true) {
+        return Ok(text_result(&out));
+    }
+    let got = settled_text(state, h).await;
+    // 等正文的时候网页可能又跳走了：再核对一次，跳到不让看的网站就不能把正文带回去
+    let (url, title) = landed(state, h, until).await?;
+    out["url"] = json!(url);
+    out["title"] = json!(title);
+    let (body, cut) = match got {
+        Ok(v) if !url.is_empty() => v,
+        _ => {
+            out["text"] = json!("网页还在跳转，没读到正文，稍后用 get_page_text 读这个标签页");
+            return Ok(text_result(&out));
+        }
+    };
+    if cut {
+        out["text"] = json!("正文太长，后面只有开头一部分，全文用 get_page_text");
+    }
+    let mut out = text_result(&out);
+    if let Some(blocks) = out["content"].as_array_mut() {
+        blocks.push(json!({ "type": "text", "text": body }));
+    }
+    Ok(out)
+}
+
+/// 靠脚本画出来的网页，加载完成时常常只有个空壳：等到正文不再变长，字少的多等一会儿，最多 1.5 秒。
+async fn settled_text(state: &Arc<AppState>, h: &TabHandle) -> Result<(String, bool), String> {
+    let start = Instant::now();
+    let mut last = get_page_text::read(state, h, OPEN_MAX_CHARS).await?;
+    let mut same = 0;
+    while start.elapsed().as_millis() < 1500 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let now = get_page_text::read(state, h, OPEN_MAX_CHARS).await?;
+        same = if now.0.len() == last.0.len() {
+            same + 1
+        } else {
+            0
+        };
+        last = now;
+        let enough = match last.0.chars().count() {
+            0 => continue,
+            1..200 => 4,
+            _ => 1,
+        };
+        if same >= enough {
+            break;
+        }
+    }
+    Ok(last)
 }
 
 /// 新开标签页并打开地址。先过授权再开页，被拒时不会留下空标签。
 async fn open_url(
     state: &Arc<AppState>,
     url: Option<&str>,
-    elements: Option<bool>,
+    also: (Option<bool>, Option<bool>),
 ) -> Result<Value, String> {
     let until = site::deadline();
     let url = url.map(full_url);
@@ -119,7 +167,7 @@ async fn open_url(
         Some(u) => h.navigate(u, until).await?,
         None => Loaded::Full,
     };
-    opened(state, &h, loaded, elements, until).await
+    opened(state, &h, loaded, also, until).await
 }
 
 async fn blocked_sites(state: &Arc<AppState>) -> Vec<String> {
@@ -204,7 +252,7 @@ pub mod tabs_create {
     }
 
     pub async fn handle(args: TabsCreateArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        open_url(state, args.url.as_deref(), None).await
+        open_url(state, args.url.as_deref(), (None, None)).await
     }
 }
 
@@ -235,10 +283,12 @@ pub mod preview_start {
             desc = "Also list the interactive elements, saving a read_page call. Default false."
         )]
         pub elements: Option<bool>,
+        #[schema(desc = "Also return the page text, saving a get_page_text call. Default false.")]
+        pub text: Option<bool>,
     }
 
     pub async fn handle(args: PreviewStartArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        open_url(state, Some(&args.url), args.elements).await
+        open_url(state, Some(&args.url), (args.elements, args.text)).await
     }
 }
 
@@ -256,6 +306,8 @@ pub mod navigate {
             desc = "Also list the interactive elements, saving a read_page call. Default false."
         )]
         pub elements: Option<bool>,
+        #[schema(desc = "Also return the page text, saving a get_page_text call. Default false.")]
+        pub text: Option<bool>,
     }
 
     pub async fn handle(args: NavigateArgs, state: &Arc<AppState>) -> Result<Value, String> {
@@ -269,7 +321,7 @@ pub mod navigate {
         }
         let h = state.browser.tab(state, args.tab_id).await?;
         let loaded = h.navigate(&url, until).await?;
-        opened(state, &h, loaded, args.elements, until).await
+        opened(state, &h, loaded, (args.elements, args.text), until).await
     }
 }
 
@@ -363,15 +415,25 @@ pub mod get_page_text {
         pub max_chars: Option<usize>,
     }
 
-    pub async fn handle(args: GetPageTextArgs, state: &Arc<AppState>) -> Result<Value, String> {
-        let h = page(state, args.tab_id).await?;
+    /// 正文（含内嵌页面），以及有没有截断。
+    pub(super) async fn read(
+        state: &Arc<AppState>,
+        h: &TabHandle,
+        max: usize,
+    ) -> Result<(String, bool), String> {
         let mut text = h.eval(TEXT).await?.as_str().unwrap_or("").to_string();
         for (url, inner) in h.eval_frames(&blocked_sites(state).await, TEXT).await {
             if let Some(t) = inner.as_str().map(str::trim).filter(|t| !t.is_empty()) {
                 text += &format!("\n\n[内嵌页面 {}]\n{t}", clip(&url, 100).0);
             }
         }
-        let (text, cut) = clip(&text, args.max_chars.unwrap_or(DEFAULT_MAX_CHARS));
+        Ok(clip(&text, max))
+    }
+
+    pub async fn handle(args: GetPageTextArgs, state: &Arc<AppState>) -> Result<Value, String> {
+        let h = page(state, args.tab_id).await?;
+        let max = args.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+        let (text, cut) = read(state, &h, max).await?;
         let (url, title) = h.info().await?;
         let tail = if cut { "\n……已截断。" } else { "" };
         Ok(plain(format!(
@@ -1011,11 +1073,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let to_blocked = format!("http://localhost:{port}/plain");
+        let late =
+            format!("先出来的字<script>setTimeout(() => location = '{to_blocked}', 300)</script>");
         let form =
             "<input id=i autofocus><script>onbeforeunload = e => e.preventDefault()</script>";
         let hang = "<title>hang</title><script>setTimeout(() => { for (;;) {} }, 500)</script>";
         let app = Router::new()
             .route("/plain", get(|| async { Html("<title>plain</title>") }))
+            .route("/late", get(move || async move { Html(late) }))
             .route("/form", get(move || async move { Html(form) }))
             .route("/hang", get(move || async move { Html(hang) }))
             .route(
@@ -1037,6 +1102,7 @@ mod tests {
                 tab_id: None,
                 url: url(path),
                 elements: None,
+                text: None,
             };
             navigate::handle(args, &state)
         };
@@ -1051,6 +1117,12 @@ mod tests {
             "跳到禁止网站：{err}；现在停在 {}",
             h.info().await.unwrap().0
         );
+        assert_eq!(h.info().await.unwrap().0, "about:blank");
+
+        let late = json!({ "url": url("late"), "text": true });
+        let late = navigate::handle(serde_json::from_value(late).unwrap(), &state).await;
+        println!("等正文时跳到禁止网站：{late:?}");
+        assert!(late.is_err());
         assert_eq!(h.info().await.unwrap().0, "about:blank");
 
         go("form").await.unwrap();

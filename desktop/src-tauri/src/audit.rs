@@ -949,8 +949,11 @@ fn entry_date_key(ts: &str) -> Option<String> {
 }
 
 /// 是否为 batch **容器**条目（兼容客户端加前缀的写法 `mcp__<server>__batch`）。
+/// 流程重放（saved_flow）里面就是一次 batch，子操作已经各记一条，外层同样不能再算。
 pub(crate) fn is_batch_container(tool: &str) -> bool {
-    tool == "batch" || tool.ends_with("__batch")
+    ["batch", "saved_flow"]
+        .iter()
+        .any(|t| tool == *t || tool.ends_with(&format!("__{t}")))
 }
 
 /// 取全量审计条目（走增量缓存），在**持锁期间**把 `&[AuditEntry]` 交给 `f` 聚合。

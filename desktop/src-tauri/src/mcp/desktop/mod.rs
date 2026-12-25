@@ -229,6 +229,9 @@ impl Session {
     pub fn step(&self, _: &Act) -> Result<&'static str, String> {
         Err(UNSUPPORTED.into())
     }
+    pub fn click(&self, _: &Act) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
     pub fn pause(&self, _: u64) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }

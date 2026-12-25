@@ -221,6 +221,61 @@ fn snapshot(app: &App, tables: Tables) -> Result<(Vec<Elem>, usize), String> {
     Ok((elems, total))
 }
 
+/// 只找名称、内容里有 `word`（小写）的元素，返回它们的编号和元素总数。其它元素也记下编号，之后照样能比较变化。
+fn search(app: &App, tables: Tables, word: &str) -> Result<(Vec<(usize, Elem)>, usize), String> {
+    let fresh = listed(app, desktop::elements(app, tables)?);
+    let total = fresh.len();
+    let mut all = snapshots().lock().unwrap();
+    let known = all.entry(app.window_id).or_default();
+    let hits = renumber(known, fresh)
+        .into_iter()
+        .filter_map(|i| Some((i + 1, matching(&known[i], word)?)))
+        .take(MAX_ELEMS)
+        .collect();
+    Ok((hits, total))
+}
+
+/// 把刚读到的元素并进已有编号：还在的用原编号，新的排后面，不见的以后不会再匹配上。返回每个元素的位置。
+fn renumber(known: &mut Vec<Elem>, fresh: Vec<Elem>) -> Vec<usize> {
+    let mut seen = vec![false; known.len()];
+    let mut at = vec![];
+    for e in fresh {
+        match best_index(&known[..seen.len()], &e).filter(|&i| !seen[i]) {
+            Some(i) => {
+                seen[i] = true;
+                known[i] = e;
+                at.push(i);
+            }
+            None => {
+                at.push(known.len());
+                known.push(e);
+            }
+        }
+    }
+    for (e, _) in known.iter_mut().zip(seen).filter(|(_, seen)| !seen) {
+        e.rect.w = 0;
+    }
+    at
+}
+
+/// 元素里有没有这个词。表格只留说明、列名和有这个词的行。
+fn matching(e: &Elem, word: &str) -> Option<Elem> {
+    let has = |s: &str| s.to_lowercase().contains(word);
+    if !has(&e.name) && !has(&e.value) && e.kind != word {
+        return None;
+    }
+    let mut e = e.clone();
+    if e.kind == "table" {
+        let rows = e.value.lines().enumerate();
+        let kept: Vec<&str> = rows
+            .filter(|(i, l)| *i < 2 || has(l))
+            .map(|(_, l)| l)
+            .collect();
+        e.value = kept.join("\n");
+    }
+    Some(e)
+}
+
 fn lines(elems: &[Elem], coordinates: bool) -> String {
     let one = |(i, e)| element_line(i + 1, e, coordinates);
     elems
@@ -411,7 +466,7 @@ fn element_line(n: usize, e: &Elem, coordinates: bool) -> String {
     if !e.state.is_empty() {
         s += &format!(" {}", e.state);
     }
-    if !e.value.is_empty() && e.kind != "table" {
+    if !e.value.is_empty() && e.value != e.name && e.kind != "table" {
         s += &format!(" 值=「{}」", clip(&e.value, 80));
     }
     if coordinates {
@@ -581,6 +636,17 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+fn app_line(a: &App) -> String {
+    let mut s = format!("{} {} 「{}」", a.window_id, a.app, clip(&a.title, 120));
+    if a.minimized {
+        s += " 最小化";
+    }
+    if a.elevated {
+        s += " 管理员";
+    }
+    s
+}
+
 pub mod list_apps {
     use super::*;
 
@@ -589,12 +655,13 @@ pub mod list_apps {
 
     pub async fn handle(_: ListAppsArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = blocked_list(state).await?;
-        let apps: Vec<App> = blocking(desktop::windows)
-            .await?
-            .into_iter()
-            .filter(|a| !desktop::blocked(&list, &a.app))
-            .collect();
-        Ok(text_result(&json!({ "apps": apps })))
+        let mut apps = blocking(desktop::windows).await?;
+        apps.retain(|a| !desktop::blocked(&list, &a.app));
+        if apps.is_empty() {
+            return Ok(json!({ "content": [{ "type": "text", "text": "没有打开的窗口" }] }));
+        }
+        let lines: Vec<String> = apps.iter().map(app_line).collect();
+        Ok(json!({ "content": [{ "type": "text", "text": lines.join("\n") }] }))
     }
 }
 
@@ -700,6 +767,10 @@ pub mod app_snapshot {
         )]
         pub app: String,
         #[schema(
+            desc = "Only elements whose name or value contains this (tables: only matching rows). Much shorter on large windows."
+        )]
+        pub find: Option<String>,
+        #[schema(
             desc = "Attach the screenshot with numbered boxes. Default: only when no elements can be read."
         )]
         pub screenshot: Option<bool>,
@@ -716,6 +787,9 @@ pub mod app_snapshot {
     pub async fn handle(args: AppSnapshotArgs, state: &Arc<AppState>) -> Result<Value, String> {
         let list = blocked_list(state).await?;
         let coordinates = args.coordinates == Some(true);
+        let word = args.find.as_deref().map(|s| s.trim().to_lowercase());
+        let word = word.filter(|s| !s.is_empty());
+        let wanted = word.clone();
         let (app, shot, elems) = blocking(move || {
             let app = pick(&args.app, &list)?;
             if app.minimized {
@@ -731,8 +805,11 @@ pub mod app_snapshot {
                 _ => Tables::Visible,
             };
             // 读不到元素不算失败：改为返回截图，把原因告诉模型
-            let elems = snapshot(&app, tables);
-            let blind = elems.as_ref().map_or(true, |v| v.0.is_empty());
+            let elems = match &wanted {
+                Some(w) => search(&app, tables, w),
+                None => snapshot(&app, tables).map(|(v, n)| ((1..).zip(v).collect(), n)),
+            };
+            let blind = elems.as_ref().map_or(true, |v| v.1 == 0);
             let shot = (blind || args.screenshot == Some(true))
                 .then(|| desktop::capture_window(&app))
                 .transpose()?;
@@ -740,21 +817,30 @@ pub mod app_snapshot {
         })
         .await?;
         let ((elems, total), note) = match elems {
-            Ok(v) if v.0.is_empty() => (
+            Ok(v) if v.1 == 0 => (
                 v,
                 Some("这个窗口读不到界面元素（程序没有提供无障碍信息），只能看截图".to_string()),
             ),
-            Ok(v) => (v, None),
+            Ok(v) => {
+                let note = word
+                    .as_ref()
+                    .map(|w| format!("共 {} 个元素，含「{w}」的 {} 个", v.1, v.0.len()));
+                (v, note)
+            }
             Err(e) => ((vec![], 0), Some(e)),
         };
         let has_table = elems
             .iter()
-            .any(|e| e.kind == "table" && !e.value.is_empty());
+            .any(|(_, e)| e.kind == "table" && !e.value.is_empty());
+        let list: Vec<String> = elems
+            .iter()
+            .map(|(n, e)| element_line(*n, e, coordinates))
+            .collect();
         let mut info = json!({
             "windowId": app.window_id, "app": app.app, "title": app.title,
-            "elements": lines(&elems, coordinates),
+            "elements": list.join("\n"),
         });
-        if total > MAX_ELEMS {
+        if total > MAX_ELEMS && word.is_none() {
             info["truncated"] = json!(format!("共 {total} 个元素，只列了前 {MAX_ELEMS} 个"));
         }
         if has_table {
@@ -770,7 +856,12 @@ pub mod app_snapshot {
         if shot.blank {
             info["picture"] = json!(BLANK);
         }
-        let (image, scale) = encode(shot, &elems.iter().map(|e| e.rect).collect::<Vec<_>>())?;
+        // 图上的框按顺序标号；只找部分元素时顺序和编号对不上，就不画
+        let boxes: Vec<Rect> = match word {
+            Some(_) => vec![],
+            None => elems.iter().map(|(_, e)| e.rect).collect(),
+        };
+        let (image, scale) = encode(shot, &boxes)?;
         info["scale"] = json!(scale);
         info["coordinates"] = json!(COORDS);
         Ok(image_result(image, info))
@@ -832,6 +923,41 @@ pub mod screenshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searching_keeps_numbers_and_only_shows_hits() {
+        let el = |kind: &str, name: &str, value: &str, y: i32| Elem {
+            kind: kind.into(),
+            name: name.into(),
+            value: value.into(),
+            rect: Rect {
+                x: 0,
+                y,
+                w: 80,
+                h: 20,
+            },
+            ..Default::default()
+        };
+        let mut known = vec![el("button", "新增", "", 0), el("button", "旧的", "", 30)];
+        let table = "共 3 行\n单号 | 客户\n1 | 甲\n2 | 乙\n3 | 甲";
+        let fresh = vec![
+            el("text", "备注", "甲方", 60),
+            el("button", "新增", "", 0),
+            el("table", "明细", table, 90),
+        ];
+        assert_eq!(renumber(&mut known, fresh), [2, 0, 3]);
+        assert_eq!(known.len(), 4);
+        assert_eq!(known[1].rect.w, 0, "不见了的不能再被点到");
+        assert!(matching(&known[0], "甲").is_none());
+        assert!(matching(&known[0], "button").is_some());
+        assert!(matching(&known[2], "甲").is_some());
+        let rows = matching(&known[3], "甲").unwrap().value;
+        assert_eq!(rows, "共 3 行\n单号 | 客户\n1 | 甲\n3 | 甲");
+        assert_eq!(
+            element_line(1, &el("text", "同名", "同名", 0), false),
+            "[1] text 「同名」"
+        );
+    }
 
     #[test]
     fn shrinking_averages_by_area() {

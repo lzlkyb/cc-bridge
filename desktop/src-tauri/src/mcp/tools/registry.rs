@@ -129,6 +129,7 @@ pub fn listed(name: &str, journal: bool, browser: bool, desktop: DesktopLevel) -
         && (browser || !BROWSER_TOOLS.contains(&name))
         && (desktop >= DesktopLevel::View || !DESKTOP_TOOLS.contains(&name))
         && (desktop == DesktopLevel::Control || !DESKTOP_ACT_TOOLS.contains(&name))
+        && (browser || desktop == DesktopLevel::Control || name != "saved_flow")
 }
 
 /// 电脑操作的动手工具，只在「可以操作」档列出；工具内部仍再查一次档位。
@@ -460,7 +461,7 @@ fn build_tools() -> Vec<ToolSpec> {
         register_tool!(
             list_apps,
             ListAppsArgs,
-            r#"List applications with open windows on the user's computer, one entry per top-level window: windowId, app (executable name), pid, title, rect (physical screen pixels), minimized, elevated. Apps the user blocked are not listed. For web pages use the browser tools instead."#,
+            r#"List applications with open windows on the user's computer, one line per top-level window: windowId, executable name, 「title」, then 最小化 (minimized) or 管理员 (runs elevated, cannot be operated) if so. Apps the user blocked are not listed. For web pages use the browser tools instead."#,
             false
         ),
         register_tool!(
@@ -553,6 +554,13 @@ fn build_tools() -> Vec<ToolSpec> {
             ScreenshotArgs,
             r#"Screenshot all monitors, one monitor, or a region (use a region to zoom in). Windows of blocked apps are blacked out. Fails with a reason when the screen is locked or a UAC prompt is showing. Prefer app_screenshot for a single app."#,
             false
+        ),
+        // 浏览器或电脑操作任一打开时列出
+        register_tool!(
+            saved_flow,
+            SavedFlowArgs,
+            r#"Replay a browser or app routine in one call instead of working it out again. Check `list` before a task that may have been done before. After finishing something the user is likely to repeat, `save` it: only steps that worked, with controls given by exact `name` (no element numbers, refs, tab ids or coordinates). Steps that save, submit, approve, pay or delete are refused; do those yourself after the user agrees. `run` stops at the first failure and says which step; continue by hand from there."#,
+            true
         ),
         #[cfg(feature = "notifications")]
         register_tool!(

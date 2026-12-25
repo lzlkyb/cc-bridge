@@ -87,6 +87,16 @@ fn numbered(app: &App, t: &Target) -> Option<Elem> {
     }
 }
 
+fn left_click(e: &Elem) -> Act {
+    let (x, y) = center(e.rect);
+    Act::Click {
+        x,
+        y,
+        button: Button::Left,
+        count: 1,
+    }
+}
+
 fn fillable(e: Elem) -> Result<Elem, String> {
     if e.kind.contains("password") {
         return Err("不往密码框里填，请让用户自己输入".into());
@@ -116,7 +126,10 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
         stopped: None,
     };
     let before = window_ids(app);
-    for (i, step) in steps.iter().enumerate() {
+    let popped = || !new_windows(app, &before).is_empty();
+    let clicked = |e: &Elem, how: &str| format!("已点击「{}」{how}", clip(&e.name, 40));
+    let mut i = 0;
+    while let Some(step) = steps.get(i) {
         // 点了「确定」窗口就没了，所以点之前先核对填的值
         if matches!(step, Step::Click(_)) {
             if let Some(bad) = verify(app, &mut filled, &mut report.lines) {
@@ -132,7 +145,9 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
             };
             resolve(&desktop::elements(app, Tables::Skip)?, t, old, fill)
         };
-        let mut one = || -> Result<String, String> {
+        // 这一轮做成的步骤，每步一行
+        let mut said: Vec<String> = vec![];
+        let mut one = || -> Result<(), String> {
             pause(0)?;
             if left() <= 0.0 {
                 return Err(format!("总时长超过 {MAX_SECS} 秒"));
@@ -140,36 +155,57 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
             match step {
                 Step::Click(t) => {
                     let e = find(t, false)?;
-                    let back = try_back(app, &e, BackAct::Click)?.is_some();
-                    if !back {
-                        let (x, y) = center(e.rect);
-                        run_front(
-                            app,
-                            &[Act::Click {
-                                x,
-                                y,
-                                button: Button::Left,
-                                count: 1,
-                            }],
-                        )?;
+                    if try_back(app, &e, BackAct::Click)?.is_some() {
+                        said.push(clicked(&e, ""));
+                    } else {
+                        // 挨着的几下一次切过去点完。Java 程序每点一下都可能要等服务器，不合并
+                        let rest = if desktop::is_java(app) {
+                            &[]
+                        } else {
+                            &steps[i + 1..]
+                        };
+                        desktop::session(app.window_id, |s| {
+                            s.click(&left_click(&e))?;
+                            said.push(clicked(&e, FRONT));
+                            for next in rest {
+                                let Step::Click(t) = next else { break };
+                                // 上一下引起的变化可能还没画完，找不到就稍等再找一次
+                                let hit = find(t, false).or_else(|_| {
+                                    s.pause(150)?;
+                                    find(t, false)
+                                });
+                                if left() <= 0.0 || popped() {
+                                    break;
+                                }
+                                let e = hit?;
+                                let back = try_back(app, &e, BackAct::Click)?.is_some();
+                                if !back {
+                                    s.click(&left_click(&e))?;
+                                }
+                                said.push(clicked(&e, if back { "" } else { FRONT }));
+                            }
+                            // 最后一下之后没有再读界面，给对方一点时间收到，再切回用户的窗口
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            Ok(())
+                        })?;
                     }
-                    // 给弹窗一点出现的时间
-                    pause(150)?;
+                    // 给弹窗一点出现的时间。最后一步不用等，调用方还会看一会儿画面
+                    if i + said.len() < steps.len() || desktop::is_java(app) {
+                        pause(150)?;
+                    }
                     if !wait_java(app, &before, left().min(JAVA_WAIT)) {
+                        said.pop();
                         return Err(format!(
                             "已经点了「{}」，程序还在忙，后面的没有做：不要重复点",
                             clip(&e.name, 40)
                         ));
                     }
-                    let how = if back { "" } else { FRONT };
-                    Ok(format!("已点击「{}」{how}", clip(&e.name, 40)))
                 }
                 Step::Fill(t, text) => {
                     let e = fillable(find(t, true)?)?;
                     fill_field(app, &e, text)?;
-                    let line = format!("已填「{}」", clip(&e.name, 40));
+                    said.push(format!("已填「{}」", clip(&e.name, 40)));
                     filled.push((i, e, text));
-                    Ok(line)
                 }
                 Step::Wait(secs) => {
                     let end = std::time::Instant::now()
@@ -177,36 +213,44 @@ fn run(app: &App, steps: &[Step]) -> BatchReport {
                     while std::time::Instant::now() < end {
                         pause(100)?;
                     }
-                    Ok(String::new())
+                    said.push(String::new());
                 }
                 Step::Until(until, secs) => {
                     let hit = wait_for(app, until, secs.min(left()).max(0.0), &pause)?;
-                    let line = hit.as_ref().map(describe).unwrap_or_default();
+                    said.push(hit.as_ref().map(describe).unwrap_or_default());
                     if hit.is_some() {
                         found = hit;
                     }
-                    Ok(line)
                 }
             }
+            Ok(())
         };
-        match one() {
-            Ok(line) => {
-                report.done += 1;
-                report.lines.push(format!("完成 {line}").trim_end().into());
-            }
-            Err(e) => {
+        let result = one();
+        i += said.len();
+        report.done = i;
+        let done = said.iter().map(|l| format!("完成 {l}").trim_end().into());
+        report.lines.extend(done);
+        if let Err(e) = result {
+            // 最后一步已经做完、只是用户在收尾时喊停，就没有「失败的那一步」
+            if i < steps.len() {
                 report.lines.push(format!("失败：{e}"));
-                report.stopped = Some(e);
-                break;
             }
+            report.stopped = Some(e);
+            break;
         }
-        if i + 1 < steps.len() && !new_windows(app, &before).is_empty() {
+        if i < steps.len() && popped() {
             report.stopped = Some("弹出了窗口，后面的步骤没有做".into());
             break;
         }
     }
     // 后填的字段可能把前面的改掉（如 NC 的联动），所以全部做完再统一读回
-    verify(app, &mut filled, &mut report.lines);
+    if let Some(bad) = verify(app, &mut filled, &mut report.lines) {
+        // 没填进去的不算做完，排在后面的操作（如点「确定」）才不会照做
+        if report.stopped.is_none() {
+            report.done -= 1;
+            report.stopped = Some(bad);
+        }
+    }
     report.lines.resize(steps.len(), "未执行".into());
     report
 }
@@ -578,8 +622,20 @@ mod tests {
             Step::Click(name("Modal")),
             Step::Fill(name("InputBox"), "不该执行".into()),
         ]);
+        let _ = run(
+            &pick("CCB-Confirm", &[]).unwrap(),
+            &[Step::Click(name("确定"))],
+        );
+        // 这两个按钮只能前台点，会合并成一次；点第一个之后程序忙 150 毫秒才弹窗
+        let merged = go(vec![
+            Step::Click(name("StripPopup")),
+            Step::Click(name("StripNext")),
+        ]);
+        let next = desktop::elements(&app, Tables::Skip).unwrap();
         let _ = child.kill();
         let _ = child.wait();
+        assert_eq!((merged.0.done, merged.0.lines[1].as_str()), (1, "未执行"));
+        assert!(next.iter().any(|e| e.name == "strip 0"), "第二下不能点到");
         assert_eq!((good.0.done, good.0.stopped), (2, None));
         assert!(good.0.lines[0].contains("读回一致"));
         assert!(good.1.contains("表单ab"), "要带回变化");
@@ -589,6 +645,48 @@ mod tests {
             popup.1.trim_start().starts_with("弹出了") && popup.1.contains("button"),
             "不能同时说没生效"
         );
+    }
+
+    /// 真机：用计算器量连续点击的耗时，`cargo test --lib clicks_live -- --ignored --nocapture`。会切前台。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机：会打开计算器"]
+    fn clicks_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(pick("计算器", &[]).is_err(), "先关掉已经开着的计算器");
+        desktop::open("calc").unwrap();
+        wait_app("计算器", &[], &Until::Stable, 15.0).unwrap();
+        let app = pick("计算器", &[]).unwrap();
+        let (base, _) = snapshot(&app, Tables::Visible).unwrap();
+        println!(
+            "读界面 {} 个元素 {} 字",
+            base.len(),
+            lines(&base, false).chars().count()
+        );
+        let click = |s: &str| Step::Click(Target::Name(s.into()));
+        let mut shown = vec![];
+        for _ in 0..3 {
+            let steps: Vec<Step> = ["清除", "一", "二", "三", "四", "乘以", "五", "六", "等于"]
+                .map(click)
+                .into();
+            let t = std::time::Instant::now();
+            let stopped = |r: &BatchReport| r.stopped.clone();
+            let r = acting(&app, &[], "计算器", stopped, || Ok(run(&app, &steps))).unwrap();
+            println!(
+                "9 下 {}ms，做了 {} {:?}",
+                t.elapsed().as_millis(),
+                r.0.done,
+                r.0.stopped
+            );
+            let all = desktop::elements(&app, Tables::Skip).unwrap();
+            shown.push(all.iter().any(|e| e.name.contains("69,104")));
+        }
+        let _ = run(&app, &[click("关闭 计算器")]);
+        assert_eq!(shown, [true; 3]);
     }
 
     /// 真机：先开着 cc-bridge-spike/java-target 的小窗口（模仿 NC），`cargo test --lib java_form_live -- --ignored --nocapture`。

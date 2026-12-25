@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::audit;
@@ -37,7 +37,7 @@ pub struct BatchArgs {
     pub stop_on_error: bool,
 }
 
-#[derive(Debug, Deserialize, cc_bridge_macros::ToolSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, cc_bridge_macros::ToolSchema)]
 pub struct BatchOp {
     pub tool: String,
     #[serde(default)]
@@ -175,6 +175,12 @@ fn sub_op_error(tool: &str, data: Option<&Value>) -> Option<String> {
             } else {
                 None
             }
+        }
+        // 停在半路的，后面的操作不能接着做。全部做完后才弹出窗口的不算
+        "app_batch" | "app_fill_form" | "computer_batch"
+            if data["done"].as_u64() < data["total"].as_u64() =>
+        {
+            Some(data["stopped"].as_str().unwrap_or("没有做完").into())
         }
         _ => None,
     }
@@ -1294,6 +1300,17 @@ mod tests {
         assert_eq!(flatten_sub_result(img.clone()).get("result"), Some(&img));
         let err = json!({ "isError": true, "content": [{ "type": "text", "text": "{}" }] });
         assert_eq!(flatten_sub_result(err.clone()).get("result"), Some(&err));
+    }
+
+    #[test]
+    fn a_run_that_stopped_halfway_is_a_failure() {
+        let half = json!({ "done": 1, "total": 3, "stopped": "找不到「查询」" });
+        assert_eq!(
+            sub_op_error("app_batch", Some(&half)).as_deref(),
+            Some("找不到「查询」")
+        );
+        let popup = json!({ "done": 3, "total": 3, "stopped": "弹出了窗口" });
+        assert_eq!(sub_op_error("computer_batch", Some(&popup)), None);
     }
 
     #[test]

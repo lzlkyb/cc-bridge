@@ -6,6 +6,7 @@
 //! - 打字一律走 Unicode：普通虚拟键会被中文输入法截走（探针实测）。
 //! - 做完把用户原来的前台窗口和光标位置还回去；用户中途动过就不还，免得和用户抢。
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -184,11 +185,18 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
 /// 一次前台会话：窗口已经在前台、钩子挂着，会话里可以连续做多步。
 pub struct Session {
     target: HWND,
+    /// 刚切到前台，还没按过键
+    fresh: Cell<bool>,
 }
 
 impl Session {
     /// 返回打字的核对结果，其它动作是空的。
     pub fn step(&self, act: &Act) -> Result<&'static str, String> {
+        if matches!(act, Act::Type(_) | Act::Key { .. } | Act::Hold { .. })
+            && self.fresh.replace(false)
+        {
+            wait_focus();
+        }
         if let Act::Type(t) = act {
             check(self.target)?;
             if super::native::insert(t)? {
@@ -204,17 +212,16 @@ impl Session {
         })
     }
 
+    /// 连续点击用：不固定等 80 毫秒。下一下之前要先读界面，对方处理完这次点击才会回应。
+    pub fn click(&self, act: &Act) -> Result<(), String> {
+        step(self.target, act)?;
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    }
+
     /// 等一会儿；期间用户动了、或前台换成别的窗口就立即停。
     pub fn pause(&self, ms: u64) -> Result<(), String> {
-        let end = Instant::now() + Duration::from_millis(ms);
-        loop {
-            check(self.target)?;
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(left.min(Duration::from_millis(30)));
-        }
+        pause(self.target, ms)
     }
 
     /// 现在该看哪个窗口：前台是这个程序自己弹出来的窗口就看它，否则看目标窗口。
@@ -225,6 +232,26 @@ impl Session {
         } else {
             self.target.0
         }
+    }
+}
+
+fn pause(target: HWND, ms: u64) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        check(target)?;
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(30)));
+    }
+}
+
+/// 记事本切到前台后有几十毫秒焦点是空的，这时按的键会丢（实测）。有的窗口本来就没有焦点，不久等。
+fn wait_focus() {
+    let end = Instant::now() + Duration::from_millis(150);
+    while super::native::focused().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -257,7 +284,10 @@ pub fn session<R>(
     let _ = unsafe { GetCursorPos(&mut cursor) };
     let result = bring_to_front(target).and_then(|_| {
         let _shown = super::overlay::outline(target);
-        f(&Session { target })
+        f(&Session {
+            target,
+            fresh: Cell::new(true),
+        })
     });
     let interrupted = INTERRUPTED.load(Ordering::Acquire);
     drop(guard);
@@ -293,11 +323,6 @@ fn bring_to_front(target: HWND) -> Result<(), String> {
             return Err("没能把窗口切到前台，未操作".to_string());
         }
         std::thread::sleep(Duration::from_millis(30));
-    }
-    // 记事本切到前台后有几十毫秒焦点是空的，这时按的键会丢（实测）。有的窗口本来就没有焦点，不久等
-    let end = Instant::now() + Duration::from_millis(150);
-    while super::native::focused().is_none() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }
@@ -445,7 +470,7 @@ fn step(target: HWND, act: &Act) -> Result<(), String> {
         Act::Hold { combo, ms } => {
             let keys = parse_combo(combo)?;
             send(&keys_input(&keys, false))?;
-            let r = Session { target }.pause(*ms);
+            let r = pause(target, *ms);
             send(&keys_input(&keys, true)).and(r)
         }
         Act::Click {
