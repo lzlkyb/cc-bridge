@@ -7,7 +7,7 @@ import { useScrollActivity } from "./useScrollActivity";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root, host: HTMLDivElement;
 function Harness() {
-  const onScrollCapture = useScrollActivity();
+  const onScrollCapture = useScrollActivity("connect");
   return <main onScrollCapture={onScrollCapture}>
     <div className="page-scroll"><div className="terminal-scroll" /></div>
     <div className="page-scroll" />
@@ -53,6 +53,28 @@ it("分类各自保留顶部状态，切换可见性不会清除原分类的位�
   first.hidden = false;
   expect(first.scrollTop).toBe(120);
   expect(first.hasAttribute("data-scroll-started")).toBe(true);
+});
+it("顶栏阴影只跟随当前显示的页面和设置分类，切回滚过的页面会恢复", async () => {
+  function Pages({ page, category }: { page: string; category: string }) {
+    const onScrollCapture = useScrollActivity(`${page}/${category}`);
+    return <div className="app-main"><main onScrollCapture={onScrollCapture}>
+      <div data-page-panel hidden={page !== "connect"} className="page-scroll" />
+      <div data-page-panel hidden={page !== "settings"}>
+        {["a", "b"].map((id) => <div key={id} hidden={id !== category} className="settings-category-panel page-scroll" />)}
+      </div>
+    </main></div>;
+  }
+  const show = (page: string, category: string) => act(async () => root.render(<Pages page={page} category={category} />));
+  const edge = () => host.querySelector(".app-main")!.hasAttribute("data-scroll-edge");
+  await show("connect", "a"); expect(edge()).toBe(false);
+  const [connect, a] = host.querySelectorAll<HTMLElement>(".page-scroll");
+  connect.scrollTop = 50; scroll(connect); expect(edge()).toBe(true);
+  await show("settings", "a"); expect(edge()).toBe(false);
+  a.scrollTop = 50; scroll(a); expect(edge()).toBe(true);
+  await show("settings", "b"); expect(edge()).toBe(false);
+  await show("settings", "a"); expect(edge()).toBe(true);
+  a.scrollTop = 0; scroll(a); expect(edge()).toBe(false);
+  await show("connect", "a"); expect(edge()).toBe(true);
 });
 it("多个滚动容器独立恢复静止状态", () => {
   const [first, second] = host.querySelectorAll(".page-scroll");

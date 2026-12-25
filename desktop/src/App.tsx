@@ -91,7 +91,6 @@ function AppContent() {
     void unlisten.catch(() => {});
     return () => { void unlisten.then((stop) => stop()).catch(() => {}); };
   }, []);
-  const handleScrollActivity = useScrollActivity();
   usePageInertia();
   // 窗口不可见时停掉全部定时轮询（本层 5s / 日志 10s / 防火墙 30s / 后台命令 3s）。
   // 最重的是本层：`get_status` 里带一次可达性探针（真开 TCP 连接，200ms 超时）。
@@ -234,6 +233,7 @@ function AppContent() {
 
   // 分类页常驻，切换目录不丢失正在编辑的表单或终端会话。
   const [settingsActiveId, setSettingsActiveId] = useState<string>(SETTINGS_CATEGORIES[0].id);
+  const handleScrollActivity = useScrollActivity(`${activeTab}/${settingsActiveId}`);
   // 目录项按平台过滤（防火墙卡仅 Windows），侧栏与 SettingsTab 共用同一份。
   const settingsSections = useMemo<SettingsSection[]>(
     () => SETTINGS_CATEGORIES.filter((s) => !s.windowsOnly || isWindows(status?.platform)),

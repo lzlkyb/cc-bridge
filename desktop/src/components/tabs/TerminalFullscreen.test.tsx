@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ViewActivityContext } from "../../lib/viewActivity";
 import { TerminalFullscreenProvider } from "./TerminalFullscreenContext";
 import { TerminalTabsBar } from "./TerminalTabsBar";
 import { SshTerminalToolbar, type SshTerminalToolbarProps } from "./SshTerminalToolbar";
@@ -58,6 +59,15 @@ it("全屏只有一个退出入口和一组窗口控件，恢复普通模式时�
   expect(container.querySelector('[aria-label="搜索所有标签"]')).toBeNull();
   await click('[aria-label="退出终端全屏（F11）"]');expect(h.exit).toHaveBeenCalledOnce();
   await render({fullscreen:false});expect(container.querySelector('.terminal-fullscreen-window')).toBeNull();expect(container.querySelector('[aria-label="搜索所有标签"]')).toBeTruthy();
+});
+it("只在终端页显示且全屏时隐藏外层顶栏和侧栏，切走、退出、卸载都恢复",async()=>{
+  const marked = () => document.documentElement.hasAttribute("data-terminal-fullscreen");
+  const show = (active: boolean, fullscreen: boolean) => act(async () => root.render(<ViewActivityContext.Provider value={active}><Harness fullscreen={fullscreen}/></ViewActivityContext.Provider>));
+  await show(true, true); expect(marked()).toBe(true);
+  await show(false, true); expect(marked()).toBe(false);
+  await show(true, true); expect(marked()).toBe(true);
+  await show(true, false); expect(marked()).toBe(false);
+  await show(true, true); await act(async () => root.render(null)); expect(marked()).toBe(false);
 });
 it("紧凑提醒保留风险明细和原跳转，跳转前退出全屏",async()=>{
   await render();await click('[aria-label="1 项安全提醒"]');expect(item("命令执行已开启")).toBeTruthy();

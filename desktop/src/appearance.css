@@ -112,10 +112,7 @@ html[data-ui-style="glass"] .app-topbar::after {
 html.dark[data-ui-style="glass"] .app-topbar::after {
   background: linear-gradient(to bottom, rgb(24 36 58 / .80), transparent);
 }
-.app-shell .app-main:has(
-  .app-main-content > [data-page-panel]:not([hidden])[data-scroll-started],
-  .app-main-content > [data-page-panel]:not([hidden]) .settings-category-panel:not([hidden])[data-scroll-started]
-) .app-topbar::after { opacity: 1; }
+.app-shell .app-main[data-scroll-edge] .app-topbar::after { opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
   .app-shell .app-topbar::after { transition: none; }
 }

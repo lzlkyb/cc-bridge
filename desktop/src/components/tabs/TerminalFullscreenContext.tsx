@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { applyAppearance, getAppearance } from "../../lib/appearance";
 import { toggleTheme } from "../../lib/theme";
@@ -37,6 +37,12 @@ export function TerminalFullscreenProvider({children, fullscreen, status, sessio
   const current = useCurrentConnection(status);
   const badges = useMemo(() => headerSecurityBadges(status, false, current), [status, current]);
   useEffect(() => { if (!active || !fullscreen) { setSearchOpen(false); setConfirmStop(false); } }, [active, fullscreen]);
+  // 供 terminal-fullscreen.css 隐藏外层顶栏和侧栏。不在样式里用 :has 查：终端量字宽时每次都会带着重算整页。
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.toggleAttribute("data-terminal-fullscreen", active && fullscreen);
+    return () => root.removeAttribute("data-terminal-fullscreen");
+  }, [active, fullscreen]);
   const changeServer = async (action: "start" | "stop") => {
     // The confirmation names an explicit action; a status poll must never reverse it.
     if (await service.run(action)) setConfirmStop(false);

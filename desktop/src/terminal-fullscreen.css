@@ -1,7 +1,7 @@
 /* Hide the original chrome only for the visible terminal page. Keep its layout slot and
    the terminal's DOM stable: changing stacking order alone leaves two competing bars. */
-.app-shell:has(.app-main-content[data-terminal] > [data-page-panel]:not([hidden]) .terminal-workspace[data-fullscreen]) > .app-main > .app-topbar,
-.app-shell:has(.app-main-content[data-terminal] > [data-page-panel]:not([hidden]) .terminal-workspace[data-fullscreen]) > .app-side {
+html[data-terminal-fullscreen] .app-shell > .app-main > .app-topbar,
+html[data-terminal-fullscreen] .app-shell > .app-side {
   visibility: hidden;
   pointer-events: none;
 }
