@@ -206,13 +206,13 @@ pub fn back_act(_: &App, _: &Elem, _: BackAct) -> Result<Option<String>, String>
 /// 没有动作的元素（如 NC 自绘的图标），工具层看到这个错误会改用前台点击。
 pub const NO_ACTION: &str = "这个元素没有可执行的动作";
 
-/// 把窗口提到前台依次执行动作，做完还原。返回做成的步数和结果（停下时带原因）。
+/// 把窗口提到前台依次执行动作，做完还原。返回做成的步数和结果（最后一步的核对结果，停下时带原因）。
 #[cfg(windows)]
-pub fn act(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+pub fn act(window: isize, acts: &[Act]) -> (usize, Result<&'static str, String>) {
     input::run(window, acts)
 }
 #[cfg(not(windows))]
-pub fn act(_: isize, _: &[Act]) -> (usize, Result<(), String>) {
+pub fn act(_: isize, _: &[Act]) -> (usize, Result<&'static str, String>) {
     (0, Err(UNSUPPORTED.into()))
 }
 
@@ -226,7 +226,7 @@ pub fn parse_combo(_: &str) -> Result<Vec<u16>, String> {
 pub struct Session;
 #[cfg(not(windows))]
 impl Session {
-    pub fn step(&self, _: &Act) -> Result<(), String> {
+    pub fn step(&self, _: &Act) -> Result<&'static str, String> {
         Err(UNSUPPORTED.into())
     }
     pub fn pause(&self, _: u64) -> Result<(), String> {

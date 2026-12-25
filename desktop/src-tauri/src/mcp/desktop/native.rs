@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::{win, App, BackAct, Rect};
 
 // 控件消息和样式（winuser.h）
+const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 const ES_MULTILINE: u32 = 0x0004;
@@ -25,8 +26,9 @@ fn is_edit(class: &str) -> bool {
         || class.contains(".RICHEDIT")
 }
 
-/// 位置与元素一致的子控件（容差 1 像素，缩放换算会有舍入）。
-fn control_at(app: &App, r: Rect) -> Option<HWND> {
+/// 位置与元素一致、类名合适的子控件（容差 1 像素，缩放换算会有舍入）。
+/// 要看类名：记事本的正文外面套着一个同样大小的外壳。
+fn control_at(app: &App, r: Rect, fits: fn(&str) -> bool) -> Option<HWND> {
     win::descendants(HWND(app.window_id))
         .into_iter()
         .find(|&h| {
@@ -38,6 +40,7 @@ fn control_at(app: &App, r: Rect) -> Option<HWND> {
                 && near(w.top, r.y)
                 && near(w.right, r.right())
                 && near(w.bottom, r.bottom())
+                && fits(&win::class(h).to_uppercase())
         })
 }
 
@@ -67,19 +70,52 @@ fn text(h: HWND) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
 }
 
+/// 前台程序里有键盘焦点的控件。
+pub(super) fn focused() -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+    (info.hwndFocus.0 != 0).then_some(info.hwndFocus)
+}
+
+/// 焦点在新版记事本的正文里时，把字直接插到光标处并读回核对；不是它就返回 false，由调用方模拟按键。
+/// 它处理模拟按键要约 0.2 秒一个字，没处理完就切走窗口，剩下的字会丢（实测）。
+pub(super) fn insert(t: &str) -> Result<bool, String> {
+    let Some(h) = focused().filter(|&h| win::class(h) == "RichEditD2DPT") else {
+        return Ok(false);
+    };
+    if unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & ES_READONLY != 0 {
+        return Err("这里是只读的，没有输入".into());
+    }
+    let want = t.replace('\r', "");
+    let w: Vec<u16> = want
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    send(h, EM_REPLACESEL, 1, w.as_ptr() as isize)?;
+    let mut caret = 0u32;
+    send(h, EM_GETSEL, &mut caret as *mut u32 as usize, 0)?;
+    // 光标位置里一个换行算一个字符，读出来的文字里是两个
+    let now = text(h)?.replace("\r\n", "\n");
+    let units: Vec<u16> = now.encode_utf16().take(caret as usize).collect();
+    if !String::from_utf16_lossy(&units).ends_with(&want) {
+        return Err("已输入，但读回来不一致，先截图看清楚，不要直接重打".into());
+    }
+    Ok(true)
+}
+
 /// 不是老式控件、或这个动作只能靠真实键盘时返回 None，由调用方改用前台。
 pub fn act(app: &App, r: Rect, action: &BackAct) -> Result<Option<String>, String> {
-    let Some(h) = control_at(app, r) else {
-        return Ok(None);
-    };
-    let class = win::class(h).to_uppercase();
     let fits = match action {
-        BackAct::Click => is_button(&class),
-        BackAct::SetText(_) => is_edit(&class),
+        BackAct::Click => is_button,
+        BackAct::SetText(_) => is_edit,
     };
-    if !fits {
+    let Some(h) = control_at(app, r, fits) else {
         return Ok(None);
-    }
+    };
     unsafe {
         // 后台消息不受模态对话框阻挡，要自己拦：用户这时也点不了主窗口
         if !IsWindowEnabled(GetAncestor(h, GA_ROOT)).as_bool() {

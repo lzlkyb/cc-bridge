@@ -133,7 +133,15 @@ pub fn read(h: HWND) -> Result<Vec<Elem>, String> {
                 .copied()
                 .unwrap_or("other");
             let secret = x.CachedIsPassword().is_ok_and(|b| b.as_bool());
-            let kind = if secret { PASSWORD } else { kind };
+            // 记事本的正文是可编辑的 document；网页、Word 的 document 只读或不提供值，不算输入框
+            let editable = kind == "document"
+                && x.GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true)
+                    .is_ok_and(|v| bool::try_from(&v).is_ok_and(|read_only| !read_only));
+            let kind = match kind {
+                _ if secret => PASSWORD,
+                _ if editable => "edit",
+                k => k,
+            };
             let name = x.CachedName().map(|s| s.to_string()).unwrap_or_default();
             let r = x.CachedBoundingRectangle().unwrap_or_default();
             let offscreen = x.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(true);

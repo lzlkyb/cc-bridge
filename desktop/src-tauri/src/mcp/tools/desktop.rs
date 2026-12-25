@@ -449,8 +449,8 @@ fn ditto(table: &str) -> String {
     out.join("\n")
 }
 
-/// 前台执行一串动作；停下时把做到第几步写进错误。
-fn run_front(app: &App, acts: &[Act]) -> Result<(), String> {
+/// 前台执行一串动作，返回最后一步的核对结果；停下时把做到第几步写进错误。
+fn run_front(app: &App, acts: &[Act]) -> Result<&'static str, String> {
     let (done, r) = desktop::act(app.window_id, acts);
     r.map_err(|e| {
         if done > 0 {
@@ -1145,6 +1145,89 @@ mod tests {
         assert!(!same_picture(&a, &image::RgbImage::new(400, 301)));
     }
 
+    /// 真机：`CCB_COVER=占住前台的窗口脚本.py cargo test --lib typing_live -- --ignored --nocapture`。
+    /// 新版记事本处理按键慢：别的窗口在前面时，打完切回去也一个字不能少。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机：会切前台，需要记事本"]
+    fn typing_live() {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let file = std::env::temp_dir().join("ccb-typing-live.txt");
+        std::fs::write(&file, "").unwrap();
+        // 用名字启动：系统默认打开 .txt 的可能是别的程序
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", "notepad"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        wait_app("ccb-typing-live", &[], &Until::Stable, 15.0).unwrap();
+        let app = pick("ccb-typing-live", &[]).unwrap();
+        assert!(app.app.eq_ignore_ascii_case("notepad.exe"), "{}", app.app);
+        let body = || {
+            let all = desktop::elements(&app, Tables::Skip).unwrap();
+            all.into_iter().find(|e| e.kind == "edit").unwrap()
+        };
+        let plain = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-end";
+        let lines = "2026-12-25\n测试\n第三行";
+        let select_all = Act::Key {
+            combo: "ctrl+a".into(),
+            repeat: 1,
+        };
+        let mut bad = vec![];
+        for covered in [false, true] {
+            let mut cover = covered.then(|| {
+                let script = std::env::var("CCB_COVER").expect("设 CCB_COVER");
+                let c = std::process::Command::new("python")
+                    .args([&script, "60"])
+                    .spawn()
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                c
+            });
+            // 最后两次是选中后打同样的字
+            for text in [
+                "短",
+                lines,
+                long,
+                "中文输入一二三四五六七八九十",
+                lines,
+                lines,
+            ] {
+                let t = std::time::Instant::now();
+                let r = run_front(&app, &[select_all.clone(), Act::Type(text.into())]);
+                let ms = t.elapsed().as_millis();
+                let now = plain(&body().value);
+                println!("遮住={covered} {ms}ms {r:?} 读到 {now:?}");
+                if now != text || r != Ok("读回核对一致") {
+                    bad.push(text);
+                }
+            }
+            let r = fill_field(&app, &body(), "后台填写\n第二行");
+            println!("遮住={covered} 按编号填写 {r:?}");
+            assert!(r.unwrap().contains("后台"));
+            assert_eq!(plain(&body().value), "后台填写\n第二行");
+            if let Some(c) = &mut cover {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        // 保存后关标签，免得下次打开记事本又恢复出来
+        let key = |k: &str| Act::Key {
+            combo: k.into(),
+            repeat: 1,
+        };
+        let _ = run_front(&app, &[key("ctrl+s")]);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = run_front(&app, &[key("ctrl+w")]);
+        let _ = std::fs::remove_file(&file);
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
     /// 真机：`CCB_SPIKE_TARGET=...\cc-bridge-spike\target.ps1 cargo test --lib batch_live -- --ignored --nocapture`。
     /// 靶窗口：点按钮、填输入框、等标题；会短暂切前台，跑的时候别动鼠标键盘。
     #[cfg(windows)]
@@ -1548,11 +1631,17 @@ fn fill_field(app: &App, e: &Elem, text: &str) -> Result<String, String> {
         ],
     )?;
     // 有的程序要过一会儿才读得到新值
+    let plain = |s: &str| {
+        s.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim()
+            .to_string()
+    };
     let mut now = None;
     for ms in [50, 100, 200] {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         now = find_again(app, e)?;
-        if now.as_ref().is_some_and(|n| n.value.trim() == text.trim()) {
+        if now.as_ref().is_some_and(|n| plain(&n.value) == plain(text)) {
             return Ok(format!("已填入并读回核对一致{FRONT}。"));
         }
     }
@@ -1690,8 +1779,8 @@ pub mod app_type {
                     if let Some(n) = args.element {
                         return fill_field(&app, &locate(&app, n)?, &args.text);
                     }
-                    run_front(&app, &[Act::Type(args.text.clone())])?;
-                    Ok(format!("已输入到当前焦点{FRONT}。"))
+                    let note = run_front(&app, &[Act::Type(args.text.clone())])?;
+                    Ok(format!("已输入到当前焦点{FRONT}，{note}。"))
                 },
             )
         })
@@ -2241,7 +2330,7 @@ fn run_batch(
                     })?;
                     Ok(String::new())
                 }
-                Op::Act(act) => s.step(act).map(|_| String::new()),
+                Op::Act(act) => s.step(act).map(String::from),
                 Op::Wait(secs) => s
                     .pause((secs.min(left()) * 1000.0) as u64)
                     .map(|_| String::new()),

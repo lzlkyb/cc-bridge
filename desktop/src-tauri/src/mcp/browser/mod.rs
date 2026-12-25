@@ -128,6 +128,18 @@ impl BrowserManager {
             )
             .await?;
         let tab = live.tabs.remove(pos);
+        // 命令返回时页面还没真关掉：不等它消失，下一次 sync 会当成新页面去接管，白等 5 秒（实测）
+        for _ in 0..50 {
+            // 关掉最后一个标签页，浏览器会跟着退出，这里就会出错
+            let Ok(r) = live.cdp.call(None, "Target.getTargets", json!({})).await else {
+                break;
+            };
+            let mut open = r["targetInfos"].as_array().into_iter().flatten();
+            if !open.any(|t| t["targetId"] == tab.target.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         live.cdp.logs.lock().unwrap().remove(&tab.session);
         if live.active == Some(id) {
             live.active = live.tabs.last().map(|t| t.id);

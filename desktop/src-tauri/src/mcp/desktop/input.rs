@@ -187,11 +187,21 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn step(&self, act: &Act) -> Result<(), String> {
+    /// 返回打字的核对结果，其它动作是空的。
+    pub fn step(&self, act: &Act) -> Result<&'static str, String> {
+        if let Act::Type(t) = act {
+            check(self.target)?;
+            if super::native::insert(t)? {
+                return Ok("读回核对一致");
+            }
+        }
         step(self.target, act)?;
         // 给程序一点时间处理，也让下一步前的「是否弹窗」检查有意义
         std::thread::sleep(Duration::from_millis(80));
-        Ok(())
+        Ok(match act {
+            Act::Type(_) => "没有读回核对",
+            _ => "",
+        })
     }
 
     /// 等一会儿；期间用户动了、或前台换成别的窗口就立即停。
@@ -284,18 +294,24 @@ fn bring_to_front(target: HWND) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    // 记事本切到前台后有几十毫秒焦点是空的，这时按的键会丢（实测）。有的窗口本来就没有焦点，不久等
+    let end = Instant::now() + Duration::from_millis(150);
+    while super::native::focused().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 
-/// 依次执行一串动作，返回成功执行的动作数和（停下时的）原因。
-pub fn run(window: isize, acts: &[Act]) -> (usize, Result<(), String>) {
+/// 依次执行一串动作，返回成功执行的动作数、最后一步的核对结果（或停下的原因）。
+pub fn run(window: isize, acts: &[Act]) -> (usize, Result<&'static str, String>) {
     let mut done = 0;
     let result = session(window, |s| {
+        let mut note = "";
         for act in acts {
-            s.step(act)?;
+            note = s.step(act)?;
             done += 1;
         }
-        Ok(())
+        Ok(note)
     });
     (done, result)
 }

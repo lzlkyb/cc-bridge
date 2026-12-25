@@ -326,11 +326,21 @@ pub mod get_page_text {
     use super::*;
 
     /// innerText 不含 Shadow DOM 里的文字，另外收集，接在正文后面。
+    /// 「1 hour ago」这类相对时间补上准确时间，并带上它旁边的文字，看得出说的是哪一条。
     const TEXT: &str = r#"(() => {
         if (!document.body) return '';
         const out = [document.body.innerText];
         const walk = root => {
             for (const host of root.querySelectorAll('*')) {
+                const at = host.getAttribute('datetime');
+                const shown = at && host.getClientRects().length ? (host.shadowRoot || host).textContent.trim() : '';
+                if (shown && !/\d{4}/.test(shown)) {
+                    let near = host.closest('li, tr') || host.parentElement;
+                    while (near && !(near.innerText || '').trim()) near = near.parentElement;
+                    const label = near ? near.innerText.trim().split('\n')[0].slice(0, 60) : '';
+                    out.push(`${label} ${shown}（${at}）`);
+                    continue;
+                }
                 if (!host.shadowRoot) continue;
                 for (const c of host.shadowRoot.children) {
                     const t = /^(STYLE|SCRIPT|LINK|TEMPLATE)$/.test(c.tagName) ? '' : (c.innerText || '').trim();
@@ -1085,7 +1095,10 @@ mod tests {
             <div class=p style="top:190px;left:10px;width:200px;height:60px;background:#ccc">遮罩</div>
             <iframe class=p style="top:300px;left:50px" src=/inner></iframe>
             <iframe class=p style="top:1500px;left:400px" src="http://localhost:PORT/inner"></iframe>
-            <div id=host></div><script>host.attachShadow({mode:'open'}).innerHTML = '<p>影子文字</p>'</script>"#
+            <div id=host></div><script>host.attachShadow({mode:'open'}).innerHTML = '<p>影子文字</p>'</script>
+            <div>小明发布 <b><r-t id=ago datetime="2026-01-02T03:04:05Z">x</r-t></b></div>
+            <script>ago.attachShadow({mode:'open'}).innerHTML = '1 hour ago'</script>
+            <time datetime="2026-01-02">2026 年 1 月 2 日</time>"#
             .replace("PORT", &port.to_string());
         let inner = "<button onclick=\"this.textContent='内层点了'\">内层按钮</button><input aria-label=内层输入>";
         let app = Router::new()
@@ -1196,7 +1209,10 @@ mod tests {
         let page = get_page_text::handle(serde_json::from_value(json!({})).unwrap(), &state);
         let page = page.await.map(text);
         want("正文", page.clone(), true, "影子文字");
-        want("正文", page, true, "内嵌页面");
+        want("正文", page.clone(), true, "内嵌页面");
+        let exact = "小明发布 1 hour ago（2026-01-02T03:04:05Z）";
+        want("相对时间", page.clone(), true, exact);
+        assert!(!page.unwrap().contains("（2026-01-02）"));
 
         // 按截图坐标点：整页、局部各一次
         h.eval("scrollTo(0, 0); n.textContent = '没点'")
@@ -1239,7 +1255,23 @@ mod tests {
             false,
             "http/https",
         );
+
+        let mut ids = vec![];
+        for _ in 0..4 {
+            let v = json!({ "url": format!("http://127.0.0.1:{port}/plain") });
+            preview_start::handle(serde_json::from_value(v).unwrap(), &state)
+                .await
+                .unwrap();
+            ids.push(state.browser.tab(&state, None).await.unwrap().id);
+        }
+        let t = Instant::now();
+        for id in ids {
+            state.browser.close(&state, id).await.unwrap();
+        }
+        let closing = t.elapsed();
+        println!("连着关 4 个标签页 {}ms", closing.as_millis());
         let _ = h.cdp.call(None, "Browser.close", json!({})).await;
+        assert!(closing.as_secs() < 2);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
         assert_eq!((buttons.len(), boxes.len()), (2, 2));
     }
