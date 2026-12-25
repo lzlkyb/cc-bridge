@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SshConnection } from "../lib/types";
 import type { ProgramStatus } from "../lib/terminalProgramStatus";
-import type { TermTabMeta } from "../lib/terminalTabMeta";
+import { EMPTY_TAB_META, type TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import { forgetMobileStatus, observeMobileStatus } from "../lib/mobileExecutionState";
 import {
@@ -22,7 +22,7 @@ vi.mock("../lib/uiErrorReport", () => ({ reportUiError: h.uiError }));
 const conn = (extra: Partial<SshConnection> = {}) =>
   ({ id: "c1", name: "公司开发服务器", host: "10.0.0.8", ...extra }) as SshConnection;
 const meta = (agent: ProgramStatus | null, title: string | null = null): TermTabMeta =>
-  ({ title, progress: null, bellAt: null, agent, agentUnread: false });
+  ({ ...EMPTY_TAB_META, title, agent });
 const working: ProgramStatus = {
   state: "working",
   kind: null,

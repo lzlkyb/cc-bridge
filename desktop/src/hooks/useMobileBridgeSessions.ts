@@ -19,7 +19,7 @@ import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
  *
  * 去抖（每次变化都 `clearTimeout` 重排）在这里会**活锁**：
  * Claude Code 的 OSC 0/2 标题带转圈字符（`✳`/`✻`/`✽` 交替），约 100 ms 换一次，
- * 而 `sanitizeTitle` 只净化、不归一化转圈字符。于是 `metaBySession` 变成一个
+ * 而当时 `sanitizeTitle` 不去掉转圈字符（2026-12-23 起已去掉）。于是 `metaBySession` 变成一个
  * **永不停止的脉冲源**，100 ms 的脉冲让 300 ms 的去抖窗口永远等不到——上报被饿死。
  *
  * 症状不是「少发几次」，而是**一份都发不出去**：手机上停在「终端刚挂载、CC 还没输出」
@@ -52,7 +52,7 @@ export interface MobileSessionReport {
   label: string;
   server: string;
   /**
-   * 远端程序经 OSC 0/2 上报的窗口标题（已净化、≤24 字），`null` = 这个终端没有标题。
+   * 远端程序经 OSC 0/2 上报的窗口标题（已净化、≤200 字），`null` = 这个终端没有标题。
    *
    * WHY 要报这个：电脑端标签页写的是「标签名 ▸ 标题」，标题才是「这个终端在干什么」
    * （Claude Code 会把对话名放进去）。只报标签名时，同一台机器开四个终端，手机列表里

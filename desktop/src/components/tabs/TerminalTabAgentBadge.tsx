@@ -38,13 +38,12 @@ export function TerminalTabAgentBadge({
   if (!badge) return null;
   const dimmed = badge.needsAttention && !unread;
   // role="img" + aria-label：图标没有文字，读屏要能念出「运行中 / 等待确认 / 已完成」。
-  // tooltip 用原生 title（与标签栏其它提示一致），内容含 CC 上报的 msg：它在问什么。
+  // 它在问什么（CC 上报的 msg）写在标签的悬停卡片里，这里不再放原生 title，免得弹两层。
   if (badge.shape === "dot") {
     return (
       <span
         role="img"
         aria-label={badge.label}
-        title={badge.tooltip}
         // 6px 圆点 + 3px 琥珀光晕 + 呼吸：这是「不处理就永远卡住」的那一档，必须最扎眼。
         // `motion-reduce:animate-none`：项目里 20+ 处 CSS 都尊重系统「减少动态效果」，
         // Tailwind 的 animate-* 默认不认，漏了就会给这类用户留一个永久呼吸的点。
@@ -57,7 +56,6 @@ export function TerminalTabAgentBadge({
     <span
       role="img"
       aria-label={badge.label}
-      title={badge.tooltip}
       className={`flex h-3 w-3 shrink-0 items-center justify-center ${dimmed ? "opacity-45" : ""} ${badge.colorClass}`}
     >
       <Icon

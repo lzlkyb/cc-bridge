@@ -3,6 +3,7 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TerminalConnectionRow } from "./TerminalConnectionRow";
+import { EMPTY_TAB_META } from "../../lib/terminalTabMeta";
 import type { SshConnection } from "../../lib/types";
 import { forwardPanelOpen, setForwardPanelConnId } from "../../lib/sshTunnelStore";
 
@@ -34,6 +35,13 @@ it("单击在线服务器切换实际会话，文件入口仍指向同一连接"
   await act(async () => container.querySelector<HTMLButtonElement>(".terminal-connection-more")!.click());
   await act(async () => menuItem("文件管理").click());
   expect(props.onOpenFiles).toHaveBeenCalledWith(conn);
+});
+
+it("会话列表写任务或目录，都没有才写「终端 N」", async () => {
+  const sessions = ["a", "b", "c", "d"].map(id => ({ conn, sessionId: id, tabId: `t-${id}`, closedReason: null, ...(id === "d" && { label: "日志" }) }));
+  await render({ session: sessions[0], sessions, liveCount: 4, metaBySession: { a: { ...EMPTY_TAB_META, title: "修复登录" }, b: { ...EMPTY_TAB_META, cwd: "/srv/shop" } } });
+  await act(async () => container.querySelector<HTMLButtonElement>(".terminal-connection-expand")!.click());
+  expect([...container.querySelectorAll(".terminal-connection-sessions button span")].map(el => el.textContent)).toEqual(["修复登录", "shop", "终端 3", "日志"]);
 });
 
 it("端口转发入口不依赖终端会话：未连接也能从菜单打开", async () => {

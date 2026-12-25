@@ -1,12 +1,13 @@
 import { expect, it } from "vitest";
 import type { SshConnection } from "./types";
 import type { ProgramStatus } from "./terminalProgramStatus";
-import type { TermTabMeta } from "./terminalTabMeta";
+import { EMPTY_TAB_META, type TermTabMeta } from "./terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import { approvalKey, resolveApproval } from "./mobileApproval";
 
 const conn = () => ({ id: "c1", name: "服务器", host: "10.0.0.8" }) as SshConnection;
 const meta = (agent: ProgramStatus | null): TermTabMeta => ({
+  ...EMPTY_TAB_META,
   title: null,
   progress: null,
   bellAt: null,

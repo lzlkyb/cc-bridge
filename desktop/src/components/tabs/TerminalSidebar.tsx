@@ -6,6 +6,7 @@ import { ConnectionListItem, type SshSessionRef } from "./TerminalConnectionItem
 import { useSidebarWidth } from "../../hooks/useSidebarWidth";
 import { useTerminalConnectionGroups, type SshGroupChange } from "./TerminalConnectionGroups";
 import { TerminalConnectionRow } from "./TerminalConnectionRow";
+import type { TermTabMeta } from "../../lib/terminalTabMeta";
 import { connectionSessions } from "../../lib/terminalWorkspace";
 
 /** 连接数达到这个量才显示搜索框。 */
@@ -15,6 +16,7 @@ interface Props {
   embedded?: boolean;
   connections: SshConnection[];
   sessions: SshSessionRef[];
+  metaBySession?: Record<string, TermTabMeta>;
   activeId: string | null;
   isLoading: boolean;
   collapsed: boolean;
@@ -47,6 +49,7 @@ export function TerminalSidebar({
   embedded = false,
   connections,
   sessions,
+  metaBySession,
   activeId,
   isLoading,
   collapsed,
@@ -171,7 +174,7 @@ export function TerminalSidebar({
                     onActivate={onActivate}
                     isActive={active}
                     connecting={connectingIds ? connectingIds.has(c.id) : connectingId === c.id}
-                    {...(embedded ? { sessions, activeId, connectionError: connectionErrors?.[c.id], onMoveToGroup: groups ? grouping.move : undefined } : {})}
+                    {...(embedded ? { sessions, metaBySession, activeId, connectionError: connectionErrors?.[c.id], onMoveToGroup: groups ? grouping.move : undefined } : {})}
                     confirmingDelete={confirmingDelete === c.id}
                     onConnect={onConnect}
                     onDisconnect={onDisconnect}

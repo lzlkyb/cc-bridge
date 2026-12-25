@@ -4,17 +4,19 @@ import { Menu, MenuItem } from "../ui/Menu";
 import { toast } from "../ui/toast";
 import type { SshConnection } from "../../lib/types";
 import type { ConnectionListItem, SshSessionRef } from "./TerminalConnectionItem";
+import type { TermTabMeta } from "../../lib/terminalTabMeta";
+import { terminalTabView } from "../../lib/terminalTabView";
 import { setForwardPanelConnId, useTunnelStatus } from "../../lib/sshTunnelStore";
 
 const TUNNEL_LABEL = { connecting: "连接中", up: "运行中", reconnecting: "重连中", error: "已停止", stopped: "未开启" };
 
 type Props = ComponentProps<typeof ConnectionListItem> & {
   liveCount: number; onActivate: (sessionId: string) => void;
-  sessions?: SshSessionRef[]; activeId?: string | null; connectionError?: string; onMoveToGroup?: (connection: SshConnection) => void;
+  sessions?: SshSessionRef[]; metaBySession?: Record<string, TermTabMeta>; activeId?: string | null; connectionError?: string; onMoveToGroup?: (connection: SshConnection) => void;
 };
 
 /** Host navigation keeps connection actions distinct from per-session actions. */
-export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], activeId, connectionError, liveCount, isActive, connecting, confirmingDelete, onConnect, onDisconnect, onNewTerminal, onActivate, onOpenFiles, onEdit, onDeleteRequest, onConfirmDelete, onCancelDelete, onMoveToGroup }: Props) {
+export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], metaBySession = {}, activeId, connectionError, liveCount, isActive, connecting, confirmingDelete, onConnect, onDisconnect, onNewTerminal, onActivate, onOpenFiles, onEdit, onDeleteRequest, onConfirmDelete, onCancelDelete, onMoveToGroup }: Props) {
   const [expanded, setExpanded] = useState(false);
   const tunnel = useTunnelStatus(conn.id);
   const connected = !!session && !session.closedReason;
@@ -23,6 +25,11 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
   const state = connecting ? "connecting" : liveCount ? "connected" : reason ? "failed" : "idle";
   const status = connecting ? "连接中" : liveCount ? "已连接" : reason ? "连接失败" : session?.closedReason === "restored" ? "待恢复" : session ? "已断开" : "未连接";
   const tabs = sessions.filter(s => s.conn.id === conn.id && !s.splitOnly);
+  /** 已经列在服务器下面，只写任务或目录；都没有时才用「终端 N」。 */
+  const tabName = (s: SshSessionRef, i: number) => {
+    const view = terminalTabView(sessions, metaBySession, s);
+    return s.label || view.server ? `${view.main}${view.seq ? ` #${view.seq}` : ""}` : `终端 ${i + 1}`;
+  };
   const copyAddress = async () => {
     try { await navigator.clipboard.writeText(`${conn.username}@${conn.host}:${conn.port}`); toast("连接地址已复制", "success"); }
     catch { toast("复制失败，请检查剪贴板权限", "error"); }
@@ -53,7 +60,7 @@ export function TerminalConnectionRow({ conn, jumpName, session, sessions = [], 
         </>}
       </Menu>
     </div>
-    {expanded && tabs.length > 1 && <div className="terminal-connection-sessions">{tabs.map((s, i) => <button key={s.tabId} type="button" data-active={s.sessionId === activeId || undefined} onClick={() => onActivate(s.sessionId)}><Icon name="terminal" size={12}/><span>{s.label || `终端 ${i + 1}`}</span>{s.closedReason && <small>已断开</small>}</button>)}</div>}
+    {expanded && tabs.length > 1 && <div className="terminal-connection-sessions">{tabs.map((s, i) => <button key={s.tabId} type="button" data-active={s.sessionId === activeId || undefined} title={tabName(s, i)} onClick={() => onActivate(s.sessionId)}><Icon name="terminal" size={12}/><span>{tabName(s, i)}</span>{s.closedReason && <small>已断开</small>}</button>)}</div>}
     {state === "failed" && !confirmingDelete && <div className="terminal-connection-failure"><p title={reason}>{reason}</p><button type="button" onClick={() => onConnect(conn)}>重试</button><button type="button" onClick={() => onEdit(conn)}>编辑配置</button></div>}
     {confirmingDelete && <div className="terminal-connection-delete"><span>删除此连接？{liveCount > 0 && `将断开 ${liveCount} 个会话并关闭终端。`}</span><button type="button" onClick={onConfirmDelete}>确认删除</button><button type="button" onClick={onCancelDelete}>取消</button></div>}
   </div>;

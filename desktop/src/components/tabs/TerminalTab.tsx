@@ -160,7 +160,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
       {sidebarHost && createPortal(<TerminalSidebar
         embedded
         connections={connections}
-        sessions={sessions}
+        sessions={sessions} metaBySession={ssh.metaBySession}
         activeId={activeId}
         isLoading={isLoading}
         collapsed={collapsed}
@@ -219,7 +219,7 @@ export function TerminalTab({ status, sidebarHost, sidebarCollapsed, onSidebarCo
           />
           <RestoreBanner sessions={sessions} onReconnect={reconnectSession} />
           <TerminalClipboardFiles.Provider value={up.pasteFiles}><TerminalPanes
-            sessions={sessions} retainedSessions={ssh.retainedSessions} preview={drag.preview}
+            sessions={sessions} metaBySession={ssh.metaBySession} retainedSessions={ssh.retainedSessions} preview={drag.preview}
             activeId={activeId}
             split={splitCtl.split}
             toolbarHost={workspace.toolbarHost}

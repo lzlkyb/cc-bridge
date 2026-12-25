@@ -189,6 +189,8 @@ export function SshTerminal({
     closed,
     // 程序状态进标签 meta：多标签时状态栏只覆盖当前可见 pane，标签栏要靠这份数据画徽标。
     agent,
+    cwd: status.cwd,
+    branch: status.branch,
     onMeta: (p) => {
       if (p.bellAt != null) {
         if (!visible) toast(`${conn.name || conn.host}：终端有铃声（可能需要关注）`, "info");

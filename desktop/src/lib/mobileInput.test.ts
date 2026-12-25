@@ -3,12 +3,13 @@ import type { Terminal } from "@xterm/xterm";
 import { registerTerminal } from "./terminalRegistry";
 import type { SshConnection } from "./types";
 import type { ProgramStatus, ProgramState } from "./terminalProgramStatus";
-import type { TermTabMeta } from "./terminalTabMeta";
+import { EMPTY_TAB_META, type TermTabMeta } from "./terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import { inputBlockedReason, inputNotice, resolveInput, SUBMIT_KEY } from "./mobileInput";
 
 const conn = () => ({ id: "c1", name: "服务器", host: "10.0.0.8" }) as SshConnection;
 const meta = (agent: ProgramStatus | null): TermTabMeta => ({
+  ...EMPTY_TAB_META,
   title: null,
   progress: null,
   bellAt: null,

@@ -7,7 +7,9 @@ import type { SplitInfo } from "./useTerminalSplit";
 import type { SshConnection } from "../../lib/types";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { TermTabMetaPatch } from "../../hooks/useTerminalTabMeta";
-import { focusedTerminalSession, terminalSessionOrdinal } from "../../lib/terminalWorkspace";
+import { focusedTerminalSession } from "../../lib/terminalWorkspace";
+import type { TermTabMeta } from "../../lib/terminalTabMeta";
+import { terminalTabView } from "../../lib/terminalTabView";
 import { TerminalPaneFrame } from "./TerminalPaneFrame";
 import { getTerminal } from "../../lib/terminalRegistry";
 import { useTerminalPaneLayout, usePaneDivider } from "../../hooks/useTerminalPaneLayout";
@@ -16,6 +18,7 @@ import { paneIds, type Box, type Divider } from "../../lib/terminalPaneTree";
 interface TerminalPanesProps {
   sessions: SshSessionRef[];
   retainedSessions?: SshSessionRef[];
+  metaBySession?: Record<string, TermTabMeta>;
   activeId: string | null;
   /** 活动标签的分屏信息；null = 单格。 */
   split: SplitInfo | null;
@@ -49,6 +52,7 @@ interface TerminalPanesProps {
 export function TerminalPanes({
   sessions,
   retainedSessions = [],
+  metaBySession = {},
   activeId,
   split,
   preview, fileDrop,
@@ -94,10 +98,10 @@ export function TerminalPanes({
         <>
           {[...sessions, ...retainedSessions].map((s) => {
             const isPane = ids.includes(s.tabId);
-            const ordinal = terminalSessionOrdinal(sessions, s);
-            const label = `${s.label || s.conn.name || s.conn.host}${ordinal ? ` #${ordinal}` : ""}`;
+            const view = terminalTabView(sessions, metaBySession, s);
+            const label = `${view.server ? `${view.server} ` : ""}${view.main}${view.seq ? ` #${view.seq}` : ""}`;
             return (
-              <TerminalPaneFrame key={s.tabId} session={s} label={label} splitPane={isPane} focused={focused?.tabId === s.tabId} zoomed={zoomed === s.tabId}
+              <TerminalPaneFrame key={s.tabId} session={s} label={label} view={view} splitPane={isPane} focused={focused?.tabId === s.tabId} zoomed={zoomed === s.tabId}
                 onRename={onRename} style={wrapStyle(s)} onFocus={() => onFocusPane(s.tabId)} onZoom={() => { onFocusPane(s.tabId); onZoomPane(s.tabId); }}
                 onClosePane={isPane && !ids.includes("") ? () => {
                   const remaining = s === primary ? sessions.find(item => item.tabId === ids.find(id => id !== s.tabId)) : primary;

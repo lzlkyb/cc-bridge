@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TerminalPanes } from "./TerminalPanes";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { SplitInfo } from "./useTerminalSplit";
+import { EMPTY_TAB_META } from "../../lib/terminalTabMeta";
 import type { SshConnection } from "../../lib/types";
 
 const h = vi.hoisted(() => ({ mount: vi.fn(), unmount: vi.fn(), action: vi.fn(), ratio: vi.fn(), zoom: vi.fn(), focus: vi.fn(), closeSplit: vi.fn(), rename: vi.fn() }));
@@ -34,6 +35,14 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); host.remove(); vi.unstubAllGlobals(); });
 
 describe("terminal workspace lifecycle and shared actions", () => {
+  it("分屏标题栏同样先写任务，服务器名留在前面", async () => {
+    await act(async () => root.render(<TerminalPanes metaBySession={{ b: { ...EMPTY_TAB_META, title: "修复登录" } }} sessions={sessions} activeId="a" split={split} toolbarHost={host} focusedTabId={null} onFocusPane={noop} emptyState={null} dragSelectEnabled copyOnSelectEnabled fullscreen={false} onToggleFullscreen={noop} onClosed={noop} onReconnect={noop} onCloseTab={noop} onCwd={noop} onMeta={noop} onOpenFilePath={noop} onCloseSplit={noop} onDetachPane={noop} onSplitRatio={noop} onZoomPane={noop} onDisconnect={noop}/>));
+    const names = [...container.querySelectorAll(".terminal-pane-head:not([hidden]) .terminal-pane-name")];
+    expect(names.map(el => el.textContent)).toEqual(["服务器 #1", "服务器修复登录"]);
+    expect(names[1].querySelector(".terminal-pane-server")?.textContent).toBe("服务器");
+    expect(container.querySelector('[aria-label="服务器 修复登录"]')).not.toBeNull();
+  });
+
   it("🔴 分屏副格没有标签，右键窗格标题也能改名；改名时标题不可拖动", async () => {
     await render("a", split);
     const handle = container.querySelector('[data-pane-source="pane"][data-pane-id="tab-b"]')!;

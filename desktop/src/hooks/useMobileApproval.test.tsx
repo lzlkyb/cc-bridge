@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SshConnection } from "../lib/types";
 import type { ProgramStatus } from "../lib/terminalProgramStatus";
-import type { TermTabMeta } from "../lib/terminalTabMeta";
+import { EMPTY_TAB_META, type TermTabMeta } from "../lib/terminalTabMeta";
 import type { SshSessionRef } from "../components/tabs/TerminalConnectionItem";
 import type { MobileApprovalRequest } from "../lib/mobileApproval";
 import { useMobileApproval } from "./useMobileApproval";
@@ -26,6 +26,7 @@ vi.mock("../lib/tauri", () => ({
 
 const conn = () => ({ id: "c1", name: "公司开发服务器", host: "10.0.0.8" }) as SshConnection;
 const meta = (agent: ProgramStatus | null): TermTabMeta => ({
+  ...EMPTY_TAB_META,
   title: null,
   progress: null,
   bellAt: null,

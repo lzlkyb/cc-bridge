@@ -1,6 +1,7 @@
 import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "../ui/icon";
 import { getTerminal } from "../../lib/terminalRegistry";
+import type { TerminalTabView } from "../../lib/terminalTabView";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import { useTabRename } from "./TerminalTabRename";
 
@@ -9,8 +10,9 @@ import { useTabRename } from "./TerminalTabRename";
  *
  * 关闭任一窗格只拆分标签，输入焦点留给另一格。
  */
-export function TerminalPaneFrame({ session, label, splitPane, focused, zoomed, style, onFocus, onZoom, onClosePane, onRename, children }: {
-  session: SshSessionRef; label: string; splitPane: boolean; focused: boolean; zoomed: boolean;
+export function TerminalPaneFrame({ session, label, view = { server: null, main: label, seq: null }, splitPane, focused, zoomed, style, onFocus, onZoom, onClosePane, onRename, children }: {
+  /** label = view 拼成的一整句，给朗读文字和悬停提示用。 */
+  session: SshSessionRef; label: string; view?: TerminalTabView; splitPane: boolean; focused: boolean; zoomed: boolean;
   style: CSSProperties; onFocus: () => void; onZoom: () => void; onClosePane?: () => void;
   onRename?: (tabId: string, label: string) => void;
   children: (toolbarHost: HTMLDivElement | null) => ReactNode;
@@ -18,7 +20,7 @@ export function TerminalPaneFrame({ session, label, splitPane, focused, zoomed, 
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const rename = useTabRename(onRename, session);
-  const renameInput = rename.input(session);
+  const renameInput = rename.input(session, view.main);
   const zoom = () => {
     onZoom();
     // 控制按钮在终端画布外；布局更新后把输入还给选中的会话，不能让新露出的另一格抢走。
@@ -36,7 +38,7 @@ export function TerminalPaneFrame({ session, label, splitPane, focused, zoomed, 
         title={`${label} · ${session.conn.username}@${session.conn.host}:${session.conn.port} · 拖动换位，拖回标签栏拆出，双击放大或还原${onRename ? "，右键重命名" : ""}`}>
         <Icon name="gripVertical" size={15} className="shrink-0 text-muted-foreground"/>
         <span className={`terminal-pane-dot ${session.closedReason ? "bg-destructive" : "bg-green-500"}`} aria-label={session.closedReason ? "已断开" : "已连接"}/>
-        <span className="terminal-pane-name">{label}</span>
+        <span className="terminal-pane-name">{view.server && <small className="terminal-pane-server">{view.server}</small>}{view.main}{view.seq && ` #${view.seq}`}</span>
       </div>}
       {rename.menu}
       <div className="terminal-pane-tools" ref={setHost}/>

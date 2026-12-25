@@ -116,6 +116,7 @@ body:has(.app-main-content[data-terminal]) .toast-countdown { display: none; }
 .terminal-pane-preview:is([data-target="left"],[data-target="right"],[data-target="top"],[data-target="bottom"],[data-target="swap"]) { background:hsl(var(--primary) / .22); border-radius:10px; outline:1px solid hsl(var(--primary) / .65); }
 .terminal-pane-preview span { padding:8px 14px; border-radius:9px; background:hsl(var(--popover)); color:hsl(var(--popover-foreground)); box-shadow:0 4px 18px rgb(0 0 0 / .22); font-size:13px; }
 .terminal-pane-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; }
+.terminal-pane-server { margin-right: 6px; font-size: 11px; font-weight: 400; color: hsl(var(--muted-foreground)); }
 .terminal-pane-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
 .terminal-pane-tools { flex-shrink: 0; }
 .terminal-pane-actions { display: flex; align-items: center; gap: 2px; }

@@ -28,9 +28,18 @@ describe("sanitizeTitle（OSC 0/2 标题净化）", () => {
     expect(sanitizeTitle("   \t ")).toBe(null);
     expect(sanitizeTitle("\x1b]0;\x07")).toBe(null);
   });
-  it("超长截断到 24 字符 + 省略号", () => {
-    const long = "a".repeat(30);
-    expect(sanitizeTitle(long)).toBe(`${"a".repeat(24)}…`);
+  it("正常长度保留全文，只截断超过 200 字的", () => {
+    expect(sanitizeTitle("a".repeat(60))).toBe("a".repeat(60));
+    expect(sanitizeTitle("a".repeat(230))).toBe(`${"a".repeat(200)}…`);
+  });
+  it("🔴 去掉开头的转圈符号：每一帧都得到同一个标题，标签栏才不会一直重绘", () => {
+    for (const frame of ["✳", "✻", "✽", "✶", "✢", "·", "⠂", "⠸", "◐", "✳\ufe0f"]) {
+      expect(sanitizeTitle(`${frame} 修复登录`), frame).toBe("修复登录");
+    }
+    expect(sanitizeTitle("✳ ")).toBe(null);
+    // 正文里的符号不动
+    expect(sanitizeTitle("改 ✳ 图标")).toBe("改 ✳ 图标");
+    expect(sanitizeTitle("✓ 完成")).toBe("✓ 完成");
   });
 });
 
@@ -42,6 +51,14 @@ describe("mergeTabMeta：按值去重（返回原对象 = 没变化）", () => {
     const cur: TermTabMeta = { ...EMPTY_TAB_META, title: "构建", agent: st("working", { progress: 40 }) };
     const next = mergeTabMeta(cur, { title: "构建", agent: { ...st("working", { progress: 40 }) } });
     expect(next).toBe(cur);
+  });
+
+  it("目录、分支、主机名变了要更新，没变不重渲染", () => {
+    const cur: TermTabMeta = { ...EMPTY_TAB_META, cwd: "/srv/a", branch: "main", host: "web01" };
+    expect(mergeTabMeta(cur, { cwd: "/srv/a", branch: "main", host: "web01" })).toBe(cur);
+    expect(mergeTabMeta(cur, { cwd: "/srv/b" }).cwd).toBe("/srv/b");
+    expect(mergeTabMeta(cur, { branch: "dev" }).branch).toBe("dev");
+    expect(mergeTabMeta(cur, { host: "web02" }).host).toBe("web02");
   });
 
   it("progress 按 state/value 比：addon 每次 onChange 都造新对象", () => {

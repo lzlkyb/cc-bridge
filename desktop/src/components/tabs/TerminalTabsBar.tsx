@@ -5,11 +5,11 @@ import { useTabRename } from "./TerminalTabRename";
 import type { SshSessionRef } from "./TerminalConnectionItem";
 import type { TermTabMeta } from "../../lib/terminalTabMeta";
 import { TerminalTabProgress } from "./TerminalTabProgress";
-import { tabAgentMissingHint } from "../../lib/terminalTabAgent";
+import { terminalTabView } from "../../lib/terminalTabView";
+import { TerminalTabCard, useTabCard } from "./TerminalTabCard";
 import { useScrollFade } from "../../hooks/useScrollFade";
 import { TerminalTabAgentBadge } from "./TerminalTabAgentBadge";
 import { TerminalTabAttentionPill } from "./TerminalTabAttentionPill";
-import { terminalSessionName, terminalSessionOrdinal } from "../../lib/terminalWorkspace";
 import { TitleBarControls } from "../layout/TitleBarControls";
 import { useTerminalFullscreenActions } from "./TerminalFullscreenContext";
 import { TerminalFullscreenDragStrip } from "./TerminalFullscreenDragStrip";
@@ -48,8 +48,8 @@ interface TerminalTabsBarProps {
  *
  * 连接期间明确显示断开图标；已断开时才显示关闭标签的 ×，历史仍可查看。
  *
- * meta 增强（P0 批次）：标题（OSC 0/2，显示为 `主机 ▸ 程序名`——标题**只作附加段**，
- * 不可顶替主机名，防「标题诈骗」）、进度环（OSC 9;4）、未读铃点（BEL，
+ * meta 增强：任务名或目录作主文字，服务器名缩成前面的小字但**始终保留**（防「标题诈骗」，
+ * 规则见 `lib/terminalTabView.ts`），放不下的信息进悬停卡片；进度环（OSC 9;4）、未读铃点（BEL，
  * 激活标签即清零）。
  *
  * CC 运行态徽标（2026-11-02）：标题之后那个 12px 图标来自 OSC 7501 的**程序自报**
@@ -83,7 +83,7 @@ export function TerminalTabsBar({
   const registerSearch = workbench?.registerSearch;
   useEffect(() => registerSearch?.(() => setSearchOpen(true)), [registerSearch]);
   const rename = useTabRename(onRename, focusedSession);
-  const renameHint = onRename ? "双击或右键可重命名" : "";
+  const card = useTabCard();
   // Ctrl+Shift+G 打开跨标签搜索。此前只有标签栏那个按钮，键盘用户必须摸鼠标。
   // 🔴 必须 capture + stopPropagation：xterm 把 Ctrl+G 映射成 \x07（BEL），不抢在前面按一下就会往远端发响铃（还点亮未读铃点）。
   // 只在终端页可见时接（display:none 保活时 offsetParent 为 null）；输入控件里打字时不抢键。
@@ -107,6 +107,7 @@ export function TerminalTabsBar({
 
   // 副格不占标签位置，但与窗格标题共用会话序号，避免同一会话出现两个名字。
   const tabSessions = sessions.filter((s) => !s.splitOnly);
+  const cardSession = tabSessions.find((s) => s.tabId === card.anchor?.tabId);
 
   return (
     <div ref={rootRef} className="terminal-tabs-header flex shrink-0 items-center gap-1 border-b border-border bg-card px-2 py-1.5" data-fullscreen={fullscreen || undefined}>
@@ -114,10 +115,9 @@ export function TerminalTabsBar({
       {tabSessions.map((s, index) => {
         const closed = !!s.closedReason;
         const active = s.sessionId === activeId;
-        const name = terminalSessionName(s);
-        const seq = terminalSessionOrdinal(sessions, s);
+        const view = terminalTabView(sessions, metaBySession, s);
+        const name = view.server ? `${view.server} ${view.main}` : view.main;
         const meta = metaBySession[s.sessionId];
-        const title = !closed ? meta?.title : null;
         const hasBell = !closed && meta?.bellAt != null;
         const progress = !closed ? meta?.progress : null;
         // CC 运行态（OSC 7501）。🔴 断开后一律 null：标签上挂着一个转圈而会话其实早就断了，
@@ -137,12 +137,12 @@ export function TerminalTabsBar({
           >
             {/* 🔴 重命名时输入框**替换**整个 tab 按钮，而不是嵌在它里面：
                 button 的内容模型不允许交互控件，role="tab" 里塞 textbox 屏幕阅读器也读不对。 */}
-            {rename.input(s) ?? (
+            {rename.input(s, view.main) ?? (
             <button
               type="button"
               role="tab"
               data-pane-source={!closed && !active ? "tab" : undefined} data-pane-id={s.tabId}
-              title={[!closed && !active && "拖到终端边缘分屏，沿用当前连接", renameHint].filter(Boolean).join("；") || undefined}
+              {...card.trigger(s.tabId)}
               tabIndex={active || !tabSessions.some(tab => tab.sessionId === activeId) && index === 0 ? 0 : -1}
               aria-selected={active}
               onClick={() => onActivate(s.sessionId)}
@@ -166,24 +166,14 @@ export function TerminalTabsBar({
                       : "bg-muted-foreground/40"
                 }`}
               />
-              <span
-                className={`min-w-0 max-w-48 truncate ${closed ? "line-through opacity-70" : ""}`}
-                // 同名不同主机的连接光看标签名分不出，tooltip 里带完整登录地址 + 会话序号。
-                // 旧版 CC（< 2.1.295）不发 OSC 7501：有 TUI 标题却没有任何上报时补一句弱提示，
-                // 免得用户以为是我们的徽标坏了（纯 shell 标签不加，它没有 CC 可报）。
-                title={`${name} · ${s.conn.username}@${s.conn.host}:${s.conn.port}${seq ? ` · #${seq}` : ""}${renameHint && ` · ${renameHint}`}${tabAgentMissingHint(!!title, agent)}`}
-              >
-                {name}
-              </span>
-              {/* 标题只作主机名的附加段：正常程序可显示，恶意标题顶不掉主机名。 */}
-              {title && (
-                <span className="terminal-session-title max-w-40 truncate font-mono text-muted-foreground" title={title}>▸ {title}</span>
-              )}
+              {/* 服务器名不让位（shrink-0）：程序标题再长也挤不掉它，免得认错机器。 */}
+              {view.server && <span className="terminal-session-server max-w-24 shrink-0 truncate text-[11px] text-muted-foreground">{view.server}</span>}
+              <span className={`terminal-session-name min-w-0 max-w-56 truncate ${closed ? "line-through opacity-70" : ""}`}>{view.main}</span>
               {/* CC 运行态徽标：放在标题之后、序号之前——不挤铃和按钮，也和「当前标签」那个绿点分开。 */}
               <TerminalTabAgentBadge agent={agent} unread={agentUnread} />
-              {seq && (
+              {view.seq && (
                 <span className="rounded bg-muted-foreground/15 px-1 font-mono text-[11px]">
-                  #{seq}
+                  #{view.seq}
                 </span>
               )}
               {s.conn.authType === "key" && <Icon name="key" size={13} aria-label="密钥认证" role="img" />}
@@ -229,6 +219,9 @@ export function TerminalTabsBar({
       })}
       </div>
       {rename.menu}
+      {card.anchor && cardSession && <TerminalTabCard anchor={card.anchor} session={cardSession} meta={metaBySession[cardSession.sessionId]}
+        view={terminalTabView(sessions, metaBySession, cardSession)}
+        footer={[!cardSession.closedReason && cardSession.sessionId !== activeId && "拖到终端边缘可分屏", onRename && "双击或右键可重命名"].filter(Boolean).join(" · ")}/>}
       {/* 待处理汇总：放在滚动区与操作按钮之间——它汇总的是标签，不是操作。见 TerminalTabAttentionPill。 */}
       <TerminalTabAttentionPill tabs={tabSessions} metaBySession={metaBySession} activeId={activeId} onActivate={onActivate} />
       {!fullscreen && workbench ? <TerminalWorkbenchActions onNew={onNewTerminal} onSplit={onToggleSplit} splitControls={splitControls} {...workbench}/> : <div className="terminal-tabs-actions flex shrink-0 items-center gap-1">

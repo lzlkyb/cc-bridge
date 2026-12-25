@@ -14,6 +14,11 @@ import { attentionState } from "./terminalTabAgent";
 export interface TermTabMeta {
   /** 远端程序经 OSC 0/2 上报的标题（已净化），null = 未上报。 */
   title: string | null;
+  /** 远端当前目录（OSC 7）与 git 分支，null = 没探测到。 */
+  cwd: string | null;
+  branch: string | null;
+  /** OSC 7 带的主机名：登录的那台机器，用来认出标题里的主机是不是同一台（见 terminalTabView）。 */
+  host: string | null;
   /** OSC 9;4 进度（ConEmu 协议，addon-progress 解析），null = 无进度。 */
   progress: IProgressState | null;
   /** 最近一次 BEL 的时间戳，null = 无未读铃声。激活标签时被清零。 */
@@ -44,6 +49,9 @@ export interface TermTabMeta {
 
 export const EMPTY_TAB_META: TermTabMeta = {
   title: null,
+  cwd: null,
+  branch: null,
+  host: null,
   progress: null,
   bellAt: null,
   agent: null,
@@ -54,8 +62,8 @@ export const EMPTY_TAB_META: TermTabMeta = {
  * `patchMeta` 的合并核心：浅合并 + **按值去重**。
  *
  * 返回 `cur` 本身表示「一个字都没变」，调用方据此跳过 setState——标签栏少一次无谓重渲染。
- * 之所以值得单独成函数：四个字段各有一套比较方式，
- * - `title` / `bellAt` 是标量，直接比；
+ * 之所以值得单独成函数：各字段各有一套比较方式，
+ * - `title` / `cwd` / `branch` / `host` / `bellAt` 是标量，直接比；
  * - `progress` 是 addon 每次 onChange 新造的对象，要比 `state`/`value`（rsync 之类的包装器
  *   会周期性重发同一个百分比）；
  * - `agent` 同样是对象，而 CC 规范要求**每条上报都带完整元数据**（working 会连着发很多遍），
@@ -89,6 +97,9 @@ export function mergeTabMeta(cur: TermTabMeta, p: Partial<TermTabMeta>): TermTab
   }
   if (
     next.title === cur.title &&
+    next.cwd === cur.cwd &&
+    next.branch === cur.branch &&
+    next.host === cur.host &&
     progressSame &&
     next.bellAt === cur.bellAt &&
     agentSame &&
@@ -183,8 +194,14 @@ export function nextTabInRing(list: readonly string[], current: string | null): 
   return list[(i + 1) % list.length];
 }
 
-/** 标题在标签上的最大字符数——超长的是路径/命令行，不是人眼要读的程序名。 */
-const TITLE_MAX = 24;
+/** 保存的最大字符数。标签上按宽度省略，悬停卡片要能看到全文，所以这里只挫离谱的长度。 */
+const TITLE_MAX = 200;
+
+/**
+ * 标题开头的转圈符号：Claude Code 的 `✳ ✻ ✽`、别的程序常用的盲文点和半圆。
+ * 约 100ms 换一次，留着会让标签栏一直重绘，而且和我们自己的状态图标重复。
+ */
+const SPINNER_PREFIX = /^[\u2800-\u28ff\u2720-\u274b\u25d0-\u25d3·]\ufe0f?\s+/;
 
 /**
  * OSC 0/2 标题净化。
@@ -192,15 +209,15 @@ const TITLE_MAX = 24;
  * 标题是**远端字符串直接进 UI**，两条底线：
  * 1. 控制字符与 ANSI 转义序列必须剥掉（恶意程序可借标题注入转义序列改写终端，
  *    即「标题诈骗」；退一步说至少也是乱码）；
- * 2. 截断 + 空标题回退 null（标签回显主机名）。
+ * 2. 去掉转圈符号、截断 + 空标题回退 null（标签显示目录或服务器名）。
  * 注意：这里**不试图白名单程序名**——标题会被正常程序设成 "user@host: path"，
- * 一刀切白名单会把它们全部错杀。防诈骗靠「标题永远只作为主机名的**附加**段显示」，
- * 主机名不可被标题顶替。
+ * 一刀切白名单会把它们全部错杀。防诈骗靠「标题前面永远有服务器名」，
+ * 服务器名不可被标题顶替（见 terminalTabView）。
  */
 export function sanitizeTitle(raw: string): string | null {
   // eslint-disable-next-line no-control-regex -- 要剥的就是 ANSI 转义序列与控制字符
   const stripped = raw.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/[\x00-\x1f\x7f]/g, "");
-  const trimmed = stripped.trim();
+  const trimmed = `${stripped.trim()} `.replace(SPINNER_PREFIX, "").trim();
   if (!trimmed) return null;
   return trimmed.length > TITLE_MAX ? `${trimmed.slice(0, TITLE_MAX)}…` : trimmed;
 }

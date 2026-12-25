@@ -21,7 +21,7 @@ html[data-ui-style="glass"] .terminal-workspace .terminal-tabs-header[data-fulls
 .terminal-tabs-header[data-fullscreen] .terminal-tabs-scroll > div { max-width: 330px; height: 32px; }
 .terminal-tabs-header[data-fullscreen] .terminal-session-tab { min-width: 0; }
 .terminal-tabs-header[data-fullscreen] .terminal-session-tab > span:first-child { flex-shrink: 0; }
-.terminal-tabs-header[data-fullscreen] .terminal-session-tab > span:nth-child(2) { flex-shrink: 0; max-width: 160px; }
+.terminal-tabs-header[data-fullscreen] .terminal-session-name { max-width: 180px; }
 .terminal-tabs-header[data-fullscreen] .terminal-session-close, .terminal-tabs-header[data-fullscreen] .terminal-session-power { flex-shrink: 0; display: grid; place-items: center; width: 28px; height: 28px; }
 .terminal-tabs-header[data-fullscreen] .terminal-tabs-actions { display: contents; }
 .terminal-tabs-header[data-fullscreen] [aria-label="新终端"] { order: 1; width: 32px; height: 32px; }
@@ -51,13 +51,13 @@ html[data-ui-style="glass"] .terminal-workspace .terminal-tabs-header[data-fulls
 /* Local pane headers still identify the input target; their actions now live above. */
 .terminal-workspace[data-fullscreen] .terminal-pane-tools:empty { display: none; }
 @container fullscreen-terminal (max-width: 1100px) {
-  .terminal-tabs-header[data-fullscreen] .terminal-session-title { display: none; }
+  .terminal-tabs-header[data-fullscreen] .terminal-session-name { max-width: 130px; }
   .terminal-tabs-header[data-fullscreen] .terminal-tabs-scroll { max-width: 46%; }
   .terminal-fullscreen-exit kbd { display: none; }
 }
 @container fullscreen-terminal (max-width: 760px) {
   .terminal-tabs-header[data-fullscreen] .terminal-tabs-scroll { flex: 1 1 96px; max-width: none; }
-  .terminal-tabs-header[data-fullscreen] .terminal-session-tab > span:nth-child(2) { max-width: 112px; }
+  .terminal-tabs-header[data-fullscreen] .terminal-session-name { max-width: 112px; }
   .terminal-tabs-header[data-fullscreen] [aria-label="分屏"] { display: none; }
   .terminal-fullscreen-drag { flex: 0 0 20px; }
   .terminal-fullscreen-exit { width: 32px; padding: 0; }

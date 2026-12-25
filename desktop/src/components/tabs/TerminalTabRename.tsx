@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { getTerminal } from "../../lib/terminalRegistry";
-import { terminalSessionName } from "../../lib/terminalWorkspace";
 import { isImeComposing } from "../../lib/utils";
 import { ContextMenuItem, ContextMenuShell, type TerminalMenuPos } from "./SshTerminalMenu";
 import type { SshSessionRef } from "./TerminalConnectionItem";
@@ -21,12 +20,14 @@ interface Props {
  * 同一台机器开三个终端（一个 `tail -f`、一个编译、一个调试）时三个标签同名，
  * 分屏与 Ctrl+Tab 切换全靠猜。
  *
- * 语义：Enter 或点别处保存，Esc 取消，清空 = 恢复默认名（连接名或主机名）。
+ * 语义：Enter 或点别处保存，Esc 取消，清空 = 恢复默认名（跟着任务、目录变）。
  * 2026-11-26 曾定为「失焦不保存」，2026-12-23 用户改定为保存：打好名字直接点回终端是
  * 最自然的动作，丢掉它比存下半截名字更烦人。没改动时不算改名，误双击不会把默认名固定下来。
  * 不用 window.prompt：那是阻塞式系统弹窗，与 Tauri 风格割裂，也没法 Esc 取消。
  */
 function TabRenameInput({ initial, onCommit, onCancel, onKeyboardDone }: Props) {
+  // 只认打开那一刻的名字：程序标题会在编辑期间变，不能让「没改动」的判断跟着变。
+  const [start] = useState(initial);
   const [value, setValue] = useState(initial);
   const ref = useRef<HTMLInputElement>(null);
   // 按 Esc 后输入框被移除时可能再来一次失焦，不能让它把取消变成保存。
@@ -39,7 +40,7 @@ function TabRenameInput({ initial, onCommit, onCancel, onKeyboardDone }: Props) 
     if (done.current) return;
     done.current = true;
     const next = value.trim();
-    if (save && next !== initial) onCommit(next);
+    if (save && next !== start) onCommit(next);
     else onCancel();
   };
   return (
@@ -86,10 +87,10 @@ export function useTabRename(
       e.preventDefault();
       setMenu({ pos: { x: e.clientX, y: e.clientY }, session });
     },
-    /** 正在改这个标签的名字时返回输入框，否则为 null。 */
-    input: (session: SshSessionRef) => renamingId === session.tabId ? (
+    /** 正在改这个标签的名字时返回输入框，否则为 null。`shown` = 标签此刻显示的名字。 */
+    input: (session: SshSessionRef, shown: string) => renamingId === session.tabId ? (
       <TabRenameInput
-        initial={terminalSessionName(session)}
+        initial={shown}
         onCommit={(label) => { setRenamingId(null); onRename?.(session.tabId, label); }}
         onCancel={() => setRenamingId(null)}
         onKeyboardDone={refocus}

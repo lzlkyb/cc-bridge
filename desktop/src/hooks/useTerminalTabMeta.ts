@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { ProgressAddon, type IProgressState } from "@xterm/addon-progress";
+import { isOsc133A } from "../lib/terminalStatusbar";
 import { sanitizeTitle } from "../lib/terminalTabMeta";
 import type { ProgramStatus } from "../lib/terminalProgramStatus";
 
@@ -9,6 +10,9 @@ export type { IProgressState };
 /** 标签 meta 增量：只带本次变化的字段。字段名与 TermTabMeta 对齐，可直接喂 patchMeta。 */
 export interface TermTabMetaPatch {
   title?: string | null;
+  cwd?: string | null;
+  branch?: string | null;
+  host?: string | null;
   progress?: IProgressState | null;
   /**
    * BEL 铃事件：附事件时间戳。
@@ -38,13 +42,16 @@ interface Args {
    * 变化粒度与终端事件不同，所以由下面的独立 effect 上报。
    */
   agent?: ProgramStatus | null;
+  /** 远端目录与分支（`useTerminalOsc` 的探测结果），标签没有任务名时显示目录。 */
+  cwd: string | null;
+  branch: string | null;
   /** 会话已断开：不再挂事件（重连由父组件换 sessionId 重挂组件承接）。 */
   closed: boolean;
 }
 
 /**
  * 终端内部事件 → 标签栏 meta 的上报桥（P0 批次「标签页友好化」）：
- * - **OSC 0/2 标题** → 净化后上报，标签显示 `主机 ▸ 程序名`；
+ * - **OSC 0/2 标题** → 净化后上报；回到提示符（OSC 133;A）时清掉，否则被强杀的程序会留下旧标题；
  * - **OSC 9;4 进度**（ConEmu 协议）→ addon-progress 解析后上报，标签画细进度条；
  * - **BEL 铃** → 上报 bell 事件（toast 与否由组件按可见性决定）；
  * - **OSC 7501 程序状态** → 原样转发给标签栏（标签徽标）。
@@ -56,7 +63,7 @@ interface Args {
  * WHY onMeta 用 ref 承接：调用方传内联箭头函数，进依赖会让本 effect 每次
  * 渲染重跑（反复 loadAddon / 重挂监听）。
  */
-export function useTerminalTabMeta({ termRef, onMeta, onNotify, agent = null, closed }: Args) {
+export function useTerminalTabMeta({ termRef, onMeta, onNotify, agent = null, cwd, branch, closed }: Args) {
   const onMetaRef = useRef(onMeta);
   onMetaRef.current = onMeta;
   const onNotifyRef = useRef(onNotify);
@@ -70,6 +77,17 @@ export function useTerminalTabMeta({ termRef, onMeta, onNotify, agent = null, cl
 
     const offTitle = term.onTitleChange((raw) => {
       onMetaRef.current({ title: sanitizeTitle(raw) });
+    });
+    // 下面两个只旁听，返回 false 交给 terminalOscAttach 照常处理。xterm 先问后注册的，
+    // 本 hook 在 useTerminalOsc 之后调用，所以轮得到。shell 自己的标题写在 PS1 里，比 A 晚到，不会被误清。
+    const offPrompt = term.parser.registerOscHandler(133, (data) => {
+      if (isOsc133A(data)) onMetaRef.current({ title: null });
+      return false;
+    });
+    const offHost = term.parser.registerOscHandler(7, (data) => {
+      const host = /^file:\/\/([^/]+)\//.exec(data)?.[1];
+      if (host) onMetaRef.current({ host });
+      return false;
     });
     const offProgress = progressAddon.onChange((state) => {
       onMetaRef.current({ progress: state });
@@ -88,6 +106,8 @@ export function useTerminalTabMeta({ termRef, onMeta, onNotify, agent = null, cl
     });
     return () => {
       offTitle.dispose();
+      offPrompt.dispose();
+      offHost.dispose();
       offProgress.dispose();
       offBell.dispose();
       offNotify.dispose();
@@ -96,6 +116,10 @@ export function useTerminalTabMeta({ termRef, onMeta, onNotify, agent = null, cl
     // 终端实例由 session hook 创建（其 effect 先于本 effect 运行），termRef 必有值。
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 挂一次；closed 翻转时卸载
   }, [closed]);
+
+  useEffect(() => {
+    onMetaRef.current({ cwd, branch });
+  }, [cwd, branch]);
 
   // OSC 7501 单独转发：它的来源是 useTerminalProtocol 的 state（远端上报），不是终端事件，
   // 变化粒度与上面那套监听完全不同，硬塞进同一个 effect 只会反复重挂监听。
