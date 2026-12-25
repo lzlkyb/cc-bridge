@@ -182,7 +182,7 @@ export function useSshTerminalSession({
     );
     term.open(container);
     // WebGL 渲染：DOM 渲染在大量输出（tail -f / 构建日志）时会明显掉帧。
-    // 挂/摘跟随可见性（下面单独一个 effect），上下文丢失与泄漏绕行见 lib/terminalWebgl.ts。
+    // 第一次可见时才挂（下面单独一个 effect），上下文丢失与泄漏绕行见 lib/terminalWebgl.ts。
     const webgl = createTerminalWebgl(term);
     webglRef.current = webgl;
     termRef.current = term;
@@ -261,14 +261,11 @@ export function useSshTerminalSession({
     // 其余依赖均为稳定引用（ref / useCallback）。
   }, [doFit, scheduleFit, attachSelect, attachSearch, containerRef, termRef, focusedRef, canFocusRef]);
 
-  // 隐藏的终端摘掉 WebGL：每个上下文都占显存，浏览器还限制同时存活的个数，超了会强行
-  // 回收最早的那个（getpaseo/paseo#468）。切回来再挂，重建字形缓存只要几十毫秒。
+  // 🔴 隐藏时不能摘 WebGL：一摘 xterm 就改用 DOM 渲染重画整屏，而隐藏元素量出的字宽是 0、
+  // 又不缓存，切一次页签要强制布局上万次，3.5.8 因此卡 10 秒以上。摘除只在终端销毁时做。
   // 声明在创建 effect 之后：同一组件内 effect 按声明顺序执行，这时终端已经 open()。
   useEffect(() => {
-    const webgl = webglRef.current;
-    if (!visible || !webgl) return;
-    webgl.attach();
-    return webgl.detach;
+    if (visible) webglRef.current?.attach();
   }, [visible]);
 
   // ── 会话接线：按 sessionId 重挂，终端实例不动 ──

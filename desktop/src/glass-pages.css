@@ -1,9 +1,11 @@
 /* Pages stay mounted between visits. Scope both the window finish and its controls
    to the active view so returning to Connect restores its original chrome. */
 @media (forced-colors: none) and (not (prefers-reduced-transparency: reduce)) {
-  html[data-ui-style="glass"] .app-boot-fade:has(.app-main-content:is(
-    [data-page="security"], [data-page="log"], [data-page="ccgui"], [data-page="settings"]
-  )) {
+  /* 不用 :has 查子元素：它会让页面里任何改动都重算整页样式，终端量字宽时被放大到卡十几秒。
+     [data-active-page] 多写一次是为了保持和原来 :has 写法相同的优先级。 */
+  html[data-ui-style="glass"] .app-boot-fade[data-active-page]:is(
+    [data-active-page="security"], [data-active-page="log"], [data-active-page="ccgui"], [data-active-page="settings"]
+  ) {
     --glass-reading: linear-gradient(145deg, #ffffffea, #fcfdffe0 58%, #f8faffc9);
     --glass-edge: #fffc;
     --glass-chrome-edge: #53638b26;
