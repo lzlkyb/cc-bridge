@@ -63,7 +63,7 @@ const CARGO_PATH = path.join(DESKTOP, "src-tauri", "Cargo.toml");
 const CONF_PATH = path.join(DESKTOP, "src-tauri", "tauri.conf.json");
 const PKG_PATH = path.join(DESKTOP, "package.json");
 const CHANGELOG_PATH = path.join(ROOT, "CHANGELOG.md");
-const README_PATH = path.join(ROOT, "README.md");
+const README_PATH = path.join(ROOT, "README.zh-CN.md");
 const GEN_TS_PATH = path.join(DESKTOP, "src", "lib", "changelog.generated.ts");
 
 // ── 参数解析 ──
@@ -239,7 +239,7 @@ async function main() {
     console.log(`  1. Cargo.toml version: ${current} → ${next}`);
     console.log("  2. node scripts/sync-version.mjs（同步 tauri.conf.json + package.json）");
     console.log(`  3. 把 ## [Unreleased] 原样搬成 ## [${next}] - ${todayISO()} 段（含亮点 / 更新摘要）`);
-    console.log("  4. README.md 版本历史表插入行（复用更新摘要）");
+    console.log("  4. README.zh-CN.md 版本历史表插入行（复用更新摘要）");
     console.log("  5. node scripts/gen-changelog.mjs（重新生成 changelog.generated.ts）");
     console.log(
       `  5b. 写入 release-policy.json：${
@@ -314,7 +314,7 @@ async function main() {
   const readmeRow = `| v${next} | ${summary} |`;
   readme = readme.replace(/(\n\| v[\d.]+\s*\|)/, `\n${readmeRow}$1`);
   fs.writeFileSync(README_PATH, readme, "utf-8");
-  console.log(`\x1b[32m[5/7]\x1b[0m README.md 插入版本行`);
+  console.log(`\x1b[32m[5/7]\x1b[0m README.zh-CN.md 插入版本行`);
 
   // 5b. 强制更新策略：**每次发版都重写**，默认 { enforced: false }。
   // 🔴 这是「默认不强制」的唯一保证点：上一次选择过强制的文件不会遗留到这一版，
@@ -361,7 +361,7 @@ async function main() {
     "desktop/package.json",
     "desktop/release-policy.json",
     "CHANGELOG.md",
-    "README.md",
+    "README.zh-CN.md",
     "desktop/src/lib/changelog.generated.ts",
   ];
   run(`git add ${files.map((f) => `"${f}"`).join(" ")}`);
