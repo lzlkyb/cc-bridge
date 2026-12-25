@@ -18,10 +18,13 @@ const DIST = join(fileURLToPath(new URL(".", import.meta.url)), "..", "dist");
 const KB = 1024;
 
 // 2026-12-20 实测：首屏 JS 600KB（入口 410 + vendor 190）、首屏 CSS 296KB、全部 JS 3546KB。
+// 2026-12-25 实测：首屏 JS 609KB、首屏 CSS 296KB、全部 JS 3571KB。全部 JS 增 25KB 来自之后新增的
+// 电脑/浏览器操作设置卡、终端标签任务名与悬停卡片等界面功能（package.json 仅版本号变化，无新增第三方依赖），
+// 首屏 JS/CSS 未跟着涨；按原留量口径把 totalJs 上限调到 3585KB。
 const LIMITS = {
   entryJs: 610 * KB,
   entryCss: 305 * KB,
-  totalJs: 3560 * KB,
+  totalJs: 3585 * KB,
 };
 
 const html = readFileSync(join(DIST, "index.html"), "utf8");
